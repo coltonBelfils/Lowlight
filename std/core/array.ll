@@ -30,6 +30,19 @@ const Array[T].get = fn(self, idx: int) ?T: {
 	unsafe self.data[idx].copy()
 }
 
+// Returns a copy of the element at `idx`.
+//
+// - `idx`: Zero-based element index.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const Array[T].must_get = fn(self, idx: int) T: {
+	if(idx < 0 or idx >= self.len):
+		panic("Array.must_get: index $idx out of bounds for length ${self.len}")
+	unsafe self.data[idx].copy()
+}
+
 // Reports whether any element in the array equals `item`.
 //
 // - `item`: Value to search for using `==`.

@@ -105,6 +105,8 @@ define Indexable[T] interface [
 	len: fn(self) int,
 	// Returns a copy of the element at `idx`, or `none` if out of bounds.
 	get: fn(self, idx: int) ?T,
+	// Returns a copy of the element at `idx`, panicking if it is out of bounds.
+	must_get: fn(self, idx: int) T,
 ]
 
 // Associative containers indexable by hashable keys of type [`K`].

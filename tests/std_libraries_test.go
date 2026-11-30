@@ -505,6 +505,16 @@ bind main = fn(): {
 			callStmt:  `let _ = xs.must_swap_remove(-1)`,
 			wantPanic: "List.must_swap_remove: index -1 out of bounds for length 2",
 		},
+		{
+			name:      "must_get_oob",
+			callStmt:  `let _ = xs.must_get(2)`,
+			wantPanic: "List.must_get: index 2 out of bounds for length 2",
+		},
+		{
+			name:      "must_get_via_indexable",
+			callStmt:  "let col: Indexable[int] = xs\n\tlet _ = col.must_get(-1)",
+			wantPanic: "List.must_get: index -1 out of bounds for length 2",
+		},
 	}
 
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
