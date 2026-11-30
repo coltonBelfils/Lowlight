@@ -3169,3 +3169,135 @@ bind test_beta = fn(): test.assert_eq(1, 2)
 	h.request("shutdown", nil, nil)
 	h.notify("exit", nil)
 }
+
+func TestShowDocumentResponse(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	// Client response to a server-initiated request (`window/showDocument`) has an id and no method.
+	h.sendRaw(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result":  map[string]any{"success": true},
+	})
+
+	h.nextID++
+	shutID := h.nextID
+	h.sendRaw(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      shutID,
+		"method":  "shutdown",
+	})
+	for {
+		raw := h.readFrame()
+		var env struct {
+			ID    *int               `json:"id"`
+			Error *lsp.ResponseError `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal frame: %v", err)
+		}
+		if env.ID != nil && *env.ID == 1 {
+			t.Fatalf("server replied unexpectedly to client response id=1: %s", string(raw))
+		}
+		if env.ID != nil && *env.ID == shutID {
+			if env.Error != nil {
+				t.Fatalf("shutdown failed: %+v", env.Error)
+			}
+			break
+		}
+	}
+	h.notify("exit", nil)
+}
+
+func TestIfCondOptBindSemanticTokens(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, &initRes)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "optbind.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `define Box struct [val?: ?int]
+
+bind Box.val = fn(self) ?int: self.val?
+
+bind check = fn(x: Box): {
+	if(x.val() as val): println("$val")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	if diags := h.waitDiagnostics(srcURI); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+
+	var semToks lsp.SemanticTokens
+	h.request("textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+	}, &semToks)
+	if len(semToks.Data) == 0 || len(semToks.Data)%5 != 0 {
+		t.Fatalf("expected valid 5-tuple semantic tokens, got len=%d", len(semToks.Data))
+	}
+
+	varTypeIdx := -1
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenTypes {
+		if name == "variable" {
+			varTypeIdx = i
+			break
+		}
+	}
+	if varTypeIdx < 0 {
+		t.Fatalf("variable token type missing from legend")
+	}
+
+	var wantMods uint32
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenModifiers {
+		if name == "declaration" || name == "readonly" {
+			wantMods |= 1 << uint32(i)
+		}
+	}
+
+	ifLine := "if(x.val() as val): println(\"$val\")"
+	ifIdx := strings.Index(src, ifLine)
+	ifPos := lsp.OffsetToLSP(src, ifIdx)
+	condCol := ifPos.Character + strings.Index(ifLine, "x.val()") + len("x.")
+	bindCol := ifPos.Character + strings.Index(ifLine, "as val") + len("as ")
+
+	line, col := 0, 0
+	foundBindDecl := false
+	for i := 0; i < len(semToks.Data); i += 5 {
+		dLine := semToks.Data[i]
+		dCol := semToks.Data[i+1]
+		length := semToks.Data[i+2]
+		tokType := semToks.Data[i+3]
+		tokMods := semToks.Data[i+4]
+		line += int(dLine)
+		if dLine != 0 {
+			col = int(dCol)
+		} else {
+			col += int(dCol)
+		}
+		if line == ifPos.Line && tokType == uint32(varTypeIdx) && (tokMods&wantMods) == wantMods {
+			if col == condCol {
+				t.Fatalf("IfCondOptBind highlighted `val` inside v.Cond at col %d instead of `as val` at col %d", condCol, bindCol)
+			}
+			if col == bindCol && length == 3 {
+				foundBindDecl = true
+			}
+		}
+	}
+	if !foundBindDecl {
+		t.Fatalf("expected variable declaration+readonly semantic token on `as val` at line %d col %d", ifPos.Line, bindCol)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}

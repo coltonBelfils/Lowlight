@@ -867,7 +867,20 @@ func (c *semTokCollector) visitExpr(bm *sema.BodyMaps, e ast.Expr, isWrite bool)
 		}
 		c.visitExpr(bm, v.Cond, false)
 		if v.CondKind == ast.IfCondOptBind && v.BindName != "" {
-			c.emitFirstIdentInSpan(v.Span, v.BindName, semTokVariable, semModDeclaration|semModReadonly)
+			bindSpan := v.Span
+			if v.Cond != nil {
+				condSpan := v.Cond.GetSpan()
+				if condSpan.End.Offset > bindSpan.Start.Offset {
+					bindSpan.Start = condSpan.End
+				}
+			}
+			if v.Then != nil {
+				thenSpan := v.Then.GetSpan()
+				if thenSpan.Start.Offset > bindSpan.Start.Offset && thenSpan.Start.Offset < bindSpan.End.Offset {
+					bindSpan.End = thenSpan.Start
+				}
+			}
+			c.emitFirstIdentInSpan(bindSpan, v.BindName, semTokVariable, semModDeclaration|semModReadonly)
 		}
 		c.visitTypeExpr(v.EvalType)
 		c.visitExpr(bm, v.Then, false)

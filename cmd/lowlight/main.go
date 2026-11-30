@@ -363,6 +363,7 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 	}
 	var progArgs []string
 
+flagLoop:
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" && allowProgArgs {
@@ -379,6 +380,8 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 			opts.Locked = true
 		case "--offline":
 			opts.Offline = true
+		case "--no-incremental":
+			opts.NoIncremental = true
 		case "-p", "--package":
 			if i+1 >= len(args) {
 				return opts, nil, fmt.Errorf("missing argument for %s", arg)
@@ -458,10 +461,17 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 			}
 			if opts.EntryPath == "" {
 				opts.EntryPath = arg
-			} else if allowProgArgs {
-				// Any positional args after <path> in `lowlight run` are forwarded to the program
-				progArgs = append(progArgs, args[i:]...)
-				i = len(args)
+				if allowProgArgs {
+					// All remaining arguments after <path> in `lowlight run` belong to the program.
+					if i+1 < len(args) {
+						if args[i+1] == "--" {
+							progArgs = append(progArgs, args[i+2:]...)
+						} else {
+							progArgs = append(progArgs, args[i+1:]...)
+						}
+					}
+					break flagLoop
+				}
 			} else {
 				return opts, nil, fmt.Errorf("unexpected extra argument %q", arg)
 			}
@@ -504,6 +514,8 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			opts.Locked = true
 		case "--offline":
 			opts.Offline = true
+		case "--no-incremental":
+			opts.NoIncremental = true
 		case "-p", "--package":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("missing argument for %s", arg)
@@ -660,6 +672,7 @@ Flags:
   --workspace       Operate across all workspace member packages
   --locked          Require lowlight.lock to match lowlight.toml without modification
   --offline         Disallow network requests (use local cache and/or ./vendor/)
+  --no-incremental  Disable incremental per-package object caching
   --backend <kind>  Codegen backend: "llvm" (default) or "c11" (ISO C11 backend)
   --target <triple> Target triple for cross-compilation (e.g. "aarch64-unknown-linux-gnu")
   --all-targets     Check across all canonical platform targets (lowlight check)

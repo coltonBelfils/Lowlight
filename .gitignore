@@ -10,6 +10,7 @@ __pycache__/
 /lowlight
 /bin/
 /.build/
+/docs/
 /benchmarks/bin/
 /benchmarks/runner_ll
 /editors/vscode/lowlight/bin/

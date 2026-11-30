@@ -102,9 +102,9 @@ Source (.ll)
 
 ### Phase 3.5 — Remaining (open, found in the second review)
 
-1. **`string` fields under `addr_of` (`B10`):** Fix compile-time `Map.remove`, `Map.push`, and `Map.insert` over an existing key when the key or value is a `string` (`addr_of` on a `string`-typed place points into the string's bytes, not at the field), and extend `tests/comptime_parity_test.go` with `string` keys/values and `addr_of` on `string` struct fields.
-2. **Memory accounting (`B11`):** Credit `free_raw` / `realloc_raw`, charge target sizes per cell instead of `ctValMemCost`, and support `@comptime_limit(steps: N, memory: M)` (as well as `@comptime_limit(N)`) to raise memory and step budgets.
-3. **Diagnostic names (`B12`):** Show `show[U]`, not `show[ll_s_U]`, in conditional-generic downgrade errors (`internal/sema/check_calls.go`).
+1. **`string` fields under `addr_of` (`B10`):** *(done)* Fix compile-time `Map.remove`, `Map.push`, and `Map.insert` over an existing key when the key or value is a `string` (`addr_of` on a `string`-typed place points into the string's bytes, not at the field), and extend `tests/comptime_parity_test.go` with `string` keys/values and `addr_of` on `string` struct fields.
+2. **Memory accounting (`B11`):** *(done)* Credit `free_raw` / `realloc_raw`, charge target sizes per cell instead of `ctValMemCost`, and support `@comptime_limit(steps: N, memory: M)` (as well as `@comptime_limit(N)`) to raise memory and step budgets.
+3. **Diagnostic names (`B12`):** *(done)* Show `show[U]`, not `show[ll_s_U]`, in conditional-generic downgrade errors (`internal/sema/check_calls.go`).
 4. **Test helpers (`A1`, `A5`):** `assert_comptime_parity`, top-level `comptime assert`, and `@test_compile_error`.
 5. **Budgets & speed (`H8`, `A14`):** A per-package/per-build step budget, evaluator benchmarks, and a smaller `ctVal`.
 
@@ -119,7 +119,7 @@ Source (.ll)
    * Mangle `string` arguments as a sanitized ASCII prefix plus a SHA-256 hex tag (`H11.10`).
 2. **Const Generic Parameters & `[N: T]` Inference ([`internal/sema/types_pass.go`](./internal/sema/types_pass.go), [`check_calls.go`](./internal/sema/check_calls.go)):**
    * Support `[N: const Type]` on structs, enums, interfaces, generic functions, and methods (validating allowed parameter types), and infer `N: const int` from `[N: T]` array arguments, with instantiation limits (`H15`/`A9`).
-3. **`comp.TARGET` Types & Target Plumbing ([`std/core/core.ll`](./std/core/core.ll), [`internal/manifest/target.go`](./internal/manifest/target.go), [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):** *(moved from Phase 5 so top-level `comptime if` has real conditions to test, `H6`)*
+3. **`comp.TARGET` Types & Target Plumbing ([`std/core/target.ll`](./std/core/target.ll), [`internal/manifest/target.go`](./internal/manifest/target.go), [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):** *(moved from Phase 5 so top-level `comptime if` has real conditions to test, `H6`)*
    * Declare `@lang("target_os") TargetOs`, `@lang("target_arch") TargetArch`, `@lang("target_endian") Endian`, and `@lang("target_info") Target` in `std/core`.
    * Extend `manifest.TargetInfo` with `Endian`, `PtrSize` (`4`/`8`), and `PtrBits` (`32`/`64`), and register `@comptime_only` `comp.TARGET: Target`.
 4. **Top-Level `comptime if` Pruning ([`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):**
@@ -150,7 +150,7 @@ Source (.ll)
 
 ---
 
-## Phase 6: Reflection API, `@derivable`, `std/derive`, & Tuple Generics
+## Phase 6: Reflection API, `@derivable`, `std/derive`, & Tuple Generics [Done]
 
 **Goal:** Implement full compile-time reflection, migrate `@derive` and tuples into pure Lowlight, and delete `internal/sema/derive.go` + backend struct/enum/tuple helper synthesis.
 
@@ -173,7 +173,7 @@ Source (.ll)
 
 ---
 
-## Phase 7: Diagnostics, `lowlight expand`, LSP, & Editors
+## Phase 7: Diagnostics, `lowlight expand`, LSP, & Editors [Done]
 
 **Goal:** Deliver first-class diagnostics, expansion inspection, fast memoized LSP feedback, and editor highlighting.
 

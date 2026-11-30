@@ -120,13 +120,17 @@ func runFmt(args []string) int {
 			files = append(files, p)
 			continue
 		}
+		rootClean := filepath.Clean(p)
 		err = filepath.WalkDir(p, func(fp string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
+				if filepath.Clean(fp) == rootClean {
+					return nil
+				}
 				base := d.Name()
-				if (strings.HasPrefix(base, ".") && base != ".") || base == "vendor" || base == "editors" || base == "node_modules" {
+				if strings.HasPrefix(base, ".") || base == "vendor" || base == "editors" || base == "node_modules" {
 					return filepath.SkipDir
 				}
 				return nil

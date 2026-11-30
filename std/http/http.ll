@@ -1456,7 +1456,7 @@ define RequestResult result [
 	err: Error,
 ]
 
-// Executes `req` over HTTP or HTTPS (`https://` or port `443`) and returns the parsed [`Response`].
+// Executes `req` over HTTP or HTTPS (`https://`) and returns the parsed [`Response`].
 //
 // Populates `Host`, `User-Agent`, `Accept`, `Connection: close`, `Content-Length` (when the body
 // is non-empty), and any client-level default headers if not already set on `req`.
@@ -1514,11 +1514,25 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 // Reports whether `code` is a redirect that [`Client.do`] follows.
 const is_redirect = fn(code: int) bool: code == 301 or code == 302 or code == 303 or code == 307 or code == 308
 
+// Returns `true` when `s` matches RFC 3986 §3.1 scheme syntax: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+const _is_valid_scheme = fn(s: string) bool: {
+	if(s.is_empty()): func <- false
+	let b0 = s.byte_at(0)
+	let first_alpha = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122)
+	if(not first_alpha): func <- false
+	for(i in 1..s.len()): {
+		let b = s.byte_at(i)
+		let ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46
+		if(not ok): func <- false
+	}
+	true
+}
+
 // Resolves a `Location` value (or any URL reference) against `base`, as RFC 3986 §5.2 describes:
 // absolute URLs are returned unchanged, and `//host/path`, `/path`, `?query`, and relative
 // paths are combined with the base's scheme, host, and directory.
 const resolve_reference = fn(base: Url, reference: string) string: {
-	if(reference.index_of("://") as i): if(not reference[..i].contains("/")): func <- reference.copy()
+	if(reference.index_of("://") as i): if(_is_valid_scheme(reference[..i])): func <- reference.copy()
 	let origin = if(base.scheme.is_empty()): "" else: "${base.scheme}://${base.host}"
 	if(reference.starts_with("//")): func <- (if(base.scheme.is_empty()): "http" else: base.scheme.copy()) + ":" + reference
 	let base_path = if(base.raw_path.is_empty()): base.path.copy() else: base.raw_path.copy()
@@ -1564,11 +1578,13 @@ const _remove_dot_segments = fn(path: string) string: {
 	result + path[cut..]
 }
 
+const _uses_tls = fn(u: Url) bool: u.scheme == "https"
+
 // Sends one request over the network without following redirects.
 bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 	let u = parse_url(req.url):
 		default err(own e): func <- err(e.wrap("invalid request URL: ${req.url}"))
-	let is_tls = u.scheme == "https" or u.port == 443
+	let is_tls = _uses_tls(u)
 	let host = if(not u.hostname.is_empty()): u.hostname.copy() else: "127.0.0.1"
 	let port = if(u.port > 0): u.port
 	else if(is_tls): 443
@@ -2316,6 +2332,11 @@ bind test_http_resolve_reference = fn(): {
 	assert(resolve_reference(base, "setup") == "https://example.com:8443/docs/guide/setup", "relative path")
 	assert(resolve_reference(base, "../api/./list") == "https://example.com:8443/docs/api/list", "dot segments")
 	assert(resolve_reference(base, "?page=2") == "https://example.com:8443/docs/guide/intro?page=2", "query only")
+	let a = parse_url("http://a.test/x").unwrap()
+	assert(resolve_reference(a, "login?next=https://other.example") == "http://a.test/login?next=https://other.example", ":// in query")
+	assert(resolve_reference(a, "page#ref=https://other.example") == "http://a.test/page#ref=https://other.example", ":// in fragment")
+	assert(not _uses_tls(parse_url("http://host:443/").unwrap()), "http on port 443 stays plaintext")
+	assert(_uses_tls(parse_url("https://host:8443/").unwrap()), "https on non-443 uses TLS")
 }
 
 bind _fake_transport = fn(c: Client, r: Request) RequestResult: {

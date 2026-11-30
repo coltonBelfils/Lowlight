@@ -32,9 +32,13 @@ fi
 # 4. Verify lowlight binary in PATH
 if ! command -v lowlight &> /dev/null; then
   echo "  ! 'lowlight' binary not found in PATH."
-  echo "    Symlinking ${REPO_DIR}/lowlight -> ${HOME}/.cargo/bin/lowlight"
-  mkdir -p "${HOME}/.cargo/bin"
-  ln -sf "${REPO_DIR}/lowlight" "${HOME}/.cargo/bin/lowlight"
+  echo "    Symlinking ${REPO_DIR}/lowlight -> ${HOME}/.local/bin/lowlight"
+  mkdir -p "${HOME}/.local/bin"
+  ln -sf "${REPO_DIR}/lowlight" "${HOME}/.local/bin/lowlight"
+  case ":${PATH}:" in
+    *":${HOME}/.local/bin:"*) ;;
+    *) echo "    Note: add \${HOME}/.local/bin to your PATH to invoke 'lowlight' directly." ;;
+  esac
 fi
 
 echo "=== Neovim Lowlight LSP setup complete! ==="

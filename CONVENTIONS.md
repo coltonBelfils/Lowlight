@@ -391,7 +391,7 @@ Always run `lowlight fmt` on your code before committing. The canonical formatti
 Write doc comments with `//` directly above exported declarations and as a module banner at the top of each `.ll` file:
 
 - **Summary line first:** Start with a concise, present-tense third-person sentence (`// Parses a target string into a [`Url`].`), followed by a blank `//` line before details or sections.
-- **Intra-doc links:** Link to types, methods, functions, and modules with backtick brackets: ``[`Url`]``, ``[`DateTime.new`]``, ``[`Result.err`]``, ``[`std/time`]``. Validate links with `lowlight doc --check`.
+- **Intra-doc links:** Link to types, methods, functions, and modules with backtick brackets: ``[`Url`]``, ``[`DateTime.new`]``, ``[`Result.err`]``, ``[`std/time`]``. Validate links with `lowlight doc --check-links`.
 - **Parameters & sections:** Document non-obvious parameters using bulleted `- \`name\`: ...` items (or `# Arguments`), and use standard section headings where applicable:
   - `# Errors` — Conditions under which a `Result` / `result` returns a failure.
   - `# Panics` — Preconditions or invariants whose violation triggers `panic`.
@@ -404,14 +404,17 @@ Write doc comments with `//` directly above exported declarations and as a modul
 //
 // Provides [`TcpStream`] and [`TcpListener`] built on POSIX sockets.
 
-// Connects to the remote `host:port` TCP endpoint.
+// Opens a TCP connection to `host:port` waiting at most `timeout_ms` milliseconds.
 //
 // - `host`: Hostname or IP literal (for example `"127.0.0.1"`).
 // - `port`: TCP port number in `1..=65535`.
+// - `timeout_ms`: Connection timeout in milliseconds.
 //
 // # Errors
-// Returns [`Result.err`] if DNS resolution fails or the connection is refused.
-bind TcpStream.connect = fn(host: string, port: int) Result[TcpStream]: {
+// Returns [`ConnectResult.not_found`] if `host` cannot be resolved,
+// [`ConnectResult.refused`] if nothing is listening, [`ConnectResult.timeout`]
+// on timeout, or [`ConnectResult.err`] for other OS errors.
+bind TcpStream.connect = fn(host: string, port: int, timeout_ms: int) ConnectResult: {
 	// ...
 }
 ```
