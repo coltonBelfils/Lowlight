@@ -1947,14 +1947,19 @@ func (fl *funcLowerer) derefIfArenaRef(ptr Expr, ty types.Type) (Expr, types.Typ
 func (fl *funcLowerer) memberFieldExpr(basePtr Expr, baseTy types.Type, step *ast.MemberExpr) (Expr, types.Type, bool) {
 	sInf := fl.info(step)
 	mName := fl.resolvedMemberName(step)
-	if _, isVec := baseTy.(*types.Vector); isVec {
-		return &ExprField{Base: basePtr, FieldName: mName, Typ: sInf.Type, IsPtr: true}, sInf.Type, false
+	if vec, isVec := baseTy.(*types.Vector); isVec {
+		var fTy types.Type = types.TypeInt
+		if mName == "data" {
+			fTy = &types.Ptr{Elem: vec.Elem}
+		}
+		return &ExprField{Base: basePtr, FieldName: mName, Typ: fTy, IsPtr: true}, fTy, false
 	}
 	if arr, isArr := baseTy.(*types.StackArray); isArr {
 		if mName == "len" {
 			return NewLitInt(uint64(arr.Size), false, types.TypeInt), types.TypeInt, true
 		}
-		return &ExprField{Base: basePtr, FieldName: mName, Typ: sInf.Type, IsPtr: true}, sInf.Type, false
+		var fTy types.Type = &types.Ptr{Elem: arr.Elem}
+		return &ExprField{Base: basePtr, FieldName: mName, Typ: fTy, IsPtr: true}, fTy, false
 	}
 	effTy := baseTy
 	if d, isDist := baseTy.(*types.Distinct); isDist {

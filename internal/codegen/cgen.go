@@ -1913,6 +1913,9 @@ func (g *cEmitter) emitCMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
+	g.line("    ll_install_signal_handlers();")
+	g.line("#endif")
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)
 	for _, gl := range g.prog.Globals {
@@ -1967,6 +1970,9 @@ func (g *cEmitter) emitCTestMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
+	g.line("    ll_install_signal_handlers();")
+	g.line("#endif")
 	g.line("")
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)

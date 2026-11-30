@@ -214,7 +214,8 @@ The Go compiler is structured with clean, explicit data structures and zero exte
 | [`AGENTS.md`](./AGENTS.md) / [`.ptm-project`](./.ptm-project) | Project task, dependency & roadmap tracking via `ptm` (project `LOW`) |
 | [`README.md`](./README.md) | Quickstart, CLI reference, language tour & compiler overview |
 | [`VERSION_HISTORY.md`](./VERSION_HISTORY.md) | Complete version history, archive index, and changelog |
-| [`cmd/lowlight/`](./cmd/lowlight) | CLI entrypoint (`build`, `run`, `test`, `emit-llvm`, `emit-c`, `check`, `lsp`, `version`) |
+| [`cmd/lowlight/`](./cmd/lowlight) | CLI entrypoint (`build`, `run`, `test`, `check`, `expand`, `emit-llvm`, `emit-c`, `init`, `new`, `add`, `remove`, `fetch`, `update`, `vendor`, `tree`, `fmt`, `doc`, `lsp`, `version`, `help`) |
+| [`cmd/lowlight-site/`](./cmd/lowlight-site) | Static documentation site generator ([`website/`](./website)) |
 | [`internal/diag/`](./internal/diag) | Source spans, structured error codes, and caret diagnostics with hints |
 | [`internal/token/`](./internal/token) & [`internal/lexer/`](./internal/lexer) | Lexer (`name?` optional idents, string interpolation, contextual Go-style semicolon insertion) |
 | [`internal/ast/`](./internal/ast) & [`internal/parser/`](./internal/parser) | Recursive-descent + Pratt expression parser with multiline trailing-comma enforcement |
@@ -224,9 +225,10 @@ The Go compiler is structured with clean, explicit data structures and zero exte
 | [`internal/ir/`](./internal/ir) | Mid-Level IR (MIR) lowering with explicit scope unwind drop edges, closure environments, and vtables |
 | [`internal/codegen/`](./internal/codegen) | Direct LLVM IR generator (`llvmgen.go`) + ISO C11 emitter (`cgen.go`) + embedded UB-free runtime header |
 | [`internal/driver/`](./internal/driver) | End-to-end compilation, cross-compilation target plumbing, and LLVM/C11 toolchain driver |
-| [`editors/vscode/`](./editors/vscode) | Zero-dependency drop-in VS Code extension, `.vsix` packager, and 1-command installer |
-| [`std/`](./std) | Standard library: [`core/`](./std/core) (prelude, `List[T]`, `Array[T]`), [`math.ll`](./std/math.ll), [`fs.ll`](./std/fs.ll), [`pool.ll`](./std/pool.ll), [`net.ll`](./std/net.ll), [`http.ll`](./std/http.ll) |
-| [`examples/`](./examples) | 9 end-to-end showcase programs covering every language subsystem |
+| [`internal/format/`](./internal/format), [`internal/docgen/`](./internal/docgen), [`internal/markdown/`](./internal/markdown), [`internal/manifest/`](./internal/manifest), & [`internal/site/`](./internal/site) | AST formatter, API doc generator, CommonMark parser/renderer, `lowlight.toml` / `lowlight.lock` manifest resolver, and site builder |
+| [`editors/`](./editors) | Official IDE integrations: [VS Code](./editors/vscode), [Neovim](./editors/nvim), and [JetBrains](./editors/jetbrains) |
+| [`std/`](./std) | Standard library (`std/<pkg>/<pkg>.ll`): [`core/`](./std/core), [`chars/`](./std/chars/chars.ll), [`collections/`](./std/collections), [`derive/`](./std/derive/derive.ll), [`env/`](./std/env/env.ll), [`fs/`](./std/fs/fs.ll), [`http/`](./std/http/http.ll), [`json/`](./std/json/json.ll), [`math/`](./std/math/math.ll), [`net/`](./std/net/net.ll), [`os/`](./std/os/os.ll), [`path/`](./std/path/path.ll), [`pool/`](./std/pool/pool.ll), [`sort/`](./std/sort/sort.ll), [`strconv/`](./std/strconv/strconv.ll), [`strfmt/`](./std/strfmt/strfmt.ll), [`strings/`](./std/strings/strings.ll), [`term/`](./std/term/term.ll), [`test/`](./std/test/test.ll), [`time/`](./std/time/time.ll), [`unicode/`](./std/unicode/unicode.ll) |
+| [`examples/`](./examples) | 12 end-to-end showcase programs covering every language subsystem |
 | [`tests/`](./tests) | Strict test suites covering both LLVM and C11 backends, ASan/UBSan & zero-leak verification |
 
 ---

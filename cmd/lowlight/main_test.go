@@ -209,8 +209,8 @@ func TestWorkspaceBuild(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte("[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Include a discarded `@must_use` call to produce 1 compiler warning.
-	appSrc := "@must_use\nbind compute = fn() int: 7\nbind main = fn(): {\n\tcompute()\n\tprintln(\"done\")\n}\n"
+	// Include a `@deprecated` call to produce 1 compiler warning.
+	appSrc := "@deprecated(\"use compute2\")\nbind compute = fn() int: 7\nbind main = fn(): {\n\tlet _ = compute()\n\tprintln(\"done\")\n}\n"
 	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte(appSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestWorkspaceBuild(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected runWorkspaceBuild exit 0 (mylib lib skipped cleanly, myapp cmd/tool built), got %d stderr=%q", code, stderrOut)
 	}
-	if cnt := strings.Count(stderrOut, "@must_use"); cnt != 1 {
-		t.Fatalf("expected @must_use warning emitted once (not duplicated by double Check), got count=%d:\n%s", cnt, stderrOut)
+	if cnt := strings.Count(stderrOut, "deprecated"); cnt != 1 {
+		t.Fatalf("expected deprecated warning emitted once (not duplicated by double Check), got count=%d:\n%s", cnt, stderrOut)
 	}
 }

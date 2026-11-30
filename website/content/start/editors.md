@@ -39,9 +39,10 @@ The extension finds the `lowlight` executable on your `PATH` (or in the open wor
 | `lowlight.format.tabWidth` | `4` | indent width |
 | `lowlight.format.lineWidth` | `100` | maximum line width |
 | `lowlight.inlayHints.types` · `.parameters` | `true` | show inferred types and parameter names |
+| `lowlight.target` | `""` | target triple for IDE checking, `comptime` expansion, and `setTarget` |
 | `lowlight.trace` | `false` | log language server traffic |
 
-The **▶ Run** button in the editor title bar runs the current file, and the Testing panel lists and runs every `@test`.
+The **▶ Run** button in the editor title bar runs the current file, and the Testing panel lists and runs every `@test`. Use **Lowlight: Expand Document (Comptime & Derives)** (`lowlight.expandDocument`) to preview expanded code and **Lowlight: Switch Compilation Target** (`lowlight.setTarget`) to switch the active target triple.
 
 ## Neovim
 
@@ -63,6 +64,8 @@ The installer adds file detection, syntax highlighting, formatter-matching inden
 | `[d` · `]d` · `<leader>d` | previous, next, and current diagnostic |
 | `<leader>rr` | run the current file |
 
+Commands: `:LowlightExpand` previews the `comptime`/`@derive`-expanded document, and `:LowlightTarget [triple]` switches the active LSP target triple (`lowlight/setTarget`).
+
 ## JetBrains IDEs
 
 The plugin in `editors/jetbrains/` works in IntelliJ IDEA, CLion, GoLand, RustRover, WebStorm, PyCharm, and Android Studio (2024.1 or newer). It uses the IDE's built-in LSP support when available, and otherwise the LSP4IJ plugin.
@@ -71,7 +74,7 @@ The plugin in `editors/jetbrains/` works in IntelliJ IDEA, CLion, GoLand, RustRo
 ./editors/jetbrains/install.sh
 ```
 
-or build it with `./gradlew buildPlugin` in `editors/jetbrains` and use **Install Plugin from Disk…**. Configure it under **Settings › Languages & Frameworks › Lowlight**. The **Tools › Lowlight** menu runs files and tests, formats, and restarts the server; tests appear in the IDE's test runner with clickable failure locations.
+or build it with `./gradlew buildPlugin` in `editors/jetbrains` and use **Install Plugin from Disk…**. Configure it under **Settings › Languages & Frameworks › Lowlight** (including the compilation target triple). The **Tools › Lowlight** menu runs files and tests, formats, expands macros/derives (**Expand Comptime & @derive**), switches targets (**Switch Lowlight Target**), and restarts the server; tests appear in the IDE's test runner with clickable failure locations.
 
 ## Other editors
 

@@ -274,8 +274,23 @@ class LowlightPluginTest : BasePlatformTestCase() {
         assertEquals(5, parsed.col)
     }
 
+    private fun lexAll(src: String): List<Pair<IElementType, String>> {
+        val lexer = LowlightLexer()
+        lexer.start(src)
+        val tokens = mutableListOf<Pair<IElementType, String>>()
+        while (lexer.tokenType != null) {
+            tokens.add(lexer.tokenType!! to src.substring(lexer.tokenStart, lexer.tokenEnd))
+            lexer.advance()
+        }
+        return tokens
+    }
+
+    private fun tokenForWord(src: String, tokens: List<Pair<IElementType, String>>, word: String): IElementType? {
+        return tokens.firstOrNull { it.second == word }?.first
+    }
+
     fun testComptimeKeywordsAndTargetConfig() {
-        val src = "@comptime_only\nconst X = comptime { compile_error(\"hi\"); 1 }\n"
+        val src = "@comptime_only\nconst X = comptime { comp.compile_error(\"hi\"); 1 }\n"
         val tokens = lexAll(src)
         assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "const"))
         assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "comptime"))
@@ -285,5 +300,54 @@ class LowlightPluginTest : BasePlatformTestCase() {
         state.targetTriple = "x86_64-unknown-linux-gnu"
         val cfg = state.toLspConfigMap()
         assertEquals("x86_64-unknown-linux-gnu", cfg["target"])
+    }
+
+    fun testCompAndTypeNamespaceHighlighting() {
+        val src = """
+            const ARCH = comp.TARGET.arch
+            const NAME = comp.type_name[int]()
+            const SZ = type.size_of[int]()
+            const AL = type.align_of[int]()
+            const PLAIN = type.is_plain[int]()
+            const A = comptime {
+                comp.log(SZ)
+                if(SZ == 8): comp.compile_error("nope")
+                AL + 1
+            }
+        """.trimIndent()
+        val tokens = lexAll(src)
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "const"))
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "comptime"))
+        assertEquals(LowlightTokenTypes.PRIMITIVE_TYPE, tokenForWord(src, tokens, "comp"))
+        assertEquals(LowlightTokenTypes.PRIMITIVE_TYPE, tokenForWord(src, tokens, "type"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "TARGET"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "type_name"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "size_of"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "align_of"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "is_plain"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "log"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "compile_error"))
+    }
+
+    fun testIndenterConstAndComptime() {
+        val src = listOf(
+            "@comptime_only",
+            "const helper = fn(n: int) int:",
+            "\tcomptime if(comp.TARGET.ptr_size == 8):",
+            "\t\tn * 2",
+            "\telse:",
+            "\t\tn",
+            "",
+            "const TABLE = comptime {",
+            "\tlet out = 0",
+            "\tout + helper(4)",
+            "}",
+        )
+        val indenter = LowlightIndenter(src, "\t")
+        for ((i, line) in src.withIndex()) {
+            if (line.isBlank()) continue
+            val want = line.takeWhile { it == '\t' }.length
+            assertEquals("line ${i + 1}: $line", want, indenter.levelFor(i))
+        }
     }
 }

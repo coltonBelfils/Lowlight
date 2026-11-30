@@ -1030,8 +1030,27 @@ func (fc *funcChecker) checkSymReadable(sym *Symbol, span diag.Span) {
 // (`let`/`bind`, reassignment, struct field, collection literal, return/unwind, or `own` parameter).
 // When `requireExplicitOwnOnVar` is true (direct function call to an `own T` parameter),
 // moving a named Resource variable requires `own varName` at the call site!
+func (fc *funcChecker) checkConsumeTopLevelSym(sym *Symbol, expr ast.Expr, ty types.Type) {
+	if sym.FuncInst == nil && sym.GenFunc == nil && sym.ExternFn == nil {
+		d := diag.Diagnostic{
+			Severity: diag.Error,
+			Span:     expr.GetSpan(),
+			Full:     expr.GetSpan(),
+			Message:  fmt.Sprintf("cannot transfer ownership of immutable top-level constant %q", sym.Name),
+			Hint:     fmt.Sprintf("write `%s.copy()` to create an independent owned copy", sym.Name),
+		}
+		if fc.a.supportsCopy(ty) {
+			d.Data = map[string]string{"kind": "append_copy"}
+		}
+		fc.a.Rep.Report(d)
+	}
+}
+
 func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplicitOwnOnVar bool) {
 	if expr == nil || ty == nil || ty == types.TypeInvalid || ty == types.TypeNever || ty.IsPlain() {
+		return
+	}
+	if inf := fc.a.infoFor(expr); inf != nil && inf.Type != nil && inf.Type != types.TypeInvalid && inf.Type.IsPlain() {
 		return
 	}
 
@@ -1049,6 +1068,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			continue
 		}
 		break
+	}
+	if innerInf := fc.a.infoFor(inner); innerInf != nil && innerInf.Type != nil && innerInf.Type != types.TypeInvalid && innerInf.Type.IsPlain() {
+		return
 	}
 
 	switch inner.(type) {
@@ -1070,19 +1092,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			return
 		}
 		if sym.IsTopLevel {
-			if sym.FuncInst == nil && sym.GenFunc == nil && sym.ExternFn == nil {
-				d := diag.Diagnostic{
-					Severity: diag.Error,
-					Span:     expr.GetSpan(),
-					Full:     expr.GetSpan(),
-					Message:  fmt.Sprintf("cannot transfer ownership of immutable top-level constant %q", sym.Name),
-					Hint:     fmt.Sprintf("write `%s.copy()` to create an independent owned copy", sym.Name),
-				}
-				if fc.a.supportsCopy(ty) {
-					d.Data = map[string]string{"kind": "append_copy"}
-				}
-				fc.a.Rep.Report(d)
-			}
+			fc.checkConsumeTopLevelSym(sym, expr, ty)
 			return
 		}
 		if sym.BindKind != BindOwned {
@@ -1149,8 +1159,14 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		fc.a.Rep.Report(d)
 
 	case *ast.MemberExpr:
-		if inf := fc.a.infoFor(v); inf != nil && inf.EnumVariant != nil {
-			return
+		if inf := fc.a.infoFor(v); inf != nil {
+			if inf.EnumVariant != nil {
+				return
+			}
+			if inf.Sym != nil && inf.Sym.IsTopLevel {
+				fc.checkConsumeTopLevelSym(inf.Sym, expr, ty)
+				return
+			}
 		}
 		// Allow `self.field` move ONLY when `self` is an `own self` receiver without Ptr/Ref or custom Drop!
 		baseExpr := unwrapExprWrappers(v.Base)
@@ -1904,7 +1920,7 @@ func unifyYieldTypes(ts []types.Type) types.Type {
 		}
 		if opt, ok := t.(*types.Optional); ok {
 			hasOpt = true
-			if concrete == nil {
+			if concrete == nil && opt.Elem != nil && opt.Elem != types.TypeNever && opt.Elem != types.TypeInvalid {
 				concrete = opt.Elem
 			}
 		} else if concrete == nil {
@@ -1948,19 +1964,19 @@ func (fc *funcChecker) checkMustUseDiscard(expr ast.Expr, t types.Type) {
 		return
 	}
 	if st, ok := t.(*types.Struct); ok && st.MustUse {
-		fc.a.Rep.Warnf(expr.GetSpan(), "unused return value of type %s marked @must_use", st.Name)
+		fc.a.Rep.Errorf(expr.GetSpan(), "unused return value of type %s marked @must_use", st.Name)
 		return
 	}
 	if en, ok := t.(*types.Enum); ok && en.MustUse {
-		fc.a.Rep.Warnf(expr.GetSpan(), "unused return value of type %s marked @must_use", en.Name)
+		fc.a.Rep.Errorf(expr.GetSpan(), "unused return value of type %s marked @must_use", en.Name)
 		return
 	}
 	if call, ok := expr.(*ast.CallExpr); ok {
 		inf := fc.a.infoFor(call)
 		if inf.TargetFunc != nil && inf.TargetFunc.MustUse {
-			fc.a.Rep.Warnf(call.Span, "unused return value of %q marked @must_use", inf.TargetFunc.Name)
+			fc.a.Rep.Errorf(call.Span, "unused return value of %q marked @must_use", inf.TargetFunc.Name)
 		} else if inf.Sym != nil && inf.Sym.MustUse {
-			fc.a.Rep.Warnf(call.Span, "unused return value of %q marked @must_use", inf.Sym.Name)
+			fc.a.Rep.Errorf(call.Span, "unused return value of %q marked @must_use", inf.Sym.Name)
 		}
 	}
 }
@@ -4185,26 +4201,27 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		inf.DerefStructPtr = true
 	}
 
+	wrapOptMeta := func(resTy types.Type) types.Type {
+		if isOptBase {
+			resTy = types.NewOptional(resTy)
+		}
+		inf.Type = resTy
+		return resTy
+	}
 	if vec, isVec := innerTy.(*types.Vector); isVec {
 		if m.Member == "len" || m.Member == "cap" {
-			inf.Type = types.TypeInt
-			return types.TypeInt
+			return wrapOptMeta(types.TypeInt)
 		}
 		if m.Member == "data" {
-			ptrTy := &types.Ptr{Elem: vec.Elem}
-			inf.Type = ptrTy
-			return ptrTy
+			return wrapOptMeta(&types.Ptr{Elem: vec.Elem})
 		}
 	}
 	if arr, isArr := innerTy.(*types.StackArray); isArr {
 		if m.Member == "len" {
-			inf.Type = types.TypeInt
-			return types.TypeInt
+			return wrapOptMeta(types.TypeInt)
 		}
 		if m.Member == "data" {
-			ptrTy := &types.Ptr{Elem: arr.Elem}
-			inf.Type = ptrTy
-			return ptrTy
+			return wrapOptMeta(&types.Ptr{Elem: arr.Elem})
 		}
 	}
 	var tup *types.Tuple
@@ -4609,12 +4626,17 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 	// Repeat constructor: `[N: value]` where N > 1 and len(Elems) == 1
 	if len(r.Elems) == 1 && sz > 1 {
 		valTy := fc.checkExprExpect(r.Elems[0], elemHint, true)
-		if !fc.a.supportsCopy(valTy) {
+		elemTy := valTy
+		if elemHint != nil && valTy != types.TypeInvalid {
+			fc.verifyAssignable(valTy, elemHint, r.Elems[0], r.Elems[0].GetSpan(), "stack array element")
+			elemTy = elemHint
+		}
+		if !fc.a.supportsCopy(elemTy) {
 			fc.a.Rep.Errorf(r.Elems[0].GetSpan(), "repeated element in `[%d: value]` must support `.copy()`", sz)
 		} else {
-			fc.consumeValue(r.Elems[0], valTy, false)
+			fc.consumeValue(r.Elems[0], elemTy, false)
 		}
-		res := &types.StackArray{Size: sz, Elem: valTy}
+		res := &types.StackArray{Size: sz, Elem: elemTy}
 		inf.Type = res
 		return res
 	}
@@ -4622,8 +4644,13 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 	// Single element array: `[1: value]`
 	if len(r.Elems) == 1 && sz == 1 {
 		valTy := fc.checkExprExpect(r.Elems[0], elemHint, true)
-		fc.consumeValue(r.Elems[0], valTy, false)
-		res := &types.StackArray{Size: 1, Elem: valTy}
+		elemTy := valTy
+		if elemHint != nil && valTy != types.TypeInvalid {
+			fc.verifyAssignable(valTy, elemHint, r.Elems[0], r.Elems[0].GetSpan(), "stack array element")
+			elemTy = elemHint
+		}
+		fc.consumeValue(r.Elems[0], elemTy, false)
+		res := &types.StackArray{Size: 1, Elem: elemTy}
 		inf.Type = res
 		return res
 	}
@@ -5516,8 +5543,12 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 
 	var thenTy types.Type
+	deferredThenNone := false
 	if !wantValue {
 		thenTy = fc.checkVoidOrDiscardedBody(ie.Then)
+	} else if _, thenIsNone := ie.Then.(*ast.NoneLit); thenIsNone && branchExp == nil && ie.Else != nil {
+		deferredThenNone = true
+		thenTy = types.TypeInvalid
 	} else {
 		if allowVoid && branchExp == nil {
 			thenTy = fc.checkInferOrValue(ie.Then, nil)
@@ -5632,6 +5663,18 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	fc.popScope()
 	elseMoves = fc.cloneMoves()
+
+	if deferredThenNone {
+		var thenHint types.Type
+		if elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
+			thenHint = types.NewOptional(elseTy)
+		} else if len(tgt.yieldTypes) > 0 {
+			if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
+				thenHint = types.NewOptional(yt)
+			}
+		}
+		thenTy = fc.checkExprExpect(ie.Then, thenHint, true)
+	}
 
 	// Diverging branch shouldn't taint post-if move state!
 	switch {
@@ -7345,7 +7388,8 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	}
 
 	if me.ResultChain {
-		wantsValue := needValue && !allowVoid && me.EvalType == nil && expected != types.TypeVoid
+		en := types.AsResult(scrutTys[0])
+		wantsValue := (needValue || me.EvalType != nil) && expected != types.TypeVoid && !(allowVoid && en != nil && en.IsUnitResult())
 		expanded, ok := fc.prepareResultChain(me, scrutTys[0], wantsValue)
 		if !ok {
 			return types.TypeInvalid
@@ -7390,6 +7434,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	preMoves := fc.cloneMoves()
 	var liveBranchMoves []map[*Symbol]MoveState
 	var armTypes []types.Type
+	var deferredNoneArms []*ast.NoneLit
 	allDiverge := true
 	hasVoidArm := false
 	hasNonVoidArm := false
@@ -7509,23 +7554,37 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					hint = types.NewOptional(hint)
 				}
 			}
-			if allowVoid && hint == nil {
-				aty = fc.checkInferOrValue(arm.Body, nil)
-			} else {
-				aty = fc.checkExprExpect(arm.Body, hint, true)
-			}
-			if aty == types.TypeVoid {
-				if allowVoid && armExp == nil {
-					hasVoidArm = true
-				} else {
-					fc.a.Rep.Errorf(arm.Body.GetSpan(), "`match` arm used as a value must produce a value")
+			if hint == nil && len(tgt.yieldTypes) > 0 {
+				if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
+					hint = yt
+					if _, isNone := arm.Body.(*ast.NoneLit); isNone {
+						hint = types.NewOptional(hint)
+					}
 				}
-			} else if aty == types.TypeInvalid {
-				hasInvalidArm = true
-			} else if aty != types.TypeNever {
+			}
+			if noneLit, isNone := arm.Body.(*ast.NoneLit); isNone && hint == nil {
+				deferredNoneArms = append(deferredNoneArms, noneLit)
 				hasNonVoidArm = true
-				armTypes = append(armTypes, aty)
-				fc.consumeValue(arm.Body, aty, false)
+				aty = types.TypeInvalid
+			} else {
+				if allowVoid && hint == nil {
+					aty = fc.checkInferOrValue(arm.Body, nil)
+				} else {
+					aty = fc.checkExprExpect(arm.Body, hint, true)
+				}
+				if aty == types.TypeVoid {
+					if allowVoid && armExp == nil {
+						hasVoidArm = true
+					} else {
+						fc.a.Rep.Errorf(arm.Body.GetSpan(), "`match` arm used as a value must produce a value")
+					}
+				} else if aty == types.TypeInvalid {
+					hasInvalidArm = true
+				} else if aty != types.TypeNever {
+					hasNonVoidArm = true
+					armTypes = append(armTypes, aty)
+					fc.consumeValue(arm.Body, aty, false)
+				}
 			}
 		}
 
@@ -7581,6 +7640,19 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	resTy := armExp
 	if resTy == nil {
 		resTy = unifyYieldTypes(append(tgt.yieldTypes, armTypes...))
+		if len(deferredNoneArms) > 0 && resTy != types.TypeNever && resTy != types.TypeInvalid && resTy != types.TypeVoid {
+			resTy = types.NewOptional(resTy)
+		}
+	}
+	if len(deferredNoneArms) > 0 {
+		var optHint types.Type
+		if resTy != nil && resTy != types.TypeNever && resTy != types.TypeInvalid && resTy != types.TypeVoid {
+			optHint = types.NewOptional(resTy)
+			resTy = optHint
+		}
+		for _, noneLit := range deferredNoneArms {
+			_ = fc.checkExprExpect(noneLit, optHint, true)
+		}
 	}
 	for _, arm := range fc.matchArms(me) {
 		aty := fc.a.infoFor(arm.Body).Type
@@ -7738,7 +7810,8 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	}
 
 	if me.ResultChain {
-		wantsValue := needValue && !allowVoid && me.EvalType == nil && expected != types.TypeVoid
+		en := types.AsResult(scrutTys[0])
+		wantsValue := (needValue || me.EvalType != nil) && expected != types.TypeVoid && !(allowVoid && en != nil && en.IsUnitResult())
 		expanded, ok := fc.prepareResultChain(me, scrutTys[0], wantsValue)
 		if !ok {
 			fc.comptimeExprDepth = prevDepth
@@ -8692,14 +8765,18 @@ func (fc *funcChecker) prepareResultChain(me *ast.MatchExpr, subjTy types.Type, 
 		valuePat.Bindings = []ast.VariantPatternBinding{{IsWildcard: true, Span: at}}
 	} else if valueVar.Payload != nil {
 		bindName := resultChainValueName
+		isOptName := false
 		if types.AsResult(valueVar.Payload) != nil {
 			bindName += "!" // nested results keep the `!` naming invariant
+		} else if _, isOpt := valueVar.Payload.(*types.Optional); isOpt {
+			bindName += "?" // optional payloads keep the `?` naming invariant
+			isOptName = true
 		}
 		mode := ast.PatternBindRead
 		if !valueVar.Payload.IsPlain() && !borrowed {
 			mode = ast.PatternBindOwn
 		}
-		valuePat.Bindings = []ast.VariantPatternBinding{{BindName: bindName, Mode: mode, Span: at}}
+		valuePat.Bindings = []ast.VariantPatternBinding{{BindName: bindName, IsOptName: isOptName, Mode: mode, Span: at}}
 		valueBody = &ast.IdentExpr{Name: bindName, Span: at}
 	}
 	valueArm := ast.MatchArm{

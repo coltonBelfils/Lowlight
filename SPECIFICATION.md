@@ -480,6 +480,7 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | Package | Provides |
 |---|---|
 | `std/core` | The prelude: interfaces, collections, `Result`, `Status`, `Error` (always imported) ([§12](#12-the-prelude)) |
+| `std/derive` | Generic `@derivable` implementations (`Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`) |
 | `std/chars` | Character classification and conversion |
 | `std/strings` | String searching, splitting, joining, padding |
 | `std/strconv` | Parsing and formatting numbers and booleans |
@@ -489,9 +490,13 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | `std/sort` | Sorting and searching lists and arrays |
 | `std/fs` | Files and the file system |
 | `std/os` | Processes, directories, platform information |
+| `std/env` | Process environment variable lookup, mutation, and enumeration |
+| `std/path` | Pure POSIX path joining, directory/base splitting, and extensions |
+| `std/term` | ANSI terminal styling helpers (`NO_COLOR` / TTY-aware) |
 | `std/time` | Durations, instants, dates and times, formatting |
 | `std/net` | TCP sockets |
 | `std/http` | HTTP client, server, and routing |
+| `std/json` | JSON values, parsing, and serialization (work in progress) |
 | `std/pool` | Handle-based object pools |
 | `std/collections` | Deques, queues, bit sets, priority queues, string interning, ordered maps |
 | `std/test` | Rich test assertions |
@@ -2316,9 +2321,14 @@ The prelude adds these ordinary functions:
 |---|---|
 | `parse_int(s)` · `parse_int_radix(s, radix)` | `?int` |
 | `parse_float(s)` | `?float` |
-
-The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`, or `0o` prefix for integers; a fraction, exponent, `inf`, or `nan` for floats). They return `none` for anything else, including surrounding whitespace (call `s.trim()` first to accept it) and values out of range: an integer outside `int`, or a finite decimal too large for a `float` (`"1e400"`). Decimals too small to represent round to a signed zero. `parse_float` is correctly rounded.
 | `join_strings(parts, sep)` | `string` |
+| `clamp[T: Comparable + Copyable](val, low, high)` | `T` |
+| `format_float_prec(v, prec)` | `string` |
+| `str_utf8_next(s, off, &next_off)` | `char` |
+| `str_from_raw(data, len)` · `str_from_cstr(s)` | `string` |
+| `raw_strlen(s)` · `raw_memcmp(a, b, n)` | `int` · `i32` |
+
+The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`, or `0o` prefix for integers; a fraction, exponent, `inf`, or `nan` for floats). They return `none` for anything else, including surrounding whitespace (call `s.trim()` first to accept it) and values out of range: an integer outside `int`, or a finite decimal too large for a `float` (`"1e400"`). Decimals too small to represent round to a signed zero. `parse_float` is correctly rounded. `clamp` bounds `val` to `[low, high]`. `format_float_prec` formats a `float` to `prec` fractional digits. `str_utf8_next` decodes one UTF-8 scalar from `s` at byte offset `off` and writes the next byte offset into `next_off` (yielding `\u{FFFD}` on invalid sequences). `str_from_raw`, `str_from_cstr`, `raw_strlen`, and `raw_memcmp` convert and inspect raw byte pointers (`ptr[u8]`) without calling into libc.
 
 ### 12.4 Methods on primitive types
 
@@ -2446,22 +2456,26 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | Package | Contents |
 |---|---|
 | `std/core` | the prelude ([§12](#12-the-prelude)), imported automatically |
+| `std/derive` | generic `@derivable` trait implementations for `Equatable`, `Comparable`, `Hashable`, `Copyable`, and `Printable` (opt-in via `@derive(...)`) |
 | `std/chars` | character classification (`is_ascii`, `is_ascii_upper`, `is_control`, `is_punctuation`, ...), case conversion (`to_ascii_upper`), digits (`to_digit(radix)`, `from_digit`), `len_utf8` |
 | `std/strings` | `last_index_of`, `count`, `capitalize`, `repeat`, `reverse`, padding (`pad_left_char`, `center_char`), `split_whitespace`, `lines`, `join`, `chars_list`, `bytes_list`, `is_whitespace`, `is_ascii`; `ByteBuffer` for reading and writing little- and big-endian integers |
 | `std/strconv` | parsing (`string.to_int`, `to_int_radix`, `to_float`, `to_bool`, `is_numeric`, ...) and formatting (`int.to_radix`, `to_hex`, `to_bin`, `to_oct`, `float_to_exp`) |
 | `std/strfmt` | number formatting (`format_int_commas`, `format_float`, `format_bytes`, `format_percent`, `format_currency`), padding (`pad_left`, `center`, `pad_int_zeros`), case styles (`to_title`, `to_snake_case`, `to_kebab_case`, `to_camel_case`), `quote`, `unquote`, `indent`, `truncate` |
+| `std/unicode` | full Unicode case conversion: `to_upper`, `to_lower` (with the Final_Sigma rule), `fold`, `equal_fold`, `UNICODE_VERSION`; mappings may change length (`ß` → `SS`) and are language-independent. The prelude's `string.to_upper`/`to_lower` stay ASCII-only |
 | `std/math` | `sqrt`, `cbrt`, `pow`, `exp`, `log`, `log2`, `log10`, trigonometric and hyperbolic functions, `floor`, `ceil`, `round`, `trunc`, `fmod`, `hypot`, `is_nan`, `is_inf`, `clamp_int`, `clamp_float`, `lerp`, angle conversions, `PI` and related constants |
 | `std/sort` | `sort`, `sort_by`, `stable_sort`, `is_sorted`, `binary_search`, `lower_bound`, `upper_bound`, `reverse` for lists and arrays (as methods and functions); `Set.to_sorted_list`, `Map.to_sorted_keys` |
-| `std/fs` | the `File` resource (`File.open`, `open_read`, `open_write`, `open_append`, `read_to_string`, `read_bytes`, `write_string`, `write_bytes`, `seek`, `tell`, `size`, `flush`, `close`; closes itself on drop) and functions `read_file`, `write_file`, `append_file`, `read_bytes`, `write_bytes`, `exists`, `file_size`, `remove_file`, `rename_file`, `copy_file`. Opening and reading by path return `FileResult[T]` (separating `not_found`); `File.read_bytes` returns `ReadResult[T]` (separating `eof`); writes, `flush`, and `close` return `Status`; `remove_file` and `rename_file` return `RemoveResult` and `RenameResult` (separating `not_found`). Every failure carries the OS's description, with the errno name as its code |
+| `std/fs` | the `File` resource (`File.open`, `open_read`, `open_write`, `open_append`, `read_to_string`, `read_bytes`, `write_string`, `write_bytes`, `seek`, `tell`, `size`, `flush`, `close`; closes itself on drop) and functions `read_file`, `write_file`, `append_file`, `read_bytes`, `write_bytes`, `exists`, `file_size`, `remove_file`, `rename_file`, `copy_file`. Opening and reading by path return `FileResult[T]` (separating `not_found`); `File.read_bytes` returns `ReadResult[T]` (separating `eof`); `File.write_string`, `File.write_bytes`, and `File.seek` return `Result[int]`; `write_file`, `append_file`, `write_bytes`, `flush`, and `close` return `Status`; `remove_file` and `rename_file` return `RemoveResult` and `RenameResult` (separating `not_found`). Every failure carries the OS's description, with the errno name as its code |
 | `std/os` | `exec`, `system_run`, and `system_run_status` (a `Result` of an `ExecResult` with `stdout`, `exit_code`, and the terminating `signal`; a failure only when the shell can't start), `mkdir` (a `MkdirResult` separating `exists`), `mkdir_p` and `remove_all` (`Status`), `errno_name` and `error_from_errno` for OS errors, `file_exists`, `num_cpus`, `os_name`, `arch` |
+| `std/env` | process environment helpers: `get_env(key) ?string`, `set_env(key, val) bool`, `unset_env(key) bool`, and `list_env() #[string: string]` |
+| `std/path` | pure POSIX path manipulation (`const`): `path_is_abs`, `path_join`, `path_dirname`, `path_basename`, `path_ext` |
+| `std/term` | ANSI color and styling helpers (`bold`, `dim`, `underline`, `red`..`gray`, `reset`, `style`, `ansi_style`, `ansi_strip`, `colors_enabled` respecting `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and TTY detection) |
 | `std/time` | `Duration`, `Instant` (`now`, `elapsed`), `DateTime` (`new`, `must_new`, `now_utc`, `now_local`, `from_unix_secs`, formatting and parsing with layouts such as `RFC3339`), `sleep_ms`, calendar helpers |
 | `std/net` | `TcpStream` (`connect`, `send`/`recv` for strings and `send_bytes`/`recv_bytes` for `[u8]`, `shutdown`, `peer_addr`, `local_addr`, `set_nodelay`, `close`), `TcpListener` (`listen`, `accept`, `port`), `dial_tcp`, `listen_tcp`, `socketpair`, `format_ipv6`. `connect` separates `not_found` (an unresolvable host), `refused`, and `timeout`; `recv` separates `eof` and `timeout`; `accept` separates `timeout`; `listen` separates `in_use` |
 | `std/http` | URL parsing, `Request` and `Response`, a client (`get`, `post`, `put`, ...; a `RequestResult` separating `unreachable` and `timeout`), a server with routing (`ServeMux`, `listen_and_serve`; `Server.listen` separates `in_use`, `serve_one` separates `timeout`), and `STATUS_*` constants |
+| `std/json` | JSON values and conversion (work in progress) |
 | `std/pool` | `Pool[T]` with generational `Handle[T]`s: `alloc`, `get`, `with_mut`, `set`, `take`, `free`, iteration |
 | `std/collections` | `Deque[T]` (a ring buffer: `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`), `Queue[T]` (first in, first out: `push`, `pop`, `peek`), `BitSet` (non-negative `int`s, one bit each, with `union`, `intersection`, `difference`, `is_subset`), `PriorityQueue[T]` (a binary heap ordered by a closure; `min_first` and `max_first` for `Comparable` elements; `push`, `pop`, `peek`, `drain`), `StringInterner` (`intern`, `id_of`, `name_of`), and `BTreeMap[K: Comparable, V]` (an ordered map: `insert`, `get`, `remove`, `update`, `with`, `first`, `last`, `range`, `entries` of `Entry[K, V]`) |
 | `std/test` | assertions for tests: `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_gt`/`lt`/`ge`/`le`, `assert_approx_eq`, `assert_contains`, `assert_starts_with`, `assert_ends_with`, `assert_some`, `assert_none`, result assertions (`assert_is_ok`, `assert_is_err`, `assert_ok_eq`, `assert_err_contains`, ...), batch forms (`assert_all_*`, `assert_any_eq`), and a `_msg` variant of each |
-| `std/unicode` | full Unicode case conversion: `to_upper`, `to_lower` (with the Final_Sigma rule), `fold`, `equal_fold`, `UNICODE_VERSION`; mappings may change length (`ß` → `SS`) and are language-independent. The prelude's `string.to_upper`/`to_lower` stay ASCII-only |
-| `std/json` | JSON values and conversion (work in progress) |
 
 All of these follow the failure conventions of [§9.1](#91-choosing-a-mechanism): operations that can fail because of the outside world return `Result`, and lookups that may find nothing return `?T`.
 

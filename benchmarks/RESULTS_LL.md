@@ -11,56 +11,56 @@
 
 | Configuration | Category | Valid | Mean Time (ms) | Min / Max (ms) | vs Native C (-O2) | vs Go | Binary Size | Build Time |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Native C (-O2)** | Native C | ✓ | **826.86 ms** | 825.14 / 828.28 ms | **1.00x** | **0.92x** | 32 KB | 101.3 ms |
-| **Native C (-O3)** | Native C | ✓ | **810.26 ms** | 805.87 / 818.22 ms | **0.98x** | **0.90x** | 32 KB | 82.3 ms |
-| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **818.98 ms** | 816.91 / 821.56 ms | **0.99x** | **0.91x** | 105 KB | 506.2 ms |
-| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **820.17 ms** | 817.75 / 823.32 ms | **0.99x** | **0.91x** | 33 KB | 176.2 ms |
-| **Go 1.25 (native)** | Go | ✓ | **899.64 ms** | 897.73 / 900.79 ms | **1.09x** | **1.00x** | 2364 KB | 178.9 ms |
-| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **3453.06 ms** | 3451.55 / 3455.24 ms | **4.18x** | **3.84x** | 285 KB | 276.3 ms |
-| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **3952.51 ms** | 3949.47 / 3956.61 ms | **4.78x** | **4.39x** | 35 KB | 193.1 ms |
-| **Native C (-O0)** | Native C | ✓ | **1443.95 ms** | 1438.02 / 1447.55 ms | **1.75x** | **1.61x** | 33 KB | 105.2 ms |
+| **Native C (-O2)** | Native C | ✓ | **824.73 ms** | 822.37 / 826.00 ms | **1.00x** | **0.89x** | 32 KB | 161.7 ms |
+| **Native C (-O3)** | Native C | ✓ | **801.64 ms** | 798.11 / 804.64 ms | **0.97x** | **0.87x** | 32 KB | 81.6 ms |
+| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **832.60 ms** | 825.81 / 846.12 ms | **1.01x** | **0.90x** | 276 KB | 1644.1 ms |
+| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **890.31 ms** | 831.80 / 963.62 ms | **1.08x** | **0.96x** | 33 KB | 319.0 ms |
+| **Go 1.25 (native)** | Go | ✓ | **922.80 ms** | 901.50 / 957.01 ms | **1.12x** | **1.00x** | 2364 KB | 211.8 ms |
+| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **3597.69 ms** | 3541.24 / 3668.53 ms | **4.36x** | **3.90x** | 593 KB | 568.8 ms |
+| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **4086.24 ms** | 4000.98 / 4229.23 ms | **4.95x** | **4.43x** | 36 KB | 592.8 ms |
+| **Native C (-O0)** | Native C | ✓ | **1508.53 ms** | 1479.24 / 1549.15 ms | **1.83x** | **1.63x** | 33 KB | 406.3 ms |
 
 ### Sieve of Eratosthenes (10M, 5 passes)
 *Large sequential heap buffer allocation, strided boolean writes, and cache lines*
 
 | Configuration | Category | Valid | Mean Time (ms) | Min / Max (ms) | vs Native C (-O2) | vs Go | Binary Size | Build Time |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Native C (-O2)** | Native C | ✓ | **56.46 ms** | 55.66 / 57.73 ms | **1.00x** | **0.54x** | 32 KB | 94.4 ms |
-| **Native C (-O3)** | Native C | ✓ | **73.21 ms** | 61.03 / 81.24 ms | **1.30x** | **0.70x** | 32 KB | 95.5 ms |
-| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **104.59 ms** | 103.26 / 106.44 ms | **1.85x** | **1.00x** | 105 KB | 534.4 ms |
-| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **95.95 ms** | 93.86 / 99.69 ms | **1.70x** | **0.92x** | 33 KB | 170.2 ms |
-| **Go 1.25 (native)** | Go | ✓ | **104.70 ms** | 103.79 / 105.53 ms | **1.85x** | **1.00x** | 2364 KB | 186.3 ms |
-| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **792.41 ms** | 791.92 / 793.03 ms | **14.04x** | **7.57x** | 285 KB | 236.0 ms |
-| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **901.94 ms** | 899.48 / 905.83 ms | **15.98x** | **8.61x** | 35 KB | 164.2 ms |
-| **Native C (-O0)** | Native C | ✓ | **361.47 ms** | 361.33 / 361.56 ms | **6.40x** | **3.45x** | 33 KB | 86.3 ms |
+| **Native C (-O2)** | Native C | ✓ | **57.71 ms** | 55.78 / 59.66 ms | **1.00x** | **0.40x** | 32 KB | 160.7 ms |
+| **Native C (-O3)** | Native C | ✓ | **54.63 ms** | 54.14 / 55.35 ms | **0.95x** | **0.38x** | 32 KB | 98.5 ms |
+| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **311.88 ms** | 307.99 / 316.01 ms | **5.40x** | **2.19x** | 277 KB | 1450.0 ms |
+| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **225.12 ms** | 223.85 / 225.92 ms | **3.90x** | **1.58x** | 34 KB | 320.1 ms |
+| **Go 1.25 (native)** | Go | ✓ | **142.56 ms** | 131.84 / 162.68 ms | **2.47x** | **1.00x** | 2364 KB | 446.4 ms |
+| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **982.93 ms** | 925.42 / 1094.55 ms | **17.03x** | **6.89x** | 593 KB | 591.6 ms |
+| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **974.92 ms** | 954.59 / 1003.65 ms | **16.89x** | **6.84x** | 36 KB | 518.0 ms |
+| **Native C (-O0)** | Native C | ✓ | **365.56 ms** | 364.75 / 366.99 ms | **6.33x** | **2.56x** | 33 KB | 91.7 ms |
 
 ### Mandelbrot Fractal (1500x1500, max 500)
 *Dense 64-bit IEEE floating-point arithmetic, tight inner loop, and escape logic*
 
 | Configuration | Category | Valid | Mean Time (ms) | Min / Max (ms) | vs Native C (-O2) | vs Go | Binary Size | Build Time |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Native C (-O2)** | Native C | ✓ | **888.32 ms** | 886.78 / 889.15 ms | **1.00x** | **0.93x** | 32 KB | 69.9 ms |
-| **Native C (-O3)** | Native C | ✓ | **889.01 ms** | 887.05 / 890.68 ms | **1.00x** | **0.93x** | 32 KB | 85.5 ms |
-| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **936.75 ms** | 934.62 / 938.17 ms | **1.05x** | **0.98x** | 105 KB | 495.4 ms |
-| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **885.44 ms** | 884.52 / 886.59 ms | **1.00x** | **0.92x** | 33 KB | 175.8 ms |
-| **Go 1.25 (native)** | Go | ✓ | **958.64 ms** | 957.28 / 960.16 ms | **1.08x** | **1.00x** | 2364 KB | 204.0 ms |
-| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **2783.37 ms** | 2774.81 / 2793.09 ms | **3.13x** | **2.90x** | 285 KB | 244.0 ms |
-| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **2760.88 ms** | 2760.35 / 2761.36 ms | **3.11x** | **2.88x** | 35 KB | 200.7 ms |
-| **Native C (-O0)** | Native C | ✓ | **2328.71 ms** | 2307.75 / 2356.51 ms | **2.62x** | **2.43x** | 33 KB | 92.0 ms |
+| **Native C (-O2)** | Native C | ✓ | **966.42 ms** | 896.98 / 1088.15 ms | **1.00x** | **0.97x** | 32 KB | 97.1 ms |
+| **Native C (-O3)** | Native C | ✓ | **944.52 ms** | 908.20 / 973.48 ms | **0.98x** | **0.95x** | 32 KB | 82.8 ms |
+| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **949.77 ms** | 947.53 / 951.05 ms | **0.98x** | **0.96x** | 277 KB | 1515.4 ms |
+| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **896.48 ms** | 893.29 / 902.17 ms | **0.93x** | **0.90x** | 33 KB | 343.7 ms |
+| **Go 1.25 (native)** | Go | ✓ | **992.03 ms** | 962.93 / 1041.55 ms | **1.03x** | **1.00x** | 2364 KB | 478.7 ms |
+| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **2822.90 ms** | 2796.41 / 2862.02 ms | **2.92x** | **2.85x** | 593 KB | 636.9 ms |
+| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **3200.41 ms** | 2949.65 / 3614.15 ms | **3.31x** | **3.23x** | 36 KB | 645.8 ms |
+| **Native C (-O0)** | Native C | ✓ | **2448.74 ms** | 2338.45 / 2644.31 ms | **2.53x** | **2.47x** | 33 KB | 312.3 ms |
 
 ### Dense Matrix Multiplication (400x400)
 *Memory indexing, cache spatial locality, and nested loop accumulation*
 
 | Configuration | Category | Valid | Mean Time (ms) | Min / Max (ms) | vs Native C (-O2) | vs Go | Binary Size | Build Time |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Native C (-O2)** | Native C | ✓ | **21.40 ms** | 19.70 / 23.82 ms | **1.00x** | **0.47x** | 32 KB | 112.1 ms |
-| **Native C (-O3)** | Native C | ✓ | **20.56 ms** | 19.50 / 22.39 ms | **0.96x** | **0.45x** | 32 KB | 77.4 ms |
-| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **50.17 ms** | 49.65 / 51.01 ms | **2.34x** | **1.11x** | 105 KB | 486.2 ms |
-| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **24.14 ms** | 21.83 / 26.16 ms | **1.13x** | **0.53x** | 33 KB | 196.6 ms |
-| **Go 1.25 (native)** | Go | ✓ | **45.35 ms** | 44.97 / 45.55 ms | **2.12x** | **1.00x** | 2364 KB | 178.4 ms |
-| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **450.89 ms** | 450.00 / 451.99 ms | **21.07x** | **9.94x** | 286 KB | 273.5 ms |
-| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **525.87 ms** | 523.60 / 528.33 ms | **24.57x** | **11.60x** | 36 KB | 161.7 ms |
-| **Native C (-O0)** | Native C | ✓ | **109.39 ms** | 108.71 / 110.25 ms | **5.11x** | **2.41x** | 33 KB | 103.1 ms |
+| **Native C (-O2)** | Native C | ✓ | **20.34 ms** | 19.97 / 20.63 ms | **1.00x** | **0.41x** | 32 KB | 315.2 ms |
+| **Native C (-O3)** | Native C | ✓ | **21.11 ms** | 20.25 / 21.98 ms | **1.04x** | **0.43x** | 32 KB | 80.4 ms |
+| **Lowlight LLVM (--release)** | Lowlight (LLVM) | ✓ | **76.54 ms** | 75.43 / 77.55 ms | **3.76x** | **1.55x** | 277 KB | 1611.4 ms |
+| **Lowlight C11 (--release)** | Lowlight (C11) | ✓ | **71.99 ms** | 70.94 / 72.83 ms | **3.54x** | **1.46x** | 34 KB | 462.4 ms |
+| **Go 1.25 (native)** | Go | ✓ | **49.46 ms** | 48.68 / 50.51 ms | **2.43x** | **1.00x** | 2364 KB | 492.3 ms |
+| **Lowlight LLVM (debug)** | Lowlight (LLVM) | ✓ | **573.81 ms** | 560.78 / 585.14 ms | **28.21x** | **11.60x** | 593 KB | 607.1 ms |
+| **Lowlight C11 (debug)** | Lowlight (C11) | ✓ | **692.68 ms** | 660.52 / 720.15 ms | **34.06x** | **14.00x** | 72 KB | 350.1 ms |
+| **Native C (-O0)** | Native C | ✓ | **136.39 ms** | 117.12 / 162.72 ms | **6.71x** | **2.76x** | 33 KB | 110.2 ms |
 
 ---
 

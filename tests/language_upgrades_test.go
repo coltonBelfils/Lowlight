@@ -199,7 +199,7 @@ bind main = fn(): {
 	}
 }
 
-func TestTaggedUnionsMustUseWarning(t *testing.T) {
+func TestTaggedUnionsMustUseError(t *testing.T) {
 	t.Parallel()
 	src := `
 @must_use
@@ -217,16 +217,16 @@ bind main = fn(): {
 }
 `
 	root := projectRoot(t)
-	_, warnings, err := driver.Check(driver.Options{
+	_, diagsStr, err := driver.Check(driver.Options{
 		EntryPath:   filepath.Join(root, "tagged_must_use.ll"),
 		SrcOverride: src,
 		ProjectRoot: root,
 	})
-	if err != nil {
-		t.Fatalf("unexpected error on @must_use warning test: %v", err)
+	if err == nil {
+		t.Fatalf("expected compile error on discarded @must_use Status enum, got nil (diags=%q)", diagsStr)
 	}
-	if !strings.Contains(warnings, "@must_use") {
-		t.Fatalf("expected @must_use warning for discarded Status enum, got warnings: %q", warnings)
+	if !strings.Contains(err.Error()+diagsStr, "@must_use") {
+		t.Fatalf("expected @must_use error for discarded Status enum, got err=%v diags=%q", err, diagsStr)
 	}
 }
 

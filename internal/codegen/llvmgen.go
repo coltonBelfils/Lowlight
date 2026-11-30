@@ -3966,6 +3966,9 @@ func (g *llvmEmitter) emitMain() {
 	var initSB strings.Builder
 	initSB.WriteString("    store i32 %argc, ptr @ll_rt_argc, align 4\n")
 	initSB.WriteString("    store ptr %argv, ptr @ll_rt_argv, align 8\n")
+	if targetInfoForProg(g.prog).IsUnix {
+		initSB.WriteString("    call void @ll_install_signal_handlers()\n")
+	}
 
 	// 2. Initialize top-level `bind` constants in declaration order. Each global's initializer
 	// is lowered separately, so its temporaries' names can repeat across globals; prefix them

@@ -274,12 +274,26 @@ class LowlightSwitchTargetAction : AnAction(
             null
         ) ?: return
         val next = chosen.trim()
-        if (next != state.targetTriple) {
-            state.targetTriple = next
-            ApplicationManager.getApplication().messageBus
-                .syncPublisher(LowlightSettingsListener.TOPIC)
-                .settingsChanged(state, false)
-        }
-        LowlightProcessRunner.notifyInfo(project, "Lowlight target: ${next.ifBlank { "host default" }}")
+        object : Task.Backgroundable(project, "Switching Lowlight Target", false) {
+            override fun run(indicator: ProgressIndicator) {
+                val lspValidation = LowlightLspBackendBridge.setTarget(project, next)
+                if (lspValidation != null && !lspValidation.accepted) {
+                    ApplicationManager.getApplication().invokeLater {
+                        val reason = lspValidation.errorMessage?.takeIf { it.isNotBlank() } ?: "rejected by lowlight/setTarget"
+                        LowlightProcessRunner.notifyError(project, "Invalid Lowlight target '${next.ifBlank { "host" }}': $reason")
+                    }
+                    return
+                }
+                ApplicationManager.getApplication().invokeLater {
+                    if (next != state.targetTriple) {
+                        state.targetTriple = next
+                        ApplicationManager.getApplication().messageBus
+                            .syncPublisher(LowlightSettingsListener.TOPIC)
+                            .settingsChanged(state, false)
+                    }
+                    LowlightProcessRunner.notifyInfo(project, "Lowlight target: ${next.ifBlank { "host default" }}")
+                }
+            }
+        }.queue()
     }
 }

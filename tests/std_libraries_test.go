@@ -38,6 +38,9 @@ func TestStandardLibraryInlineSuites(t *testing.T) {
 		"collections",
 		"derive",
 		"json",
+		"env",
+		"term",
+		"path",
 	}
 
 	for _, pkg := range stdPackages {

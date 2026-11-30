@@ -70,11 +70,11 @@ bind test_beta = fn(): {
 func TestEmitAndBuildForwardWarnings(t *testing.T) {
 	tmpDir := t.TempDir()
 	srcFile := filepath.Join(tmpDir, "warn.ll")
-	src := `@must_use
+	src := `@deprecated("use get_new")
 bind get_val = fn() int: { 42 }
 
 bind main = fn() void: {
-	get_val()
+	let _ = get_val()
 }
 `
 	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {

@@ -284,13 +284,21 @@ vim.api.nvim_create_autocmd('FileType', {
         local apply_target = function(triple)
           triple = vim.trim(triple or '')
           local client = vim.lsp.get_client_by_id(client_id)
-          if client then
+          if not client then
+            vim.notify('LowlightTarget failed: no active Lowlight LSP client', vim.log.levels.ERROR)
+            return
+          end
+          client:request('lowlight/setTarget', { target = triple }, function(err, _res)
+            if err then
+              vim.notify('LowlightTarget failed: ' .. tostring((err and err.message) or err), vim.log.levels.ERROR)
+              return
+            end
             client.config.settings = client.config.settings or { lowlight = {} }
             client.config.settings.lowlight = client.config.settings.lowlight or {}
             client.config.settings.lowlight.target = triple
             client:notify('workspace/didChangeConfiguration', { settings = client.config.settings })
-          end
-          vim.notify('Lowlight target: ' .. (triple ~= '' and triple or 'host default'), vim.log.levels.INFO)
+            vim.notify('Lowlight target: ' .. (triple ~= '' and triple or 'host default'), vim.log.levels.INFO)
+          end, bufnr)
         end
         local arg = vim.trim(opts.args or '')
         if opts.bang then

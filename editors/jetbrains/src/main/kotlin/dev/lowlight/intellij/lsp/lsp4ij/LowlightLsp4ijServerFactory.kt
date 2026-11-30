@@ -42,6 +42,8 @@ internal object LowlightLsp4ijClientRegistry {
         }
     }
 
+    fun firstClient(project: Project): LowlightLsp4ijClient? = clients[project]?.firstOrNull()
+
     fun getManualOverride(project: Project): Boolean? = manualOverrides[project]
     fun setManualOverride(project: Project, enabled: Boolean) {
         manualOverrides[project] = enabled
@@ -118,6 +120,14 @@ class LowlightLsp4ijClient(project: Project) : LanguageClientImpl(project) {
     override fun createSettings(): Any =
         LowlightSettingsState.getInstance().toLspConfigMap()
 
+    fun executeSetTarget(target: String): Boolean {
+        val server = languageServer ?: return false
+        server.workspaceService.executeCommand(
+            org.eclipse.lsp4j.ExecuteCommandParams("lowlight.setTarget", listOf(target))
+        ).get(5, java.util.concurrent.TimeUnit.SECONDS)
+        return true
+    }
+
     override fun dispose() {
         LowlightLsp4ijClientRegistry.unregister(project, this)
         super.dispose()
@@ -147,6 +157,20 @@ class LowlightLsp4ijBackendBridge : LowlightLspBackendBridge {
             LowlightLsp4ijClientRegistry.triggerConfigChange(project)
             @Suppress("DEPRECATION")
             DaemonCodeAnalyzer.getInstance(project).restart()
+        }
+    }
+
+    override fun setTarget(project: Project, target: String): dev.lowlight.intellij.lsp.LowlightTargetValidationResult? {
+        if (LowlightPaths.shouldUseNativeLsp()) return null
+        val client = LowlightLsp4ijClientRegistry.firstClient(project) ?: return null
+        return try {
+            if (!client.executeSetTarget(target)) return null
+            dev.lowlight.intellij.lsp.LowlightTargetValidationResult(true)
+        } catch (t: Throwable) {
+            dev.lowlight.intellij.lsp.LowlightTargetValidationResult(
+                accepted = false,
+                errorMessage = t.cause?.message ?: t.message ?: "invalid target"
+            )
         }
     }
 }

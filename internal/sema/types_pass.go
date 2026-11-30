@@ -1401,6 +1401,28 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				if derivAttr := ast.FindAttribute(td.Attributes, "derivable"); derivAttr != nil {
 					a.Rep.Errorf(derivAttr.Span, "@derivable cannot be applied to generic interface %s", td.Name)
 				}
+				var genSlot **GenericInterfaceTemplate
+				var genLang string
+				switch {
+				case langItem == "collectable" || td.Name == "Collectable":
+					genSlot, genLang = &a.Prog.GenIfaceCollectable, "collectable"
+				case langItem == "iterable" || td.Name == "Iterable":
+					genSlot, genLang = &a.Prog.GenIfaceIterable, "iterable"
+				case langItem == "iterator" || td.Name == "Iterator":
+					genSlot, genLang = &a.Prog.GenIfaceIterator, "iterator"
+				case langItem == "indexable" || td.Name == "Indexable":
+					genSlot, genLang = &a.Prog.GenIfaceIndexable, "indexable"
+				case langItem == "key_indexable" || td.Name == "KeyIndexable":
+					genSlot, genLang = &a.Prog.GenIfaceKeyIndexable, "key_indexable"
+				case langItem == "containable" || td.Name == "Containable":
+					genSlot, genLang = &a.Prog.GenIfaceContainable, "containable"
+				case langItem != "":
+					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\"", langItem)
+				}
+				if genSlot != nil && *genSlot != nil && (*genSlot).Decl != td {
+					a.Rep.Errorf(td.Span, "duplicate lang item @lang(%q) (already defined at %s)", genLang, (*genSlot).Decl.Span.String())
+					continue
+				}
 				if a.checkDupType(mod, td.Name, td.Span) {
 					continue
 				}
@@ -1411,20 +1433,8 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				}
 				mod.GenericInterfaces[td.Name] = tmpl
 				a.Prog.GenInterfaces = append(a.Prog.GenInterfaces, tmpl)
-				if langItem == "collectable" || td.Name == "Collectable" {
-					a.Prog.GenIfaceCollectable = tmpl
-				} else if langItem == "iterable" || td.Name == "Iterable" {
-					a.Prog.GenIfaceIterable = tmpl
-				} else if langItem == "iterator" || td.Name == "Iterator" {
-					a.Prog.GenIfaceIterator = tmpl
-				} else if langItem == "indexable" || td.Name == "Indexable" {
-					a.Prog.GenIfaceIndexable = tmpl
-				} else if langItem == "key_indexable" || td.Name == "KeyIndexable" {
-					a.Prog.GenIfaceKeyIndexable = tmpl
-				} else if langItem == "containable" || td.Name == "Containable" {
-					a.Prog.GenIfaceContainable = tmpl
-				} else if langItem != "" {
-					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\"", langItem)
+				if genSlot != nil {
+					*genSlot = tmpl
 				}
 				continue
 			}
@@ -1936,7 +1946,7 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 		seen[f.Name] = true
 		a.checkAttributes(f.Attributes, nil, f.Span, "struct field")
 		fty := a.resolveValueType(mod, f.Type, subst, false)
-		if !isDirectSubstTypeParam(f.Type, subst) {
+		if !isDirectSubstTypeParam(f.Type, subst) || f.IsOpt || strings.HasSuffix(f.Name, "!") {
 			a.checkOptionalIdentRule(f.Name, f.IsOpt, fty, f.Span, "struct field")
 		}
 		cname := types.SanitizeCIdent(f.Name)
@@ -1962,8 +1972,18 @@ func (a *Analyzer) checkOptionalIdentRule(name string, isOptName bool, ty types.
 	if name == "" || ty == nil || ty == types.TypeInvalid {
 		return
 	}
-	// If `ty` is an uninstantiated generic TypeParamVar `T`, an identifier without `?` is valid (`first: A` where `A = ?int` is instantiated later or `A` is non-opt).
+	// If `ty` is an uninstantiated generic TypeParamVar `T`, an identifier without `?`/`!` is valid (`first: A` where `A = ?int` is instantiated later or `A` is non-opt),
+	// whereas `?`- or `!`-suffixed names require explicit `?T` or Result types.
 	if _, isTP := ty.(*types.TypeParamVar); isTP {
+		if isOptName {
+			base := strings.TrimSuffix(name, "?")
+			a.Rep.ErrorWithHint(
+				span,
+				fmt.Sprintf("%s %q ends with `?` but has non-optional type %s", kind, name, ty.String()),
+				fmt.Sprintf("rename `%s` to `%s` or give it optional type `?%s`", name, base, ty.String()),
+			)
+		}
+		a.checkResultIdentRule(name, ty, span, kind)
 		return
 	}
 	a.checkResultIdentRule(name, ty, span, kind)
@@ -1992,6 +2012,13 @@ func (a *Analyzer) checkResultIdentRule(name string, ty types.Type, span diag.Sp
 		return
 	}
 	if _, isTP := ty.(*types.TypeParamVar); isTP {
+		if strings.HasSuffix(name, "!") {
+			a.Rep.ErrorWithHint(
+				span,
+				fmt.Sprintf("%s %q ends with `!` but has non-result type %s", kind, name, ty.String()),
+				fmt.Sprintf("rename `%s` to `%s`", name, strings.TrimSuffix(name, "!")),
+			)
+		}
 		return
 	}
 	isResName := strings.HasSuffix(name, "!")
@@ -3958,7 +3985,7 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 	var pspans []diag.Span
 	for _, p := range fl.Params {
 		pm, pt := a.resolveParamType(mod, p.Type, subst, false)
-		if !isDirectSubstTypeParam(p.Type, subst) {
+		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
 		ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
@@ -4019,7 +4046,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 
 	for _, p := range decl.Params {
 		pm, pt := a.resolveParamType(mod, p.Type, subst, false)
-		if !isDirectSubstTypeParam(p.Type, subst) {
+		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
 		ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
@@ -4402,8 +4429,10 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 	}
 	if len(decl.TypeParams) > 0 {
 		if len(methodTypeArgs) != len(decl.TypeParams) {
-			a.Rep.Errorf(span, "method `%s.%s` expects %d type argument(s), got %d",
-				decl.RecvType, decl.Name, len(decl.TypeParams), len(methodTypeArgs))
+			if span != (diag.Span{}) {
+				a.Rep.Errorf(span, "method `%s.%s` expects %d type argument(s), got %d",
+					decl.RecvType, decl.Name, len(decl.TypeParams), len(methodTypeArgs))
+			}
 			return nil
 		}
 		for i, tp := range decl.TypeParams {
@@ -4724,6 +4753,9 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 
 	impls := make([]*FuncInstance, len(ifc.Methods))
 	for idx, req := range ifc.Methods {
+		if gtmpl := a.lookupGenericMethodTemplate(concrete, req.Name); gtmpl != nil && len(gtmpl.MethodDecl.TypeParams) > 0 {
+			return false
+		}
 		// Special-case built-in `to_string` if a user interface includes `to_string: (self): string`
 		fi := a.LookupMethod(concrete, req.Name, nil, diag.Span{})
 		if fi == nil {

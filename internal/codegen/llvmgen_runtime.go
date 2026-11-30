@@ -205,6 +205,10 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 			struct{ name, sig string }{"dlopen", "declare ptr @dlopen(ptr, i32)"},
 			struct{ name, sig string }{"dlsym", "declare ptr @dlsym(ptr, ptr)"},
 			struct{ name, sig string }{"dlclose", "declare i32 @dlclose(ptr)"},
+			struct{ name, sig string }{"write", "declare i64 @write(i32, ptr, i64)"},
+			struct{ name, sig string }{"_exit", "declare void @_exit(i32) noreturn"},
+			struct{ name, sig string }{"sigaltstack", "declare i32 @sigaltstack(ptr, ptr)"},
+			struct{ name, sig string }{"sigaction", "declare i32 @sigaction(i32, ptr, ptr)"},
 		)
 	}
 	for _, d := range decls {
@@ -309,6 +313,66 @@ entry:
 	g.funcSet["ll_rt_fcntl"] = true
 	g.declaredFns["ll_rt_fcntl"] = true
 	g.line("")
+
+	if tgt.IsUnix && g.unitMode != UnitPackage {
+		stackOverflowMsg := "lowlight panic: stack overflow (or invalid memory access)\n"
+		soMsgSym := g.internString(stackOverflowMsg).symbol
+		sigSEGV := 11
+		sigBUS := 7
+		saOnStackSigInfo := 0x08000004
+		if tgt.OS == "darwin" {
+			sigBUS = 10
+			saOnStackSigInfo = 0x45 // SA_ONSTACK | SA_SIGINFO | SA_RESETHAND
+		}
+		g.raw("@ll_altstack_buf = internal global [65536 x i8] zeroinitializer, align 16\n")
+		g.line(`define internal void @ll_sigsegv_handler(i32 %%sig, ptr %%info, ptr %%uctx) {
+entry:
+    call i64 @write(i32 2, ptr %s, i64 %d)
+    call void @_exit(i32 101)
+    unreachable
+}`, soMsgSym, len(stackOverflowMsg))
+		if tgt.OS == "darwin" {
+			g.line(`define internal void @ll_install_signal_handlers() {
+entry:
+    %%ss = alloca [24 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%ss, i8 0, i64 24, i1 false)
+    store ptr @ll_altstack_buf, ptr %%ss, align 8
+    %%ss_sz = getelementptr inbounds i8, ptr %%ss, i64 8
+    store i64 65536, ptr %%ss_sz, align 8
+    call i32 @sigaltstack(ptr %%ss, ptr null)
+    %%sa = alloca [16 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%sa, i8 0, i64 16, i1 false)
+    store ptr @ll_sigsegv_handler, ptr %%sa, align 8
+    %%sa_flags = getelementptr inbounds i8, ptr %%sa, i64 12
+    store i32 %d, ptr %%sa_flags, align 4
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    ret void
+}`, saOnStackSigInfo, sigSEGV, sigBUS)
+		} else {
+			g.line(`define internal void @ll_install_signal_handlers() {
+entry:
+    %%ss = alloca [24 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%ss, i8 0, i64 24, i1 false)
+    store ptr @ll_altstack_buf, ptr %%ss, align 8
+    %%ss_sz = getelementptr inbounds i8, ptr %%ss, i64 16
+    store i64 65536, ptr %%ss_sz, align 8
+    call i32 @sigaltstack(ptr %%ss, ptr null)
+    %%sa = alloca [160 x i8], align 16
+    call void @llvm.memset.p0.i64(ptr %%sa, i8 0, i64 160, i1 false)
+    store ptr @ll_sigsegv_handler, ptr %%sa, align 8
+    %%sa_flags = getelementptr inbounds i8, ptr %%sa, i64 136
+    store i32 %d, ptr %%sa_flags, align 8
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    ret void
+}`, saOnStackSigInfo, sigSEGV, sigBUS)
+		}
+		g.funcSet["ll_sigsegv_handler"] = true
+		g.funcSet["ll_install_signal_handlers"] = true
+		g.declaredFns["ll_install_signal_handlers"] = true
+		g.line("")
+	}
 
 	emptySym := g.internString("").symbol
 	unkSym := g.internString("<unknown>").symbol
@@ -1285,11 +1349,11 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 		soRcvTimeo = 4102 // 0x1006
 	}
 
-	sLib1 := g.internString("libssl.dylib").symbol
+	sLib1 := g.internString("/opt/homebrew/opt/openssl@3/lib/libssl.dylib").symbol
 	sLib2 := g.internString("/opt/homebrew/opt/openssl/lib/libssl.dylib").symbol
-	sLib3 := g.internString("/usr/local/opt/openssl/lib/libssl.dylib").symbol
-	sLib4 := g.internString("libssl.so.3").symbol
-	sLib5 := g.internString("libssl.so.1.1").symbol
+	sLib3 := g.internString("/usr/local/opt/openssl@3/lib/libssl.dylib").symbol
+	sLib4 := g.internString("libssl.3.dylib").symbol
+	sLib5 := g.internString("libssl.so.3").symbol
 	sLib6 := g.internString("libssl.so").symbol
 
 	symInitSsl := g.internString("OPENSSL_init_ssl").symbol
@@ -1300,6 +1364,9 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	symCtxNew := g.internString("SSL_CTX_new").symbol
 	symCtxFree := g.internString("SSL_CTX_free").symbol
 	symCtxDefVerify := g.internString("SSL_CTX_set_default_verify_paths").symbol
+	symCtxSetVerify := g.internString("SSL_CTX_set_verify").symbol
+	symSslSet1Host := g.internString("SSL_set1_host").symbol
+	symSslGetVerifyRes := g.internString("SSL_get_verify_result").symbol
 	symCtxCert := g.internString("SSL_CTX_use_certificate_file").symbol
 	symCtxKey := g.internString("SSL_CTX_use_PrivateKey_file").symbol
 	symSslNew := g.internString("SSL_new").symbol
@@ -1322,6 +1389,9 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = external global ptr, align 8
 @ll_fn_SSL_CTX_free = external global ptr, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = external global ptr, align 8
+@ll_fn_SSL_CTX_set_verify = external global ptr, align 8
+@ll_fn_SSL_set1_host = external global ptr, align 8
+@ll_fn_SSL_get_verify_result = external global ptr, align 8
 @ll_fn_SSL_CTX_use_certificate_file = external global ptr, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = external global ptr, align 8
 @ll_fn_SSL_new = external global ptr, align 8
@@ -1343,6 +1413,9 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = global ptr null, align 8
 @ll_fn_SSL_CTX_free = global ptr null, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = global ptr null, align 8
+@ll_fn_SSL_CTX_set_verify = global ptr null, align 8
+@ll_fn_SSL_set1_host = global ptr null, align 8
+@ll_fn_SSL_get_verify_result = global ptr null, align 8
 @ll_fn_SSL_CTX_use_certificate_file = global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = global ptr null, align 8
 @ll_fn_SSL_new = global ptr null, align 8
@@ -1364,6 +1437,9 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = internal global ptr null, align 8
 @ll_fn_SSL_CTX_free = internal global ptr null, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = internal global ptr null, align 8
+@ll_fn_SSL_CTX_set_verify = internal global ptr null, align 8
+@ll_fn_SSL_set1_host = internal global ptr null, align 8
+@ll_fn_SSL_get_verify_result = internal global ptr null, align 8
 @ll_fn_SSL_CTX_use_certificate_file = internal global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = internal global ptr null, align 8
 @ll_fn_SSL_new = internal global ptr null, align 8
@@ -1459,6 +1535,9 @@ load_syms:
     %%f_cn = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cf = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cv = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_csv = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_s1h = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_gvr = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cc = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_ck = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_sn = call ptr @dlsym(ptr %%lib, ptr %s)
@@ -1479,6 +1558,9 @@ load_syms:
     %%has_conn = icmp ne ptr %%f_conn, null
     %%has_rd = icmp ne ptr %%f_rd, null
     %%has_wr = icmp ne ptr %%f_wr, null
+    %%has_csv = icmp ne ptr %%f_csv, null
+    %%has_s1h = icmp ne ptr %%f_s1h, null
+    %%has_gvr = icmp ne ptr %%f_gvr, null
     %%a1 = and i1 %%has_cm, %%has_cn
     %%a2 = and i1 %%has_cf, %%has_sn
     %%a3 = and i1 %%has_sf, %%has_sfd
@@ -1486,7 +1568,10 @@ load_syms:
     %%a5 = and i1 %%a1, %%a2
     %%a6 = and i1 %%a3, %%a4
     %%a7 = and i1 %%a5, %%a6
-    %%all_ok = and i1 %%a7, %%has_wr
+    %%a8 = and i1 %%a7, %%has_wr
+    %%a9 = and i1 %%has_csv, %%has_s1h
+    %%a10 = and i1 %%a8, %%a9
+    %%all_ok = and i1 %%a10, %%has_gvr
     br i1 %%all_ok, label %%mark_avail, label %%fail_close
 fail_close:
     call i32 @dlclose(ptr %%lib)
@@ -1498,6 +1583,9 @@ mark_avail:
     store ptr %%f_cn, ptr @ll_fn_SSL_CTX_new, align 8
     store ptr %%f_cf, ptr @ll_fn_SSL_CTX_free, align 8
     store ptr %%f_cv, ptr @ll_fn_SSL_CTX_set_default_verify_paths, align 8
+    store ptr %%f_csv, ptr @ll_fn_SSL_CTX_set_verify, align 8
+    store ptr %%f_s1h, ptr @ll_fn_SSL_set1_host, align 8
+    store ptr %%f_gvr, ptr @ll_fn_SSL_get_verify_result, align 8
     store ptr %%f_cc, ptr @ll_fn_SSL_CTX_use_certificate_file, align 8
     store ptr %%f_ck, ptr @ll_fn_SSL_CTX_use_PrivateKey_file, align 8
     store ptr %%f_sn, ptr @ll_fn_SSL_new, align 8
@@ -1550,9 +1638,16 @@ new_ctx:
 verify_paths:
     %%fn_cv = load ptr, ptr @ll_fn_SSL_CTX_set_default_verify_paths, align 8
     %%has_cv = icmp ne ptr %%fn_cv, null
-    br i1 %%has_cv, label %%call_cv, label %%new_ssl
+    br i1 %%has_cv, label %%call_cv, label %%verify_peer
 call_cv:
     call i32 %%fn_cv(ptr %%ctx)
+    br label %%verify_peer
+verify_peer:
+    %%fn_csv = load ptr, ptr @ll_fn_SSL_CTX_set_verify, align 8
+    %%has_csv = icmp ne ptr %%fn_csv, null
+    br i1 %%has_csv, label %%call_csv, label %%new_ssl
+call_csv:
+    call void %%fn_csv(ptr %%ctx, i32 1, ptr null)
     br label %%new_ssl
 new_ssl:
     %%fn_sn = load ptr, ptr @ll_fn_SSL_new, align 8
@@ -1578,12 +1673,26 @@ chk_host_nonempty:
     br i1 %%h_nonempty, label %%call_sni, label %%do_conn
 call_sni:
     call i64 %%fn_sc(ptr %%ssl, i32 55, i64 0, ptr %%hostname)
-    br label %%do_conn
+    %%fn_s1h = load ptr, ptr @ll_fn_SSL_set1_host, align 8
+    %%has_s1h = icmp ne ptr %%fn_s1h, null
+    br i1 %%has_s1h, label %%call_s1h, label %%do_conn
+call_s1h:
+    %%s1h_ok = call i32 %%fn_s1h(ptr %%ssl, ptr %%hostname)
+    %%s1h_valid = icmp eq i32 %%s1h_ok, 1
+    br i1 %%s1h_valid, label %%do_conn, label %%conn_err
 do_conn:
     %%fn_conn = load ptr, ptr @ll_fn_SSL_connect, align 8
     %%rc = call i32 %%fn_conn(ptr %%ssl)
     %%ok = icmp eq i32 %%rc, 1
-    br i1 %%ok, label %%alloc_sess, label %%conn_err
+    br i1 %%ok, label %%chk_verify, label %%conn_err
+chk_verify:
+    %%fn_gvr = load ptr, ptr @ll_fn_SSL_get_verify_result, align 8
+    %%has_gvr = icmp ne ptr %%fn_gvr, null
+    br i1 %%has_gvr, label %%call_gvr, label %%conn_err
+call_gvr:
+    %%vr = call i64 %%fn_gvr(ptr %%ssl)
+    %%vr_ok = icmp eq i64 %%vr, 0
+    br i1 %%vr_ok, label %%alloc_sess, label %%conn_err
 conn_err:
     %%fn_sf0 = load ptr, ptr @ll_fn_SSL_free, align 8
     %%fn_cf1 = load ptr, ptr @ll_fn_SSL_CTX_free, align 8
@@ -1830,7 +1939,7 @@ alloc_sess:
 `, solSocket, soRcvTimeo, solSocket, soSndTimeo,
 		sLib1, sLib2, sLib3, sLib4, sLib5, sLib6,
 		symInitSsl, symTlsClient, symSsl23Client, symTlsServer, symSsl23Server,
-		symCtxNew, symCtxFree, symCtxDefVerify, symCtxCert, symCtxKey,
+		symCtxNew, symCtxFree, symCtxDefVerify, symCtxSetVerify, symSslSet1Host, symSslGetVerifyRes, symCtxCert, symCtxKey,
 		symSslNew, symSslFree, symSslSetFd, symSslCtrl, symSslConnect,
 		symSslAccept, symSslRead, symSslWrite, symSslShutdown)
 }

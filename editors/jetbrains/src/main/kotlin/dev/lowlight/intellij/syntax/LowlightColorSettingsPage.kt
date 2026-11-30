@@ -57,7 +57,7 @@ class LowlightColorSettingsPage : ColorSettingsPage {
         	let scaled = cl(q: Point) float: q.len() * factor
         	assert(scaled(p) == 10.0, "scaled length")
         	let found? = if(p.x > 0.0): p.len() else: none
-        	println("$p ${found? ?? 0.0}")
+        	println("${'$'}p ${'$'}{found? ?? 0.0}")
         }
     """.trimIndent()
 }

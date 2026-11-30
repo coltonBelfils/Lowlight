@@ -655,19 +655,26 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 						mTypeArgs = append(mTypeArgs, fc.a.resolveValueType(fc.mod, ta, fc.subst, false))
 					}
 					fi := fc.lookupMethod(recvTy, mem.Member, mTypeArgs, call.Span)
-					if fi != nil {
-						if !IsExported(mem.Member) && !fc.a.SamePackage(fc.mod, fi.Mod) && !fc.a.SamePackageDir(fc.mod, types.TypePkgDir(recvTy), "") {
-							fc.a.Rep.Errorf(call.Span, "cannot call unexported method %q on type %s outside its package", mem.Member, recvTy.String())
-							inf.Type = types.TypeInvalid
-							return types.TypeInvalid
+					if fi == nil {
+						hint, cands := fc.a.unknownMethodHint(recvTy, mem.Member)
+						fc.a.errorWithRename(fc.a.focusSpan(mem), fmt.Sprintf("type %s has no method %q", recvTy.String(), mem.Member), mem.Member, hint, cands)
+						for _, a := range call.Args {
+							_ = fc.checkExpr(a, true)
 						}
-						fc.checkSignatureArgs(fi.Sig.Params, call.Args, nil, call.Span)
-						inf.CallKind = CallDirectFunc
-						fc.recordTargetFunc(inf, fi, call.Span)
-						retTy := fc.a.ensureFuncRetResolved(fi, call.Span)
-						inf.Type = retTy
-						return retTy
+						inf.Type = types.TypeInvalid
+						return types.TypeInvalid
 					}
+					if !IsExported(mem.Member) && !fc.a.SamePackage(fc.mod, fi.Mod) && !fc.a.SamePackageDir(fc.mod, types.TypePkgDir(recvTy), "") {
+						fc.a.Rep.Errorf(call.Span, "cannot call unexported method %q on type %s outside its package", mem.Member, recvTy.String())
+						inf.Type = types.TypeInvalid
+						return types.TypeInvalid
+					}
+					fc.checkSignatureArgs(fi.Sig.Params, call.Args, nil, call.Span)
+					inf.CallKind = CallDirectFunc
+					fc.recordTargetFunc(inf, fi, call.Span)
+					retTy := fc.a.ensureFuncRetResolved(fi, call.Span)
+					inf.Type = retTy
+					return retTy
 				}
 			}
 		}

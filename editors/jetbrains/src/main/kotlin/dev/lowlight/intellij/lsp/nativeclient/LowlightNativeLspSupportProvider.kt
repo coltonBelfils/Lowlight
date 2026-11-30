@@ -169,4 +169,25 @@ class LowlightNativeBackendBridge : LowlightLspBackendBridge {
         }
         return null
     }
+
+    override fun setTarget(project: Project, target: String): dev.lowlight.intellij.lsp.LowlightTargetValidationResult? {
+        if (!LowlightPaths.isNativeLspAvailable()) return null
+        val manager = LspServerManager.getInstance(project)
+        for (server in manager.getServersForProvider(LowlightNativeLspSupportProvider::class.java)) {
+            return try {
+                server.sendRequestSync { ls ->
+                    ls.workspaceService.executeCommand(
+                        ExecuteCommandParams("lowlight.setTarget", listOf(target))
+                    )
+                }
+                dev.lowlight.intellij.lsp.LowlightTargetValidationResult(true)
+            } catch (t: Throwable) {
+                dev.lowlight.intellij.lsp.LowlightTargetValidationResult(
+                    accepted = false,
+                    errorMessage = t.cause?.message ?: t.message ?: "invalid target"
+                )
+            }
+        }
+        return null
+    }
 }

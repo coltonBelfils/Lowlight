@@ -19,8 +19,8 @@ Official JetBrains IDE plugin for **Lowlight** (`.ll`), compatible with WebStorm
   - Smart Enter indentation mirroring `lowlight fmt`: the body after a `:` header (`if(x):`, `bind f = fn() int:`, `else:`, `when X:`, `load(path):`) is indented, and the next statement returns to the header's level
   - Highlighting for `!` result identifiers, `define Name result [...]`, `default panic`, the `fn`/`cl` function keywords, and the interfaces inside `@derive(...)`
 - **IDE Actions & Settings**:
-  - `Tools | Lowlight` / Editor context menu: **Run Lowlight File**, **Run Lowlight Tests in File**, **Run All Lowlight Tests**, **Format with Lowlight**, **Restart Lowlight Language Server**
-  - `Settings | Languages & Frameworks | Lowlight`: configure compiler binary, `LOWLIGHT_ROOT`, formatter style, inlay hints, and preferred LSP backend (`auto`, `native`, `lsp4ij`).
+  - `Tools | Lowlight` / Editor context menu: **Run Lowlight File**, **Run Lowlight Tests in File**, **Run All Lowlight Tests**, **Expand Comptime & @derive**, **Switch Lowlight Target**, **Format with Lowlight**, **Restart Lowlight Language Server**
+  - `Settings | Languages & Frameworks | Lowlight`: configure compiler binary, `LOWLIGHT_ROOT`, target triple, formatter style, inlay hints, and preferred LSP backend (`auto`, `native`, `lsp4ij`).
 
 ## Building & Testing
 
