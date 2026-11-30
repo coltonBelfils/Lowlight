@@ -201,6 +201,7 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 		decls = append(decls,
 			struct{ name, sig string }{"clock_gettime", "declare i32 @clock_gettime(i32, ptr)"},
 			struct{ name, sig string }{"fcntl", "declare i32 @fcntl(i32, i32, ...)"},
+			struct{ name, sig string }{"ioctl", "declare i32 @ioctl(i32, i64, ...)"},
 			struct{ name, sig string }{"setsockopt", "declare i32 @setsockopt(i32, i32, i32, ptr, i32)"},
 			struct{ name, sig string }{"dlopen", "declare ptr @dlopen(ptr, i32)"},
 			struct{ name, sig string }{"dlsym", "declare ptr @dlsym(ptr, ptr)"},
@@ -312,6 +313,21 @@ entry:
 	}
 	g.funcSet["ll_rt_fcntl"] = true
 	g.declaredFns["ll_rt_fcntl"] = true
+	g.line("")
+	if tgt.IsUnix {
+		g.raw(`define internal i32 @ll_rt_ioctl_ptr(i32 %fd, i64 %req, ptr %arg) {
+entry:
+    %r = call i32 (i32, i64, ...) @ioctl(i32 %fd, i64 %req, ptr %arg)
+    ret i32 %r
+}`)
+	} else {
+		g.raw(`define internal i32 @ll_rt_ioctl_ptr(i32 %fd, i64 %req, ptr %arg) {
+entry:
+    ret i32 -1
+}`)
+	}
+	g.funcSet["ll_rt_ioctl_ptr"] = true
+	g.declaredFns["ll_rt_ioctl_ptr"] = true
 	g.line("")
 
 	if tgt.IsUnix && g.unitMode != UnitPackage {

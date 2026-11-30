@@ -1,18 +1,27 @@
-// std/env — Process environment variable lookup, mutation, and enumeration.
+// std/env — Process environment variable lookup, mutation, and enumeration,
+// plus working-directory and executable-path queries.
 //
 // Exposes POSIX environment variable helpers (`get_env`, `set_env`, `unset_env`,
-// and `list_env`). On non-POSIX targets, lookups yield `none` / `false` / an empty map.
+// and `list_env`) along with `current_dir`, `set_current_dir`, and `executable_path`.
+
+import "std/os"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern getenv as _env_getenv: fn(name: ptr[u8]) ptr[u8]
 	extern setenv as _env_setenv: fn(name: ptr[u8], value: ptr[u8], overwrite: i32) i32
 	extern unsetenv as _env_unsetenv: fn(name: ptr[u8]) i32
+	extern getcwd as _env_getcwd: fn(buf: ptr[u8], size: int) ptr[u8]
+	extern chdir as _env_chdir: fn(path: ptr[u8]) i32
 
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		extern _NSGetEnviron as _env_ns_get_environ: fn() ptr[ptr[ptr[u8]]]
+		extern _NSGetExecutablePath as _env_ns_get_executable_path: fn(buf: ptr[u8], bufsize: ptr[u32]) i32
 	} else: {
 		extern dlsym as _env_dlsym: fn(handle: ptr[u8], symbol: ptr[u8]) ptr[ptr[ptr[u8]]]
+		extern readlink as _env_readlink: fn(path: ptr[u8], buf: ptr[u8], bufsize: int) int
 	}
+} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
+	extern GetModuleFileNameW as _env_get_module_file_name_w: fn(hmodule: ptr[u8], lp_filename: ptr[u16], n_size: u32) u32
 }
 
 // Returns the value of environment variable `key`, or `none` if it is unset.
@@ -85,6 +94,146 @@ bind list_env = fn() #[string: string]: {
 	out
 }
 
+// Returns the absolute path of the current working directory.
+//
+// # Errors
+// Returns [`Result.err`] if `getcwd` fails or the target platform is unsupported.
+bind current_dir = fn() Result[string]: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let cap = 4096
+		for(true): {
+			let buf = unsafe alloc_raw[u8](cap)
+			let p = unsafe _env_getcwd(buf, cap)
+			if(not unsafe is_null(p)): {
+				let out = str_from_cstr(p)
+				unsafe free_raw(buf)
+				func <- value(own out)
+			}
+			let code = os.last_errno()
+			unsafe free_raw(buf)
+			if(code == 34 and cap < 65536): {
+				cap *= 2
+			} else: {
+				func <- err(os.error_from_errno(code, "failed to get current working directory"))
+			}
+		}
+		err(Error.new("failed to get current working directory"))
+	} else: {
+		err(Error.new("current_dir is unsupported on this target"))
+	}
+}
+
+// Changes the current working directory of the calling process to `path`.
+// Returns `true` on success, or `false` if `path` is invalid or `chdir` fails.
+bind set_current_dir = fn(path: string) bool: {
+	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		func <- unsafe _env_chdir(path.c_str()) == i32(0)
+	} else: {
+		let _ = path.len()
+		func <- false
+	}
+}
+
+// Returns the filesystem path of the currently running executable.
+//
+// # Errors
+// Returns [`Result.err`] if querying the OS executable path fails or the target is unsupported.
+bind executable_path = fn() Result[string]: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		let size_ptr = unsafe alloc_raw[u32](1)
+		let cap = 4096
+		for(true): {
+			unsafe ptr_write(size_ptr, u32(cap))
+			let buf = unsafe alloc_raw[u8](cap)
+			let rc = unsafe _env_ns_get_executable_path(buf, size_ptr)
+			if(rc == i32(0)): {
+				let out = str_from_cstr(buf)
+				unsafe free_raw(buf)
+				unsafe free_raw(size_ptr)
+				func <- value(own out)
+			}
+			let needed = int(unsafe ptr_read(size_ptr))
+			unsafe free_raw(buf)
+			if(needed > cap and needed <= 65536): {
+				cap = needed
+			} else: {
+				unsafe free_raw(size_ptr)
+				func <- err(Error.new("failed to determine executable path"))
+			}
+		}
+		err(Error.new("failed to determine executable path"))
+	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let cap = 4096
+		for(true): {
+			let buf = unsafe alloc_raw[u8](cap)
+			let n = unsafe _env_readlink("/proc/self/exe".c_str(), buf, cap)
+			if(n < 0): {
+				let code = os.last_errno()
+				unsafe free_raw(buf)
+				func <- err(os.error_from_errno(code, "failed to read /proc/self/exe"))
+			}
+			if(n < cap or cap >= 65536): {
+				let out = string.with_capacity(n)
+				for(i in 0..n): out.push_byte(unsafe ptr_read(ptr_add(buf, i)))
+				unsafe free_raw(buf)
+				func <- value(own out)
+			}
+			unsafe free_raw(buf)
+			cap *= 2
+		}
+		err(Error.new("failed to read /proc/self/exe"))
+	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
+		let cap = 1024
+		for(true): {
+			let wbuf = unsafe alloc_raw[u16](cap)
+			let n = int(unsafe _env_get_module_file_name_w(unsafe null_ptr[u8](), wbuf, u32(cap)))
+			if(n <= 0): {
+				unsafe free_raw(wbuf)
+				func <- err(Error.new("failed to determine executable path"))
+			}
+			if(n < cap or cap >= 32768): {
+				let out = string.with_capacity(n * 3)
+				let i = 0
+				while(i < n): {
+					let w = int(unsafe ptr_read(ptr_add(wbuf, i)))
+					let cp = w
+					if(w >= 0xD800 and w <= 0xDBFF and i + 1 < n): {
+						let w2 = int(unsafe ptr_read(ptr_add(wbuf, i + 1)))
+						if(w2 >= 0xDC00 and w2 <= 0xDFFF): {
+							cp = 0x10000 + ((w - 0xD800) << 10) + (w2 - 0xDC00)
+							i += 1
+						}
+					}
+					if(cp < 0x80): {
+						out.push_byte(u8(cp))
+					} else if(cp < 0x800): {
+						out.push_byte(u8(0xC0 | (cp >> 6)))
+						out.push_byte(u8(0x80 | (cp & 0x3F)))
+					} else if(cp < 0x10000): {
+						out.push_byte(u8(0xE0 | (cp >> 12)))
+						out.push_byte(u8(0x80 | ((cp >> 6) & 0x3F)))
+						out.push_byte(u8(0x80 | (cp & 0x3F)))
+					} else: {
+						out.push_byte(u8(0xF0 | (cp >> 18)))
+						out.push_byte(u8(0x80 | ((cp >> 12) & 0x3F)))
+						out.push_byte(u8(0x80 | ((cp >> 6) & 0x3F)))
+						out.push_byte(u8(0x80 | (cp & 0x3F)))
+					}
+					i += 1
+				}
+				unsafe free_raw(wbuf)
+				func <- value(own out)
+			}
+			unsafe free_raw(wbuf)
+			cap *= 2
+		}
+		err(Error.new("failed to determine executable path"))
+	} else: {
+		err(Error.new("executable_path is unsupported on this target"))
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
@@ -128,4 +277,35 @@ bind test_list_env = fn(): {
 	let _ = unset_env(k2)
 	let m2 = list_env()
 	assert(not m2.has(k1), "list_env omits unset keys")
+}
+
+@test("env: current_dir and set_current_dir")
+bind test_current_and_set_dir = fn(): {
+	let orig = current_dir(): default panic
+	assert(orig.len() > 0 and orig[0] == u8(47), "current_dir returns an absolute path")
+
+	let leaf = "lowlight_env_cwd_${os.pid()}"
+	let tmp = "${os.temp_dir()}/$leaf"
+	let _ = os.remove_all(tmp)
+	os.mkdir_p(tmp): default panic
+
+	assert(set_current_dir(tmp), "set_current_dir succeeds on existing directory")
+	let cur = current_dir(): default panic
+	assert(cur.ends_with(leaf), "current_dir reflects directory changed via set_current_dir")
+
+	assert(not set_current_dir(""), "set_current_dir rejects empty path")
+	assert(not set_current_dir("${tmp}/missing_subdir_12345"), "set_current_dir fails on missing directory")
+
+	assert(set_current_dir(orig), "set_current_dir restores original working directory")
+	let restored = current_dir(): default panic
+	assert(restored == orig, "restored current_dir matches original")
+
+	let _ = os.remove_all(tmp)
+}
+
+@test("env: executable_path returns existing executable")
+bind test_executable_path = fn(): {
+	let exe = executable_path(): default panic
+	assert(exe.len() > 0, "executable_path returns non-empty path")
+	assert(os.file_exists(exe), "executable_path points to an existing file")
 }

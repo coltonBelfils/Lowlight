@@ -1,15 +1,28 @@
-// std/term — ANSI color and text style helpers.
+// std/term — ANSI color, text style, and terminal capability helpers.
 //
-// Provides pure ANSI formatting wrappers (`ansi_style`, `ansi_strip`) alongside
-// environment-aware helpers (`bold`, `dim`, `underline`, `red`, `green`, `yellow`,
-// `blue`, `magenta`, `cyan`, `white`, `gray`, `reset`) that respect `NO_COLOR`,
-// `CLICOLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and TTY detection on stdout.
+// Provides pure ANSI formatting wrappers (`ansi_style`, `ansi_strip`),
+// environment-aware styling (`bold`, `dim`, `underline`, `red`, `green`, `yellow`,
+// `blue`, `magenta`, `cyan`, `white`, `gray`, `reset`), and terminal queries
+// (`is_tty`, `is_fd_tty`, `TermSize`, `term_size`, `term_size_fd`, `term_width`, `term_height`).
 
 import "std/env"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern isatty as _term_isatty: fn(fd: i32) i32
+	extern ll_rt_ioctl_ptr as _term_ioctl_ptr: fn(fd: i32, req: u64, arg: ptr[u8]) i32
+	extern pipe as _term_pipe: fn(fds: ptr[i32]) i32
+	extern close as _term_close: fn(fd: i32) i32
+} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
+	extern GetStdHandle as _term_get_std_handle: fn(std_handle: i32) ptr[u8]
+	extern GetConsoleMode as _term_get_console_mode: fn(handle: ptr[u8], mode: ptr[u32]) i32
+	extern GetConsoleScreenBufferInfo as _term_get_console_screen_buffer_info: fn(handle: ptr[u8], info: ptr[u8]) i32
 }
+
+// Terminal window dimensions in character cells.
+define TermSize struct [
+	width: int,
+	height: int,
+]
 
 // ANSI SGR reset sequence.
 const ANSI_RESET: string = "\x1b[0m"
@@ -17,13 +30,88 @@ const ANSI_RESET: string = "\x1b[0m"
 // Returns the SGR reset escape sequence (`"\x1b[0m"`), or `""` when colors are disabled.
 bind reset = fn() string: if(colors_enabled()): ANSI_RESET.copy() else: ""
 
-// Reports whether standard output (`fd 1`) is attached to an interactive terminal.
-bind is_stdout_tty = fn() bool: {
+// Reports whether file descriptor `fd` (`0` stdin, `1` stdout, `2` stderr) refers to an interactive terminal.
+bind is_fd_tty = fn(fd: int) bool: {
+	if(fd < 0): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _term_isatty(i32(1)) == i32(1)
+		func <- unsafe _term_isatty(i32(fd)) == i32(1)
+	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
+		let std_id = if(fd == 0): i32(-10) else if(fd == 1): i32(-11) else if(fd == 2): i32(-12) else: i32(0)
+		if(std_id == i32(0)): func <- false
+		let h = unsafe _term_get_std_handle(std_id)
+		if(unsafe is_null(h) or int(unsafe ptr_addr(h)) == -1): func <- false
+		let mode = unsafe alloc_raw[u32](1)
+		let ok = unsafe _term_get_console_mode(h, mode) != i32(0)
+		unsafe free_raw(mode)
+		func <- ok
 	} else: {
 		func <- false
 	}
+}
+
+// Reports whether standard output (`fd 1`) is attached to an interactive terminal.
+bind is_tty = fn() bool: is_fd_tty(1)
+
+// Reports whether standard output (`fd 1`) is attached to an interactive terminal.
+bind is_stdout_tty = fn() bool: is_tty()
+
+// Queries the character dimensions (`TermSize`) of the terminal attached to `fd`,
+// or returns `none` if `fd` is not a TTY or size lookup fails.
+bind term_size_fd = fn(fd: int) ?TermSize: {
+	if(fd < 0): func <- none
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let req = comptime if(comp.TARGET.os == comp.TargetOs.darwin): u64(0x40087468) else: u64(0x5413)
+		let ws = unsafe alloc_raw[u16](4)
+		for(i in 0..4): unsafe ptr_write(ptr_add(ws, i), u16(0))
+		let rc = unsafe _term_ioctl_ptr(i32(fd), req, unsafe ptr_cast[u8](ws))
+		let rows = int(unsafe ptr_read(ws))
+		let cols = int(unsafe ptr_read(ptr_add(ws, 1)))
+		unsafe free_raw(ws)
+		if(rc != i32(0) or cols <= 0 or rows <= 0): func <- none
+		func <- TermSize[width: cols, height: rows]
+	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
+		let std_id = if(fd == 0): i32(-10) else if(fd == 1): i32(-11) else if(fd == 2): i32(-12) else: i32(0)
+		if(std_id == i32(0)): func <- none
+		let h = unsafe _term_get_std_handle(std_id)
+		if(unsafe is_null(h) or int(unsafe ptr_addr(h)) == -1): func <- none
+		let info = unsafe alloc_raw[u8](22)
+		for(i in 0..22): unsafe ptr_write(ptr_add(info, i), u8(0))
+		let ok = unsafe _term_get_console_screen_buffer_info(h, info) != i32(0)
+		if(not ok): {
+			unsafe free_raw(info)
+			func <- none
+		}
+		let left = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 10))))
+		let top = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 12))))
+		let right = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 14))))
+		let bottom = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 16))))
+		unsafe free_raw(info)
+		let w = right - left + 1
+		let h_rows = bottom - top + 1
+		if(w <= 0 or h_rows <= 0): func <- none
+		func <- TermSize[width: w, height: h_rows]
+	} else: {
+		func <- none
+	}
+}
+
+// Queries the character dimensions (`TermSize`) of the terminal on standard output (`fd 1`).
+bind term_size = fn() ?TermSize: term_size_fd(1)
+
+// Returns the terminal width in columns for standard output, or `none` if unavailable.
+bind term_width = fn() ?int: {
+	let sz? = term_size()
+	if(sz? == none): func <- none
+	let sz = sz? ?? TermSize[width: 0, height: 0]
+	sz.width
+}
+
+// Returns the terminal height in rows for standard output, or `none` if unavailable.
+bind term_height = fn() ?int: {
+	let sz? = term_size()
+	if(sz? == none): func <- none
+	let sz = sz? ?? TermSize[width: 0, height: 0]
+	sz.height
 }
 
 // Reports whether ANSI colors/styles should be emitted.
@@ -161,5 +249,41 @@ bind test_term_styling = fn(): {
 		let _ = env.set_env("TERM", prev_term? ?? "")
 	} else: {
 		let _ = env.unset_env("TERM")
+	}
+}
+
+@test("term: is_tty and terminal dimension queries")
+bind test_term_tty_and_size = fn(): {
+	assert(is_tty() == is_stdout_tty(), "is_tty matches is_stdout_tty")
+	assert(not is_fd_tty(-1), "negative fd is never a tty")
+	assert(term_size_fd(-1) == none, "negative fd has no terminal dimensions")
+
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let fds = unsafe alloc_raw[i32](2)
+		let rc = unsafe _term_pipe(fds)
+		assert(rc == i32(0), "pipe allocation succeeds")
+		let rfd = int(unsafe ptr_read(fds))
+		let wfd = int(unsafe ptr_read(ptr_add(fds, 1)))
+		assert(not is_fd_tty(rfd), "pipe read fd is not a tty")
+		assert(not is_fd_tty(wfd), "pipe write fd is not a tty")
+		assert(term_size_fd(rfd) == none, "pipe read fd returns none for term_size_fd")
+		assert(term_size_fd(wfd) == none, "pipe write fd returns none for term_size_fd")
+		let _ = unsafe _term_close(i32(rfd))
+		let _ = unsafe _term_close(i32(wfd))
+		unsafe free_raw(fds)
+	}
+
+	let sz? = term_size()
+	let w? = term_width()
+	let h? = term_height()
+	if(not is_tty()): {
+		assert(sz? == none, "non-tty stdout reports none for term_size")
+		assert(w? == none, "non-tty stdout reports none for term_width")
+		assert(h? == none, "non-tty stdout reports none for term_height")
+	} else if(sz? != none): {
+		let sz = sz? ?? TermSize[width: 0, height: 0]
+		assert(sz.width > 0 and sz.height > 0, "tty terminal dimensions are positive")
+		assert(w? == sz.width, "term_width matches term_size().width")
+		assert(h? == sz.height, "term_height matches term_size().height")
 	}
 }
