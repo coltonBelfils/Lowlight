@@ -300,6 +300,50 @@ func (s *Server) completeDotMember(
 
 	targetMem := findSentinelMemberExpr(mod.File)
 	if targetMem == nil {
+		// Handle `comp.|` (and `mod.|`) in type-annotation positions (e.g. `let x: comp.|`),
+		// where the parser produces `*ast.NamedType` rather than `*ast.MemberExpr`.
+		silentRep := diag.NewReporter()
+		preToks := lexer.Lex(filePath, src[:dotOffset], silentRep)
+		var toks []token.Token
+		for _, tk := range preToks {
+			if tk.Kind != token.EOF && !tk.AutoSemi {
+				toks = append(toks, tk)
+			}
+		}
+		if len(toks) > 0 {
+			last := toks[len(toks)-1]
+			if last.Kind == token.Ident && last.Text == "comp" {
+				var items []CompletionItem
+				for idx, bt := range BuiltinTypes {
+					if !strings.HasPrefix(bt.Name, "comp.") || bt.Kind == KindVariable {
+						continue
+					}
+					short := strings.TrimPrefix(bt.Name, "comp.")
+					if !matchesPrefix(short, prefix) {
+						continue
+					}
+					items = append(items, CompletionItem{
+						Label:            short,
+						Kind:             bt.Kind,
+						Detail:           bt.Detail,
+						SortText:         fmt.Sprintf("0_%02d_%s", idx, short),
+						FilterText:       short,
+						InsertTextFormat: InsertPlainText,
+						TextEdit:         &TextEdit{Range: replaceRange, NewText: short},
+						Documentation:    &MarkupContent{Kind: "markdown", Value: bt.Summary},
+					})
+				}
+				return &CompletionList{IsIncomplete: false, Items: items}
+			}
+			if last.Kind == token.Ident {
+				if targetMod, isMod := mod.Aliased[last.Text]; isMod {
+					return &CompletionList{
+						IsIncomplete: false,
+						Items:        s.completeModuleExports(prog, mod, targetMod, prefix, replaceRange, false),
+					}
+				}
+			}
+		}
 		return &CompletionList{Items: nil}
 	}
 
@@ -1472,6 +1516,9 @@ func (s *Server) completeTypeNames(
 
 	// Built-in types & interfaces
 	for idx, bt := range BuiltinTypes {
+		if bt.Kind == KindVariable {
+			continue
+		}
 		if !matchesPrefix(bt.Name, prefix) {
 			continue
 		}

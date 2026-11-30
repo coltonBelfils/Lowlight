@@ -682,7 +682,7 @@ bind assert_ends_with_msg = fn(actual: string, suffix: string, msg: string): if(
 // Panics with the failure's error and trace if `res` holds a failure.
 @test_only
 @track_caller
-bind assert_is_ok[T] = fn(res!: &Result[T]):
+bind assert_is_ok[T] = fn(res!: Result[T]):
 	res!:
 		default err(e): panic(
 			"assertion failed: expected a value, but the Result holds a failure\n" + _format_error_block(
@@ -696,7 +696,7 @@ bind assert_is_ok[T] = fn(res!: &Result[T]):
 // Panics with `msg` and the failure's error if `res` holds a failure.
 @test_only
 @track_caller
-bind assert_is_ok_msg[T] = fn(res!: &Result[T], msg: string):
+bind assert_is_ok_msg[T] = fn(res!: Result[T], msg: string):
 	res!:
 		default err(e): panic(
 			"assertion failed: " + msg + " (expected a value, but the Result holds a failure)\n" + _format_error_block(
@@ -710,7 +710,7 @@ bind assert_is_ok_msg[T] = fn(res!: &Result[T], msg: string):
 // Panics if `res` holds a value.
 @test_only
 @track_caller
-bind assert_is_err[T] = fn(res!: &Result[T]): if(res!.is_ok()): panic(
+bind assert_is_err[T] = fn(res!: Result[T]): if(res!.is_ok()): panic(
 	"assertion failed: expected a failure, but the Result holds a value"
 )
 
@@ -720,7 +720,7 @@ bind assert_is_err[T] = fn(res!: &Result[T]): if(res!.is_ok()): panic(
 // Panics with `msg` if `res` holds a value.
 @test_only
 @track_caller
-bind assert_is_err_msg[T] = fn(res!: &Result[T], msg: string): if(res!.is_ok()): panic(
+bind assert_is_err_msg[T] = fn(res!: Result[T], msg: string): if(res!.is_ok()): panic(
 	"assertion failed: " + msg + " (expected a failure, but the Result holds a value)"
 )
 
@@ -2144,12 +2144,12 @@ bind test_comparison_assertions = fn(): {
 @test("assert_is_ok and assert_is_err result assertions")
 bind test_result_assertions = fn(): {
 	let ok_res! = Result[int].value(123)
-	assert_is_ok(&ok_res!)
-	assert_is_ok_msg(&ok_res!, "result should be ok")
+	assert_is_ok(ok_res!)
+	assert_is_ok_msg(ok_res!, "result should be ok")
 
 	let err_res! = Result[int].fail_msg("failure")
-	assert_is_err(&err_res!)
-	assert_is_err_msg(&err_res!, "result should be err")
+	assert_is_err(err_res!)
+	assert_is_err_msg(err_res!, "result should be err")
 }
 
 @test("assert_some and assert_none optional assertions")

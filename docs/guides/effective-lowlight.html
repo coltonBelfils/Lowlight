@@ -130,7 +130,7 @@
 </li>
 <li>Mark build-time-only reflection helpers, <code>@derivable</code> trait generators, and intermediate builders with <code>@comptime_only</code> so they never bloat the runtime binary and can freely use compile-time <code>Map</code>/<code>Set</code> or reflection queries (<code>comp.fields_of</code>, <code>comp.variants_of</code>).
 </li>
-<li>Use <code>@comptime_limit(steps: N, memory: M)</code> explicitly when a generator legitimately needs a larger budget instead of inflating defaults.
+<li>Use <code>@comptime_limit(steps: N, memory: M, unroll: U)</code> explicitly when a generator legitimately needs a larger budget instead of inflating defaults.
 </li>
 </ul>
 </li>

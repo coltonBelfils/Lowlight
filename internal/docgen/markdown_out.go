@@ -170,7 +170,9 @@ func docEntryBadges(e *SymbolEntry) string {
 	}
 	switch e.Kind {
 	case KindFunc, KindMethod:
-		if e.IsConst {
+		if e.ConstFail {
+			badges = append(badges, "`const` (downgraded to `bind`)")
+		} else if e.IsConst {
 			badges = append(badges, "`const fn`")
 		}
 	case KindConst:
@@ -203,6 +205,12 @@ func renderModuleMarkdown(pg modulePageData, idx *SymbolIndex) string {
 		}
 		sb.WriteString(fmt.Sprintf("%s `%s`%s ([src](%s#L%d))\n\n", level, e.FullName, docEntryBadges(e), srcLink, e.Line))
 		sb.WriteString("```lowlight\n" + e.Signature + "\n```\n\n")
+		if e.ConstVal != "" {
+			sb.WriteString(fmt.Sprintf("**Value:** `%s`\n\n", e.ConstVal))
+		}
+		if e.ConstFail && e.ConstDowngrade != "" {
+			sb.WriteString(fmt.Sprintf("*Compile-time note: downgraded to runtime `bind` (%s).*\n\n", e.ConstDowngrade))
+		}
 		if e.Doc != "" {
 			sb.WriteString(renderMarkdownWithLinks(e.Doc, pg.AbsPath, enclosingType, idx))
 			sb.WriteString("\n\n")

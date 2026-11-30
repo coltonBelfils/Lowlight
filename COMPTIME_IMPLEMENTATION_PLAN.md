@@ -1,7 +1,7 @@
 # Lowlight `comptime` Implementation Plan
 
 **Design Specification:** [`COMPTIME_DESIGN.md`](./COMPTIME_DESIGN.md)  
-**Roadmap Tracking:** [`TODO.md`](./TODO.md) (Section 1 mirrors every phase and atomic step below 1:1)  
+**Roadmap Tracking:** `ptm` (project `LOW`, `Compile-time execution (comptime)` epic mirrors every phase and atomic step below)  
 **Review:** [`COMPTIME_REVIEW.md`](./COMPTIME_REVIEW.md) (bugs `B1`–`B12`, holes `H1`–`H17`, additions `A1`–`A15`, cited below)
 
 This plan breaks the finalized `comptime` design into 8 incremental, atomic phases across the Go compiler, standard library, CLI, LSP, editors, tests, and documentation. Each phase leaves the compiler building and passing all strict ASan/UBSan + `LOWLIGHT_CHECK_LEAKS=1` checks.
@@ -146,7 +146,7 @@ Source (.ll)
 2. **Native OS Layer on Single-File `comptime if` ([`std/os/`](./std/os), [`internal/codegen/`](./internal/codegen)):** *(done for Linux/macOS POSIX)*
    * Replaced the C `sys_*` OS built-ins across `std/core`, `std/os`, `std/fs`, `std/time`, `std/net`, and `std/http` with native Lowlight using single-file `comptime if(comp.TARGET...)` (Linux `syscall`, macOS `libSystem` `extern`), leaving only `sys_argc`/`sys_argv`, `syscall`, and `sys_tls_*`.
    * Moved `ll_format_loc` (`@lang("format_loc")`) and `os.remove_all` (with dynamic strings, no fixed 1024/4096 stack buffer, symlink-safe) out of [`runtime_h.go`](./internal/codegen/runtime_h.go) and [`llvmgen_runtime.go`](./internal/codegen/llvmgen_runtime.go) into `std/core/primitives.ll` / `std/os/os.ll`, and deleted the migrated C/LLVM wrappers (`ll_sys_*`, `ll_os_*`, `ll_time_*`, `ll_net_*`).
-   * Future follow-ups tracked in [`TODO.md`](./TODO.md): Windows Win32 branches, Native DNS resolver (`std/net`), and long-term Native TLS.
+   * Future follow-ups tracked in `ptm` (project `LOW`, Phase 5): Windows Win32 branches, Native DNS resolver (`std/net`), and long-term Native TLS.
 
 ---
 

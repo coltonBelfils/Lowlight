@@ -147,3 +147,56 @@ bind runtime_id = fn(a: int) int: a
 		}
 	}
 }
+
+func TestPhase8SiteRelativeLinksUTF8AndExampleCategories(t *testing.T) {
+	// C6: Relative .html links inside subdirectory pages with s.Root != "" must render as <a href=...>.
+	root := t.TempDir()
+	out := filepath.Join(root, "out")
+	s := &Site{
+		Title:    "T",
+		Root:     root,
+		Sections: []Section{{ID: "tour", Title: "Tour", Index: "tour/index.html"}},
+	}
+	s.AddPage(&Page{Path: "index.html", Title: "Home", Layout: "home", Body: "<p>home</p>"})
+	s.AddPage(&Page{Section: "tour", Path: "tour/index.html", Title: "Tour", Markdown: "# Tour\n\nNext: [Comptime](comptime.html).\n", Order: 1})
+	s.AddPage(&Page{Section: "tour", Path: "tour/comptime.html", Title: "Comptime", Markdown: "# Comptime\n\nSee [Guide](../guides/c.html) and [Intro](index.html).\n", Order: 2})
+	s.AddPage(&Page{Section: "tour", Path: "guides/c.html", Title: "Guide", Markdown: "# Guide\n", Order: 3})
+	probs, err := s.Build(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probs) != 0 {
+		t.Fatalf("C6: unexpected broken link problems: %v", probs)
+	}
+	tourBytes, err := os.ReadFile(filepath.Join(out, "tour", "comptime.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tourHTML := string(tourBytes)
+	if strings.Contains(tourHTML, "repo-link") {
+		t.Fatalf("C6: relative .html links were downgraded to repo-link spans:\n%s", tourHTML)
+	}
+	if !strings.Contains(tourHTML, `href="../guides/c.html"`) || !strings.Contains(tourHTML, `href="index.html"`) {
+		t.Fatalf("C6: expected rewritten <a href> links in tour/comptime.html:\n%s", tourHTML)
+	}
+
+	// M20: highlightRegex preserves multi-byte UTF-8 runes without corrupting bytes.
+	gotRe := highlightRegex("café🚀+", nil)
+	if !strings.Contains(gotRe, "café🚀") {
+		t.Fatalf("M20: highlightRegex corrupted UTF-8: %q", gotRe)
+	}
+
+	// L14: Non-contiguous example categories are grouped without duplicate <h2 id=...>.
+	exs := []*Example{
+		{Order: 1, Slug: "01-a", Title: "A", Category: "Basics", Summary: "First"},
+		{Order: 2, Slug: "02-b", Title: "B", Category: "Advanced", Summary: "Second"},
+		{Order: 3, Slug: "03-c", Title: "C", Category: "Basics", Summary: "Third"},
+	}
+	body := examplesIndexBody(exs)
+	if strings.Count(body, `id="basics"`) != 1 {
+		t.Fatalf("L14: expected exactly one Basics heading, got:\n%s", body)
+	}
+	if !strings.Contains(body, "First") || !strings.Contains(body, "Third") {
+		t.Fatalf("L14: expected example summaries rendered in index:\n%s", body)
+	}
+}

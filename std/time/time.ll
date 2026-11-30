@@ -475,7 +475,10 @@ bind DateTime.new = fn(
 	let err? = _civil_error(year, month, day, hour, minute, second)
 	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
 	let utc_sec = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
-	let off = if(is_local): _query_local_tz(utc_sec).offset else: 0
+	let off = if(is_local): {
+		let off1 = _query_local_tz(utc_sec).offset
+		_query_local_tz(utc_sec - off1).offset
+	} else: 0
 	let sec = utc_sec - off
 	value(_build_datetime_from_epoch(sec, 0, is_local))
 }
@@ -763,7 +766,7 @@ const DateTime.format_go = fn(self, layout: string) string: {
 			out.push(strfmt.pad_int_zeros(self.year, 4))
 			i += 4
 		} else if(rem.starts_with("06")): {
-			out.push(strfmt.pad_int_zeros(self.year % 100, 2))
+			out.push(strfmt.pad_int_zeros(abs(self.year) % 100, 2))
 			i += 2
 		} else if(rem.starts_with("01")): {
 			out.push(strfmt.pad_int_zeros(self.month, 2))
@@ -866,7 +869,7 @@ const DateTime.to_layout = fn(self) string: {
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let sc = strfmt.pad_int_zeros(self.second, 2)
 	let ampm = if(self.hour < 12): "AM" else: "PM"
-	let yr = strfmt.pad_int_zeros(self.year % 100, 2)
+	let yr = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let tz = format_tz_offset(self.offset_secs, false)
 	"$mo/$dy $hr:$mi:$sc$ampm '$yr $tz"
 }
@@ -912,7 +915,7 @@ const DateTime.to_ruby_date = fn(self) string: {
 const DateTime.to_rfc822 = fn(self) string: {
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	"$d $m $y $h:$mi ${self.zone_name}"
@@ -922,7 +925,7 @@ const DateTime.to_rfc822 = fn(self) string: {
 const DateTime.to_rfc822z = fn(self) string: {
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let tz = format_tz_offset(self.offset_secs, false)
@@ -934,7 +937,7 @@ const DateTime.to_rfc850 = fn(self) string: {
 	let w = weekday_full(self.weekday)
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let s = strfmt.pad_int_zeros(self.second, 2)
@@ -1540,4 +1543,12 @@ bind test_time_iso8601_parse = fn(): {
 	assert("2024-03-10X12:34:56".to_datetime() == none, "bad separator rejected")
 	assert("2024/03/10".to_datetime() == none, "slash date rejected")
 	assert("+024-03-10".to_datetime() == none, "sign in year rejected")
+}
+
+@test("time negative year two-digit formatting uses positive digits")
+bind test_time_phase8_negative_year = fn(): {
+	let bc = DateTime.must_new(-44, 3, 15, 12, 0, 0, false)
+	assert(bc.format_go("06") == "44", "M23 negative year 06")
+	assert(bc.to_layout().contains("'44"), "M23 negative year to_layout")
+	assert(not bc.to_rfc822().contains("-4"), "M23 negative year rfc822")
 }

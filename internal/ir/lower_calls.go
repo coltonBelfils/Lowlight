@@ -611,13 +611,36 @@ func (fl *funcLowerer) lowerBuiltinFuncCall(call *ast.CallExpr, inf *sema.ExprIn
 		if inf.BuiltinName == "max" {
 			op = token.Gt
 		}
-		cond := &ExprBinary{Op: op, Left: NewLocalExpr(ta), Right: NewLocalExpr(tb), Typ: types.TypeBool}
 		res := fl.allocSlot("_ll_mm_res", inf.Type)
-		fl.emit(&InstrIf{
-			Cond: cond,
-			Then: []Instr{NewAssign(res, ta)},
-			Else: []Instr{NewAssign(res, tb)},
-		})
+		cmpCond := &ExprBinary{Op: op, Left: NewLocalExpr(ta), Right: NewLocalExpr(tb), Typ: types.TypeBool}
+		if prim := types.UnderlyingPrimitive(inf.Type); prim != nil && (prim.Kind == types.PrimF32 || prim.Kind == types.PrimF64) {
+			// Propagate NaN symmetrically: if ta is NaN return ta; else if tb is NaN return tb; else ordered compare.
+			taIsNaN := &ExprBinary{Op: token.Neq, Left: NewLocalExpr(ta), Right: NewLocalExpr(ta), Typ: types.TypeBool}
+			tbIsNaN := &ExprBinary{Op: token.Neq, Left: NewLocalExpr(tb), Right: NewLocalExpr(tb), Typ: types.TypeBool}
+			fl.emit(&InstrIf{
+				Cond: taIsNaN,
+				Then: []Instr{NewAssign(res, ta)},
+				Else: []Instr{
+					&InstrIf{
+						Cond: tbIsNaN,
+						Then: []Instr{NewAssign(res, tb)},
+						Else: []Instr{
+							&InstrIf{
+								Cond: cmpCond,
+								Then: []Instr{NewAssign(res, ta)},
+								Else: []Instr{NewAssign(res, tb)},
+							},
+						},
+					},
+				},
+			})
+		} else {
+			fl.emit(&InstrIf{
+				Cond: cmpCond,
+				Then: []Instr{NewAssign(res, ta)},
+				Else: []Instr{NewAssign(res, tb)},
+			})
+		}
 		return NewLocalExpr(res)
 
 	case "args":
@@ -858,7 +881,7 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 		return fl.hashCallExpr(recvTy, recvVal), types.TypeU64
 
 	case "struct.field":
-		st := recvTy.(*types.Struct)
+		st := types.UnwrapDistinct(recvTy).(*types.Struct)
 		sf, _ := st.FieldByName(inf.ResolvedField)
 		if sf == nil && inf.TupleFieldIdx >= 0 && inf.TupleFieldIdx < len(st.Fields) {
 			sf = &st.Fields[inf.TupleFieldIdx]
@@ -997,7 +1020,8 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 		arrTy := recvTy.(*types.StackArray)
 		return NewLitInt(uint64(arrTy.Size), false, types.TypeInt), types.TypeInt
 	case "arr.is_empty":
-		return NewLitBool(false), types.TypeBool
+		arrTy := recvTy.(*types.StackArray)
+		return NewLitBool(arrTy.Size == 0), types.TypeBool
 	case "arr.get":
 		arrTy := recvTy.(*types.StackArray)
 		optElem := types.NewOptional(arrTy.Elem)
@@ -1027,7 +1051,6 @@ func (fl *funcLowerer) emitMutBuiltinMethodOnPtr(
 	recvTy types.Type,
 	recvPtr Expr,
 ) Expr {
-	file, line := formatSpanLoc(call)
 	fl.tc.visit(recvTy)
 
 	switch inf.BuiltinName {
@@ -1042,22 +1065,6 @@ func (fl *funcLowerer) emitMutBuiltinMethodOnPtr(
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: "ll_vec_pop__" + vecTy.Mangled()},
 			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy})},
-			Typ:    inf.Type,
-		}
-	case "vec.remove":
-		vecTy := recvTy.(*types.Vector)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_remove__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(idx, types.TypeInt), NewLitInt(1, false, types.TypeInt), &ExprLitCString{Val: file}, NewLitInt(uint64(line), false, types.TypeInt)},
-			Typ:    inf.Type,
-		}
-	case "vec.swap_remove":
-		vecTy := recvTy.(*types.Vector)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_swap_remove__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(idx, types.TypeInt), NewLitInt(1, false, types.TypeInt), &ExprLitCString{Val: file}, NewLitInt(uint64(line), false, types.TypeInt)},
 			Typ:    inf.Type,
 		}
 	case "vec.clear":

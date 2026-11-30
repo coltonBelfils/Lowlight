@@ -316,3 +316,59 @@ bind solo = fn() int: 7
 		}
 	}
 }
+
+func TestPhase8DocgenConstValDowngradeAndInactiveBranch(t *testing.T) {
+	tmp := t.TempDir()
+	modPath := filepath.Join(tmp, "p8doc.ll")
+	src := `// Evaluated constant.
+const ANSWER = 20 + 22
+
+// Downgraded generic const fn that calls a runtime-only helper.
+const loud_id[T: Printable] = fn(x: T) T: {
+	println(x)
+	x
+}
+
+bind use_loud = fn() int: loud_id[int](1)
+
+comptime if(false): {
+	// Inactive doc referencing [` + "`DoesNotExist`" + `].
+	const DEAD_CONST = 1
+}
+`
+	if err := os.WriteFile(modPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ld, err := docgen.Load([]string{modPath}, tmp)
+	if err != nil {
+		t.Fatalf("docgen.Load: %v", err)
+	}
+	if e, _ := ld.Index.ResolveLink("ANSWER", modPath, ""); e == nil || e.ConstVal != "42" {
+		t.Fatalf("H15: expected ANSWER ConstVal == \"42\", got %+v", e)
+	}
+	if e, _ := ld.Index.ResolveLink("loud_id", modPath, ""); e == nil || !e.ConstFail || e.ConstDowngrade == "" {
+		t.Fatalf("H15: expected loud_id to record ConstFail and ConstDowngrade, got %+v", e)
+	}
+	if e, _ := ld.Index.ResolveLink("DEAD_CONST", modPath, ""); e != nil {
+		t.Fatalf("H15: inactive branch DEAD_CONST should not be indexed, got %+v", e)
+	}
+	mdOut := filepath.Join(tmp, "out")
+	res, err := docgen.Generate(docgen.Options{
+		Paths:       []string{modPath},
+		OutputDir:   mdOut,
+		Format:      "md",
+		CheckLinks:  true,
+		ProjectRoot: tmp,
+	})
+	if err != nil || len(res.BrokenLinks) != 0 {
+		t.Fatalf("H15: inactive branch link should not fail CheckLinks: err=%v broken=%+v", err, res.BrokenLinks)
+	}
+	mdBytes, err := os.ReadFile(filepath.Join(mdOut, "p8doc.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(mdBytes)
+	if !strings.Contains(md, "**Value:** `42`") || !strings.Contains(md, "downgraded to runtime") {
+		t.Fatalf("H15: expected evaluated ConstVal and downgrade badge in markdown:\n%s", md)
+	}
+}

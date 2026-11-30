@@ -671,12 +671,53 @@ func isPlainIntLit(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
+	digits := s
+	isHex := false
+	isBin := false
+	isOct := false
+	if len(digits) > 2 && digits[0] == '0' {
+		switch digits[1] {
+		case 'x', 'X':
+			isHex = true
+			digits = digits[2:]
+		case 'b', 'B':
+			isBin = true
+			digits = digits[2:]
+		case 'o', 'O':
+			isOct = true
+			digits = digits[2:]
 		}
 	}
-	return true
+	hasDigit := false
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if c == '_' {
+			if i == 0 || i == len(digits)-1 || digits[i-1] == '_' {
+				return false
+			}
+			continue
+		}
+		switch {
+		case isBin:
+			if c != '0' && c != '1' {
+				return false
+			}
+		case isOct:
+			if c < '0' || c > '7' {
+				return false
+			}
+		case isHex:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		default:
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		hasDigit = true
+	}
+	return hasDigit
 }
 
 func (p *printer) printDecl(d ast.Decl) {
@@ -1081,7 +1122,9 @@ func (p *printer) printMethodDecl(v *ast.MethodDecl) {
 		p.write(".")
 	}
 	p.write(v.RecvType)
-	if len(v.RecvTypeParams) > 0 {
+	if len(v.RecvTypeParamDecls) > 0 {
+		p.printTypeParams(v.RecvTypeParamDecls)
+	} else if len(v.RecvTypeParams) > 0 {
 		p.write("[")
 		p.write(strings.Join(v.RecvTypeParams, ", "))
 		p.write("]")
@@ -1743,7 +1786,7 @@ func (p *printer) printInterpString(v *ast.InterpStringExpr) {
 			if i+1 < len(v.Segments) {
 				nextSeg = v.Segments[i+1]
 			}
-			if id, ok := ex.(*ast.IdentExpr); ok && !id.IsOpt && (nextSeg == "" || !isIdentContByte(nextSeg[0])) {
+			if id, ok := ex.(*ast.IdentExpr); ok && !id.IsOpt && !strings.HasSuffix(id.Name, "!") && (nextSeg == "" || !isIdentContByte(nextSeg[0])) {
 				p.write("$")
 				p.write(id.Name)
 			} else {
@@ -2783,22 +2826,24 @@ func (p *printer) printForExpr(v *ast.ForExpr) {
 		kw = "comptime for"
 	}
 	p.printLoopHeader(v.Label, kw, v.Kind, v.Var1, v.Var1Mut, v.Var2, v.Var2Mut, v.CondOrIter, v.RangeEnd, v.Inclusive, v.EvalType)
+	hasLeadingComment := v.Span.Start.Offset > 0 && p.hasCommentsBetweenOffsets(v.Span.Start.Offset, v.Body.GetSpan().Start.Offset)
 	p.printColonBodyGuarded(v.Span.Start.Offset, v.Body, true, v.Else != nil)
-	p.printLoopElse(v.Body, v.Else)
+	p.printLoopElse(v.Body, v.Else, hasLeadingComment)
 }
 
 func (p *printer) printWhileExpr(v *ast.WhileExpr) {
 	p.printLoopHeader(v.Label, "while", v.Kind, v.Var1, v.Var1Mut, v.Var2, v.Var2Mut, v.CondOrIter, v.RangeEnd, v.Inclusive, v.EvalType)
+	hasLeadingComment := v.Span.Start.Offset > 0 && p.hasCommentsBetweenOffsets(v.Span.Start.Offset, v.Body.GetSpan().Start.Offset)
 	p.printColonBodyGuarded(v.Span.Start.Offset, v.Body, true, v.Else != nil)
-	p.printLoopElse(v.Body, v.Else)
+	p.printLoopElse(v.Body, v.Else, hasLeadingComment)
 }
 
-func (p *printer) printLoopElse(body, elseExpr ast.Expr) {
+func (p *printer) printLoopElse(body, elseExpr ast.Expr, hasLeadingComment bool) {
 	if elseExpr == nil {
 		return
 	}
 	bodyUnwrapped := p.unwrapBodyIfElseSafe(body, true, true)
-	if _, isBlk := bodyUnwrapped.(*ast.BlockExpr); isBlk {
+	if _, isBlk := bodyUnwrapped.(*ast.BlockExpr); isBlk && !hasLeadingComment {
 		p.write(" else:")
 	} else {
 		p.newline()
@@ -2826,7 +2871,7 @@ func sourceArms(v *ast.MatchExpr) []ast.MatchArm {
 // printResultChain prints `subject: when Failure(x): ... default ...`. A chain whose only arm is
 // `default panic` stays on one line (`load(path): default panic`).
 func (p *printer) printResultChain(v *ast.MatchExpr) {
-	p.printExpr(v.Scrutinees[0])
+	p.printPostfixBase(v.Scrutinees[0])
 	p.write(":")
 	arms := sourceArms(v)
 	if len(arms) == 0 && v.DefaultPanic {

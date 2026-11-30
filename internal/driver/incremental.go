@@ -117,42 +117,81 @@ func collectObjCacheInputs(checked *sema.CheckedProgram, compileFlags []string) 
 	}
 	for i := 0; i < len(compileFlags); i++ {
 		f := compileFlags[i]
-		if f == "-I" && i+1 < len(compileFlags) {
+		switch {
+		case (f == "-I" || f == "-isystem" || f == "-iquote") && i+1 < len(compileFlags):
 			addDir(compileFlags[i+1])
 			i++
-		} else if strings.HasPrefix(f, "-I") && len(f) > 2 {
+		case strings.HasPrefix(f, "-I") && len(f) > 2:
 			addDir(f[2:])
+		case strings.HasPrefix(f, "-isystem") && len(f) > len("-isystem"):
+			addDir(f[len("-isystem"):])
+		case strings.HasPrefix(f, "-iquote") && len(f) > len("-iquote"):
+			addDir(f[len("-iquote"):])
 		}
 	}
 	hdrs := append([]string(nil), checked.ExternHeaders...)
 	sort.Strings(hdrs)
 	seenHdr := map[string]bool{}
-	for _, hdr := range hdrs {
-		if hdr == "" || seenHdr[hdr] {
-			continue
+	var hashHeader func(hdr string, baseDir string)
+	hashHeader = func(hdr string, baseDir string) {
+		if hdr == "" {
+			return
 		}
-		seenHdr[hdr] = true
-		var digest string
+		var resolved string
+		var data []byte
 		if filepath.IsAbs(hdr) {
 			if b, err := os.ReadFile(hdr); err == nil {
-				sum := sha256.Sum256(b)
-				digest = hex.EncodeToString(sum[:])
+				resolved = filepath.Clean(hdr)
+				data = b
 			}
 		} else {
-			for _, d := range searchDirs {
+			tryDirs := searchDirs
+			if baseDir != "" {
+				tryDirs = append([]string{baseDir}, searchDirs...)
+			}
+			for _, d := range tryDirs {
 				cand := filepath.Join(d, hdr)
 				if b, err := os.ReadFile(cand); err == nil {
-					sum := sha256.Sum256(b)
-					digest = hex.EncodeToString(sum[:])
+					resolved = filepath.Clean(cand)
+					data = b
 					break
 				}
 			}
 		}
-		if digest != "" {
-			inputs = append(inputs, fmt.Sprintf("hdr:%s=%s", hdr, digest))
+		key := resolved
+		if key == "" {
+			key = hdr
+		}
+		if seenHdr[key] {
+			return
+		}
+		seenHdr[key] = true
+		if data != nil {
+			sum := sha256.Sum256(data)
+			inputs = append(inputs, fmt.Sprintf("hdr:%s=%s", key, hex.EncodeToString(sum[:])))
+			hdrDir := filepath.Dir(resolved)
+			for _, line := range strings.Split(string(data), "\n") {
+				trimmed := strings.TrimSpace(line)
+				if !strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				rest := strings.TrimSpace(trimmed[1:])
+				if !strings.HasPrefix(rest, "include") {
+					continue
+				}
+				rest = strings.TrimSpace(rest[len("include"):])
+				if len(rest) >= 2 && rest[0] == '"' {
+					if end := strings.IndexByte(rest[1:], '"'); end > 0 {
+						hashHeader(rest[1:1+end], hdrDir)
+					}
+				}
+			}
 		} else {
 			inputs = append(inputs, "hdr:"+hdr)
 		}
+	}
+	for _, hdr := range hdrs {
+		hashHeader(hdr, "")
 	}
 	return inputs
 }

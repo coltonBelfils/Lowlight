@@ -259,7 +259,7 @@ func (cl versionClause) matches(cand SemVer) bool {
 		}
 		var upper SemVer
 		switch {
-		case cl.ver.Major > 0:
+		case cl.ver.Major > 0 || cl.partsCnt == 1:
 			upper = SemVer{Major: cl.ver.Major + 1}
 		case cl.ver.Minor > 0 || cl.partsCnt == 2:
 			upper = SemVer{Major: 0, Minor: cl.ver.Minor + 1}

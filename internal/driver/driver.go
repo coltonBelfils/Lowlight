@@ -376,6 +376,10 @@ func Check(opts Options) (*sema.CheckedProgram, string, error) {
 	if opts.EntryPath == "" {
 		return nil, "", errors.New("missing input .ll source file or package directory")
 	}
+	return checkResolved(opts, ctx)
+}
+
+func checkResolved(opts Options, ctx *manifest.ProjectContext) (*sema.CheckedProgram, string, error) {
 	rep := diag.NewReporter()
 	prog := sema.CheckWithOptions(sema.CheckOptions{
 		EntryPath:    opts.EntryPath,
@@ -388,21 +392,36 @@ func Check(opts Options) (*sema.CheckedProgram, string, error) {
 		Locked:       opts.Locked,
 		Offline:      opts.Offline,
 	}, rep)
-	formatted := rep.Format()
-	if rep.HasErrors() {
-		return nil, "", &CompileError{Formatted: formatted}
+	var warnBuf, errBuf strings.Builder
+	for _, d := range rep.Diagnostics() {
+		rendered := rep.FormatOne(d)
+		dst := &warnBuf
+		if d.Severity == diag.Error {
+			dst = &errBuf
+		}
+		if dst.Len() > 0 && !strings.HasSuffix(dst.String(), "\n") {
+			dst.WriteByte('\n')
+		}
+		dst.WriteString(rendered)
 	}
-	return prog, formatted, nil
+	warnings := warnBuf.String()
+	if rep.HasErrors() {
+		return nil, warnings, &CompileError{Formatted: errBuf.String()}
+	}
+	return prog, warnings, nil
 }
 
 // EmitC runs semantic checking, lowers to MIR, and emits portable ISO C11 source code.
 func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
-	opts, _, err := ResolveOptions(opts)
+	opts, ctx, err := ResolveOptions(opts)
 	if err != nil {
 		return "", nil, err
 	}
-	checked, warnings, err := Check(opts)
+	checked, warnings, err := checkResolved(opts, ctx)
 	if err != nil {
+		if warnings != "" {
+			fmt.Fprint(opts.warnOut(), warnings)
+		}
 		return "", nil, err
 	}
 	if warnings != "" {
@@ -419,12 +438,15 @@ func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
 
 // EmitLLVM runs semantic checking, lowers to MIR, and emits pure, portable LLVM IR text (.ll).
 func EmitLLVM(opts Options) (string, *sema.CheckedProgram, error) {
-	opts, _, err := ResolveOptions(opts)
+	opts, ctx, err := ResolveOptions(opts)
 	if err != nil {
 		return "", nil, err
 	}
-	checked, warnings, err := Check(opts)
+	checked, warnings, err := checkResolved(opts, ctx)
 	if err != nil {
+		if warnings != "" {
+			fmt.Fprint(opts.warnOut(), warnings)
+		}
 		return "", nil, err
 	}
 	if warnings != "" {

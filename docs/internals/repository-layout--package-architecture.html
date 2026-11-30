@@ -11,52 +11,52 @@
 <body class="layout-doc" data-root="../">
 <header class="site-header"><div class="header-inner"><button class="menu-toggle" aria-label="Open navigation" data-toggle="sidebar">☰</button><a class="brand" href="../index.html"><svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f6b44b"/><stop offset="1" stop-color="#e2763a"/></linearGradient></defs><rect x="2" y="2" width="28" height="28" rx="8" fill="#1b1f3b"/><path d="M10 8v16h12" fill="none" stroke="url(#lg)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="22" cy="11" r="3" fill="url(#lg)"/></svg><span>Lowlight</span></a><nav class="top-nav"><a href="../start/index.html">Get Started</a><a href="../tour/index.html">Tour</a><a href="../learn/index.html">Tutorials</a><a href="../guides/index.html">Guides</a><a href="../examples/index.html">By Example</a><a href="../ref/index.html">Reference</a><a href="../std/index.html">Packages</a><a class="active" href="index.html">Internals</a></nav><div class="header-tools"><button class="search-button" data-open-search aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search</span><kbd>/</kbd></button><button class="theme-toggle" data-theme-toggle aria-label="Toggle dark mode"><span class="sun">☀</span><span class="moon">☾</span></button></div></div></header><div class="page"><aside class="sidebar"><nav><div class="sidebar-title"><a href="index.html">Internals</a></div><div class="sidebar-group">Compiler implementation</div><ul><li><a href="overview--architectural-philosophy.html">Overview &amp; Architectural Philosophy</a></li><li><a class="active" href="repository-layout--package-architecture.html">Repository Layout &amp; Package Architecture</a></li></ul><div class="sidebar-sections"><div class="sidebar-group">Sections</div><ul><li><a href="../start/index.html">Get Started</a></li><li><a href="../tour/index.html">Tour</a></li><li><a href="../learn/index.html">Tutorials</a></li><li><a href="../guides/index.html">Guides</a></li><li><a href="../examples/index.html">By Example</a></li><li><a href="../ref/index.html">Reference</a></li><li><a href="../std/index.html">Packages</a></li><li><a href="index.html">Internals</a></li></ul></div></nav></aside><main class="content"><article class="doc"><nav class="crumbs"><a href="index.html">Internals</a><span class="sep">/</span><span>Compiler implementation</span></nav><h1 id="2-repository-layout--package-architecture"><a class="anchor" href="#2-repository-layout--package-architecture" aria-hidden="true">#</a>2. Repository Layout &amp; Package Architecture</h1>
 <p>The compiler codebase is structured into cleanly decoupled packages under <code>internal/</code>, with entry points in <code>cmd/</code> and tooling in <code>editors/</code>:</p>
-<pre><code>Lowlight/
+<pre><code><span class="t">Lowlight</span>/
 ├── cmd/
-│   ├── lowlight/                  # Main CLI (main.go, pkg.go, fmt.go, doc.go)
-│   └── lowlight-site/             # Website generator (`go run ./cmd/lowlight-site`)
+│   ├── lowlight/                  # <span class="t">Main</span> <span class="t">CLI</span> (main.go, pkg.go, fmt.go, doc.go)
+│   └── lowlight-site/             # <span class="t">Website</span> <span class="f">generator</span> (<span class="s">`go run ./cmd/lowlight-site`</span>)
 ├── internal/
-│   ├── diag/                      # Source positions, spans, error reporting, structured codes
-│   ├── token/                     # Token definitions, keywords, operator precedence
-│   ├── lexer/                     # UTF-8 tokenizer &amp; Automatic Semicolon Insertion (ASI)
-│   ├── ast/                       # Abstract Syntax Tree node definitions
-│   ├── parser/                    # Recursive-descent &amp; Pratt expression parser
-│   ├── types/                     # Semantic type system definitions &amp; Plain/Resource logic
-│   ├── manifest/                  # Zero-dep TOML parser/editor, lowlight.toml/lock, SemVer MVS, HTTPS/SHA-256 cache &amp; vendor
-│   ├── sema/                      # Package loader, comptime interpreter/expansion, type/borrow/move checking
-│   ├── ir/                        # Mid-Level Intermediate Representation (MIR) &amp; static data lowering
-│   ├── codegen/                   # Direct LLVM IR (llvmgen.go), ISO C11 (cgen.go), &amp; two-phase split units (split.go)
-│   ├── driver/                    # Manifest orchestration, `lowlight expand`/`--all-targets`, two-phase `.o` cache, test runner
-│   ├── format/                    # Source formatter (`.lowlightfmt` + `[format]` in `lowlight.toml`)
-│   ├── docgen/                    # Doc-comment symbol index, intra-doc link resolution/validation, Markdown output
-│   ├── markdown/                  # Dependency-free Markdown renderer (blocks, GFM tables, doc-link hooks)
-│   ├── site/                      # Static documentation sites: `lowlight doc` package pages and the Lowlight website
-│   └── lsp/                       # Built-in Language Server Protocol (LSP 3.17) server
-├── std/                           # Standard library package directories (`std/&lt;pkg&gt;/`)
-│   ├── core/                      # Implicit prelude (`core.ll`, `interfaces.ll`, `comp.ll`, `target.ll`, `tuples.ll`, collections, `result.ll`, `error.ll`, `primitives.ll`)
-│   ├── derive/                    # Generic `@derivable` implementations (`Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`)
-│   ├── chars/                     # Character classification &amp; UTF-8 helpers (`const`)
-│   ├── strings/                   # Extended string searching, splitting, trimming, and transformations (`const`)
-│   ├── fs/                        # File system operations (`File`, `read_file`, `write_file`, `exists`)
-│   ├── os/                        # OS processes, environment, and paths
-│   ├── math/                      # Math functions and constants (`const PI`, `E`, `INF`, `NAN`, trig, rounding)
-│   ├── pool/                      # Safe generational handle pool (`Pool[T]`, `Handle[T]`)
-│   ├── sort/                      # In-place sorting, comparators, binary search
-│   ├── strconv/                   # Overflow-checked integer and float parsing/formatting (`const`)
-│   ├── strfmt/                    # String and number formatting utilities (`const`)
-│   ├── time/                      # `Instant`, `Duration`, `DateTime` engine (pure calendar/formatting `const`)
-│   ├── unicode/                   # Full Unicode case mapping &amp; folding (`const` tables generated by `gen_tables.py`)
-│   ├── net/                       # TCP stream, listener, and socketpair networking
-│   ├── http/                      # Full HTTP/1.1 and HTTPS client/server stack
-│   ├── json/                      # JSON values (hand-written, work in progress)
-│   └── test/                      # `@test` assertion &amp; diff helpers
+│   ├── diag/                      # <span class="t">Source</span> positions, spans, error reporting, structured codes
+│   ├── token/                     # <span class="t">Token</span> definitions, keywords, operator precedence
+│   ├── lexer/                     # <span class="t">UTF</span>-<span class="n">8</span> tokenizer &amp; <span class="t">Automatic</span> <span class="t">Semicolon</span> <span class="t">Insertion</span> (<span class="t">ASI</span>)
+│   ├── ast/                       # <span class="t">Abstract</span> <span class="t">Syntax</span> <span class="t">Tree</span> node definitions
+│   ├── parser/                    # <span class="t">Recursive</span>-descent &amp; <span class="t">Pratt</span> expression parser
+│   ├── types/                     # <span class="t">Semantic</span> type system definitions &amp; <span class="t">Plain</span>/<span class="t">Resource</span> logic
+│   ├── manifest/                  # <span class="t">Zero</span>-dep <span class="t">TOML</span> parser/editor, lowlight.toml/lock, <span class="t">SemVer</span> <span class="t">MVS</span>, <span class="t">HTTPS</span>/<span class="t">SHA</span>-<span class="n">256</span> cache &amp; vendor
+│   ├── sema/                      # <span class="t">Package</span> loader, <span class="k">comptime</span> interpreter/expansion, type/borrow/move checking
+│   ├── ir/                        # <span class="t">Mid</span>-<span class="t">Level</span> <span class="t">Intermediate</span> <span class="t">Representation</span> (<span class="t">MIR</span>) &amp; static data lowering
+│   ├── codegen/                   # <span class="t">Direct</span> <span class="t">LLVM</span> <span class="t">IR</span> (llvmgen.go), <span class="t">ISO</span> <span class="t">C11</span> (cgen.go), &amp; two-phase split <span class="f">units</span> (split.go)
+│   ├── driver/                    # <span class="t">Manifest</span> orchestration, <span class="s">`lowlight expand`</span>/<span class="s">`--all-targets`</span>, two-phase <span class="s">`.o`</span> cache, test runner
+│   ├── format/                    # <span class="t">Source</span> <span class="f">formatter</span> (<span class="s">`.lowlightfmt`</span> + <span class="s">`[format]`</span> <span class="k">in</span> <span class="s">`lowlight.toml`</span>)
+│   ├── docgen/                    # <span class="t">Doc</span>-comment symbol index, intra-doc link resolution/validation, <span class="t">Markdown</span> output
+│   ├── markdown/                  # <span class="t">Dependency</span>-free <span class="t">Markdown</span> <span class="f">renderer</span> (blocks, <span class="t">GFM</span> tables, doc-link hooks)
+│   ├── site/                      # <span class="t">Static</span> documentation sites: <span class="s">`lowlight doc`</span> package pages <span class="k">and</span> the <span class="t">Lowlight</span> website
+│   └── lsp/                       # <span class="t">Built</span>-<span class="k">in</span> <span class="t">Language</span> <span class="t">Server</span> <span class="t">Protocol</span> (<span class="t">LSP</span> <span class="n">3.17</span>) server
+├── std/                           # <span class="t">Standard</span> library package <span class="f">directories</span> (<span class="s">`std/&lt;pkg&gt;/`</span>)
+│   ├── core/                      # <span class="t">Implicit</span> <span class="f">prelude</span> (<span class="s">`core.ll`</span>, <span class="s">`interfaces.ll`</span>, <span class="s">`comp.ll`</span>, <span class="s">`target.ll`</span>, <span class="s">`tuples.ll`</span>, collections, <span class="s">`result.ll`</span>, <span class="s">`error.ll`</span>, <span class="s">`primitives.ll`</span>)
+│   ├── derive/                    # <span class="t">Generic</span> <span class="s">`@derivable`</span> <span class="f">implementations</span> (<span class="s">`Equatable`</span>, <span class="s">`Comparable`</span>, <span class="s">`Hashable`</span>, <span class="s">`Copyable`</span>, <span class="s">`Printable`</span>)
+│   ├── chars/                     # <span class="t">Character</span> classification &amp; <span class="t">UTF</span>-<span class="n">8</span> <span class="f">helpers</span> (<span class="s">`const`</span>)
+│   ├── strings/                   # <span class="t">Extended</span> <span class="t">string</span> searching, splitting, trimming, <span class="k">and</span> <span class="f">transformations</span> (<span class="s">`const`</span>)
+│   ├── fs/                        # <span class="t">File</span> system <span class="f">operations</span> (<span class="s">`File`</span>, <span class="s">`read_file`</span>, <span class="s">`write_file`</span>, <span class="s">`exists`</span>)
+│   ├── os/                        # <span class="t">OS</span> processes, environment, <span class="k">and</span> paths
+│   ├── math/                      # <span class="t">Math</span> functions <span class="k">and</span> <span class="f">constants</span> (<span class="s">`const PI`</span>, <span class="s">`E`</span>, <span class="s">`INF`</span>, <span class="s">`NAN`</span>, trig, rounding)
+│   ├── pool/                      # <span class="t">Safe</span> generational handle <span class="f">pool</span> (<span class="s">`Pool[T]`</span>, <span class="s">`Handle[T]`</span>)
+│   ├── sort/                      # <span class="t">In</span>-place sorting, comparators, binary search
+│   ├── strconv/                   # <span class="t">Overflow</span>-checked integer <span class="k">and</span> <span class="t">float</span> parsing/<span class="f">formatting</span> (<span class="s">`const`</span>)
+│   ├── strfmt/                    # <span class="t">String</span> <span class="k">and</span> number formatting <span class="f">utilities</span> (<span class="s">`const`</span>)
+│   ├── time/                      # <span class="s">`Instant`</span>, <span class="s">`Duration`</span>, <span class="s">`DateTime`</span> <span class="f">engine</span> (pure calendar/formatting <span class="s">`const`</span>)
+│   ├── unicode/                   # <span class="t">Full</span> <span class="t">Unicode</span> case mapping &amp; <span class="f">folding</span> (<span class="s">`const`</span> tables generated by <span class="s">`gen_tables.py`</span>)
+│   ├── net/                       # <span class="t">TCP</span> stream, listener, <span class="k">and</span> socketpair networking
+│   ├── http/                      # <span class="t">Full</span> <span class="t">HTTP</span>/<span class="n">1.1</span> <span class="k">and</span> <span class="t">HTTPS</span> client/server stack
+│   ├── json/                      # <span class="t">JSON</span> <span class="f">values</span> (hand-written, work <span class="k">in</span> progress)
+│   └── test/                      # <span class="s">`@test`</span> assertion &amp; diff helpers
 ├── editors/
-│   ├── vscode/                    # Zero-NPM VS Code / Cursor extension with test controller
-│   ├── nvim/                      # Neovim syntax, indentation, LSP attach, neotest adapter
-│   └── jetbrains/                 # IntelliJ-platform plugin (native LSP or LSP4IJ, test runner)
-├── website/                       # Website content (Markdown) and Lowlight by Example programs
-├── tests/                         # E2E test suites, ASan/UBSan harness, package &amp; unit tests
-└── benchmarks/                    # Benchmark suite (fib, sieve, mandelbrot, matmul)</code></pre>
+│   ├── vscode/                    # <span class="t">Zero</span>-<span class="t">NPM</span> <span class="t">VS</span> <span class="t">Code</span> / <span class="t">Cursor</span> extension with test controller
+│   ├── nvim/                      # <span class="t">Neovim</span> syntax, indentation, <span class="t">LSP</span> attach, neotest adapter
+│   └── jetbrains/                 # <span class="t">IntelliJ</span>-platform <span class="f">plugin</span> (native <span class="t">LSP</span> <span class="k">or</span> <span class="t">LSP4IJ</span>, test runner)
+├── website/                       # <span class="t">Website</span> <span class="f">content</span> (<span class="t">Markdown</span>) <span class="k">and</span> <span class="t">Lowlight</span> by <span class="t">Example</span> programs
+├── tests/                         # <span class="t">E2E</span> test suites, <span class="t">ASan</span>/<span class="t">UBSan</span> harness, package &amp; unit tests
+└── benchmarks/                    # <span class="t">Benchmark</span> <span class="f">suite</span> (fib, sieve, mandelbrot, matmul)</code></pre>
 <h2 id="compiler-pipeline-flow"><a class="anchor" href="#compiler-pipeline-flow" aria-hidden="true">#</a>Compiler Pipeline Flow</h2>
 <pre><code>                      +-----------------------------+
                       |   Lowlight Source (*.ll)    |
@@ -109,171 +109,171 @@
 <pre><code>
 ---
 
-## 3. Frontend Subsystems
+## <span class="n">3</span>. <span class="t">Frontend</span> <span class="t">Subsystems</span>
 
-### 3.1 Diagnostics (`internal/diag`)
+### <span class="n">3.1</span> <span class="t">Diagnostics</span> (<span class="s">`internal/diag`</span>)
 
-Error reporting is centralized in `internal/diag`. The `Reporter` records errors, warnings, and hints. Each diagnostic captures:
-- `Span`: Start and End positions (`diag.Pos`), recording byte offset, line number, and column number.
-- `Message`: Human-readable error description.
-- `Hint`: Optional suggested fix or explanation (e.g., `&quot;prefix the argument with &#39;&amp;&#39;&quot;`).
+<span class="t">Error</span> reporting is centralized <span class="k">in</span> <span class="s">`internal/diag`</span>. <span class="t">The</span> <span class="s">`Reporter`</span> records errors, warnings, <span class="k">and</span> hints. <span class="t">Each</span> diagnostic captures:
+- <span class="s">`Span`</span>: <span class="t">Start</span> <span class="k">and</span> <span class="t">End</span> <span class="f">positions</span> (<span class="s">`diag.Pos`</span>), recording byte offset, line number, <span class="k">and</span> column number.
+- <span class="s">`Message`</span>: <span class="t">Human</span>-readable error description.
+- <span class="s">`Hint`</span>: <span class="t">Optional</span> suggested fix <span class="k">or</span> <span class="f">explanation</span> (e.g., <span class="s">`&quot;prefix the argument with &#39;&amp;&#39;&quot;`</span>).
 
-The reporter prints ANSI-colorized snippets with line numbers, source excerpts, and caret (`^---`) underlines pinpointing the exact offending token span.
+<span class="t">The</span> reporter prints <span class="t">ANSI</span>-colorized snippets with line numbers, source excerpts, <span class="k">and</span> <span class="f">caret</span> (<span class="s">`^---`</span>) underlines pinpointing the exact offending token span.
 
-**Focused spans (`internal/sema/diag_focus.go`).** A type mismatch underlines the smallest sub-expression that has the wrong type (the branch of an `if`, the arm of a `match`, the operand of an operator) rather than the whole expression, and a non-exhaustive `match` or result chain underlines only its header up to the colon. The language server reports the same spans.
+**<span class="t">Focused</span> <span class="f">spans</span> (<span class="s">`internal/sema/diag_focus.go`</span>).** <span class="t">A</span> type mismatch underlines the smallest sub-expression that has the wrong <span class="f">type</span> (the branch of an <span class="s">`if`</span>, the arm of a <span class="s">`match`</span>, the operand of an operator) rather than the whole expression, <span class="k">and</span> a non-exhaustive <span class="s">`match`</span> <span class="k">or</span> result chain underlines only its header up to the colon. <span class="t">The</span> language server reports the same spans.
 
-### 3.2 Lexer &amp; Automatic Semicolon Insertion (`internal/lexer`)
+### <span class="n">3.2</span> <span class="t">Lexer</span> &amp; <span class="t">Automatic</span> <span class="t">Semicolon</span> <span class="t">Insertion</span> (<span class="s">`internal/lexer`</span>)
 
-Lexical analysis operates in two distinct passes:
+<span class="t">Lexical</span> analysis operates <span class="k">in</span> two distinct passes:
 
-#### Pass 1: Raw Scanning
-- Reads UTF-8 source bytes.
-- Identifies single-line comments (`//`) and multi-line comments (`/* ... */`).
-- Scans identifiers and joins name suffixes: a `?` directly after an identifier becomes part of it (an `OptIdent`) unless it begins `??`; a `!` directly after an identifier becomes part of it unless it begins `!=` (Lowlight has no prefix `!`, so `cfg!.is_ok()` and `a!=b` are both unambiguous).
-- Scans numeric literals: decimal, hexadecimal (`0x`), and binary (`0b`).
-- Handles string literals and expands escape codes (`\n`, `\r`, `\t`, `\\`, `\&#39;`, `\&quot;`, `\0`, `\xHH`, `\u{HEX}`, `\$`).
-- Identifies string interpolation (`$ident`, `$self`, and `${expr}`). Inside `${...}`, the lexer pushes an interpolation delimiter onto its delimiter stack.
-- Disambiguates `&lt;-`: lexed as `token.Unwind` if bounded by whitespace or delimiters; otherwise lexed as relational `&lt;` followed by unary `-`.
+#### <span class="t">Pass</span> <span class="n">1</span>: <span class="t">Raw</span> <span class="t">Scanning</span>
+- <span class="t">Reads</span> <span class="t">UTF</span>-<span class="n">8</span> source bytes.
+- <span class="t">Identifies</span> single-line <span class="f">comments</span> (<span class="s">`//`</span>) <span class="k">and</span> multi-line <span class="f">comments</span> (<span class="s">`/* ... */`</span>).
+- <span class="t">Scans</span> identifiers <span class="k">and</span> joins name suffixes: a <span class="s">`?`</span> directly after an identifier becomes part of <span class="f">it</span> (an <span class="s">`OptIdent`</span>) unless it begins <span class="s">`??`</span>; a <span class="s">`!`</span> directly after an identifier becomes part of it unless it begins <span class="s">`!=`</span> (<span class="t">Lowlight</span> has no prefix <span class="s">`!`</span>, so <span class="s">`cfg!.is_ok()`</span> <span class="k">and</span> <span class="s">`a!=b`</span> are both unambiguous).
+- <span class="t">Scans</span> numeric literals: decimal, <span class="f">hexadecimal</span> (<span class="s">`0x`</span>), <span class="k">and</span> <span class="f">binary</span> (<span class="s">`0b`</span>).
+- <span class="t">Handles</span> <span class="t">string</span> literals <span class="k">and</span> expands escape <span class="f">codes</span> (<span class="s">`\n`</span>, <span class="s">`\r`</span>, <span class="s">`\t`</span>, <span class="s">`\\`</span>, <span class="s">`\&#39;`</span>, <span class="s">`\&quot;`</span>, <span class="s">`\0`</span>, <span class="s">`\xHH`</span>, <span class="s">`\u{HEX}`</span>, <span class="s">`\$`</span>).
+- <span class="t">Identifies</span> <span class="t">string</span> <span class="f">interpolation</span> (<span class="s">`</span>$ident<span class="s">`</span>, <span class="s">`</span>$<span class="k">self</span><span class="s">`</span>, <span class="k">and</span> <span class="s">`</span>${expr}<span class="s">`</span>). <span class="t">Inside</span> <span class="s">`</span>${...}<span class="s">`</span>, the lexer pushes an interpolation delimiter onto its delimiter stack.
+- <span class="t">Disambiguates</span> <span class="s">`&lt;-`</span>: lexed <span class="k">as</span> <span class="s">`token.Unwind`</span> <span class="k">if</span> bounded by whitespace <span class="k">or</span> delimiters; otherwise lexed <span class="k">as</span> relational <span class="s">`&lt;`</span> followed by unary <span class="s">`-`</span>.
 
-#### Pass 2: Delimiter-Stack ASI Engine
-The lexer maintains a delimiter stack tracking open `{`, `(`, `[`, `#[`, and `${`:
-- The variable `blockLevelAfter` is true only when the stack is empty or the top element is `{`.
-- On encountering a newline or EOF when `blockLevelAfter` is true, the lexer inspects the previous token. If it is a value-ending token (identifier, literal, `)`, `]`, `}`, `none`, `true`, `false`, `self`, `Self`, `&lt;-`) and the following token is not a continuation token (`else`, `when`, `.`, `?.`), it emits a synthetic `token.AutoSemi`.
-- The parser inspects the token kind: explicit `token.Semi` discards block tail values (yielding `void`), whereas `token.AutoSemi` preserves block tail return expressions.
+#### <span class="t">Pass</span> <span class="n">2</span>: <span class="t">Delimiter</span>-<span class="t">Stack</span> <span class="t">ASI</span> <span class="t">Engine</span>
+<span class="t">The</span> lexer maintains a delimiter stack tracking open <span class="s">`{`</span>, <span class="s">`(`</span>, <span class="s">`[`</span>, <span class="s">`#[`</span>, <span class="k">and</span> <span class="s">`</span>${<span class="s">`:
+- The variable `</span>blockLevelAfter<span class="s">` is true only when the stack is empty or the top element is `</span>{<span class="s">`.
+- On encountering a newline or EOF when `</span>blockLevelAfter<span class="s">` is true, the lexer inspects the previous token. If it is a value-ending token (identifier, literal, `</span>)<span class="s">`, `</span>]<span class="s">`, `</span>}<span class="s">`, `</span><span class="c">none</span><span class="s">`, `</span><span class="c">true</span><span class="s">`, `</span><span class="c">false</span><span class="s">`, `</span><span class="k">self</span><span class="s">`, `</span><span class="k">Self</span><span class="s">`, `</span>&lt;-<span class="s">`) and the following token is not a continuation token (`</span><span class="k">else</span><span class="s">`, `</span><span class="k">when</span><span class="s">`, `</span>.<span class="s">`, `</span>?.<span class="s">`), it emits a synthetic `</span>token.<span class="t">AutoSemi</span><span class="s">`.
+- The parser inspects the token kind: explicit `</span>token.<span class="t">Semi</span><span class="s">` discards block tail values (yielding `</span><span class="t">void</span><span class="s">`), whereas `</span>token.<span class="t">AutoSemi</span><span class="s">` preserves block tail return expressions.
 
-### 3.3 Parser &amp; AST (`internal/ast`, `internal/parser`)
+### 3.3 Parser &amp; AST (`</span>internal/ast<span class="s">`, `</span>internal/parser<span class="s">`)
 
-**`@derive` &amp; `@derivable` (`internal/sema/derivable.go`, `std/derive/derive.ll`, `std/core/tuples.ll`).** Interfaces declare `@derivable(method: impl_path, ...)` pointing to generic Lowlight functions using compile-time reflection (`comp.kind_of`, `comp.fields_of`, `comp.variants_of`, `comp.elems_of`, `v.field(f)`, `variant_index`, `make_variant`, etc.). When a `struct`, `enum`, or `result` carries `@derive(...)`, `internal/sema/derivable.go` attaches synthetic method instantiations (`Type.eq = derive.eq[Type]`, or custom user `@derivable` helpers) with private-member authorization (`@derive` bypass for `_` fields/variants) and upgrades each derived method to `const` whenever every field/variant operation it invokes is `const` (falling back to `bind` otherwise). Generic methods over `comp.elems_of[T]()` in `std/core/tuples.ll` provide tuple `eq`, `cmp`, `hash`, `copy`, and `to_string` directly in Lowlight instead of synthesized backend helpers.
+**`</span><span class="a">@derive</span><span class="s">` &amp; `</span><span class="a">@derivable</span><span class="s">` (`</span>internal/sema/derivable.go<span class="s">`, `</span>std/derive/derive.ll<span class="s">`, `</span>std/core/tuples.ll<span class="s">`).** Interfaces declare `</span><span class="a">@derivable</span>(method: impl_path, ...)<span class="s">` pointing to generic Lowlight functions using compile-time reflection (`</span>comp.kind_of<span class="s">`, `</span>comp.fields_of<span class="s">`, `</span>comp.variants_of<span class="s">`, `</span>comp.elems_of<span class="s">`, `</span>v.<span class="f">field</span>(f)<span class="s">`, `</span>variant_index<span class="s">`, `</span>make_variant<span class="s">`, etc.). When a `</span><span class="k">struct</span><span class="s">`, `</span><span class="k">enum</span><span class="s">`, or `</span>result<span class="s">` carries `</span><span class="a">@derive</span>(...)<span class="s">`, `</span>internal/sema/derivable.go<span class="s">` attaches synthetic method instantiations (`</span><span class="t">Type</span>.eq = derive.eq[<span class="t">Type</span>]<span class="s">`, or custom user `</span><span class="a">@derivable</span><span class="s">` helpers) with private-member authorization (`</span><span class="a">@derive</span><span class="s">` bypass for `</span>_<span class="s">` fields/variants) and upgrades each derived method to `</span><span class="k">const</span><span class="s">` whenever every field/variant operation it invokes is `</span><span class="k">const</span><span class="s">` (falling back to `</span><span class="k">bind</span><span class="s">` otherwise). Generic methods over `</span>comp.elems_of[<span class="t">T</span>]()<span class="s">` in `</span>std/core/tuples.ll<span class="s">` provide tuple `</span>eq<span class="s">`, `</span>cmp<span class="s">`, `</span>hash<span class="s">`, `</span>copy<span class="s">`, and `</span>to_string<span class="s">` directly in Lowlight instead of synthesized backend helpers.
 
 
 The parser combines top-down recursive descent for declarations and control structures with a Pratt operator-precedence parser for expressions.
 
 #### Speculative Lookahead
-The parser resolves grammatical ambiguities with bounded lookahead and, where needed, backtracking with a temporary diagnostic reporter (`SPECIFICATION.md` §16 gives the normative rules):
-1. **Square brackets after an expression** (`looksLikeStructLitFields`, `looksLikeGenericTypeArgs`): `Type[field: ...]` or `Type[]` on a capitalized name is a struct literal; a bracket that parses as a list of types followed by `(`, a struct literal, or `.name` is type arguments (`size_of[int]()`, `List[int].new()`); anything else is an index or slice.
-2. **Parentheses** (`looksLikeFuncLit`): `(` followed by `)`, `name:` (other than a label before `{`, `for`, or `while`), or a receiver starts a function literal.
-3. **Result chains** (`isResultChainStart`, `isChainDefaultAt`): after a postfix expression, `:` starts a chain only when followed by `when`, or by `default` and then `:`, `panic` (not a call), or failure patterns ending in `:`.
-4. **Match arms** (`isMatchDefaultAt`): `default` begins the final arm when followed by `:` or by one pattern per subject and `:`; the `match` ends after that arm, so nested matches and chains never absorb an outer `match`&#39;s arms.
-5. **Empty collections:** `#[]` produces an `ast.EmptyHashLit`; semantic analysis decides between an empty set and an empty map from the expected type.
+The parser resolves grammatical ambiguities with bounded lookahead and, where needed, backtracking with a temporary diagnostic reporter (`</span><span class="t">SPECIFICATION</span>.md<span class="s">` §16 gives the normative rules):
+1. **Square brackets after an expression** (`</span>looksLikeStructLitFields<span class="s">`, `</span>looksLikeGenericTypeArgs<span class="s">`): `</span><span class="t">Type</span>[field: ...]<span class="s">` or `</span><span class="t">Type</span>[]<span class="s">` on a capitalized name is a struct literal; a bracket that parses as a list of types followed by `</span>(<span class="s">`, a struct literal, or `</span>.name<span class="s">` is type arguments (`</span>size_of[<span class="t">int</span>]()<span class="s">`, `</span><span class="t">List</span>[<span class="t">int</span>].<span class="f">new</span>()<span class="s">`); anything else is an index or slice.
+2. **Parentheses** (`</span>looksLikeFuncLit<span class="s">`): `</span>(<span class="s">` followed by `</span>)<span class="s">`, `</span>name:<span class="s">` (other than a label before `</span>{<span class="s">`, `</span><span class="k">for</span><span class="s">`, or `</span><span class="k">while</span><span class="s">`), or a receiver starts a function literal.
+3. **Result chains** (`</span>isResultChainStart<span class="s">`, `</span>isChainDefaultAt<span class="s">`): after a postfix expression, `</span>:<span class="s">` starts a chain only when followed by `</span><span class="k">when</span><span class="s">`, or by `</span>default<span class="s">` and then `</span>:<span class="s">`, `</span>panic<span class="s">` (not a call), or failure patterns ending in `</span>:<span class="s">`.
+4. **Match arms** (`</span>isMatchDefaultAt<span class="s">`): `</span>default<span class="s">` begins the final arm when followed by `</span>:<span class="s">` or by one pattern per subject and `</span>:<span class="s">`; the `</span><span class="k">match</span><span class="s">` ends after that arm, so nested matches and chains never absorb an outer `</span><span class="k">match</span><span class="s">`&#39;s arms.
+5. **Empty collections:** `</span>#[]<span class="s">` produces an `</span>ast.<span class="t">EmptyHashLit</span><span class="s">`; semantic analysis decides between an empty set and an empty map from the expected type.
 
 ---
 
-## 4. Semantic Analysis &amp; Type System (`internal/sema`)
+## 4. Semantic Analysis &amp; Type System (`</span>internal/sema<span class="s">`)
 
-Semantic analysis is performed by `Analyzer`: a package loader followed by ordered declaration passes and body checking.
+Semantic analysis is performed by `</span><span class="t">Analyzer</span><span class="s">`: a package loader followed by ordered declaration passes and body checking.
 
 ### 4.1 Semantic Passes &amp; Directory-as-Package Loader
 
 1. **Pass 1: Package Graph, Manifest Discovery, &amp; File Filtering:**
-   - **Directory-as-Package:** Inside a `lowlight.toml` project/workspace, `std/&lt;pkg&gt;/`, or directory target, all active `.ll` files in a directory compile into one shared `Package` namespace (`Types`, `Symbols`, `Generic*` maps aliased across sibling `*Module`s), enabling mutual cross-file recursion and package-wide `_` privacy while keeping `import` bindings file-scoped. Standalone `.ll` scripts outside manifests remain isolated single-file packages.
-   - **Target Pruning &amp; Test/Suffix Filtering:** Evaluates top-level `comptime if(comp.TARGET...)` against `comp.TARGET` before type/signature registration and drops untaken branches (disallowing `import` inside branches). Single-file `comptime if(comp.TARGET...)` is preferred for platform selection, while OS/arch suffix filtering (`_linux.ll`, `_darwin.ll`, `_windows.ll`, `_unix.ll`, `_amd64.ll`, `_arm64.ll`, `&lt;stem&gt;_&lt;os&gt;_&lt;arch&gt;.ll`) remains supported alongside `*_test.ll` exclusion outside `TestMode`.
-   - **Strict Extensionless Qualified Imports &amp; DAG Cycles:** Resolves extensionless directory imports (`&quot;std/math&quot;`, `&quot;myapp/lexer&quot;`, `&quot;dep/subpkg&quot;`, or relative `&quot;./dir&quot;` for standalone scripts), rejects `.ll` suffixes with migration hints, enforces unique per-file qualifiers (normalizing `-` to `_`), rejects importing binary (`main`) packages, enforces `[dev-dependencies]` isolation in production code, and reports full inter-package import cycle chains (`a -&gt; b -&gt; a`).
-   - **Canonical `PackageID` Mangling:** Assigns collision-free sanitized C/LLVM prefixes derived from canonical `PackageID` + deterministic SHA-256 disambiguation so identically named directories (`a/util` vs `b/util`) never collide at link time.
-2. **Declaration passes (`types_pass.go`):**
-   - *1A, constants &amp; early consts:* resolves target metadata (`comp.TARGET`) and evaluates constant expressions needed for array sizes, explicit enum values, and top-level `comptime if` conditions;
-   - *1B, type headers:* registers every `struct`, `enum`, `result`, `interface`, and distinct type in every package, so declarations are order-independent;
-   - *1C, type bodies:* resolves distinct bases, enum variants, result members (`checkResultDecl`: exactly one `value` member and at least one failure), interface signatures (`@derivable`), and struct fields;
-   - *1D, recursion:* rejects types that contain themselves by value and marks structs reachable from themselves through `?T` as `BoxedOptional`;
-   - *1E, signatures:* registers functions (`const` and `bind`), methods (including cross-package extension methods, rejecting duplicate method names with both sites reported), `@derive`-attached methods (`derivable.go`), constants, `@comptime_only` flags, and `extern` declarations, and enforces the `?`/`!` naming rules (`checkOptionalIdentRule`, `checkResultIdentRule`) and `_` privacy.
-3. **Constant ordering &amp; CTFE (`comptime.go`):** topologically orders `const` and `bind` initializers (reporting cycles with full chains), evaluates `const` initializers and generic const arguments (`[N: const Type]`) in the compile-time interpreter, and checks `@comptime_only` / runtime crossing rules.
-4. **Body checking, worklist monomorphization, &amp; comptime expansion:** type-checks every function and method body, evaluates `comptime` blocks/expressions, prunes local `comptime if` / `comptime match`, unrolls `comptime for` (including collecting `comptime for(...) T:`), evaluates `type.*` / `comp.*` reflection queries, tracks ownership (§4.3–4.5), checks exhaustiveness, and instantiates generic &amp; const-generic templates on demand.
+   - **Directory-as-Package:** Inside a `</span>lowlight.toml<span class="s">` project/workspace, `</span>std/&lt;pkg&gt;/<span class="s">`, or directory target, all active `</span>.ll<span class="s">` files in a directory compile into one shared `</span><span class="t">Package</span><span class="s">` namespace (`</span><span class="t">Types</span><span class="s">`, `</span><span class="t">Symbols</span><span class="s">`, `</span><span class="t">Generic</span>*<span class="s">` maps aliased across sibling `</span>*<span class="t">Module</span><span class="s">`s), enabling mutual cross-file recursion and package-wide `</span>_<span class="s">` privacy while keeping `</span><span class="k">import</span><span class="s">` bindings file-scoped. Standalone `</span>.ll<span class="s">` scripts outside manifests remain isolated single-file packages.
+   - **Target Pruning &amp; Test/Suffix Filtering:** Evaluates top-level `</span><span class="k">comptime</span> <span class="k">if</span>(comp.<span class="t">TARGET</span>...)<span class="s">` against `</span>comp.<span class="t">TARGET</span><span class="s">` before type/signature registration and drops untaken branches (disallowing `</span><span class="k">import</span><span class="s">` inside branches). Single-file `</span><span class="k">comptime</span> <span class="k">if</span>(comp.<span class="t">TARGET</span>...)<span class="s">` is preferred for platform selection, while OS/arch suffix filtering (`</span>_linux.ll<span class="s">`, `</span>_darwin.ll<span class="s">`, `</span>_windows.ll<span class="s">`, `</span>_unix.ll<span class="s">`, `</span>_amd64.ll<span class="s">`, `</span>_arm64.ll<span class="s">`, `</span>&lt;stem&gt;_&lt;os&gt;_&lt;arch&gt;.ll<span class="s">`) remains supported alongside `</span>*_test.ll<span class="s">` exclusion outside `</span><span class="t">TestMode</span><span class="s">`.
+   - **Strict Extensionless Qualified Imports &amp; DAG Cycles:** Resolves extensionless directory imports (`</span>&quot;std/math<span class="s">&quot;`, `</span>&quot;myapp/lexer<span class="s">&quot;`, `</span>&quot;dep/subpkg<span class="s">&quot;`, or relative `</span>&quot;./dir<span class="s">&quot;` for standalone scripts), rejects `</span>.ll<span class="s">` suffixes with migration hints, enforces unique per-file qualifiers (normalizing `</span>-<span class="s">` to `</span>_<span class="s">`), rejects importing binary (`</span>main<span class="s">`) packages, enforces `</span>[dev-dependencies]<span class="s">` isolation in production code, and reports full inter-package import cycle chains (`</span>a -&gt; b -&gt; a<span class="s">`).
+   - **Canonical `</span><span class="t">PackageID</span><span class="s">` Mangling:** Assigns collision-free sanitized C/LLVM prefixes derived from canonical `</span><span class="t">PackageID</span><span class="s">` + deterministic SHA-256 disambiguation so identically named directories (`</span>a/util<span class="s">` vs `</span>b/util<span class="s">`) never collide at link time.
+2. **Declaration passes (`</span>types_pass.go<span class="s">`):**
+   - *1A, constants &amp; early consts:* resolves target metadata (`</span>comp.<span class="t">TARGET</span><span class="s">`) and evaluates constant expressions needed for array sizes, explicit enum values, and top-level `</span><span class="k">comptime</span> <span class="k">if</span><span class="s">` conditions;
+   - *1B, type headers:* registers every `</span><span class="k">struct</span><span class="s">`, `</span><span class="k">enum</span><span class="s">`, `</span>result<span class="s">`, `</span><span class="k">interface</span><span class="s">`, and distinct type in every package, so declarations are order-independent;
+   - *1C, type bodies:* resolves distinct bases, enum variants, result members (`</span>checkResultDecl<span class="s">`: exactly one `</span>value<span class="s">` member and at least one failure), interface signatures (`</span><span class="a">@derivable</span><span class="s">`), and struct fields;
+   - *1D, recursion:* rejects types that contain themselves by value and marks structs reachable from themselves through `</span>?<span class="t">T</span><span class="s">` as `</span><span class="t">BoxedOptional</span><span class="s">`;
+   - *1E, signatures:* registers functions (`</span><span class="k">const</span><span class="s">` and `</span><span class="k">bind</span><span class="s">`), methods (including cross-package extension methods, rejecting duplicate method names with both sites reported), `</span><span class="a">@derive</span><span class="s">`-attached methods (`</span>derivable.go<span class="s">`), constants, `</span><span class="a">@comptime_only</span><span class="s">` flags, and `</span><span class="k">extern</span><span class="s">` declarations, and enforces the `</span>?<span class="s">`/`</span>!<span class="s">` naming rules (`</span>checkOptionalIdentRule<span class="s">`, `</span>checkResultIdentRule<span class="s">`) and `</span>_<span class="s">` privacy.
+3. **Constant ordering &amp; CTFE (`</span><span class="k">comptime</span>.go<span class="s">`):** topologically orders `</span><span class="k">const</span><span class="s">` and `</span><span class="k">bind</span><span class="s">` initializers (reporting cycles with full chains), evaluates `</span><span class="k">const</span><span class="s">` initializers and generic const arguments (`</span>[<span class="t">N</span>: <span class="k">const</span> <span class="t">Type</span>]<span class="s">`) in the compile-time interpreter, and checks `</span><span class="a">@comptime_only</span><span class="s">` / runtime crossing rules.
+4. **Body checking, worklist monomorphization, &amp; comptime expansion:** type-checks every function and method body, evaluates `</span><span class="k">comptime</span><span class="s">` blocks/expressions, prunes local `</span><span class="k">comptime</span> <span class="k">if</span><span class="s">` / `</span><span class="k">comptime</span> <span class="k">match</span><span class="s">`, unrolls `</span><span class="k">comptime</span> <span class="k">for</span><span class="s">` (including collecting `</span><span class="k">comptime</span> <span class="k">for</span>(...) <span class="t">T</span>:<span class="s">`), evaluates `</span>type.*<span class="s">` / `</span>comp.*<span class="s">` reflection queries, tracks ownership (§4.3–4.5), checks exhaustiveness, and instantiates generic &amp; const-generic templates on demand.
 
 ### 4.2 Worklist Monomorphization
 
-Generic functions, structs, and enums are represented as AST templates (`GenericFuncTemplate`, `GenericStructTemplate`, `GenericEnumTemplate`).
-- When a generic call or instantiation is encountered (e.g., `Result[string].value(...)` or `print_all[int](list)`), the analyzer computes concrete type arguments.
-- It queries the cache (`Instantiations`). If not present, it creates a new concrete `FuncInstance` or `types.Struct`/`types.Enum`, assigns a mangled C name, adds it to the worklist, and type-checks the monomorphized body.
-- **Recursion Depth Guard:** `const MaxMonomorphDepth = 128`. If nested generic instantiations exceed 128 levels, compilation aborts with a recursion limit error, preventing infinite compile-time expansion.
+Generic functions, structs, and enums are represented as AST templates (`</span><span class="t">GenericFuncTemplate</span><span class="s">`, `</span><span class="t">GenericStructTemplate</span><span class="s">`, `</span><span class="t">GenericEnumTemplate</span><span class="s">`).
+- When a generic call or instantiation is encountered (e.g., `</span><span class="t">Result</span>[<span class="t">string</span>].<span class="f">value</span>(...)<span class="s">` or `</span>print_all[<span class="t">int</span>](list)<span class="s">`), the analyzer computes concrete type arguments.
+- It queries the cache (`</span><span class="t">Instantiations</span><span class="s">`). If not present, it creates a new concrete `</span><span class="t">FuncInstance</span><span class="s">` or `</span>types.<span class="t">Struct</span><span class="s">`/`</span>types.<span class="t">Enum</span><span class="s">`, assigns a mangled C name, adds it to the worklist, and type-checks the monomorphized body.
+- **Recursion Depth Guard:** `</span><span class="k">const</span> <span class="t">MaxMonomorphDepth</span> = <span class="n">128</span><span class="s">`. If nested generic instantiations exceed 128 levels, compilation aborts with a recursion limit error, preventing infinite compile-time expansion.
 
 ### 4.3 Move State Machine &amp; Affine Tracking
 
-The `funcChecker` maintains a `MoveState` for every local resource variable:
-- **`MoveAlive`:** the variable owns its value.
-- **`MoveMoved`:** the value was moved on every path; reads, borrows, and moves are errors until the variable is assigned again.
-- **`MoveMaybeMoved`:** the value was moved on some paths; it is treated as unusable, but still destroyed on the paths where it was not moved.
-- **Branch Merging:** at the join after `if`/`else`, `match`, and result chains, the incoming states are merged (moved everywhere gives `MoveMoved`, somewhere gives `MoveMaybeMoved`). Paths that end in `never` (an unwind, `panic`, `exit`) are excluded from the merge.
-- **Fields:** a field can be moved out only of an `own self` receiver, which consumes `self`.
+The `</span>funcChecker<span class="s">` maintains a `</span><span class="t">MoveState</span><span class="s">` for every local resource variable:
+- **`</span><span class="t">MoveAlive</span><span class="s">`:** the variable owns its value.
+- **`</span><span class="t">MoveMoved</span><span class="s">`:** the value was moved on every path; reads, borrows, and moves are errors until the variable is assigned again.
+- **`</span><span class="t">MoveMaybeMoved</span><span class="s">`:** the value was moved on some paths; it is treated as unusable, but still destroyed on the paths where it was not moved.
+- **Branch Merging:** at the join after `</span><span class="k">if</span><span class="s">`/`</span><span class="k">else</span><span class="s">`, `</span><span class="k">match</span><span class="s">`, and result chains, the incoming states are merged (moved everywhere gives `</span><span class="t">MoveMoved</span><span class="s">`, somewhere gives `</span><span class="t">MoveMaybeMoved</span><span class="s">`). Paths that end in `</span><span class="t">never</span><span class="s">` (an unwind, `</span>panic<span class="s">`, `</span>exit<span class="s">`) are excluded from the merge.
+- **Fields:** a field can be moved out only of an `</span><span class="k">own</span> <span class="k">self</span><span class="s">` receiver, which consumes `</span><span class="k">self</span><span class="s">`.
 - **Loop Move Restrictions:** Moving an outer Resource variable inside a loop body without immediate reassignment is a compile error, as the second iteration would encounter an uninitialized value.
 
 ### 4.4 Borrow Exclusivity &amp; Alias Checker
 
-During call-site verification (`checkSignatureArgs`):
-- For parameters marked `&amp;T`, the caller must supply `&amp;expr`. The analyzer evaluates `rootSymbolOfExpr(expr)` to find the underlying variable root.
-- **Multiple Mutable Borrows:** If the same root symbol appears more than once as a mutable borrow in the same call (`foo(&amp;x, &amp;x)`), the call is rejected.
-- **Read/Write Conflict:** If a variable is borrowed mutably (`&amp;x`) while another argument reads or moves `x` (`foo(&amp;x, x)`), the call is rejected unless `x` is a Plain type copied by value before the call executes.
+During call-site verification (`</span>checkSignatureArgs<span class="s">`):
+- For parameters marked `</span>&amp;<span class="t">T</span><span class="s">`, the caller must supply `</span>&amp;expr<span class="s">`. The analyzer evaluates `</span><span class="f">rootSymbolOfExpr</span>(expr)<span class="s">` to find the underlying variable root.
+- **Multiple Mutable Borrows:** If the same root symbol appears more than once as a mutable borrow in the same call (`</span><span class="f">foo</span>(&amp;x, &amp;x)<span class="s">`), the call is rejected.
+- **Read/Write Conflict:** If a variable is borrowed mutably (`</span>&amp;x<span class="s">`) while another argument reads or moves `</span>x<span class="s">` (`</span><span class="f">foo</span>(&amp;x, x)<span class="s">`), the call is rejected unless `</span>x<span class="s">` is a Plain type copied by value before the call executes.
 
 ### 4.5 Scoped Arena Pinning &amp; Escape Analysis
 
-- When `arena.alloc(...)` is invoked on an owned local `Arena`, `pinArenaAt(sym, depth)` records the current lexical scope depth in `fc.arenaPinnedDepth`.
-- Any call to `.reset()`, reassignment, or move of `sym` while its depth is $\ge$ current scope fails with `&quot;arena is pinned by active allocations&quot;`.
-- `arenaDepthOfExpr` checks expressions producing `ref[T]`:
-  - If a `ref[T]` is returned via tail expression or `func &lt;-` and its origin depth is deeper than the function outer scope, compilation fails with an escape error unless the function receives a caller-provided `&amp;Arena`.
-  - Storing a `ref[T]` into a vector or struct declared in an outer scope is rejected.
+- When `</span>arena.<span class="f">alloc</span>(...)<span class="s">` is invoked on an owned local `</span><span class="t">Arena</span><span class="s">`, `</span><span class="f">pinArenaAt</span>(sym, depth)<span class="s">` records the current lexical scope depth in `</span>fc.arenaPinnedDepth<span class="s">`.
+- Any call to `</span>.<span class="f">reset</span>()<span class="s">`, reassignment, or move of `</span>sym<span class="s">` while its depth is $\ge$ current scope fails with `</span>&quot;arena is pinned by active allocations<span class="s">&quot;`.
+- `</span>arenaDepthOfExpr<span class="s">` checks expressions producing `</span><span class="t">ref</span>[<span class="t">T</span>]<span class="s">`:
+  - If a `</span><span class="t">ref</span>[<span class="t">T</span>]<span class="s">` is returned via tail expression or `</span><span class="k">func</span> &lt;-<span class="s">` and its origin depth is deeper than the function outer scope, compilation fails with an escape error unless the function receives a caller-provided `</span>&amp;<span class="t">Arena</span><span class="s">`.
+  - Storing a `</span><span class="t">ref</span>[<span class="t">T</span>]<span class="s">` into a vector or struct declared in an outer scope is rejected.
 
-### 4.6 Compile-Time Evaluation, Simulated Heap, &amp; Expansion (`comptime.go`, `expand.go`, `embed_open_*.go`)
+### 4.6 Compile-Time Evaluation, Simulated Heap, &amp; Expansion (`</span><span class="k">comptime</span>.go<span class="s">`, `</span>expand.go<span class="s">`, `</span>embed_open_*.go<span class="s">`)
 
-- **Tree-Walking CTFE &amp; Simulated Heap (`internal/sema/comptime.go`):** Executes `const` declarations, `comptime` blocks/expressions, `comptime if`/`match`/`for`, and reflection helpers under resource caps (default `1_000_000` steps, depth `1024`, `64 MB` heap, or `@comptime_limit(steps: N, memory: M)`). Built-in `std/` `unsafe` memory/pointer primitives used by `string`, `[T]`, `#[T]`, and `#[K: V]` execute over a bounds- and lifetime-checked simulated heap (use-after-free, double-free, and out-of-bounds accesses abort compile-time evaluation cleanly with `diag.RelatedInfo` call-stack traces).
-- **Sandboxed Asset Embedding (`embed_open_unix.go`, `embed_open_other.go`):** `comp.embed_str(path)` and `comp.embed_bytes(path)` resolve relative paths safely within the declaring package/project sandbox (blocking symlink escapes via `O_NOFOLLOW` / `openat` traversal on Unix) and record `CheckedProgram.EmbeddedFiles` hashes for incremental `.o` and LSP cache invalidation.
-- **`lowlight expand` &amp; `--all-targets` (`internal/sema/expand.go`, `internal/driver/expand.go`):** Reconstructs formatted readable Lowlight showing evaluated `const`s, pruned `comptime if` branches, unrolled `comptime for` loops, and `@derive` instantiations, while `CheckAllTargets` validates `comp.TARGET` branches across all canonical targets.
+- **Tree-Walking CTFE &amp; Simulated Heap (`</span>internal/sema/<span class="k">comptime</span>.go<span class="s">`):** Executes `</span><span class="k">const</span><span class="s">` declarations, `</span><span class="k">comptime</span><span class="s">` blocks/expressions, `</span><span class="k">comptime</span> <span class="k">if</span><span class="s">`/`</span><span class="k">match</span><span class="s">`/`</span><span class="k">for</span><span class="s">`, and reflection helpers under resource caps (default `</span><span class="n">1_000_000</span><span class="s">` steps, depth `</span><span class="n">1024</span><span class="s">`, `</span><span class="n">64</span> <span class="t">MB</span><span class="s">` heap, or `</span><span class="a">@comptime_limit</span>(steps: <span class="t">N</span>, memory: <span class="t">M</span>)<span class="s">`). Built-in `</span>std/<span class="s">` `</span><span class="k">unsafe</span><span class="s">` memory/pointer primitives used by `</span><span class="t">string</span><span class="s">`, `</span>[<span class="t">T</span>]<span class="s">`, `</span>#[<span class="t">T</span>]<span class="s">`, and `</span>#[<span class="t">K</span>: <span class="t">V</span>]<span class="s">` execute over a bounds- and lifetime-checked simulated heap (use-after-free, double-free, and out-of-bounds accesses abort compile-time evaluation cleanly with `</span>diag.<span class="t">RelatedInfo</span><span class="s">` call-stack traces).
+- **Sandboxed Asset Embedding (`</span>embed_open_unix.go<span class="s">`, `</span>embed_open_other.go<span class="s">`):** `</span>comp.<span class="f">embed_str</span>(path)<span class="s">` and `</span>comp.<span class="f">embed_bytes</span>(path)<span class="s">` resolve relative paths safely within the declaring package/project sandbox (blocking symlink escapes via `</span><span class="t">O_NOFOLLOW</span><span class="s">` / `</span>openat<span class="s">` traversal on Unix) and record `</span><span class="t">CheckedProgram</span>.<span class="t">EmbeddedFiles</span><span class="s">` hashes for incremental `</span>.o<span class="s">` and LSP cache invalidation.
+- **`</span>lowlight expand<span class="s">` &amp; `</span>--all-targets<span class="s">` (`</span>internal/sema/expand.go<span class="s">`, `</span>internal/driver/expand.go<span class="s">`):** Reconstructs formatted readable Lowlight showing evaluated `</span><span class="k">const</span><span class="s">`s, pruned `</span><span class="k">comptime</span> <span class="k">if</span><span class="s">` branches, unrolled `</span><span class="k">comptime</span> <span class="k">for</span><span class="s">` loops, and `</span><span class="a">@derive</span><span class="s">` instantiations, while `</span><span class="t">CheckAllTargets</span><span class="s">` validates `</span>comp.<span class="t">TARGET</span><span class="s">` branches across all canonical targets.
 
 ---
 
-## 5. Mid-Level Intermediate Representation (`internal/ir`)
+## 5. Mid-Level Intermediate Representation (`</span>internal/ir<span class="s">`)
 
-- **Static `.rodata` Baking &amp; `@comptime_only` Stripping (`internal/ir`, `internal/codegen`):** Compile-time `string` and `[T]` values that cross to runtime lower as static immutable `.rodata` slices (`cap == 0`, promoted copy-on-write on mutation via safe `std/core` APIs) rather than startup heap allocations. Declarations and types marked `@comptime_only` are excluded from MIR lowering, `UnitPackage`, and `UnitLinkMain`.
+- **Static `</span>.rodata<span class="s">` Baking &amp; `</span><span class="a">@comptime_only</span><span class="s">` Stripping (`</span>internal/ir<span class="s">`, `</span>internal/codegen<span class="s">`):** Compile-time `</span><span class="t">string</span><span class="s">` and `</span>[<span class="t">T</span>]<span class="s">` values that cross to runtime lower as static immutable `</span>.rodata<span class="s">` slices (`</span>cap == <span class="n">0</span><span class="s">`, promoted copy-on-write on mutation via safe `</span>std/core<span class="s">` APIs) rather than startup heap allocations. Declarations and types marked `</span><span class="a">@comptime_only</span><span class="s">` are excluded from MIR lowering, `</span><span class="t">UnitPackage</span><span class="s">`, and `</span><span class="t">UnitLinkMain</span><span class="s">`.
 
-### 5.1 Direct LLVM IR Backend Architecture (`internal/codegen/llvmgen.go`)
+### 5.1 Direct LLVM IR Backend Architecture (`</span>internal/codegen/llvmgen.go<span class="s">`)
 
 ### 5.1 Type Collector &amp; Topological Sort
 
-C requires types to be declared before they are used by value. The `typeCollector` in `internal/ir`:
+C requires types to be declared before they are used by value. The `</span>typeCollector<span class="s">` in `</span>internal/ir<span class="s">`:
 - Traverses all types used in the program.
-- Distinguishes value dependencies (struct $A$ contains struct $B$ inline) from pointer dependencies (struct $A$ contains `?B` or `ptr[B]`).
+- Distinguishes value dependencies (struct </span>$<span class="t">A</span><span class="s">$ contains struct </span>$<span class="t">B</span><span class="s">$ inline) from pointer dependencies (struct </span>$<span class="t">A</span><span class="s">$ contains `</span>?<span class="t">B</span><span class="s">` or `</span><span class="t">ptr</span>[<span class="t">B</span>]<span class="s">`).
 - Performs a topological sort on value dependencies, guaranteeing that all C structs and unions are defined in valid dependency order.
 
 ### 5.2 Local Slots, Move Zeroing, &amp; Drop Flags
 
-Every local variable and temporary is an `ir.Local`.
-- **Move zeroing:** a move writes the inert value into its source (null data with `cap = 0` for strings and vectors, tag `0` for tagged unions, `has_value = false` for optionals), so the scope-exit drop of a moved or maybe-moved variable is a no-op. No runtime bookkeeping is needed for most types.
-- **Drop flags:** a struct with a custom `Drop`, whose zeroed form could still be meaningful, gets a boolean `MovedFlag` local recording whether it was moved.
-- **Zero-initialization:** locals start zeroed so drops and moves see an inert value. A plain-typed temporary that is always written before it is read, such as the right-hand side of an assignment, is marked `NoZeroInit` and left uninitialized. When the address of a zeroed temporary reaches a call (a struct returned through a hidden pointer), the C compiler cannot prove the zeroing dead and pays for a `memset` on every loop iteration.
+Every local variable and temporary is an `</span>ir.<span class="t">Local</span><span class="s">`.
+- **Move zeroing:** a move writes the inert value into its source (null data with `</span>cap = <span class="n">0</span><span class="s">` for strings and vectors, tag `</span><span class="n">0</span><span class="s">` for tagged unions, `</span>has_value = <span class="c">false</span><span class="s">` for optionals), so the scope-exit drop of a moved or maybe-moved variable is a no-op. No runtime bookkeeping is needed for most types.
+- **Drop flags:** a struct with a custom `</span><span class="t">Drop</span><span class="s">`, whose zeroed form could still be meaningful, gets a boolean `</span><span class="t">MovedFlag</span><span class="s">` local recording whether it was moved.
+- **Zero-initialization:** locals start zeroed so drops and moves see an inert value. A plain-typed temporary that is always written before it is read, such as the right-hand side of an assignment, is marked `</span><span class="t">NoZeroInit</span><span class="s">` and left uninitialized. When the address of a zeroed temporary reaches a call (a struct returned through a hidden pointer), the C compiler cannot prove the zeroing dead and pays for a `</span>memset<span class="s">` on every loop iteration.
 
 ### 5.3 Moving Payloads Out of Enums
 
-When lowering a `match` arm that moves a payload out with `own` (e.g., `when data(own payload):`):
-1. The IR moves the active payload into the binding `payload`.
-2. It zeroes the subject&#39;s tag to `0` so the enum&#39;s destructor will not free the payload again.
-3. For result chains, the implicit success arm moves the `value` payload out the same way.
+When lowering a `</span><span class="k">match</span><span class="s">` arm that moves a payload out with `</span><span class="k">own</span><span class="s">` (e.g., `</span><span class="k">when</span> <span class="f">data</span>(<span class="k">own</span> payload):<span class="s">`):
+1. The IR moves the active payload into the binding `</span>payload<span class="s">`.
+2. It zeroes the subject&#39;s tag to `</span><span class="n">0</span><span class="s">` so the enum&#39;s destructor will not free the payload again.
+3. For result chains, the implicit success arm moves the `</span>value<span class="s">` payload out the same way.
 
 ### 5.4 LIFO Unwind Lowering
 
-The 8 unwind forms (`&lt;-`, `func &lt;-`, `for &lt;-`, `next &lt;-`, etc.) are lowered into explicit cleanup blocks:
+The 8 unwind forms (`</span>&lt;-<span class="s">`, `</span><span class="k">func</span> &lt;-<span class="s">`, `</span><span class="k">for</span> &lt;-<span class="s">`, `</span>next &lt;-<span class="s">`, etc.) are lowered into explicit cleanup blocks:
 - The IR walks the active scope stack from the unwind point to the target construct.
 - For each scope exited, it emits destructor calls for all active, un-moved Resource variables in strict LIFO order.
 - It places the result value (if any) into the target&#39;s result slot before emitting destructors, ensuring the yield value is preserved.
-- It emits a `goto` to the destination label.
+- It emits a `</span>goto<span class="s">` to the destination label.
 
 ---
 
-## 6. Code Generation Subsystems (`internal/codegen`)
+## 6. Code Generation Subsystems (`</span>internal/codegen<span class="s">`)
 
 Lowlight provides two complete, decoupled code generation backends:
 
-1. **Direct LLVM IR Backend (`llvmgen.go` - Default):** Generates pure, portable LLVM IR (.ll) text with platform datalayouts and target triples. Directly optimized and assembled into machine code via LLVM/Clang.
-2. **ISO C11 Code Generator (`cgen.go`):** Emits a single, self-contained `.c` translation unit organized into 10 structured sections with an embedded runtime header.
+1. **Direct LLVM IR Backend (`</span>llvmgen.go<span class="s">` - Default):** Generates pure, portable LLVM IR (.ll) text with platform datalayouts and target triples. Directly optimized and assembled into machine code via LLVM/Clang.
+2. **ISO C11 Code Generator (`</span>cgen.go<span class="s">`):** Emits a single, self-contained `</span>.c<span class="s">` translation unit organized into 10 structured sections with an embedded runtime header.
 
-### 6.1 Direct LLVM IR Backend Architecture (`internal/codegen/llvmgen.go`)
+### 6.1 Direct LLVM IR Backend Architecture (`</span>internal/codegen/llvmgen.go<span class="s">`)
 
 The LLVM emitter constructs SSA LLVM IR directly from lowered MIR:
-- **Header:** Emits `target datalayout` and `target triple` configured via CLI `--target &lt;triple&gt;` or detected from host platform.
-- **Type Definitions:** Emits LLVM struct types for structs, tagged enums, closures (`cl`, `{ ptr, ptr, ptr, ptr }`), fat interfaces (`{ ptr, ptr, i1 }`), and collections (`{ ptr, i64, i64 }`). An `fn` value is a bare `ptr` to an entry function that takes an unused environment pointer first, so calling it passes `null`, and converting it to a `cl` (`ExprFnToClosure`) stores the pointer with a null environment. In C it is a function-pointer typedef with the same signature as a closure&#39;s `fn` field.
+- **Header:** Emits `</span>target datalayout<span class="s">` and `</span>target triple<span class="s">` configured via CLI `</span>--target &lt;triple&gt;<span class="s">` or detected from host platform.
+- **Type Definitions:** Emits LLVM struct types for structs, tagged enums, closures (`</span><span class="k">cl</span><span class="s">`, `</span>{ <span class="t">ptr</span>, <span class="t">ptr</span>, <span class="t">ptr</span>, <span class="t">ptr</span> }<span class="s">`), fat interfaces (`</span>{ <span class="t">ptr</span>, <span class="t">ptr</span>, i1 }<span class="s">`), and collections (`</span>{ <span class="t">ptr</span>, <span class="t">i64</span>, <span class="t">i64</span> }<span class="s">`). An `</span><span class="k">fn</span><span class="s">` value is a bare `</span><span class="t">ptr</span><span class="s">` to an entry function that takes an unused environment pointer first, so calling it passes `</span>null<span class="s">`, and converting it to a `</span><span class="k">cl</span><span class="s">` (`</span><span class="t">ExprFnToClosure</span><span class="s">`) stores the pointer with a null environment. In C it is a function-pointer typedef with the same signature as a closure&#39;s `</span><span class="k">fn</span><span class="s">` field.
 - **Alloca Entry Hoisting:** Function entry allocates local storage with alignment and generates SSA registers.
 - **Synthesized Intrinsics:** Generates SSA bounds checks, division checks, shift checks, string interpolation, and collection helpers directly in LLVM IR.
 
-### 6.2 ISO C11 Code Generator (`internal/codegen/cgen.go`)
+### 6.2 ISO C11 Code Generator (`</span>internal/codegen/cgen.go<span class="s">`)
 
-The C11 code generator (`cEmitter`) emits a single, self-contained `.c` file organized into 10 structured sections:
-</code></pre>
+The C11 code generator (`</span>cEmitter<span class="s">`) emits a single, self-contained `</span>.c<span class="s">` file organized into 10 structured sections:
+</span></code></pre>
 <p>+---------------------------------------------------------------+
 | SECTION 1: Standard POSIX / C11 Headers &amp; Compiler Pragmas    |
 +---------------------------------------------------------------+
@@ -296,112 +296,112 @@ The C11 code generator (`cEmitter`) emits a single, self-contained `.c` file org
 | SECTION 10: Global Initializers, Cleanup &amp; C main() Function  |
 +---------------------------------------------------------------+</p>
 <pre><code>
-### 6.3 Lowlight Type Mapping to LLVM &amp; C11
+### <span class="n">6.3</span> <span class="t">Lowlight</span> <span class="t">Type</span> <span class="t">Mapping</span> to <span class="t">LLVM</span> &amp; <span class="t">C11</span>
 
-| Lowlight Type | Generated C11 Representation |
+| <span class="t">Lowlight</span> <span class="t">Type</span> | <span class="t">Generated</span> <span class="t">C11</span> <span class="t">Representation</span> |
 | :--- | :--- |
-| `int`, `i64` | `int64_t` |
-| `i8`, `i16`, `i32` | `int8_t`, `int16_t`, `int32_t` |
-| `u8`, `u16`, `u32`, `u64` | `uint8_t`, `uint16_t`, `uint32_t`, `uint64_t` |
-| `float`, `f64` | `double` |
-| `f32` | `float` |
-| `bool` | `bool` (`&lt;stdbool.h&gt;`) |
-| `char` | `uint32_t` |
-| `string` | `ll_string` (`{ uint8_t* data; int64_t len; int64_t cap; }`; `cap == 0` is a borrowed view) |
-| `[T]` | per-element-type struct `{ T* data; int64_t len; int64_t cap; }` |
-| `[N: T]` | `struct { T data[N]; }` (wrapped in a struct for value semantics) |
-| `#[T]` | the std/core struct `Set[T]` (`{ buckets, buck_cap, entries, ent_cap, ent_len, len }`) |
-| `#[K: V]` | the std/core struct `Map[K, V]` (same fields; entries also hold the value) |
-| `?T` (Plain $T$) | `struct { bool has_value; T value; }` |
-| `?T` (Boxed $T$) | `T*` (pointer with `NULL` representing `none`) |
-| Tag Enum | the declared integer type (default `int64_t`) |
-| Tagged Enum / result | `struct { int32_t tag; union { ... } data; }`, tags numbered from 1, tag 0 inert |
-| Interface | `struct { void* data; const VTable* vtable; bool owned; }` |
-| Function Type | `struct { Ret (*fn)(void* env, ...); void* env; void* (*copy_env)(const void*); void (*drop_env)(void*); }` |
-| `Arena` | `ll_arena` (chunked bump pointer list with destructor list) |
-| `ref[T]` | `T*` |
-| `ptr[T]` | `T*` |
+| <span class="s">`int`</span>, <span class="s">`i64`</span> | <span class="s">`int64_t`</span> |
+| <span class="s">`i8`</span>, <span class="s">`i16`</span>, <span class="s">`i32`</span> | <span class="s">`int8_t`</span>, <span class="s">`int16_t`</span>, <span class="s">`int32_t`</span> |
+| <span class="s">`u8`</span>, <span class="s">`u16`</span>, <span class="s">`u32`</span>, <span class="s">`u64`</span> | <span class="s">`uint8_t`</span>, <span class="s">`uint16_t`</span>, <span class="s">`uint32_t`</span>, <span class="s">`uint64_t`</span> |
+| <span class="s">`float`</span>, <span class="s">`f64`</span> | <span class="s">`double`</span> |
+| <span class="s">`f32`</span> | <span class="s">`float`</span> |
+| <span class="s">`bool`</span> | <span class="s">`bool`</span> (<span class="s">`&lt;stdbool.h&gt;`</span>) |
+| <span class="s">`char`</span> | <span class="s">`uint32_t`</span> |
+| <span class="s">`string`</span> | <span class="s">`ll_string`</span> (<span class="s">`{ uint8_t* data; int64_t len; int64_t cap; }`</span>; <span class="s">`cap == 0`</span> is a borrowed view) |
+| <span class="s">`[T]`</span> | per-element-type <span class="k">struct</span> <span class="s">`{ T* data; int64_t len; int64_t cap; }`</span> |
+| <span class="s">`[N: T]`</span> | <span class="s">`struct { T data[N]; }`</span> (wrapped <span class="k">in</span> a <span class="k">struct</span> <span class="k">for</span> value semantics) |
+| <span class="s">`#[T]`</span> | the std/core <span class="k">struct</span> <span class="s">`Set[T]`</span> (<span class="s">`{ buckets, buck_cap, entries, ent_cap, ent_len, len }`</span>) |
+| <span class="s">`#[K: V]`</span> | the std/core <span class="k">struct</span> <span class="s">`Map[K, V]`</span> (same fields; entries also hold the value) |
+| <span class="s">`?T`</span> (<span class="t">Plain</span> $<span class="t">T</span>$) | <span class="s">`struct { bool has_value; T value; }`</span> |
+| <span class="s">`?T`</span> (<span class="t">Boxed</span> $<span class="t">T</span>$) | <span class="s">`T*`</span> (pointer with <span class="s">`NULL`</span> representing <span class="s">`none`</span>) |
+| <span class="t">Tag</span> <span class="t">Enum</span> | the declared integer <span class="f">type</span> (default <span class="s">`int64_t`</span>) |
+| <span class="t">Tagged</span> <span class="t">Enum</span> / result | <span class="s">`struct { int32_t tag; union { ... } data; }`</span>, tags numbered from <span class="n">1</span>, tag <span class="n">0</span> inert |
+| <span class="t">Interface</span> | <span class="s">`struct { void* data; const VTable* vtable; bool owned; }`</span> |
+| <span class="t">Function</span> <span class="t">Type</span> | <span class="s">`struct { Ret (*fn)(void* env, ...); void* env; void* (*copy_env)(const void*); void (*drop_env)(void*); }`</span> |
+| <span class="s">`Arena`</span> | <span class="s">`ll_arena`</span> (chunked bump pointer list with destructor list) |
+| <span class="s">`ref[T]`</span> | <span class="s">`T*`</span> |
+| <span class="s">`ptr[T]`</span> | <span class="s">`T*`</span> |
 
-### 6.4 Core Built-in Interfaces &amp; Dynamic Dispatch
-The standard library defines universal interfaces in `std/core/interfaces.ll` hooked directly into the compiler via `@lang(...)`:
-- **`@lang(&quot;indexable&quot;) Indexable[T]`**: Exposes `len: fn(self): int` and `get: fn(self, idx: int): ?T`. Implemented inherently by `List[T]` / `[T]`, `Array` / `[N: T]`, `string` (`Indexable[u8]`), and custom sequence types with integer index.
-- **`@lang(&quot;key_indexable&quot;) KeyIndexable[K, V]`**: Exposes `len: fn(self): int`, `has: fn(self, key: K): bool`, and `get: fn(self, key: K): ?V`. Implemented inherently by `Map[K, V]` / `#[K: V]` and custom associative types, avoiding accidental structural collision with positional sequence indexing.
-- **Synthesized VTables**: For native runtime structures like `[N: T]`, `string`, and `#[K: V]`, method wrappers for `len` and `get` are synthesized directly in code generation (C11 and LLVM IR) to provide zero-overhead dispatch without requiring runtime indirection or conversions.
-- **Direct Indexing**: Indexing expressions `c[idx]` on values of interface type `Indexable[T]` or `KeyIndexable[K, V]` (or generic type parameters bounded by them) lower directly into dynamic dispatch to `.get(...)`, evaluating to `?T` or `?V`. Zero-allocation stack borrowing avoids heap allocation when passing arguments to read-only interface parameters.
-
----
-
-## 7. Embedded C11 Runtime (`runtime_h.go`)
-
-The runtime is an inlined C library embedded into every compiled binary.
-
-### 7.1 Memory Allocator &amp; Leak Checker
-
-All allocations route through runtime macros:
-- `ll_alloc(size)`: Wraps `calloc` (zeroed memory); `ll_alloc_uninit` wraps `malloc`. Every allocation increments `ll_rt_live_allocs`. On allocation failure the runtime flushes standard output, prints `lowlight panic: out of memory (requested N bytes)`, and aborts.
-- `ll_free(p)`: Wraps `free` and decrements `ll_rt_live_allocs`.
-- `ll_check_leaks_at_exit()`: Invoked at the very end of `main()`. If `LOWLIGHT_CHECK_LEAKS=1` is set and `ll_rt_live_allocs != 0`, it prints an error detailing the leak count and aborts with exit code `99`.
-
-### 7.2 Safety Traps &amp; Boundary Macros
-
-Arithmetic macros prevent undefined behavior:
-- `LL_DIV(a, b)`: Traps with panic message if `b == 0`. Handles `INT64_MIN / -1` by wrapping to `INT64_MIN`.
-- `LL_MOD(a, b)`: Traps if `b == 0`. Handles `INT64_MIN % -1` by returning `0`.
-- `LL_LSHIFT(a, s)` / `LL_RSHIFT(a, s)`: Traps if $s &lt; 0$ or $s \ge 64$.
-- `ll_check_bounds(idx, len, file, line)`: Traps if `idx &lt; 0 || idx &gt;= len` with `index I out of bounds for length L`.
-- Slice checks trap if `lo &lt; 0 || hi &lt; lo || hi &gt; len` with `vector slice bounds out of range` or `string slice bounds out of range`.
-
-Every trap prints `lowlight panic at FILE:LINE: message` after flushing standard output and exits with status 1; under the test runner it `longjmp`s back to the runner, which records the failure and continues (`SPECIFICATION.md` §19 and Appendix D).
-
-### 7.3 Strings &amp; Vectors
-
-- **Zero-Copy Views:** String and vector slices use `cap = 0` as a sentinel indicating a borrowed, non-owning view. The destructor checks `if (v.cap &gt; 0) ll_free(v.data);`, ensuring borrowed views are never freed.
-- **Copy-on-Write (CoW) Mutation:** Mutating operations (`push`, `insert`, string append) check if the backing buffer is a view (`cap == 0`). If so, they immediately allocate an independent heap buffer and copy the data before mutating.
-- **String buffer methods in Lowlight:** `push`, `push_byte`, `push_bytes`, `push_char`, `clear`, `reserve`, `cap`, and `string.with_capacity` are ordinary prelude methods in `std/core/primitives.ll`. Like `List`, they view the string as its raw `{ data, len, cap }` layout through `ptr_cast`. Each method&#39;s no-growth path is small enough to inline; growth is in separate helpers (`_string_grow`, `_string_push_grow`) that take and return the layout by value, so a local string never has its address taken and the optimizer keeps its fields in registers. The string code the compiler generates calls these methods too: interpolation lowers to `string.push`, `a + b` and `a += b` to `string.add` and `string.add_assign` (through the `Addable` and `AddAssignable` operator interfaces, which sema resolves into `ExprInfo.OpMethod` for any non-numeric type), `s[lo..hi]` to `string._slice` (or `string._slice_view` when the slice is only borrowed; both are `@track_caller`, so a bad range panics at the slice), and copies to `string.copy`. The runtime keeps `ll_str_push` and its helpers only for the `to_string` helpers it synthesizes for tuples and optionals.
-
-### 7.4 Insertion-Ordered Hash Tables
-
-`#[T]` and `#[K: V]` are the `@lang(&quot;set&quot;)` and `@lang(&quot;map&quot;)` structs `Set[T]` and `Map[K, V]` from `std/core/set.ll` and `std/core/map.ll`: type syntax resolves to those struct instances (`types.Struct.Lang` is `&quot;set&quot;` or `&quot;map&quot;`), and the compiler generates no hash-table code of its own. Literals lower to `with_capacity` plus `insert`, `m[k]` to `get`, `m[k] = v` to `insert`, `x in s` to `has`, and set and map comprehensions to `insert`. `for` loops over a set or map are lowered inline over the entry array, so the loop variable borrows each element instead of copying it. Checks that only care about element types go through `types.CollView`, which presents the structs as structural `*types.Set` / `*types.Map` descriptors.
-
-Both are open-addressing tables with two arrays:
-- **Entries** are appended in insertion order (`{ alive, hash, key[, val] }`), which makes iteration order deterministic: `for(k, v in map)` visits keys in the order they were first inserted.
-- **Buckets** hold indexes into the entry array, found by linear probing from `hash &amp; mask`. Deleting marks the entry dead and its bucket as a tombstone (`-2`).
-- The bucket array doubles when the load passes 70%; tombstones are compacted when the table rehashes.
-- Hashes come from the `Hashable` implementations in `std/core/hash.ll` (SplitMix64 mixing for integers) and user `hash` methods. Hashable types without a `hash` method of their own (tuples, pointers, distinct types) get a built-in `.hash()`: tuples use a synthesized per-type helper, and the others hash their address or base value. Structs and enums hash only through a `hash` method (`@derive(Hashable)`).
-- Generic structs that declare `drop` are recorded before any type is instantiated, so a `#[K: V]` written in a struct field or signature (instantiated before methods are registered) is still a resource, and its `drop` is instantiated once methods exist.
-
-### 7.5 Chunked Bump Arena
-
-`ll_arena` implements high-performance region allocation:
-- Allocates memory in exponential chunks (4KB to 64KB).
-- Maintains a pointer to the active chunk offset; allocation is a pointer bump.
-- Maintains an intrusive singly-linked list of destructors for allocated Resource objects.
-- `arena.reset()` executes all registered destructors in LIFO order and resets chunk offsets without returning memory to the OS, enabling fast buffer reuse.
-
-### 7.6 Dynamic OpenSSL Loader
-
-The runtime provides HTTPS networking without static dependencies:
-- On POSIX platforms, `std/http.ll` invokes runtime helpers that call `dlopen()` on `libssl.so`, `libssl.dylib`, or `libcrypto.so`.
-- Function pointers (`SSL_CTX_new`, `SSL_connect`, etc.) are resolved via `dlsym()`.
-- If OpenSSL is not present on the host system, calls to HTTPS return a runtime error result, but HTTP/1.1 over plain TCP remains fully functional.
+### <span class="n">6.4</span> <span class="t">Core</span> <span class="t">Built</span>-<span class="k">in</span> <span class="t">Interfaces</span> &amp; <span class="t">Dynamic</span> <span class="t">Dispatch</span>
+<span class="t">The</span> standard library defines universal interfaces <span class="k">in</span> <span class="s">`std/core/interfaces.ll`</span> hooked directly into the compiler via <span class="s">`@lang(...)`</span>:
+- **<span class="s">`@lang(&quot;indexable&quot;) Indexable[T]`</span>**: <span class="t">Exposes</span> <span class="s">`len: fn(self): int`</span> <span class="k">and</span> <span class="s">`get: fn(self, idx: int): ?T`</span>. <span class="t">Implemented</span> inherently by <span class="s">`List[T]`</span> / <span class="s">`[T]`</span>, <span class="s">`Array`</span> / <span class="s">`[N: T]`</span>, <span class="s">`string`</span> (<span class="s">`Indexable[u8]`</span>), <span class="k">and</span> custom sequence types with integer index.
+- **<span class="s">`@lang(&quot;key_indexable&quot;) KeyIndexable[K, V]`</span>**: <span class="t">Exposes</span> <span class="s">`len: fn(self): int`</span>, <span class="s">`has: fn(self, key: K): bool`</span>, <span class="k">and</span> <span class="s">`get: fn(self, key: K): ?V`</span>. <span class="t">Implemented</span> inherently by <span class="s">`Map[K, V]`</span> / <span class="s">`#[K: V]`</span> <span class="k">and</span> custom associative types, avoiding accidental structural collision with positional sequence indexing.
+- **<span class="t">Synthesized</span> <span class="t">VTables</span>**: <span class="t">For</span> native runtime structures like <span class="s">`[N: T]`</span>, <span class="s">`string`</span>, <span class="k">and</span> <span class="s">`#[K: V]`</span>, method wrappers <span class="k">for</span> <span class="s">`len`</span> <span class="k">and</span> <span class="s">`get`</span> are synthesized directly <span class="k">in</span> code <span class="f">generation</span> (<span class="t">C11</span> <span class="k">and</span> <span class="t">LLVM</span> <span class="t">IR</span>) to provide zero-overhead dispatch without requiring runtime indirection <span class="k">or</span> conversions.
+- **<span class="t">Direct</span> <span class="t">Indexing</span>**: <span class="t">Indexing</span> expressions <span class="s">`c[idx]`</span> on values of <span class="k">interface</span> type <span class="s">`Indexable[T]`</span> <span class="k">or</span> <span class="s">`KeyIndexable[K, V]`</span> (<span class="k">or</span> generic type parameters bounded by them) lower directly into dynamic dispatch to <span class="s">`.get(...)`</span>, evaluating to <span class="s">`?T`</span> <span class="k">or</span> <span class="s">`?V`</span>. <span class="t">Zero</span>-allocation stack borrowing avoids heap allocation <span class="k">when</span> passing arguments to read-only <span class="k">interface</span> parameters.
 
 ---
 
-## 8. Manifest Pipeline, Package CLI, &amp; Two-Phase Incremental Driver (`internal/manifest`, `internal/driver`)
+## <span class="n">7</span>. <span class="t">Embedded</span> <span class="t">C11</span> <span class="t">Runtime</span> (<span class="s">`runtime_h.go`</span>)
 
-### 8.1 Zero-Dependency TOML, Lockfile, Index, &amp; MVS Pipeline (`internal/manifest`)
+<span class="t">The</span> runtime is an inlined <span class="t">C</span> library embedded into every compiled binary.
 
-All package metadata (`lowlight.toml`, `lowlight.lock`, and decentralized static package indexes) shares one zero-dependency TOML parser, canonical formatter, and comment-preserving surgical mutator (`internal/manifest/toml.go`):
-- **Root &amp; Workspace Discovery (`manifest.go`):** Walks upward to locate `lowlight.toml` and any enclosing `[workspace]` root (`members` glob expansion + `exclude`), strictly decoupled from `LOWLIGHT_ROOT` / `StdDir` standard-library lookup.
-- **SemVer &amp; Decentralized Static Index (`semver.go`, `lock_index.go`):** Parses SemVer 2.0 versions and comparator constraints (`^`, `~`, `=`, `&lt;`, `&lt;=`, `&gt;`, `&gt;=`, `*`, intersections), fetches remote static TOML indexes (`[versions.&quot;&lt;semver&gt;&quot;]` with `yanked`), and selects versions deterministically via **Minimal Version Selection (MVS)**.
-- **Safe Fetching, Caching, &amp; Precedence (`fetch.go`, `resolve.go`):** Enforces HTTPS for remote endpoints (allowing loopback HTTP for local testing), verifies exact `sha256:&lt;64-hex&gt;` digests, extracts `.tar.gz`/`.tgz`/`.zip` archives rejecting path traversal (`..`), absolute paths, and symlinks, stores canonical immutable trees in `$LOWLIGHT_CACHE/sha256/&lt;hex&gt;/` (default `~/.lowlight/cache`), and enforces strict resolution precedence: root `[overrides]` -&gt; `[workspace]` members -&gt; `./vendor/` -&gt; `lowlight.lock` + cache. Compiler/LSP invocations never perform implicit network I/O.
-- **Target &amp; Format Integration (`target.go`, `internal/format/config.go`):** Matches `--target` triples against `[target.&lt;selector&gt;]` and OS/arch filename suffixes, and loads `[format]` defaults from `lowlight.toml` while preserving `.lowlightfmt` for manifest-free directories and subdirectory overrides.
+### <span class="n">7.1</span> <span class="t">Memory</span> <span class="t">Allocator</span> &amp; <span class="t">Leak</span> <span class="t">Checker</span>
 
-### 8.2 CLI Commands (`cmd/lowlight`)
+<span class="t">All</span> allocations route through runtime macros:
+- <span class="s">`ll_alloc(size)`</span>: <span class="t">Wraps</span> <span class="s">`calloc`</span> (zeroed memory); <span class="s">`ll_alloc_uninit`</span> wraps <span class="s">`malloc`</span>. <span class="t">Every</span> allocation increments <span class="s">`ll_rt_live_allocs`</span>. <span class="t">On</span> allocation failure the runtime flushes standard output, prints <span class="s">`lowlight panic: out of memory (requested N bytes)`</span>, <span class="k">and</span> aborts.
+- <span class="s">`ll_free(p)`</span>: <span class="t">Wraps</span> <span class="s">`free`</span> <span class="k">and</span> decrements <span class="s">`ll_rt_live_allocs`</span>.
+- <span class="s">`ll_check_leaks_at_exit()`</span>: <span class="t">Invoked</span> at the very end of <span class="s">`main()`</span>. <span class="t">If</span> <span class="s">`LOWLIGHT_CHECK_LEAKS=1`</span> is set <span class="k">and</span> <span class="s">`ll_rt_live_allocs != 0`</span>, it prints an error detailing the leak count <span class="k">and</span> aborts with exit code <span class="s">`99`</span>.
 
-Inside a `lowlight.toml` project or `[workspace]`, compilation commands default to the current package or workspace root (`-p &lt;pkg&gt;`, `--workspace`, `--locked`, `--offline`), while standalone single-file invocation remains zero-config:
+### <span class="n">7.2</span> <span class="t">Safety</span> <span class="t">Traps</span> &amp; <span class="t">Boundary</span> <span class="t">Macros</span>
 
-```bash
+<span class="t">Arithmetic</span> macros prevent undefined behavior:
+- <span class="s">`LL_DIV(a, b)`</span>: <span class="t">Traps</span> with panic message <span class="k">if</span> <span class="s">`b == 0`</span>. <span class="t">Handles</span> <span class="s">`INT64_MIN / -1`</span> by wrapping to <span class="s">`INT64_MIN`</span>.
+- <span class="s">`LL_MOD(a, b)`</span>: <span class="t">Traps</span> <span class="k">if</span> <span class="s">`b == 0`</span>. <span class="t">Handles</span> <span class="s">`INT64_MIN % -1`</span> by returning <span class="s">`0`</span>.
+- <span class="s">`LL_LSHIFT(a, s)`</span> / <span class="s">`LL_RSHIFT(a, s)`</span>: <span class="t">Traps</span> <span class="k">if</span> $s &lt; <span class="n">0</span>$ <span class="k">or</span> $s \ge <span class="n">64</span>$.
+- <span class="s">`ll_check_bounds(idx, len, file, line)`</span>: <span class="t">Traps</span> <span class="k">if</span> <span class="s">`idx &lt; 0 || idx &gt;= len`</span> with <span class="s">`index I out of bounds for length L`</span>.
+- <span class="t">Slice</span> checks trap <span class="k">if</span> <span class="s">`lo &lt; 0 || hi &lt; lo || hi &gt; len`</span> with <span class="s">`vector slice bounds out of range`</span> <span class="k">or</span> <span class="s">`string slice bounds out of range`</span>.
+
+<span class="t">Every</span> trap prints <span class="s">`lowlight panic at FILE:LINE: message`</span> after flushing standard output <span class="k">and</span> exits with status <span class="n">1</span>; under the test runner it <span class="s">`longjmp`</span>s back to the runner, which records the failure <span class="k">and</span> <span class="f">continues</span> (<span class="s">`SPECIFICATION.md`</span> §<span class="n">19</span> <span class="k">and</span> <span class="t">Appendix</span> <span class="t">D</span>).
+
+### <span class="n">7.3</span> <span class="t">Strings</span> &amp; <span class="t">Vectors</span>
+
+- **<span class="t">Zero</span>-<span class="t">Copy</span> <span class="t">Views</span>:** <span class="t">String</span> <span class="k">and</span> vector slices use <span class="s">`cap = 0`</span> <span class="k">as</span> a sentinel indicating a borrowed, non-owning view. <span class="t">The</span> destructor checks <span class="s">`if (v.cap &gt; 0) ll_free(v.data);`</span>, ensuring borrowed views are <span class="t">never</span> freed.
+- **<span class="t">Copy</span>-on-<span class="t">Write</span> (<span class="t">CoW</span>) <span class="t">Mutation</span>:** <span class="t">Mutating</span> <span class="f">operations</span> (<span class="s">`push`</span>, <span class="s">`insert`</span>, <span class="t">string</span> append) check <span class="k">if</span> the backing buffer is a <span class="f">view</span> (<span class="s">`cap == 0`</span>). <span class="t">If</span> so, they immediately allocate an independent heap buffer <span class="k">and</span> copy the data before mutating.
+- **<span class="t">String</span> buffer methods <span class="k">in</span> <span class="t">Lowlight</span>:** <span class="s">`push`</span>, <span class="s">`push_byte`</span>, <span class="s">`push_bytes`</span>, <span class="s">`push_char`</span>, <span class="s">`clear`</span>, <span class="s">`reserve`</span>, <span class="s">`cap`</span>, <span class="k">and</span> <span class="s">`string.with_capacity`</span> are ordinary prelude methods <span class="k">in</span> <span class="s">`std/core/primitives.ll`</span>. <span class="t">Like</span> <span class="s">`List`</span>, they view the <span class="t">string</span> <span class="k">as</span> its raw <span class="s">`{ data, len, cap }`</span> layout through <span class="s">`ptr_cast`</span>. <span class="t">Each</span> method<span class="s">&#39;s no-growth path is small enough to inline; growth is in separate helpers (`_string_grow`, `_string_push_grow`) that take and return the layout by value, so a local string never has its address taken and the optimizer keeps its fields in registers. The string code the compiler generates calls these methods too: interpolation lowers to `string.push`, `a + b` and `a += b` to `string.add` and `string.add_assign` (through the `Addable` and `AddAssignable` operator interfaces, which sema resolves into `ExprInfo.OpMethod` for any non-numeric type), `s[lo..hi]` to `string._slice` (or `string._slice_view` when the slice is only borrowed; both are `@track_caller`, so a bad range panics at the slice), and copies to `string.copy`. The runtime keeps `ll_str_push` and its helpers only for the `to_string` helpers it synthesizes for tuples and optionals.</span>
+
+### <span class="n">7.4</span> <span class="t">Insertion</span>-<span class="t">Ordered</span> <span class="t">Hash</span> <span class="t">Tables</span>
+
+<span class="s">`#[T]`</span> <span class="k">and</span> <span class="s">`#[K: V]`</span> are the <span class="s">`@lang(&quot;set&quot;)`</span> <span class="k">and</span> <span class="s">`@lang(&quot;map&quot;)`</span> structs <span class="s">`Set[T]`</span> <span class="k">and</span> <span class="s">`Map[K, V]`</span> from <span class="s">`std/core/set.ll`</span> <span class="k">and</span> <span class="s">`std/core/map.ll`</span>: type syntax resolves to those <span class="k">struct</span> <span class="f">instances</span> (<span class="s">`types.Struct.Lang`</span> is <span class="s">`&quot;set&quot;`</span> <span class="k">or</span> <span class="s">`&quot;map&quot;`</span>), <span class="k">and</span> the compiler generates no hash-table code of its <span class="k">own</span>. <span class="t">Literals</span> lower to <span class="s">`with_capacity`</span> plus <span class="s">`insert`</span>, <span class="s">`m[k]`</span> to <span class="s">`get`</span>, <span class="s">`m[k] = v`</span> to <span class="s">`insert`</span>, <span class="s">`x in s`</span> to <span class="s">`has`</span>, <span class="k">and</span> set <span class="k">and</span> map comprehensions to <span class="s">`insert`</span>. <span class="s">`for`</span> loops over a set <span class="k">or</span> map are lowered inline over the entry array, so the loop variable borrows each element instead of copying it. <span class="t">Checks</span> that only care about element types go through <span class="s">`types.CollView`</span>, which presents the structs <span class="k">as</span> structural <span class="s">`*types.Set`</span> / <span class="s">`*types.Map`</span> descriptors.
+
+<span class="t">Both</span> are open-addressing tables with two arrays:
+- **<span class="t">Entries</span>** are appended <span class="k">in</span> insertion <span class="f">order</span> (<span class="s">`{ alive, hash, key[, val] }`</span>), which makes iteration order deterministic: <span class="s">`for(k, v in map)`</span> visits keys <span class="k">in</span> the order they were first inserted.
+- **<span class="t">Buckets</span>** hold indexes into the entry array, found by linear probing from <span class="s">`hash &amp; mask`</span>. <span class="t">Deleting</span> marks the entry dead <span class="k">and</span> its bucket <span class="k">as</span> a <span class="f">tombstone</span> (<span class="s">`-2`</span>).
+- <span class="t">The</span> bucket array doubles <span class="k">when</span> the load passes <span class="n">70</span>%; tombstones are compacted <span class="k">when</span> the table rehashes.
+- <span class="t">Hashes</span> come from the <span class="s">`Hashable`</span> implementations <span class="k">in</span> <span class="s">`std/core/hash.ll`</span> (<span class="t">SplitMix64</span> mixing <span class="k">for</span> integers) <span class="k">and</span> user <span class="s">`hash`</span> methods. <span class="t">Hashable</span> types without a <span class="s">`hash`</span> method of their <span class="k">own</span> (tuples, pointers, distinct types) get a built-<span class="k">in</span> <span class="s">`.hash()`</span>: tuples use a synthesized per-type helper, <span class="k">and</span> the others hash their address <span class="k">or</span> base value. <span class="t">Structs</span> <span class="k">and</span> enums hash only through a <span class="s">`hash`</span> <span class="f">method</span> (<span class="s">`@derive(Hashable)`</span>).
+- <span class="t">Generic</span> structs that declare <span class="s">`drop`</span> are recorded before any type is instantiated, so a <span class="s">`#[K: V]`</span> written <span class="k">in</span> a <span class="k">struct</span> field <span class="k">or</span> <span class="f">signature</span> (instantiated before methods are registered) is still a resource, <span class="k">and</span> its <span class="s">`drop`</span> is instantiated once methods exist.
+
+### <span class="n">7.5</span> <span class="t">Chunked</span> <span class="t">Bump</span> <span class="t">Arena</span>
+
+<span class="s">`ll_arena`</span> implements high-performance region allocation:
+- <span class="t">Allocates</span> memory <span class="k">in</span> exponential <span class="f">chunks</span> (<span class="n">4</span><span class="t">KB</span> to <span class="n">64</span><span class="t">KB</span>).
+- <span class="t">Maintains</span> a pointer to the active chunk offset; allocation is a pointer bump.
+- <span class="t">Maintains</span> an intrusive singly-linked list of destructors <span class="k">for</span> allocated <span class="t">Resource</span> objects.
+- <span class="s">`arena.reset()`</span> executes all registered destructors <span class="k">in</span> <span class="t">LIFO</span> order <span class="k">and</span> resets chunk offsets without returning memory to the <span class="t">OS</span>, enabling fast buffer reuse.
+
+### <span class="n">7.6</span> <span class="t">Dynamic</span> <span class="t">OpenSSL</span> <span class="t">Loader</span>
+
+<span class="t">The</span> runtime provides <span class="t">HTTPS</span> networking without static dependencies:
+- <span class="t">On</span> <span class="t">POSIX</span> platforms, <span class="s">`std/http.ll`</span> invokes runtime helpers that call <span class="s">`dlopen()`</span> on <span class="s">`libssl.so`</span>, <span class="s">`libssl.dylib`</span>, <span class="k">or</span> <span class="s">`libcrypto.so`</span>.
+- <span class="t">Function</span> <span class="f">pointers</span> (<span class="s">`SSL_CTX_new`</span>, <span class="s">`SSL_connect`</span>, etc.) are resolved via <span class="s">`dlsym()`</span>.
+- <span class="t">If</span> <span class="t">OpenSSL</span> is <span class="k">not</span> present on the host system, calls to <span class="t">HTTPS</span> return a runtime error <span class="k">result</span>, but <span class="t">HTTP</span>/<span class="n">1.1</span> over plain <span class="t">TCP</span> remains fully functional.
+
+---
+
+## <span class="n">8</span>. <span class="t">Manifest</span> <span class="t">Pipeline</span>, <span class="t">Package</span> <span class="t">CLI</span>, &amp; <span class="t">Two</span>-<span class="t">Phase</span> <span class="t">Incremental</span> <span class="t">Driver</span> (<span class="s">`internal/manifest`</span>, <span class="s">`internal/driver`</span>)
+
+### <span class="n">8.1</span> <span class="t">Zero</span>-<span class="t">Dependency</span> <span class="t">TOML</span>, <span class="t">Lockfile</span>, <span class="t">Index</span>, &amp; <span class="t">MVS</span> <span class="t">Pipeline</span> (<span class="s">`internal/manifest`</span>)
+
+<span class="t">All</span> package <span class="f">metadata</span> (<span class="s">`lowlight.toml`</span>, <span class="s">`lowlight.lock`</span>, <span class="k">and</span> decentralized static package indexes) shares one zero-dependency <span class="t">TOML</span> parser, canonical formatter, <span class="k">and</span> comment-preserving surgical <span class="f">mutator</span> (<span class="s">`internal/manifest/toml.go`</span>):
+- **<span class="t">Root</span> &amp; <span class="t">Workspace</span> <span class="t">Discovery</span> (<span class="s">`manifest.go`</span>):** <span class="t">Walks</span> upward to locate <span class="s">`lowlight.toml`</span> <span class="k">and</span> any enclosing <span class="s">`[workspace]`</span> <span class="f">root</span> (<span class="s">`members`</span> glob expansion + <span class="s">`exclude`</span>), strictly decoupled from <span class="s">`LOWLIGHT_ROOT`</span> / <span class="s">`StdDir`</span> standard-library lookup.
+- **<span class="t">SemVer</span> &amp; <span class="t">Decentralized</span> <span class="t">Static</span> <span class="t">Index</span> (<span class="s">`semver.go`</span>, <span class="s">`lock_index.go`</span>):** <span class="t">Parses</span> <span class="t">SemVer</span> <span class="n">2.0</span> versions <span class="k">and</span> comparator <span class="f">constraints</span> (<span class="s">`^`</span>, <span class="s">`~`</span>, <span class="s">`=`</span>, <span class="s">`&lt;`</span>, <span class="s">`&lt;=`</span>, <span class="s">`&gt;`</span>, <span class="s">`&gt;=`</span>, <span class="s">`*`</span>, intersections), fetches remote static <span class="t">TOML</span> <span class="f">indexes</span> (<span class="s">`[versions.&quot;&lt;semver&gt;&quot;]`</span> with <span class="s">`yanked`</span>), <span class="k">and</span> selects versions deterministically via **<span class="t">Minimal</span> <span class="t">Version</span> <span class="t">Selection</span> (<span class="t">MVS</span>)**.
+- **<span class="t">Safe</span> <span class="t">Fetching</span>, <span class="t">Caching</span>, &amp; <span class="t">Precedence</span> (<span class="s">`fetch.go`</span>, <span class="s">`resolve.go`</span>):** <span class="t">Enforces</span> <span class="t">HTTPS</span> <span class="k">for</span> remote <span class="f">endpoints</span> (allowing loopback <span class="t">HTTP</span> <span class="k">for</span> local testing), verifies exact <span class="s">`sha256:&lt;64-hex&gt;`</span> digests, extracts <span class="s">`.tar.gz`</span>/<span class="s">`.tgz`</span>/<span class="s">`.zip`</span> archives rejecting path <span class="f">traversal</span> (<span class="s">`..`</span>), absolute paths, <span class="k">and</span> symlinks, stores canonical immutable trees <span class="k">in</span> <span class="s">`</span>$<span class="t">LOWLIGHT_CACHE</span><span class="s">/sha256/&lt;hex&gt;/`</span> (default <span class="s">`~/.lowlight/cache`</span>), <span class="k">and</span> enforces strict resolution precedence: root <span class="s">`[overrides]`</span> -&gt; <span class="s">`[workspace]`</span> members -&gt; <span class="s">`./vendor/`</span> -&gt; <span class="s">`lowlight.lock`</span> + cache. <span class="t">Compiler</span>/<span class="t">LSP</span> invocations <span class="t">never</span> perform implicit network <span class="t">I</span>/<span class="t">O</span>.
+- **<span class="t">Target</span> &amp; <span class="t">Format</span> <span class="t">Integration</span> (<span class="s">`target.go`</span>, <span class="s">`internal/format/config.go`</span>):** <span class="t">Matches</span> <span class="s">`--target`</span> triples against <span class="s">`[target.&lt;selector&gt;]`</span> <span class="k">and</span> <span class="t">OS</span>/arch filename suffixes, <span class="k">and</span> loads <span class="s">`[format]`</span> defaults from <span class="s">`lowlight.toml`</span> <span class="k">while</span> preserving <span class="s">`.lowlightfmt`</span> <span class="k">for</span> manifest-free directories <span class="k">and</span> subdirectory overrides.
+
+### <span class="n">8.2</span> <span class="t">CLI</span> <span class="t">Commands</span> (<span class="s">`cmd/lowlight`</span>)
+
+<span class="t">Inside</span> a <span class="s">`lowlight.toml`</span> project <span class="k">or</span> <span class="s">`[workspace]`</span>, compilation commands <span class="k">default</span> to the current package <span class="k">or</span> workspace <span class="f">root</span> (<span class="s">`-p &lt;pkg&gt;`</span>, <span class="s">`--workspace`</span>, <span class="s">`--locked`</span>, <span class="s">`--offline`</span>), <span class="k">while</span> standalone single-file invocation remains zero-config:
+
+<span class="s">``</span>`bash
 lowlight build     [-o &lt;bin&gt;] [-p &lt;pkg&gt;|--workspace] [--locked] [--offline] [&lt;path&gt;]
 lowlight run       [-p &lt;pkg&gt;] [--locked] [--offline] [&lt;path&gt;] [-- &lt;args...&gt;]
 lowlight test      [-p &lt;pkg&gt;|--workspace] [--locked] [--offline] [-run &lt;regex&gt;] [&lt;path...&gt;]

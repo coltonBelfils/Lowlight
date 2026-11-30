@@ -219,8 +219,9 @@ func (d *DistinctTypeDecl) SetAttributes(a []Attribute) { d.Attributes = a }
 type MethodDecl struct {
 	IsConst        bool   // true when declared with `const`, false when declared with `bind`
 	RecvModule     string // optional imported package qualifier in `bind pkg.Type.method = ...`
-	RecvType       string
-	RecvTypeParams []string
+	RecvType           string
+	RecvTypeParams     []string
+	RecvTypeParamDecls []TypeParam // full declarations including `[N: const Type]` when parsed from source
 	Name           string
 	TypeParams     []TypeParam
 	RecvMode       ReceiverMode

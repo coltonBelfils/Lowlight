@@ -529,6 +529,9 @@ func (r *renderer) heading(sb *strings.Builder, level int, text string) {
 	}
 	r.ids[base]++
 	lv := level + r.opts.ShiftHeadings
+	if lv < 1 {
+		lv = 1
+	}
 	if lv > 6 {
 		lv = 6
 	}

@@ -554,3 +554,130 @@ c_flags = ["-DTRIPLE"]
 		t.Fatalf("expected specificity order [-DUNIX,-DLINUX,-DTRIPLE], got %q", gotFlags)
 	}
 }
+
+func TestPhase8TargetParsingSelectorsAndResolveBuildTarget(t *testing.T) {
+	// H16(1): wasm32-web-wasi must be little-endian, mips-unknown-linux-gnu big-endian.
+	wasm := manifest.ParseTarget("wasm32-web-wasi")
+	if wasm.Endian != "little" || wasm.PtrSize != 4 {
+		t.Fatalf("H16: wasm32-web-wasi = %+v, want little-endian PtrSize=4", wasm)
+	}
+	mips := manifest.ParseTarget("mips-unknown-linux-gnu")
+	if mips.Endian != "big" || mips.PtrSize != 4 {
+		t.Fatalf("H16: mips-unknown-linux-gnu = %+v, want big-endian PtrSize=4", mips)
+	}
+	arm32 := manifest.ParseTarget("arm-unknown-linux-gnueabihf")
+	if arm32.PtrSize != 4 || arm32.Endian != "little" {
+		t.Fatalf("H16: arm-unknown-linux-gnueabihf = %+v, want little-endian PtrSize=4", arm32)
+	}
+	rv32 := manifest.ParseTarget("riscv32-unknown-none")
+	if rv32.PtrSize != 4 {
+		t.Fatalf("H16: riscv32 PtrSize = %d, want 4", rv32.PtrSize)
+	}
+
+	// H16(3) & L8: MatchesSelector aliases, underscore pairs, unix-amd64, and unknown rejection.
+	linAmd64 := manifest.ParseTarget("x86_64-unknown-linux-gnu")
+	macArm64 := manifest.ParseTarget("aarch64-apple-darwin")
+	unk := manifest.ParseTarget("mystery-custom-os")
+
+	for _, sel := range []string{"x86_64", "amd64", "linux_amd64", "linux-x86_64", "unix-amd64", "unix_x86_64"} {
+		if !linAmd64.MatchesSelector(sel) {
+			t.Fatalf("H16: expected %s to match %q", linAmd64.Triple, sel)
+		}
+	}
+	for _, sel := range []string{"aarch64", "arm64", "macos", "macos-aarch64", "darwin_arm64", "unix-arm64"} {
+		if !macArm64.MatchesSelector(sel) {
+			t.Fatalf("H16: expected %s to match %q", macArm64.Triple, sel)
+		}
+	}
+	if unk.MatchesSelector("unknown") || unk.MatchesSelector("unknown-unknown") {
+		t.Fatalf("H16: unknown target must not match unknown selector")
+	}
+
+	// H14: manifest.Resolve honors [build].target when opts.Target is unset.
+	tmp := t.TempDir()
+	winDep := filepath.Join(tmp, "win_dep")
+	if err := os.MkdirAll(winDep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winDep, manifest.ManifestFilename), []byte("[package]\nname = \"win_dep\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winDep, "win_dep.ll"), []byte("const X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appToml := `[package]
+name = "app"
+version = "0.1.0"
+
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.windows.dependencies]
+win_dep = { path = "./win_dep" }
+`
+	if err := os.WriteFile(filepath.Join(tmp, manifest.ManifestFilename), []byte(appToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "main.ll"), []byte("bind main = fn(): {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := manifest.DiscoverProject(tmp)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	res, err := manifest.Resolve(ctx, manifest.ResolveOptions{Offline: true})
+	if err != nil {
+		t.Fatalf("H14 Resolve: %v", err)
+	}
+	if _, ok := res.Packages["win_dep"]; !ok {
+		t.Fatalf("H14: expected [build].target windows dependency win_dep to be resolved, got: %#v", res.Packages)
+	}
+}
+
+func TestCaretZeroConstraint(t *testing.T) {
+	cases := []struct {
+		constraint string
+		accept     []string
+		reject     []string
+	}{
+		{
+			constraint: "^0",
+			accept:     []string{"0.0.0", "0.0.1", "0.5.0", "0.9.9"},
+			reject:     []string{"1.0.0", "1.0.1"},
+		},
+		{
+			constraint: "^0.0",
+			accept:     []string{"0.0.0", "0.0.1", "0.0.9"},
+			reject:     []string{"0.1.0", "1.0.0"},
+		},
+		{
+			constraint: "^0.0.0",
+			accept:     []string{"0.0.0"},
+			reject:     []string{"0.0.1", "0.1.0", "1.0.0"},
+		},
+	}
+	for _, tc := range cases {
+		vc, err := manifest.ParseVersionConstraint(tc.constraint)
+		if err != nil {
+			t.Fatalf("ParseVersionConstraint(%q): %v", tc.constraint, err)
+		}
+		for _, vStr := range tc.accept {
+			v, err := manifest.ParseSemVer(vStr)
+			if err != nil {
+				t.Fatalf("ParseSemVer(%q): %v", vStr, err)
+			}
+			if !vc.Matches(v) {
+				t.Errorf("%q should match %s", tc.constraint, vStr)
+			}
+		}
+		for _, vStr := range tc.reject {
+			v, err := manifest.ParseSemVer(vStr)
+			if err != nil {
+				t.Fatalf("ParseSemVer(%q): %v", vStr, err)
+			}
+			if vc.Matches(v) {
+				t.Errorf("%q should reject %s", tc.constraint, vStr)
+			}
+		}
+	}
+}

@@ -23,5 +23,7 @@ const endian_label = fn() string:
 bind main = fn(): {
 	let v = Vec[2 + 2][items: [4: 1, 2, 3, 4]]
 	println("sum=${v.sum()}")
-	println("${comp.TARGET.ptr_bits}-bit ${endian_label()}")
+	let valid_bits = comp.TARGET.ptr_bits == 32 or comp.TARGET.ptr_bits == 64
+	let valid_endian = endian_label() == "little-endian" or endian_label() == "big-endian"
+	println("target_ok=${valid_bits and valid_endian}")
 }

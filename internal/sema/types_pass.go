@@ -1861,6 +1861,9 @@ func (a *Analyzer) populateEnumVariants(mod *Module, en *types.Enum, td *ast.Enu
 		seen[v.Name] = true
 		vcname := "v_" + types.SanitizeCIdent(v.Name)
 		a.checkAttributes(v.Attributes, nil, v.Span, "enum variant")
+		if v.Value != nil {
+			a.Rep.Errorf(v.Value.GetSpan(), "explicit discriminants are not supported on tagged enum %s", en.String())
+		}
 		if v.PayloadType == nil {
 			en.Variants = append(en.Variants, types.EnumVariant{
 				Name:       v.Name,
@@ -1937,7 +1940,7 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 			a.checkOptionalIdentRule(f.Name, f.IsOpt, fty, f.Span, "struct field")
 		}
 		cname := types.SanitizeCIdent(f.Name)
-		if st.Name == "List" || strings.HasPrefix(st.Name, "List[") || st.Name == "Array" || strings.HasPrefix(st.Name, "Array[") {
+		if st.Lang == "list" || st.Lang == "array" {
 			cname = f.Name
 		}
 		st.Fields = append(st.Fields, types.StructField{
@@ -2337,6 +2340,30 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 				return types.TypeInvalid
 			}
 			return &types.StackArray{Size: sz, Elem: el}
+		}
+
+		// Synthesized generic struct/enum templates from cross-package `@derivable` signatures
+		if genSt := a.synthGenericStructs[v]; genSt != nil {
+			targs, ok := a.resolveGenericArgs(mod, genSt.Mod, genSt.Decl.TypeParams, v.TypeArgs, subst, v.Span, "generic struct", genSt.Decl.Name)
+			if !ok {
+				return types.TypeInvalid
+			}
+			stInst := a.instantiateStruct(genSt, targs, v.Span)
+			if stInst == nil {
+				return types.TypeInvalid
+			}
+			return stInst
+		}
+		if genEn := a.synthGenericEnums[v]; genEn != nil {
+			targs, ok := a.resolveGenericArgs(mod, genEn.Mod, genEn.Decl.TypeParams, v.TypeArgs, subst, v.Span, "generic enum", genEn.Decl.Name)
+			if !ok {
+				return types.TypeInvalid
+			}
+			enInst := a.instantiateEnum(genEn, targs, v.Span)
+			if enInst == nil {
+				return types.TypeInvalid
+			}
+			return enInst
 		}
 
 		// Generic struct instantiation `Pair[int, string]` or `Matrix[3, 4]`
@@ -3227,8 +3254,7 @@ func (a *Analyzer) isIndexableType(t types.Type) bool {
 		if a.isStdPoolStruct(v) {
 			return false
 		}
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) ||
-			(v.Name == "Array" || strings.HasPrefix(v.Name, "Array[")) {
+		if v.Lang == "list" || v.Lang == "array" {
 			return true
 		}
 		fiGet := a.LookupMethod(v, "get", nil, diag.Span{})
@@ -3286,10 +3312,10 @@ func (a *Analyzer) indexableItemType(t types.Type) types.Type {
 		}
 		return types.TypeInvalid
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) >= 1 {
+		if v.Lang == "list" && len(v.TypeArgs) >= 1 {
 			return v.TypeArgs[0]
 		}
-		if (v.Name == "Array" || strings.HasPrefix(v.Name, "Array[")) && len(v.TypeArgs) >= 1 {
+		if v.Lang == "array" && len(v.TypeArgs) >= 1 {
 			return v.TypeArgs[len(v.TypeArgs)-1]
 		}
 		if fi := a.LookupMethod(v, "get", nil, diag.Span{}); fi != nil {
@@ -4787,14 +4813,10 @@ func (a *Analyzer) RegisterVTable(concrete types.Type, ifc *types.Interface) {
 }
 
 func (a *Analyzer) supportsToString(t types.Type) bool {
-	return a.supportsToStringVisited(t, make(map[types.Type]bool))
-}
-
-func (a *Analyzer) supportsToStringVisited(t types.Type, seen map[types.Type]bool) bool {
 	// Check a set's or map's element types before instantiating its `to_string`,
 	// whose body calls `to_string` on them.
 	if view := types.CollView(t); view != t {
-		return a.supportsToStringVisited(view, seen) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
+		return a.supportsToString(view) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
 	}
 	if a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil {
 		return true
@@ -4811,24 +4833,24 @@ func (a *Analyzer) supportsToStringVisited(t types.Type, seen map[types.Type]boo
 	case *types.Enum:
 		return false // only through a `to_string` method (`@derive(Printable)`)
 	case *types.Distinct:
-		return a.supportsToStringVisited(v.Base, seen)
+		return a.supportsToString(v.Base)
 	case *types.Vector:
-		return a.supportsToStringVisited(v.Elem, seen)
+		return a.supportsToString(v.Elem)
 	case *types.StackArray:
-		return a.supportsToStringVisited(v.Elem, seen)
+		return a.supportsToString(v.Elem)
 	case *types.Tuple:
 		for _, el := range v.Elems {
-			if !a.supportsToStringVisited(el, seen) {
+			if !a.supportsToString(el) {
 				return false
 			}
 		}
 		return true
 	case *types.Set:
-		return a.supportsToStringVisited(v.Elem, seen)
+		return a.supportsToString(v.Elem)
 	case *types.Map:
-		return a.supportsToStringVisited(v.Key, seen) && a.supportsToStringVisited(v.Value, seen)
+		return a.supportsToString(v.Key) && a.supportsToString(v.Value)
 	case *types.Optional:
-		return a.supportsToStringVisited(v.Elem, seen)
+		return a.supportsToString(v.Elem)
 	case *types.Interface:
 		return v == a.Prog.IfacePrintable
 	default:
@@ -4837,17 +4859,13 @@ func (a *Analyzer) supportsToStringVisited(t types.Type, seen map[types.Type]boo
 }
 
 func (a *Analyzer) supportsCopy(t types.Type) bool {
-	return a.supportsCopyVisited(t, make(map[types.Type]bool))
-}
-
-func (a *Analyzer) supportsCopyVisited(t types.Type, seen map[types.Type]bool) bool {
 	if t.IsPlain() {
 		return true
 	}
 	// Check a set's or map's element types before instantiating its `copy`,
 	// whose body copies them.
 	if view := types.CollView(t); view != t {
-		return a.supportsCopyVisited(view, seen) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
+		return a.supportsCopy(view) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
 	}
 	if a.LookupMethod(t, "copy", nil, diag.Span{}) != nil {
 		return true
@@ -4859,24 +4877,24 @@ func (a *Analyzer) supportsCopyVisited(t types.Type, seen map[types.Type]bool) b
 	case *types.Primitive:
 		return v.Kind == types.PrimString
 	case *types.Vector:
-		return a.supportsCopyVisited(v.Elem, seen)
+		return a.supportsCopy(v.Elem)
 	case *types.StackArray:
-		return a.supportsCopyVisited(v.Elem, seen)
+		return a.supportsCopy(v.Elem)
 	case *types.Tuple:
 		for _, el := range v.Elems {
-			if !a.supportsCopyVisited(el, seen) {
+			if !a.supportsCopy(el) {
 				return false
 			}
 		}
 		return true
 	case *types.Set:
-		return a.supportsCopyVisited(v.Elem, seen)
+		return a.supportsCopy(v.Elem)
 	case *types.Map:
-		return a.supportsCopyVisited(v.Key, seen) && a.supportsCopyVisited(v.Value, seen)
+		return a.supportsCopy(v.Key) && a.supportsCopy(v.Value)
 	case *types.Optional:
-		return a.supportsCopyVisited(v.Elem, seen)
+		return a.supportsCopy(v.Elem)
 	case *types.Distinct:
-		return a.supportsCopyVisited(v.Base, seen)
+		return a.supportsCopy(v.Base)
 	case *types.Interface:
 		return !v.UsesSelf
 	case *types.Func:

@@ -377,7 +377,9 @@ static inline void ll_print_str(ll_string s, int to_err, int newline) {
 }
 
 static inline void ll_str_ensure_owned_cap(ll_string* s, int64_t needed) {
-    if (needed <= 0 || s->cap >= needed) return;
+    if (needed <= 0) return;
+    if (s->cap <= 0 && needed < s->len + 1) needed = s->len + 1;
+    if (s->cap >= needed) return;
     int64_t new_cap = (s->cap > 0) ? s->cap : 16;
     while (new_cap < needed) {
         if (new_cap >= 4611686018427387904LL) {

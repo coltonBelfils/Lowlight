@@ -984,21 +984,24 @@ bind int.to_json = fn(self) Json: Json.number(Number.int(self))
 
 bind char.to_json = fn(self) Json: Json.string(self.to_string())
 
-bind float.to_json = fn(self) Json: Json.string(self.to_string())
+bind float.to_json = fn(self) Json:
+	if(self - self != 0.0): Json.null else: Json.number(Number.float(self))
 
-bind u8.to_json = fn(self) Json: Json.string(self.to_string())
+bind u8.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u16.to_json = fn(self) Json: Json.string(self.to_string())
+bind u16.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u32.to_json = fn(self) Json: Json.string(self.to_string())
+bind u32.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u64.to_json = fn(self) Json: Json.string(self.to_string())
+bind u64.to_json = fn(self) Json:
+	if(self <= u64(9223372036854775807)): Json.number(Number.int(int(self)))
+	else: Json.number(Number.float(float(self)))
 
-bind i8.to_json = fn(self) Json: Json.string(self.to_string())
+bind i8.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind i16.to_json = fn(self) Json: Json.string(self.to_string())
+bind i16.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind i32.to_json = fn(self) Json: Json.string(self.to_string())
+bind i32.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
 // bind list.to_json = fn(self): Json
 

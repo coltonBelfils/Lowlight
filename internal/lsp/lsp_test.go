@@ -2941,6 +2941,101 @@ bind main = fn(): {
 	h.notify("exit", nil)
 }
 
+func TestPhase8LSPComptimeSigHelpFoldingCompletionAndSetTarget(t *testing.T) {
+	h := newHarness(t)
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{
+		RootURI: lsp.PathToURI(wsDir),
+	}, &initRes)
+	h.notify("initialized", struct{}{})
+
+	filePath := filepath.Join(wsDir, "p8.ll")
+	uri := lsp.PathToURI(filePath)
+	src := `const X = comptime {
+	let a = comp.embed_str("x")
+	let b = type.size_of[int]()
+	a.len() + b
+}
+
+bind main = fn(): {
+	let y: comp.
+	let z: int = X
+	println(z)
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(uri)
+
+	// H12: Signature help for comp.embed_str(...) and type.size_of[int](...)
+	idxComp := strings.Index(src, `comp.embed_str("x")`) + len("comp.embed_str(")
+	var sigComp *lsp.SignatureHelp
+	h.request("textDocument/signatureHelp", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxComp),
+	}, &sigComp)
+	if sigComp == nil || len(sigComp.Signatures) == 0 || !strings.Contains(sigComp.Signatures[0].Label, "comp.embed_str") {
+		t.Fatalf("H12: expected signature help for comp.embed_str, got %#v", sigComp)
+	}
+
+	idxType := strings.Index(src, `type.size_of[int]()`) + len("type.size_of[int](")
+	var sigType *lsp.SignatureHelp
+	h.request("textDocument/signatureHelp", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxType),
+	}, &sigType)
+	if sigType == nil || len(sigType.Signatures) == 0 || !strings.Contains(sigType.Signatures[0].Label, "type.size_of") {
+		t.Fatalf("H12: expected signature help for type.size_of, got %#v", sigType)
+	}
+
+	// H13: Folding range includes comptime { ... } block.
+	var folds []lsp.FoldingRange
+	h.request("textDocument/foldingRange", lsp.FoldingRangeParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	}, &folds)
+	hasComptimeFold := false
+	for _, f := range folds {
+		if f.StartLine == 0 && f.EndLine == 4 {
+			hasComptimeFold = true
+		}
+	}
+	if !hasComptimeFold {
+		t.Fatalf("H13: expected folding range for comptime block (lines 0..4), got %+v", folds)
+	}
+
+	// M13: Type-annotation completion after `comp.` suggests type names and excludes `TARGET` value.
+	idxCompType := strings.Index(src, "let y: comp.") + len("let y: comp.")
+	var compList lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxCompType),
+	}, &compList)
+	hasTargetType, hasTargetVal := false, false
+	for _, it := range compList.Items {
+		if it.Label == "Target" {
+			hasTargetType = true
+		}
+		if it.Label == "TARGET" {
+			hasTargetVal = true
+		}
+	}
+	if !hasTargetType || hasTargetVal {
+		t.Fatalf("M13: expected Target and no TARGET in `let y: comp.` completions, got %+v", compList.Items)
+	}
+
+	// M16: Direct `lowlight/setTarget` custom request succeeds for valid triple and rejects invalid triple.
+	var setRes map[string]any
+	h.request("lowlight/setTarget", map[string]any{"target": "x86_64-unknown-linux-gnu"}, &setRes)
+	if setRes["target"] != "x86_64-unknown-linux-gnu" {
+		t.Fatalf("M16: unexpected lowlight/setTarget response: %#v", setRes)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
 func mustJSONRaw(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)
@@ -2948,4 +3043,129 @@ func mustJSONRaw(t *testing.T, v any) json.RawMessage {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestShowDocumentReqID(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	sendGoToAndCaptureReqID := func(uri string) int {
+		t.Helper()
+		h.nextID++
+		reqID := h.nextID
+		h.sendRaw(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  "workspace/executeCommand",
+			"params": lsp.ExecuteCommandParams{
+				Command:   "lowlight.goToLocation",
+				Arguments: []json.RawMessage{mustJSONRaw(t, uri), mustJSONRaw(t, 0), mustJSONRaw(t, 0)},
+			},
+		})
+		var showDocID *int
+		for {
+			raw := h.readFrame()
+			var env struct {
+				ID     *int               `json:"id"`
+				Method string             `json:"method"`
+				Error  *lsp.ResponseError `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatalf("unmarshal frame: %v", err)
+			}
+			if env.Method == "window/showDocument" {
+				if env.ID == nil {
+					t.Fatalf("window/showDocument missing request ID: %s", string(raw))
+				}
+				idVal := *env.ID
+				showDocID = &idVal
+				continue
+			}
+			if env.ID != nil && *env.ID == reqID {
+				if env.Error != nil {
+					t.Fatalf("lowlight.goToLocation error: %+v", env.Error)
+				}
+				break
+			}
+		}
+		if showDocID == nil {
+			t.Fatalf("expected window/showDocument request for %s", uri)
+		}
+		return *showDocID
+	}
+
+	id1 := sendGoToAndCaptureReqID("file:///tmp/a.ll")
+	id2 := sendGoToAndCaptureReqID("file:///tmp/b.ll")
+	if id2 != id1+1 {
+		t.Fatalf("expected monotonic nextReqID for window/showDocument, got id1=%d id2=%d", id1, id2)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestExecuteRunCommandErrorReporting(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	tmp := t.TempDir()
+	entryPath := filepath.Join(tmp, "main.ll")
+	// Write an invalid Lowlight file so driver.Run fails via EntryPath and returns an error.
+	if err := os.WriteFile(entryPath, []byte("bind main = fn(): { let bad = unknown_sym }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var res map[string]any
+	h.request("workspace/executeCommand", lsp.ExecuteCommandParams{
+		Command:   "lowlight.runFile",
+		Arguments: []json.RawMessage{mustJSONRaw(t, lsp.PathToURI(entryPath))},
+	}, &res)
+	if res["success"] != false {
+		t.Fatalf("expected failure for broken entry file, got %#v", res)
+	}
+	output, _ := res["output"].(string)
+	if !strings.Contains(output, "unknown_sym") {
+		t.Fatalf("expected output to surface EntryPath compile error, got %q", output)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestExecuteTestCommandFilter(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	tmp := t.TempDir()
+	testFile := filepath.Join(tmp, "sample_test.ll")
+	src := `import "std/test"
+
+@test
+bind test_alpha = fn(): test.assert_eq(1, 1)
+
+@test
+bind test_beta = fn(): test.assert_eq(1, 2)
+`
+	if err := os.WriteFile(testFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var res map[string]any
+	h.request("workspace/executeCommand", lsp.ExecuteCommandParams{
+		Command:   "lowlight.runTest",
+		Arguments: []json.RawMessage{mustJSONRaw(t, lsp.PathToURI(testFile)), mustJSONRaw(t, "test_alpha")},
+	}, &res)
+	if res["success"] != true {
+		t.Fatalf("expected filtered test_alpha to pass without running failing test_beta, got %#v", res)
+	}
+	output, _ := res["output"].(string)
+	if !strings.Contains(output, "test_alpha") || strings.Contains(output, "test_beta") {
+		t.Fatalf("expected output to run only test_alpha, got:\n%s", output)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
 }

@@ -392,7 +392,7 @@ func (g *llvmEmitter) llvmType(t types.Type) string {
 		}
 		return "%struct." + v.CName
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			return "%struct.ll_vec_" + v.TypeArgs[0].Mangled()
 		}
 		return "%struct." + v.CName
@@ -447,7 +447,7 @@ func (g *llvmEmitter) emitTypeDefs() {
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				continue
 			}
 			var fieldTypes []string
@@ -1817,103 +1817,7 @@ func (g *llvmEmitter) emitTypeDrop(ptrSlot string, t types.Type) {
 }
 
 func (g *llvmEmitter) emitCopyVal(destAddr, srcAddr string, t types.Type) {
-	if t == nil || t.IsPlain() {
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(t), srcAddr, g.typeAlign(t))
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), r, destAddr, g.typeAlign(t))
-		return
-	}
-	if t.Mangled() == "string" {
-		g.declareHelper("ll_copy_p__string", "void", "ptr, ptr")
-		g.indentLine(1, "call void @ll_copy_p__string(ptr %s, ptr %s)", destAddr, srcAddr)
-		return
-	}
-	if custom := g.prog.Checked.LookupConcreteMethod(t, "copy"); custom != nil {
-		arg := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", arg, g.llvmType(t), srcAddr, g.typeAlign(t))
-		copied := g.newReg()
-		g.indentLine(1, "%s = call %s @%s(%s %s)", copied, g.llvmType(t), custom.CName, g.llvmType(t), arg)
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), copied, destAddr, g.typeAlign(t))
-		return
-	}
-	if opt, ok := t.(*types.Optional); ok {
-		if opt.IsBoxed() {
-			boxPtr := g.newReg()
-			g.indentLine(1, "%s = load ptr, ptr %s, align 8", boxPtr, srcAddr)
-			hasVal := g.newReg()
-			g.indentLine(1, "%s = icmp ne ptr %s, null", hasVal, boxPtr)
-			lSome := g.newBlockLabel("opt.box.copy.some")
-			lNone := g.newBlockLabel("opt.box.copy.none")
-			lCont := g.newBlockLabel("opt.box.copy.cont")
-			g.indentLine(1, "br i1 %s, label %%%s, label %%%s", hasVal, lSome, lNone)
-			g.isTerminated = true
-			g.emitLabel(lSome)
-			newBox := g.newReg()
-			g.indentLine(1, "%s = call ptr @ll_alloc(i64 %d)", newBox, g.typeSize(opt.Elem))
-			g.emitCopyVal(newBox, boxPtr, opt.Elem)
-			g.indentLine(1, "store ptr %s, ptr %s, align 8", newBox, destAddr)
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-			g.emitLabel(lNone)
-			g.indentLine(1, "store ptr null, ptr %s, align 8", destAddr)
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-			g.emitLabel(lCont)
-			return
-		}
-		pHasSrc := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHasSrc, g.llvmType(opt), srcAddr)
-		hasVal := g.newReg()
-		g.indentLine(1, "%s = load i1, ptr %s, align 1", hasVal, pHasSrc)
-		pHasDest := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHasDest, g.llvmType(opt), destAddr)
-		g.indentLine(1, "store i1 %s, ptr %s, align 1", hasVal, pHasDest)
-		lSome := g.newBlockLabel("opt.copy.some")
-		lNone := g.newBlockLabel("opt.copy.none")
-		lCont := g.newBlockLabel("opt.copy.cont")
-		g.indentLine(1, "br i1 %s, label %%%s, label %%%s", hasVal, lSome, lNone)
-		g.isTerminated = true
-		g.emitLabel(lSome)
-		pValSrc := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pValSrc, g.llvmType(opt), srcAddr)
-		pValDest := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pValDest, g.llvmType(opt), destAddr)
-		g.emitCopyVal(pValDest, pValSrc, opt.Elem)
-		g.indentLine(1, "br label %%%s", lCont)
-		g.isTerminated = true
-		g.emitLabel(lNone)
-		g.indentLine(1, "br label %%%s", lCont)
-		g.isTerminated = true
-		g.emitLabel(lCont)
-		return
-	}
-	if st, ok := t.(*types.Struct); ok {
-		for i, f := range st.Fields {
-			srcField := g.newReg()
-			destField := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", srcField, g.llvmType(st), srcAddr, i)
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", destField, g.llvmType(st), destAddr, i)
-			g.emitCopyVal(destField, srcField, f.Type)
-		}
-		return
-	}
-	if tup, ok := t.(*types.Tuple); ok {
-		for i, el := range tup.Elems {
-			srcField := g.newReg()
-			destField := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", srcField, g.llvmType(tup), srcAddr, i)
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", destField, g.llvmType(tup), destAddr, i)
-			g.emitCopyVal(destField, srcField, el)
-		}
-		return
-	}
-	if d, ok := t.(*types.Distinct); ok {
-		g.emitCopyVal(destAddr, srcAddr, d.Base)
-		return
-	}
-	fn := "ll_copy_p__" + t.Mangled()
-	g.declareHelper(fn, "void", "ptr, ptr")
-	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, destAddr, srcAddr)
+	g.emitValueCopyInline(destAddr, srcAddr, t)
 }
 
 func (g *llvmEmitter) declareHelper(fn, retTy, paramTypes string) {
@@ -2986,7 +2890,7 @@ func (g *llvmEmitter) isFloat(t types.Type) bool {
 
 func (g *llvmEmitter) isUnsigned(t types.Type) bool {
 	if prim := types.UnderlyingPrimitive(t); prim != nil {
-		return prim.IsUnsignedInt()
+		return prim.IsUnsignedInt() || prim.Kind == types.PrimBool || prim.Kind == types.PrimChar
 	}
 	return false
 }
@@ -3388,6 +3292,16 @@ func (g *llvmEmitter) emitCastOp(val string, from, to types.Type) string {
 	if fromIsPtr && toIsPtr {
 		return val
 	}
+	if toTyStr == "i1" {
+		if fromIsPtr {
+			g.indentLine(1, "%s = icmp ne ptr %s, null", r, val)
+		} else if g.isFloat(from) {
+			g.indentLine(1, "%s = fcmp une %s %s, 0.0", r, fromTyStr, val)
+		} else {
+			g.indentLine(1, "%s = icmp ne %s %s, 0", r, fromTyStr, val)
+		}
+		return r
+	}
 	if fromIsPtr && !toIsPtr {
 		g.indentLine(1, "%s = ptrtoint ptr %s to %s", r, val, toTyStr)
 		return r
@@ -3402,6 +3316,15 @@ func (g *llvmEmitter) emitCastOp(val string, from, to types.Type) string {
 
 	fromIsFloat := g.isFloat(from)
 	toIsFloat := g.isFloat(to)
+
+	if fromTyStr == "i1" {
+		if toIsFloat {
+			g.indentLine(1, "%s = uitofp i1 %s to %s", r, val, toTyStr)
+		} else {
+			g.indentLine(1, "%s = zext i1 %s to %s", r, val, toTyStr)
+		}
+		return r
+	}
 
 	if fromIsFloat && toIsFloat {
 		if fromSize < toSize {
@@ -3715,48 +3638,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
 			g.declareHelper(wrapper, "void", "ptr, ptr")
 			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", wrapper, resSlot, vecAddr)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_set_insert__") && len(call.Args) == 2 {
-			setAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_set_insert__")
-			wrapper := "ll_set_insert_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, setAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_set_remove__") && len(call.Args) == 2 {
-			setAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_set_remove__")
-			wrapper := "ll_set_remove_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, setAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_insert__") && len(call.Args) == 3 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			valAddr := g.emitLValueAddr(call.Args[2])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_insert__")
-			wrapper := "ll_map_insert_p__" + mangled
-			g.declareHelper(wrapper, "void", "ptr, ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, ptr %s)", wrapper, mapAddr, keyAddr, valAddr)
-			return "void"
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_remove__") && len(call.Args) == 2 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_remove__")
-			wrapper := "ll_map_remove_p__" + mangled
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, ptr %s)", wrapper, resSlot, mapAddr, keyAddr)
 			r := g.newReg()
 			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
 			return r
@@ -4096,8 +3977,17 @@ func (g *llvmEmitter) emitMain() {
 		for _, loc := range gl.Locals {
 			slot := fmt.Sprintf("%%g%d.%s.slot", gi, loc.CName)
 			g.localSlots[loc] = slot
-			headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align 8\n", slot, g.llvmType(loc.Type)))
-			initSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align 8\n", g.llvmType(loc.Type), slot))
+			locTy := g.llvmType(loc.Type)
+			locAlign := 8
+			if loc.IsMutPtr {
+				locTy = "ptr"
+			} else if a := g.typeAlign(loc.Type); a > 0 {
+				locAlign = a
+			}
+			headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align %d\n", slot, locTy, locAlign))
+			if !loc.NoZeroInit {
+				initSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align %d\n", locTy, slot, locAlign))
+			}
 			if loc.MovedFlag != "" {
 				flagSlot := fmt.Sprintf("%%g%d.%s.slot", gi, loc.MovedFlag)
 				g.movedSlots[loc.MovedFlag] = flagSlot

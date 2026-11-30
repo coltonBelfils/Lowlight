@@ -157,7 +157,7 @@
 <tr><td><code>@derive(Equatable, ...)</code></td><td>struct, enum</td><td>derives the listed interfaces (<a href="the-prelude.html#122-deriving-methods">§12.2</a>)</td></tr>
 <tr><td><code>@derivable(m: fn_path, ...)</code></td><td>interface</td><td>names generic derivation functions for <code>@derive</code> (<a href="the-prelude.html#122-deriving-methods">§12.2</a>)</td></tr>
 <tr><td><code>@comptime_only</code></td><td><code>const</code> decl, type</td><td>available only at compile time (never emitted or callable at runtime)</td></tr>
-<tr><td><code>@comptime_limit(steps: N, memory: M)</code></td><td><code>const</code> decl</td><td>override the default compile-time step (<code>1_000_000</code>) and memory (<code>64 MB</code>) budgets (single integer <code>@comptime_limit(N)</code> sets steps)</td></tr>
+<tr><td><code>@comptime_limit(steps: N, memory: M, unroll: U)</code></td><td><code>const</code> decl</td><td>override the default compile-time step (<code>1_000_000</code>), memory (<code>64 MB</code>), and loop-unroll budgets (single integer <code>@comptime_limit(N)</code> sets steps)</td></tr>
 <tr><td><code>@lang(&quot;name&quot;)</code></td><td>prelude declaration</td><td>binds a language hook (prelude only)</td></tr>
 </tbody>
 </table></div>

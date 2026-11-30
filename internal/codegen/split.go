@@ -289,7 +289,7 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 				}
 			}
 		case *types.Struct:
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				markType(&types.Vector{Elem: v.TypeArgs[0]})
 			}
 			for _, f := range v.Fields {

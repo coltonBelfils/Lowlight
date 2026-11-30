@@ -443,3 +443,19 @@ func TestLexerConstAndComptimeKeywordsAndASI(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase8LexerStrayCloseDelimRecovery(t *testing.T) {
+	// L4: Stray ')' inside a block must not pop the enclosing '{' and disable ASI inside the block.
+	src := "bind main = fn(): {\n\tlet a = 1)\n\tlet b = 2\n}\n"
+	rep := diag.NewReporter()
+	toks := lexer.Lex("stray.ll", src, rep)
+	semiCount := 0
+	for _, tk := range toks {
+		if tk.Kind == token.Semi {
+			semiCount++
+		}
+	}
+	if semiCount < 2 {
+		t.Fatalf("L4: expected ASI semicolons to continue after stray ')', got %d semis (tokens: %v)", semiCount, toks)
+	}
+}

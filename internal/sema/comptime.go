@@ -657,19 +657,23 @@ func (s *ctState) unwindInfoFor(uw *ast.UnwindStmt) *UnwindInfo {
 	return nil
 }
 
-func isStdLibFile(file string) bool {
-	if file == "" {
+func (s *ctState) isStdLibFile(file string) bool {
+	if file == "" || s == nil || s.a == nil || s.a.Prog == nil || s.a.Prog.StdDir == "" {
 		return false
 	}
-	slashed := filepath.ToSlash(file)
-	return strings.Contains(slashed, "/std/") || strings.HasPrefix(slashed, "std/")
+	stdDir := filepath.Clean(s.a.Prog.StdDir)
+	cleanFile := filepath.Clean(file)
+	if cleanFile == stdDir {
+		return true
+	}
+	return strings.HasPrefix(cleanFile, stdDir+string(filepath.Separator))
 }
 
-func isStdFrame(fr ctFrame) bool {
+func (s *ctState) isStdFrame(fr ctFrame) bool {
 	if fr.mod != nil && fr.mod.Pkg != nil && fr.mod.Pkg.IsStd {
 		return true
 	}
-	return isStdLibFile(fr.callSpan.Start.File)
+	return s.isStdLibFile(fr.callSpan.Start.File)
 }
 
 func ctFrameDisplayName(fr ctFrame) string {
@@ -703,9 +707,9 @@ func (s *ctState) reportAbort(sig ctSignal, rootSpan diag.Span) {
 	emitTop := len(frames) - 1
 	if sig.liftedIdx >= 0 && sig.liftedIdx < len(frames) {
 		emitTop = sig.liftedIdx - 1
-	} else if isStdLibFile(origSpan.Start.File) || (len(frames) > 0 && isStdFrame(frames[len(frames)-1])) {
+	} else if s.isStdLibFile(origSpan.Start.File) || (len(frames) > 0 && s.isStdFrame(frames[len(frames)-1])) {
 		for i := len(frames) - 1; i >= 0; i-- {
-			if frames[i].callSpan.Start.File != "" && !isStdFrame(frames[i]) {
+			if frames[i].callSpan.Start.File != "" && !s.isStdFrame(frames[i]) {
 				primarySpan = frames[i].callSpan
 				related = append(related, diag.RelatedInfo{
 					Span:    origSpan,
@@ -1928,11 +1932,7 @@ func setStructElems(v *ctVal) ([]*ctVal, bool) {
 }
 
 func arrayStructElems(v *ctVal) ([]*ctVal, bool) {
-	if v == nil || v.kind != ctStruct || v.st == nil || v.st.ty == nil {
-		return nil, false
-	}
-	name := v.st.ty.Name
-	if name != "Array" && !strings.HasPrefix(name, "Array[") {
+	if v == nil || v.kind != ctStruct || v.st == nil || v.st.ty == nil || v.st.ty.Lang != "array" {
 		return nil, false
 	}
 	dataV := v.st.fields["data"]
@@ -2696,7 +2696,7 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 			if sig.kind != sigNone {
 				return sig
 			}
-			return s.dropValue(dt.Base, val, span)
+			return s.dropValue(dt.Base, cur, span)
 		}
 		return s.dropValue(dt.Base, val, span)
 	}
@@ -3140,6 +3140,7 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 	}
 	if tv.Sym.ConstVal != nil {
 		if cv, ok := tv.Sym.ConstVal.(*ctVal); ok {
+			a.propagateSymEmbeds(tv.Sym)
 			return cv, true
 		}
 	}
@@ -3247,6 +3248,8 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 		}
 	}
 	freezeCtVal(val)
+	tv.Sym.ConstEmbeds = dedupeEmbeddedInfos(localEmbeds)
+	tv.Sym.ConstAttemptedEmbeds = dedupeStrings(localAttempted)
 	if a.ideMode && a.errorCount() == errsBefore {
 		a.storeCachedPkgConst(tv, val, localEmbeds, localAttempted)
 	}
@@ -3453,7 +3456,7 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 		}
 		if val.kind == ctStruct {
 			if _, _, ok := listStructBytes(val); ok {
-				return ""
+				return a.validateCrossTypeOnly(t.Elem, seen)
 			}
 			if elems, ok := listStructElems(val); ok && len(elems) > 0 {
 				for _, el := range elems {
@@ -3521,7 +3524,7 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 			}
 			if val.kind == ctStruct {
 				if _, _, ok := listStructBytes(val); ok {
-					return ""
+					return a.validateCrossTypeOnly(elemTy, seen)
 				}
 				if elems, ok := listStructElems(val); ok && len(elems) > 0 {
 					for _, el := range elems {
@@ -5414,6 +5417,7 @@ func (s *ctState) evalIdent(v *ast.IdentExpr) (*ctVal, ctSignal) {
 		}
 		if sym.ConstVal != nil {
 			if cv, ok := sym.ConstVal.(*ctVal); ok {
+				s.a.propagateSymEmbeds(sym)
 				return cv.clone(), okSig()
 			}
 		}
@@ -5461,6 +5465,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 			}
 			if sym.ConstVal != nil {
 				if cv, ok := sym.ConstVal.(*ctVal); ok {
+					s.a.propagateSymEmbeds(sym)
 					return cv.clone(), okSig()
 				}
 			}
@@ -5504,6 +5509,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 			}
 			if sym.ConstVal != nil {
 				if cv, ok := sym.ConstVal.(*ctVal); ok {
+					s.a.propagateSymEmbeds(sym)
 					return cv.clone(), okSig()
 				}
 			}
@@ -6595,6 +6601,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 			} else {
 				sym := s.a.lookupTopSymbol(s.curMod(), "", ie.OptVar)
 				if sym != nil && sym.ConstVal != nil {
+					s.a.propagateSymEmbeds(sym)
 					condVal, _ = sym.ConstVal.(*ctVal)
 				}
 			}
@@ -8925,11 +8932,17 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 		canonicalTarget = canon
 	}
 
+	embedMemSig := func(size int64) ctSignal {
+		sig := abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %s; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, size, remaining, formatComptimeMemSize(limit))
+		sig.isIDECap = s.ideMemCapped
+		return sig
+	}
+
 	var data []byte
 	if ov, hasOv := s.a.lookupEmbedOverlay(joined, canonicalTarget); hasOv {
 		if remaining < 0 || int64(len(ov)) > remaining {
 			s.a.recordAttemptedEmbed(canonicalTarget)
-			return nil, abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %s; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, len(ov), remaining, formatComptimeMemSize(limit))
+			return nil, embedMemSig(int64(len(ov)))
 		}
 		data = []byte(ov)
 	} else {
@@ -8961,7 +8974,7 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 		if remaining < 0 || info.Size() > remaining {
 			_ = f.Close()
 			s.a.recordAttemptedEmbed(canonicalTarget)
-			return nil, abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %s; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, info.Size(), remaining, formatComptimeMemSize(limit))
+			return nil, embedMemSig(info.Size())
 		}
 		readData, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
 		_ = f.Close()
@@ -8971,7 +8984,7 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 		}
 		if int64(len(readData)) > remaining {
 			s.a.recordAttemptedEmbed(canonicalTarget)
-			return nil, abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %s; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, len(readData), remaining, formatComptimeMemSize(limit))
+			return nil, embedMemSig(int64(len(readData)))
 		}
 		data = readData
 	}
@@ -9252,6 +9265,12 @@ func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 		rv, sig := s.evalExpr(call.Args[1])
 		if sig.kind != sigNone {
 			return nil, sig
+		}
+		if lv != nil && lv.kind == ctFloat && math.IsNaN(lv.f) {
+			return lv.clone(), okSig()
+		}
+		if rv != nil && rv.kind == ctFloat && math.IsNaN(rv.f) {
+			return rv.clone(), okSig()
 		}
 		cmp, okCmp := lv.cmpValOk(rv)
 		if !okCmp {
@@ -10906,6 +10925,7 @@ func (s *ctState) evalCompElemsOf(ty types.Type, span diag.Span) (*ctVal, ctSign
 		return nil, abortSig(span, "`comp.ElemInfo` is not available")
 	}
 	var elemTypes []types.Type
+	charged := false
 	switch v := ty.(type) {
 	case *types.Tuple:
 		elemTypes = v.Elems
@@ -10919,6 +10939,7 @@ func (s *ctState) evalCompElemsOf(ty types.Type, span diag.Span) (*ctVal, ctSign
 		if sig := s.allocMem(v.Size*ctValMemCost, span); sig.kind != sigNone {
 			return nil, sig
 		}
+		charged = true
 		elemTypes = make([]types.Type, v.Size)
 		for i := range elemTypes {
 			elemTypes[i] = v.Elem
@@ -10926,7 +10947,7 @@ func (s *ctState) evalCompElemsOf(ty types.Type, span diag.Span) (*ctVal, ctSign
 	default:
 		return nil, abortSig(span, "`comp.elems_of` requires a tuple or fixed array `[N: T]`")
 	}
-	if len(elemTypes) > 0 {
+	if !charged && len(elemTypes) > 0 {
 		if sig := s.chargeBulkSteps(int64(len(elemTypes)), span); sig.kind != sigNone {
 			return nil, sig
 		}

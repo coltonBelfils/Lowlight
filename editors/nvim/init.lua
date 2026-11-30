@@ -535,7 +535,8 @@ function _G.LowlightIndent(lnum)
     decl = decl + 1
   end
   local dline = vim.fn.getline(decl)
-  if depth == 0 and (starts_with_word(dline, 'bind') or starts_with_word(dline, 'define')
+  if depth == 0 and (starts_with_word(dline, 'bind') or starts_with_word(dline, 'const')
+      or starts_with_word(dline, 'comptime') or starts_with_word(dline, 'define')
       or starts_with_word(dline, 'import') or starts_with_word(dline, 'extern') or dline:match('^%s*@')) then
     return 0
   end

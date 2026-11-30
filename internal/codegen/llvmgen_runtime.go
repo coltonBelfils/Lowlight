@@ -846,11 +846,20 @@ entry:
 
 define internal void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed) {
 entry:
+    %%nonpos = icmp sle i64 %%needed, 0
+    br i1 %%nonpos, label %%done, label %%check
+check:
     %%p_data = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
     %%p_len = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 1
     %%p_cap = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 2
+    %%len0 = load i64, ptr %%p_len, align 8
     %%cap = load i64, ptr %%p_cap, align 8
-    %%ok = icmp sge i64 %%cap, %%needed
+    %%is_view0 = icmp sle i64 %%cap, 0
+    %%min_view = add i64 %%len0, 1
+    %%need_small = icmp slt i64 %%needed, %%min_view
+    %%clamp = and i1 %%is_view0, %%need_small
+    %%eff_needed = select i1 %%clamp, i64 %%min_view, i64 %%needed
+    %%ok = icmp sge i64 %%cap, %%eff_needed
     br i1 %%ok, label %%done, label %%grow
 grow:
     %%has_cap = icmp sgt i64 %%cap, 0
@@ -860,7 +869,7 @@ grow:
     br label %%loop_cond
 loop_cond:
     %%cur_cap = load i64, ptr %%ncap_slot, align 8
-    %%more = icmp slt i64 %%cur_cap, %%needed
+    %%more = icmp slt i64 %%cur_cap, %%eff_needed
     br i1 %%more, label %%loop_body, label %%loop_end
 loop_body:
     %%cap_big = icmp sge i64 %%cur_cap, 4611686018427387904
@@ -870,13 +879,13 @@ cap_double:
     store i64 %%dbl, ptr %%ncap_slot, align 8
     br label %%loop_cond
 cap_clamp:
-    store i64 %%needed, ptr %%ncap_slot, align 8
+    store i64 %%eff_needed, ptr %%ncap_slot, align 8
     br label %%loop_end
 loop_end:
     %%new_cap = load i64, ptr %%ncap_slot, align 8
     %%data = load ptr, ptr %%p_data, align 8
     %%len = load i64, ptr %%p_len, align 8
-    %%is_view = icmp eq i64 %%cap, 0
+    %%is_view = icmp sle i64 %%cap, 0
     br i1 %%is_view, label %%from_view, label %%from_owned
 from_view:
     %%buf = call ptr @ll_alloc(i64 %%new_cap)
@@ -3466,8 +3475,6 @@ func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
 		"ll_vec_clear__" + mangled,
 		"ll_vec_slice_view_p__" + mangled,
 		"ll_vec_reserve__" + mangled,
-		"ll_vec_remove__" + mangled,
-		"ll_vec_swap_remove__" + mangled,
 	}
 	if CanCopyType(g.prog, elem) {
 		fns = append(fns, "ll_vec_get__"+mangled)
@@ -3486,9 +3493,21 @@ func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
 	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
 	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
 	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%is_view = icmp eq i64 %%cap, 0")
+	g.indentLine(1, "%%is_view = icmp sle i64 %%cap, 0")
 	g.indentLine(1, "br i1 %%is_view, label %%from_view, label %%chk_grow")
 	g.line("from_view:")
+	g.indentLine(1, "%%has_elems = icmp sgt i64 %%len, 0")
+	g.indentLine(1, "%%has_ptr = icmp ne ptr %%data, null")
+	g.indentLine(1, "%%do_cp = and i1 %%has_elems, %%has_ptr")
+	if !CanCopyType(g.prog, elem) && !elem.IsPlain() {
+		g.indentLine(1, "br i1 %%do_cp, label %%view_panic, label %%view_alloc")
+		g.line("view_panic:")
+		nonCopyViewSym := g.internString("cannot clone vector view of non-Copyable elements").symbol
+		coreSym := g.internString("<core>").symbol
+		g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr %s, i32 0)", nonCopyViewSym, coreSym)
+		g.indentLine(1, "unreachable")
+		g.line("view_alloc:")
+	}
 	g.indentLine(1, "%%c_init = select i1 true, i64 4, i64 4")
 	g.indentLine(1, "%%need1 = icmp slt i64 4, %%min_cap")
 	g.indentLine(1, "%%nc1 = select i1 %%need1, i64 %%min_cap, i64 4")
@@ -3497,12 +3516,9 @@ func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
 	g.indentLine(1, "%%sz_p = getelementptr %s, ptr null, i64 %%nc", elemTyStr)
 	g.indentLine(1, "%%tot = ptrtoint ptr %%sz_p to i64")
 	g.indentLine(1, "%%nd = call ptr @ll_alloc(i64 %%tot)")
-	g.indentLine(1, "%%has_elems = icmp sgt i64 %%len, 0")
-	g.indentLine(1, "%%has_ptr = icmp ne ptr %%data, null")
-	g.indentLine(1, "%%do_cp = and i1 %%has_elems, %%has_ptr")
-	g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
-	g.line("view_copy:")
 	if CanCopyType(g.prog, elem) && !elem.IsPlain() {
+		g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
+		g.line("view_copy:")
 		g.indentLine(1, "%%idx = alloca i64, align 8")
 		g.indentLine(1, "store i64 0, ptr %%idx, align 8")
 		g.indentLine(1, "br label %%vc_cond")
@@ -3518,15 +3534,14 @@ func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
 		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
 		g.indentLine(1, "br label %%vc_cond")
 	} else if elem.IsPlain() {
+		g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
+		g.line("view_copy:")
 		g.indentLine(1, "%%cp_p = getelementptr %s, ptr null, i64 %%len", elemTyStr)
 		g.indentLine(1, "%%cp_bytes = ptrtoint ptr %%cp_p to i64")
 		g.indentLine(1, "call void @llvm.memcpy.p0.p0.i64(ptr %%nd, ptr %%data, i64 %%cp_bytes, i1 false)")
 		g.indentLine(1, "br label %%view_done")
 	} else {
-		nonCopyViewSym := g.internString("cannot clone vector view of non-Copyable elements").symbol
-		coreSym := g.internString("<core>").symbol
-		g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr %s, i32 0)", nonCopyViewSym, coreSym)
-		g.indentLine(1, "unreachable")
+		g.indentLine(1, "br label %%view_done")
 	}
 	g.line("view_done:")
 	g.indentLine(1, "store ptr %%nd, ptr %%p_data, align 8")
@@ -3805,86 +3820,6 @@ do_res:
 done:
     ret void
 }`, mangled, tyStr, mangled)
-
-	// 8. remove
-	g.line(`define internal %s @ll_vec_remove__%s(ptr %%v, i64 %%idx, i64 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i64 %%check, 0
-    br i1 %%do_chk, label %%chk, label %%after_chk
-chk:
-    call i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
-    br label %%after_chk
-after_chk:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%is_view = icmp eq i64 %%cap, 0
-    br i1 %%is_view, label %%ensure_own, label %%do_rem
-ensure_own:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)
-    br label %%do_rem
-do_rem:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx
-    %%out = load %s, ptr %%ep, align %d
-    %%tail = sub i64 %%len, %%idx
-    %%tail_dec = sub i64 %%tail, 1
-    %%has_tail = icmp sgt i64 %%tail_dec, 0
-    br i1 %%has_tail, label %%shift, label %%finish
-shift:
-    %%idx_p1 = add i64 %%idx, 1
-    %%next_p = getelementptr inbounds %s, ptr %%data, i64 %%idx_p1
-    %%sz_p = getelementptr %s, ptr null, i64 %%tail_dec
-    %%tail_bytes = ptrtoint ptr %%sz_p to `+g.cSizeType()+`
-    call ptr @memmove(ptr %%ep, ptr %%next_p, `+g.cSizeType()+` %%tail_bytes)
-    br label %%finish
-finish:
-    %%nlen = sub i64 %%len, 1
-    store i64 %%nlen, ptr %%p_len, align 8
-    %%tail_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    store %s zeroinitializer, ptr %%tail_p, align %d
-    ret %s %%out
-}`, elemTyStr, mangled, tyStr, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr)
-
-	// 9. swap_remove
-	g.line(`define internal %s @ll_vec_swap_remove__%s(ptr %%v, i64 %%idx, i64 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i64 %%check, 0
-    br i1 %%do_chk, label %%chk, label %%after_chk
-chk:
-    call i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
-    br label %%after_chk
-after_chk:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%is_view = icmp eq i64 %%cap, 0
-    br i1 %%is_view, label %%ensure_own, label %%do_rem
-ensure_own:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)
-    br label %%do_rem
-do_rem:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx
-    %%out = load %s, ptr %%ep, align %d
-    %%nlen = sub i64 %%len, 1
-    store i64 %%nlen, ptr %%p_len, align 8
-    %%needs_swap = icmp slt i64 %%idx, %%nlen
-    br i1 %%needs_swap, label %%do_swap, label %%finish
-do_swap:
-    %%last_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    %%last_val = load %s, ptr %%last_p, align %d
-    store %s %%last_val, ptr %%ep, align %d
-    br label %%finish
-finish:
-    %%tail_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    store %s zeroinitializer, ptr %%tail_p, align %d
-    ret %s %%out
-}`, elemTyStr, mangled, tyStr, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemAlign, elemTyStr)
 }
 
 func (g *llvmEmitter) emitStackArrayHelpersLLVM(arr *types.StackArray) {

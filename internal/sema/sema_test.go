@@ -446,3 +446,60 @@ bind main = fn(): {
 		t.Fatalf("expected valid program, got errors:\n%s", rep.Format())
 	}
 }
+
+func TestSubPlaceAssignMove(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "list index",
+			src: `bind consume_list = fn(xs: own [string]) string: xs[0].copy()
+bind main = fn(): {
+	let xs = ["a", "b"]
+	xs[0] = consume_list(own xs)
+}
+`,
+		},
+		{
+			name: "struct field",
+			src: `define Pair struct [ f: string ]
+bind consume_pair = fn(p: own Pair) string: p.f
+bind main = fn(): {
+	let p = Pair[f: "hi".copy()]
+	p.f = consume_pair(own p)
+}
+`,
+		},
+		{
+			name: "map index",
+			src: `bind consume_map = fn(m: own #[string: string]) string: "x".copy()
+bind main = fn(): {
+	let m = #["a": "b"]
+	m["a"] = consume_map(own m)
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		rep := checkSrc(tc.src)
+		if !rep.HasErrors() {
+			t.Fatalf("%s: expected error when root moved on RHS of sub-place assignment", tc.name)
+		}
+		if !strings.Contains(rep.Format(), "after it was moved while evaluating the right-hand side") {
+			t.Fatalf("%s: unexpected diagnostic:\n%s", tc.name, rep.Format())
+		}
+	}
+
+	goodSrc := `bind consume_str = fn(s: own string) string: s + "!"
+bind main = fn(): {
+	let s = "ok".copy()
+	s = consume_str(own s)
+	println(s)
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected whole-var reassignment to succeed, got:\n%s", rep.Format())
+	}
+}

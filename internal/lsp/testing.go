@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -652,6 +651,7 @@ func (s *Server) executeTestCommand(cmd string, rawArgs []json.RawMessage) (any,
 		Targets:     []string{filePath},
 		ProjectRoot: projectRoot,
 		TestMode:    true,
+		TestFilter:  testName,
 	}
 
 	var outBuf bytes.Buffer
@@ -698,7 +698,7 @@ func (s *Server) executeRunCommand(cmd string, rawArgs []json.RawMessage) (any, 
 	}
 
 	opts := driver.Options{
-		Targets:     []string{filePath},
+		EntryPath:   filePath,
 		ProjectRoot: projectRoot,
 	}
 
@@ -712,6 +712,12 @@ func (s *Server) executeRunCommand(cmd string, rawArgs []json.RawMessage) (any, 
 			output += "\n"
 		}
 		output += errBuf.String()
+	}
+	if err != nil && !strings.Contains(output, err.Error()) {
+		if output != "" {
+			output += "\n"
+		}
+		output += err.Error()
 	}
 	success := (code == 0 && err == nil)
 
@@ -755,7 +761,7 @@ func (s *Server) executeGoToLocation(rawArgs []json.RawMessage) (any, error) {
 		}
 	}
 	if uriStr != "" {
-		_ = s.conn.SendRequest(time.Now().UnixNano(), "window/showDocument", ShowDocumentParams{
+		_ = s.conn.SendRequest(s.nextReqID(), "window/showDocument", ShowDocumentParams{
 			URI:       uriStr,
 			TakeFocus: true,
 			Selection: &Range{

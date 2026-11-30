@@ -61,7 +61,7 @@ func Expand(opts Options) (string, string, error) {
 		}
 		return allOut.String(), allWarns.String(), nil
 	}
-	checked, warnings, err := Check(opts)
+	checked, warnings, err := checkResolved(opts, ctx)
 	if err != nil {
 		return "", warnings, err
 	}

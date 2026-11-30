@@ -82,7 +82,7 @@ func (fc *funcChecker) isBracketIndexableType(base types.Type, span diag.Span) b
 	case *types.Vector, *types.StackArray, *types.Map, *types.Ptr:
 		return true
 	case *types.Struct:
-		if v.Name == "List" || strings.HasPrefix(v.Name, "List[") || v.Name == "Array" || strings.HasPrefix(v.Name, "Array[") {
+		if v.Lang == "list" || v.Lang == "array" {
 			return true
 		}
 	case *types.Interface:

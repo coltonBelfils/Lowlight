@@ -37,7 +37,7 @@ const is_inf = fn(x: float) bool: x == INF or x == -INF
 
 // Returns the absolute value (`|x|`) of floating-point number `x`.
 const abs_float = fn(x: float) float:
-	if(x < 0.0): -x else: x
+	if(x == 0.0): 0.0 else if(x < 0.0): -x else: x
 
 // Returns the absolute value of `x` (alias for [`abs_float`]).
 const fabs = fn(x: float) float: abs_float(x)
@@ -555,14 +555,6 @@ const _rem_pio2 = fn(x: float) +[int, float]: {
 	if(x < 0.0): +[(4 - q % 4) % 4, -r] else: +[q % 4, r]
 }
 
-const _reduce_angle = fn(x: float) float: {
-	if(is_nan(x) or is_inf(x)): func <- NAN
-	let r = fmod(x, TAU)
-	if(r > PI): r -= TAU
-	else if(r < -PI): r += TAU
-	r
-}
-
 const _sin_poly = fn(r: float) float: {
 	let r2 = r * r
 	let term = r
@@ -642,7 +634,8 @@ const _atan_unit = fn(x: float) float: {
 
 // Computes the principal value arctangent of `x` in radians (`-PI/2..=PI/2`).
 const atan = fn(x: float) float: {
-	if(x == 0.0): func <- 0.0
+	if(is_nan(x)): func <- NAN
+	if(x == 0.0): func <- x
 	let is_neg = x < 0.0
 	let ax = if(is_neg): -x else: x
 	let res = if(ax > 1.0): PI * 0.5 - _atan_unit(1.0 / ax) else: _atan_unit(ax)
@@ -651,6 +644,12 @@ const atan = fn(x: float) float: {
 
 // Computes the four-quadrant inverse tangent of `y / x` in radians (`-PI..=PI`), returning `0.0` at `(0, 0)`.
 const atan2 = fn(y: float, x: float) float: {
+	if(is_nan(x) or is_nan(y)): func <- NAN
+	if(is_inf(y) and is_inf(x)): {
+		if(x > 0.0): func <- if(y > 0.0): PI * 0.25 else: -PI * 0.25
+		func <- if(y > 0.0): PI * 0.75 else: -PI * 0.75
+	}
+	if(is_inf(y)): func <- if(y > 0.0): PI * 0.5 else: -PI * 0.5
 	if(x > 0.0): func <- atan(y / x)
 	if(x < 0.0): {
 		if(y >= 0.0): func <- atan(y / x) + PI
@@ -663,6 +662,7 @@ const atan2 = fn(y: float, x: float) float: {
 
 // Computes the inverse sine (`arcsin(x)`) in radians, clamping inputs outside `-1.0..=1.0`.
 const asin = fn(x: float) float: {
+	if(is_nan(x)): func <- NAN
 	if(x >= 1.0): func <- PI * 0.5
 	if(x <= -1.0): func <- -PI * 0.5
 	atan2(x, sqrt(1.0 - x * x))
@@ -670,6 +670,7 @@ const asin = fn(x: float) float: {
 
 // Computes the inverse cosine (`arccos(x)`) in radians, clamping inputs outside `-1.0..=1.0`.
 const acos = fn(x: float) float: {
+	if(is_nan(x)): func <- NAN
 	if(x >= 1.0): func <- 0.0
 	if(x <= -1.0): func <- PI
 	atan2(sqrt(1.0 - x * x), x)
@@ -1096,4 +1097,25 @@ bind test_math_extremes = fn(): {
 	assert(_close(hypot(3e-200, 4e-200), 5e-200, 1e-15), "no underflow")
 	assert(hypot(3.0, 4.0) == 5.0, "3-4-5")
 	assert(is_inf(hypot(INF, NAN)) and is_nan(hypot(1.0, NAN)), "non-finite inputs")
+}
+
+@test("math abs_float(-0.0) and inverse trig NaN/Inf edge cases")
+bind test_math_phase8_ieee754 = fn(): {
+	assert(1.0 / abs_float(-0.0) == INF, "abs_float(-0.0) returns +0.0")
+	assert(is_nan(atan(NAN)), "atan(NaN) is NaN")
+	assert(_close(atan(INF), PI / 2.0, 1e-15), "atan(+Inf) == pi/2")
+	assert(_close(atan(-INF), -PI / 2.0, 1e-15), "atan(-Inf) == -pi/2")
+	assert(1.0 / atan(-0.0) == -INF, "atan(-0.0) preserves -0.0")
+
+	assert(is_nan(atan2(NAN, 1.0)) and is_nan(atan2(1.0, NAN)), "atan2 NaN propagation")
+	assert(_close(atan2(INF, INF), PI / 4.0, 1e-15), "atan2(+Inf, +Inf) == pi/4")
+	assert(_close(atan2(-INF, INF), -PI / 4.0, 1e-15), "atan2(-Inf, +Inf) == -pi/4")
+	assert(_close(atan2(INF, -INF), 3.0 * PI / 4.0, 1e-15), "atan2(+Inf, -Inf) == 3pi/4")
+	assert(_close(atan2(-INF, -INF), -3.0 * PI / 4.0, 1e-15), "atan2(-Inf, -Inf) == -3pi/4")
+	assert(_close(atan2(1.0, -INF), PI, 1e-15), "atan2(+1, -Inf) == pi")
+	assert(_close(atan2(-1.0, -INF), -PI, 1e-15), "atan2(-1, -Inf) == -pi")
+	assert(atan2(1.0, INF) == 0.0, "atan2(+1, +Inf) == 0")
+
+	assert(is_nan(asin(NAN)) and _close(asin(2.0), PI * 0.5, 1e-15) and _close(asin(-2.0), -PI * 0.5, 1e-15), "asin NaN and clamping")
+	assert(is_nan(acos(NAN)) and acos(2.0) == 0.0 and _close(acos(-2.0), PI, 1e-15), "acos NaN and clamping")
 }

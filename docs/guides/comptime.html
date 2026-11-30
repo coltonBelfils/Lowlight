@@ -30,8 +30,8 @@
 <span class="k">const</span> <span class="t">FIB_12</span> = <span class="f">fib</span>(<span class="n">12</span>)
 
 <span class="m">// Default compile-time limits are 1_000_000 steps and 64 MB of simulated heap.</span>
-<span class="m">// Override per declaration when building large generated data:</span>
-<span class="a">@comptime_limit</span>(steps: <span class="n">5_000_000</span>, memory: <span class="n">128_000_000</span>)
+<span class="m">// Override per declaration (steps, memory, and/or unroll) when building large generated data:</span>
+<span class="a">@comptime_limit</span>(steps: <span class="n">5_000_000</span>, memory: <span class="n">128_000_000</span>, unroll: <span class="n">4096</span>)
 <span class="a">@comptime_only</span>
 <span class="k">const</span> _heavy_builder = <span class="k">fn</span>() [<span class="t">int</span>]: { ... }</code></pre>
 <p>Calling host I/O (<code>println</code>, <code>std/fs</code>), <code>args()</code>, <code>exit()</code>, <code>extern</code> C functions, or user <code>unsafe</code> blocks inside a <code>const</code> function is rejected at compile time.</p>
@@ -97,6 +97,7 @@
 <tr><td><code>comp.fields_of[T]()</code></td><td><code>[comp.FieldInfo]</code> for structs (<code>name</code>, <code>type_name</code>, <code>is_opt</code>, <code>is_public</code>, <code>has_default</code>, <code>attrs</code>)</td></tr>
 <tr><td><code>comp.variants_of[T]()</code></td><td><code>[comp.VariantInfo]</code> for enums and <code>result</code> types</td></tr>
 <tr><td><code>comp.elems_of[T]()</code></td><td><code>[comp.ElemInfo]</code> for tuples and <code>[N: T]</code> fixed arrays</td></tr>
+<tr><td><code>comp.underlying_of[T]()</code> · <code>d.underlying()</code></td><td>Inspect a <code>distinct</code> type's underlying type (<code>comp.DistinctInfo</code>) and unwrap a distinct value generically</td></tr>
 <tr><td><code>comp.attrs_of[T]()</code> · <code>comp.implements[T, I]()</code></td><td>Declaration attributes (<code>AttrInfo</code>) and structural interface satisfaction</td></tr>
 <tr><td><code>v.field(f)</code> · <code>t.elem(e)</code></td><td>Access, borrow (<code>&amp;</code>), assign, or move a reflected struct field or tuple/array element</td></tr>
 <tr><td><code>variant_index(v)</code> · <code>v.is_variant(vr)</code> · <code>v.payload(vr)</code> · <code>v.as_variant(vr)</code> · <code>make_variant[T](vr [, own p])</code></td><td>Inspect, narrow, extract, or construct enum/result variants generically</td></tr>

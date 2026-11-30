@@ -2082,10 +2082,6 @@ function activate(context) {
         }
       }
       const nextTriple = String(pickedTriple || '').trim();
-      const targetScope = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0)
-        ? vscode.ConfigurationTarget.Workspace
-        : vscode.ConfigurationTarget.Global;
-      await cfg.update('target', nextTriple, targetScope);
       if (client && client.ready) {
         try {
           await client.sendRequest('workspace/executeCommand', {
@@ -2097,6 +2093,10 @@ function activate(context) {
           return;
         }
       }
+      const targetScope = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0)
+        ? vscode.ConfigurationTarget.Workspace
+        : vscode.ConfigurationTarget.Global;
+      await cfg.update('target', nextTriple, targetScope);
       vscode.window.setStatusBarMessage(`Lowlight target: ${nextTriple || 'host default'}`, 4000);
     })
   );

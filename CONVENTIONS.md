@@ -121,7 +121,7 @@ Lowlight cleanly separates **compile-time evaluation (`const`)**, **runtime immu
 - **`const` (Compile-time values & pure functions):**
   - Use `const` for pure top-level constants, fixed lookup tables (`const CRC_TABLE = comptime ...` baked into static `.rodata`), and pure functions/methods that do not perform host I/O, FFI (`extern`), OS calls, or user `unsafe`. A `const` function runs cleanly in both compile-time evaluation and normal runtime calls.
   - Mark build-time-only reflection helpers, `@derivable` trait generators, and intermediate builders with `@comptime_only` so they never bloat the runtime binary and can freely use compile-time `Map`/`Set` or reflection queries (`comp.fields_of`, `comp.variants_of`).
-  - Use `@comptime_limit(steps: N, memory: M)` explicitly when a generator legitimately needs a larger budget instead of inflating defaults.
+  - Use `@comptime_limit(steps: N, memory: M, unroll: U)` explicitly when a generator legitimately needs a larger budget instead of inflating defaults.
 - **`bind` (Runtime immutability):**
   - Use `bind` for functions/methods that perform I/O, FFI, OS syscalls, `unsafe`, or tests (`@test`), and **prefer `bind` by default for locals** whose value comes from runtime expressions and is never reassigned or mutably borrowed.
 - **`let` (Mutable locals):**

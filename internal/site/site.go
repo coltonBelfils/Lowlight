@@ -290,6 +290,10 @@ func (s *Site) rewriteLink(p *Page, dest string) string {
 			return withFrag(relURL(p.Path, s.docPage[repoRel]))
 		}
 	}
+	relTarget := path.Clean(path.Join(path.Dir(p.Path), target))
+	if pg, ok := s.byPath[relTarget]; ok {
+		return withFrag(relURL(p.Path, pg.Path))
+	}
 	if pg, ok := s.byPath[target]; ok {
 		return withFrag(relURL(p.Path, pg.Path))
 	}

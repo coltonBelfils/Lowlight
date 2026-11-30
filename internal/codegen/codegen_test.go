@@ -8,6 +8,7 @@ import (
 	"lowlight/internal/codegen"
 	"lowlight/internal/ir"
 	"lowlight/internal/sema"
+	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
 
@@ -223,9 +224,9 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 				"declare ptr @calloc(i32, i32)",
 				"declare ptr @memmove(ptr, ptr, i32)",
 				"declare i32 @snprintf(ptr, i32, ptr, ...)",
-				"@ll_vec_remove__vec_u8",
+				"@ll_vec_reserve__vec_u8",
 			},
-			llvmForbidden: []string{"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64"},
+			llvmForbidden: []string{"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64", "@ll_vec_remove__vec_u8", "@ll_vec_swap_remove__vec_u8"},
 			cWant:         []string{"#if !defined(_WIN32) && !defined(__wasm__)"},
 		},
 	}
@@ -261,5 +262,71 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 				t.Fatalf("[%s] clang rejected emitted LLVM IR: %v\n%s", tc.triple, err, string(out))
 			}
 		}
+	}
+}
+
+func TestGlobalMutPtrMainLLVM(t *testing.T) {
+	mutLoc := &ir.Local{
+		CName:    "p",
+		Type:     types.TypeBool,
+		IsMutPtr: true,
+	}
+	mainFn := &ir.Function{
+		Name:    "main",
+		CName:   "ll_fn_main",
+		RetType: types.TypeVoid,
+	}
+	prog := &ir.Program{
+		Checked:  &sema.CheckedProgram{},
+		MainFunc: mainFn,
+		Funcs:    []*ir.Function{mainFn},
+		Globals: []*ir.Global{
+			{
+				Name:   "G",
+				CName:  "ll_g_G",
+				Type:   types.TypeBool,
+				Locals: []*ir.Local{mutLoc},
+			},
+		},
+	}
+	ll := codegen.EmitLLVM(prog)
+	if !strings.Contains(ll, "%g0.p.slot = alloca ptr, align 8") {
+		t.Fatalf("expected IsMutPtr global local to allocate ptr, got:\n%s", ll)
+	}
+	if strings.Contains(ll, "%g0.p.slot = alloca i8") {
+		t.Fatalf("unexpected non-ptr alloca for IsMutPtr global local:\n%s", ll)
+	}
+	if !strings.Contains(ll, "store ptr zeroinitializer, ptr %g0.p.slot, align 8") {
+		t.Fatalf("expected store ptr zeroinitializer for IsMutPtr global local:\n%s", ll)
+	}
+}
+
+func TestNaNNotEqualLLVM(t *testing.T) {
+	a := &ir.Local{CName: "a", Type: types.TypeFloat, IsParam: true}
+	b := &ir.Local{CName: "b", Type: types.TypeFloat, IsParam: true}
+	prog := &ir.Program{
+		Checked: &sema.CheckedProgram{},
+		Funcs: []*ir.Function{
+			{
+				Name:    "neq_f64",
+				CName:   "ll_fn_neq_f64",
+				Params:  []*ir.Local{a, b},
+				RetType: types.TypeBool,
+				Body: []ir.Instr{
+					&ir.InstrReturn{
+						Expr: &ir.ExprBinary{
+							Op:    token.Neq,
+							Left:  &ir.ExprLocal{Local: a},
+							Right: &ir.ExprLocal{Local: b},
+							Typ:   types.TypeBool,
+						},
+					},
+				},
+			},
+		},
+	}
+	ll := codegen.EmitLLVM(prog)
+	if !strings.Contains(ll, "fcmp une double") {
+		t.Fatalf("expected float != to emit fcmp une double, got:\n%s", ll)
 	}
 }

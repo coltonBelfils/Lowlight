@@ -939,7 +939,7 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		mapTy := fl.info(idx.Base).Type
 		if keyTy, valTy, isMap := types.MapKV(mapTy); isMap {
 			fl.tc.visit(mapTy)
-			mPtr := fl.lowerLValueAddr(idx.Base)
+			mPtr := fl.lowerLValueAddrMut(idx.Base)
 			kExpr := fl.lowerExprOwned(idx.Index, keyTy)
 			vExpr := fl.lowerExprOwned(s.Value, valTy)
 			fl.emit(&InstrExpr{Expr: fl.callMethod(mapTy, "insert",
@@ -1183,10 +1183,12 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 			if bInf == nil || bInf.Type == nil {
 				return false
 			}
-			if _, isArr := types.UnwrapDistinct(bInf.Type).(*types.StackArray); !isArr {
+			switch types.UnwrapDistinct(bInf.Type).(type) {
+			case *types.StackArray, *types.Tuple:
+				cur = v.Base
+			default:
 				return false
 			}
-			cur = v.Base
 		default:
 			return false
 		}
@@ -1268,16 +1270,43 @@ func (fl *funcLowerer) buildPackedDirectPlace(expr ast.Expr) (Expr, bool) {
 		}
 		uBase := types.UnwrapDistinct(bInf.Type)
 		isPtr := false
-		var st *types.Struct
 		if p, ok := uBase.(*types.Ptr); ok {
 			isPtr = true
-			st, _ = types.UnwrapDistinct(p.Elem).(*types.Struct)
+			uBase = types.UnwrapDistinct(p.Elem)
 		} else if r, ok := uBase.(*types.Ref); ok {
 			isPtr = true
-			st, _ = types.UnwrapDistinct(r.Elem).(*types.Struct)
-		} else {
-			st, _ = uBase.(*types.Struct)
+			uBase = types.UnwrapDistinct(r.Elem)
 		}
+		if tup, isTup := uBase.(*types.Tuple); isTup {
+			fIdx := inf.TupleFieldIdx
+			if fIdx < 0 || fIdx >= len(tup.Elems) {
+				return nil, false
+			}
+			fName := fmt.Sprintf("_%d", fIdx)
+			if isPtr {
+				rawPtr := fl.lowerExprRead(mBase)
+				ptrSlot := fl.allocSlot("_ll_pb", bInf.Type)
+				fl.assignLocal(ptrSlot, rawPtr)
+				return &ExprField{Base: NewLocalExpr(ptrSlot), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true}, true
+			}
+			var basePlace Expr
+			baseIsPtr := false
+			if !fl.involvesPackedStruct(mBase) {
+				bPtr := fl.lowerLValueAddrMut(mBase)
+				ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+				fl.assignLocal(ptrSlot, bPtr)
+				basePlace = NewLocalExpr(ptrSlot)
+				baseIsPtr = true
+			} else {
+				var ok bool
+				basePlace, ok = fl.buildPackedDirectPlace(mBase)
+				if !ok {
+					return nil, false
+				}
+			}
+			return &ExprField{Base: basePlace, FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: baseIsPtr}, true
+		}
+		st, _ := uBase.(*types.Struct)
 		if st == nil {
 			return nil, false
 		}
@@ -1313,7 +1342,30 @@ func (fl *funcLowerer) buildPackedDirectPlace(expr ast.Expr) (Expr, bool) {
 		if bInf == nil || bInf.Type == nil {
 			return nil, false
 		}
-		arr, isArr := types.UnwrapDistinct(bInf.Type).(*types.StackArray)
+		uBase := types.UnwrapDistinct(bInf.Type)
+		if tup, isTup := uBase.(*types.Tuple); isTup {
+			fIdx := fl.info(v).TupleFieldIdx
+			if fIdx < 0 || fIdx >= len(tup.Elems) {
+				return nil, false
+			}
+			var basePlace Expr
+			baseIsPtr := false
+			if !fl.involvesPackedStruct(v.Base) {
+				bPtr := fl.lowerLValueAddrMut(v.Base)
+				ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+				fl.assignLocal(ptrSlot, bPtr)
+				basePlace = NewLocalExpr(ptrSlot)
+				baseIsPtr = true
+			} else {
+				var ok bool
+				basePlace, ok = fl.buildPackedDirectPlace(v.Base)
+				if !ok {
+					return nil, false
+				}
+			}
+			return &ExprField{Base: basePlace, FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: baseIsPtr}, true
+		}
+		arr, isArr := uBase.(*types.StackArray)
 		if !isArr {
 			return nil, false
 		}

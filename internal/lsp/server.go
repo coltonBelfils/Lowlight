@@ -776,6 +776,21 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 			})
 		}
 
+	case "lowlight/setTarget":
+		if msg.ID == nil {
+			return
+		}
+		var rawArgs []json.RawMessage
+		if len(msg.Params) > 0 {
+			rawArgs = []json.RawMessage{msg.Params}
+		}
+		res, err := s.executeSetTarget(rawArgs)
+		if err != nil {
+			_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestFailed, Message: err.Error()})
+			return
+		}
+		_ = s.conn.SendResponse(*msg.ID, res, nil)
+
 	case "lowlight/expandDocument":
 		if msg.ID == nil {
 			return
@@ -817,6 +832,13 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 
 	diagsByFile := make(map[string][]Diagnostic)
 	fileSrcCache := map[string]string{absFile: src}
+
+	s.mu.RLock()
+	uriMap := make(map[string]string, len(s.docURIs))
+	for k, v := range s.docURIs {
+		uriMap[k] = v
+	}
+	s.mu.RUnlock()
 
 	for _, d := range rep.Diagnostics() {
 		dFile := d.Span.Start.File
@@ -867,6 +889,9 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		for _, rel := range d.Related {
 			rFile := rel.Span.Start.File
 			if rFile == "" || rel.Span.Start.Line <= 0 {
+				if rel.Message != "" {
+					fullMsg = fmt.Sprintf("%s\nnote: %s", fullMsg, rel.Message)
+				}
 				continue
 			}
 			if rAbs, err2 := filepath.Abs(rFile); err2 == nil {
@@ -881,9 +906,13 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 				}
 				fileSrcCache[rFile] = rSrc
 			}
+			rURI := uriMap[rFile]
+			if rURI == "" {
+				rURI = PathToURI(rFile)
+			}
 			related = append(related, DiagnosticRelatedInformation{
 				Location: Location{
-					URI:   PathToURI(rFile),
+					URI:   rURI,
 					Range: SpanToLSP(rSrc, rel.Span),
 				},
 				Message: rel.Message,
@@ -959,8 +988,12 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		})
 	}
 	for _, cleared := range clearedImports {
+		clearedURI := uriMap[cleared]
+		if clearedURI == "" {
+			clearedURI = PathToURI(cleared)
+		}
 		_ = s.conn.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
-			URI:         PathToURI(cleared),
+			URI:         clearedURI,
 			Diagnostics: []Diagnostic{},
 		})
 	}
@@ -1155,6 +1188,21 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 			kDirCanon := canonicalWatchPath(filepath.Dir(k))
 			if kDirCanon == changedDirCanon || strings.HasPrefix(kDirCanon, changedDirCanon+string(filepath.Separator)) {
 				depends = true
+			} else if p != nil && p.ManifestCtx != nil {
+				if rootDir := p.ManifestCtx.RootDir(); rootDir != "" && canonicalWatchPath(rootDir) == changedDirCanon {
+					depends = true
+				}
+				if !depends && p.ManifestCtx.ActiveManifest != nil && canonicalWatchPath(p.ManifestCtx.ActiveManifest.Dir) == changedDirCanon {
+					depends = true
+				}
+				if !depends {
+					for _, wm := range p.ManifestCtx.WorkspaceMembers {
+						if wm != nil && canonicalWatchPath(wm.Dir) == changedDirCanon {
+							depends = true
+							break
+						}
+					}
+				}
 			}
 		}
 		if !depends && p != nil {
@@ -1195,16 +1243,24 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 					}
 				}
 			}
-			// Also catch unresolved imports matching the changed package directory.
-			if !depends && p.EntryMod != nil && p.EntryMod.File != nil {
-				for _, decl := range p.EntryMod.File.Decls {
-					imp, ok := decl.(*ast.ImportDecl)
-					if !ok || imp.Path == "" {
+			// Also catch unresolved imports matching the changed package directory across all loaded modules.
+			if !depends {
+				for _, m := range p.Modules {
+					if m == nil {
 						continue
 					}
-					impClean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSuffix(imp.Path, ".ll")), "./")
-					if impClean != "" && (filepath.Base(changedDirSlash) == filepath.Base(impClean) || strings.HasSuffix(changedDirSlash, "/"+impClean)) {
-						depends = true
+					for _, decl := range m.ActiveDecls() {
+						imp, ok := decl.(*ast.ImportDecl)
+						if !ok || imp.Path == "" {
+							continue
+						}
+						impClean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSuffix(imp.Path, ".ll")), "./")
+						if impClean != "" && (filepath.Base(changedDirSlash) == filepath.Base(impClean) || strings.HasSuffix(changedDirSlash, "/"+impClean)) {
+							depends = true
+							break
+						}
+					}
+					if depends {
 						break
 					}
 				}
@@ -1269,22 +1325,20 @@ func (s *Server) storeCachedProgLocked(abs, src string, prog *sema.CheckedProgra
 	s.cachedProgs[abs] = prog
 	s.cachedProgSrc[abs] = src
 
-	// Maintain bounded FIFO cache of analyzed programs.
-	found := false
-	for _, k := range s.cachedProgOrder {
+	// Maintain bounded MRU/FIFO cache of analyzed programs (move `abs` to back so it is never dropped while live).
+	for i, k := range s.cachedProgOrder {
 		if k == abs {
-			found = true
+			s.cachedProgOrder = append(s.cachedProgOrder[:i], s.cachedProgOrder[i+1:]...)
 			break
 		}
 	}
-	if !found {
-		s.cachedProgOrder = append(s.cachedProgOrder, abs)
-	}
+	s.cachedProgOrder = append(s.cachedProgOrder, abs)
 	for len(s.cachedProgs) > maxCachedProgs && len(s.cachedProgOrder) > 0 {
 		oldest := s.cachedProgOrder[0]
 		s.cachedProgOrder = s.cachedProgOrder[1:]
 		if oldest == abs {
-			continue
+			s.cachedProgOrder = append(s.cachedProgOrder, abs)
+			break
 		}
 		if oldProg, ok := s.cachedProgs[oldest]; ok {
 			s.dropProgCachesLocked(oldProg)
@@ -1327,6 +1381,7 @@ func (s *Server) getOrCheckProgram(filePath string, src string) *sema.CheckedPro
 	s.mu.Lock()
 	s.storeCachedProgLocked(abs, src, prog)
 	s.mu.Unlock()
+	s.syncEmbeddedFileWatchers()
 	return prog
 }
 

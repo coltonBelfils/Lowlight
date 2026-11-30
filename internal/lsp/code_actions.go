@@ -1538,6 +1538,10 @@ func (s *Server) buildPopulateStructLitAction(
 						walk(s.Value)
 					case *ast.UnwindStmt:
 						walk(s.Value)
+					case *ast.DeclStmt:
+						if vd, ok := s.Decl.(*ast.VarDecl); ok {
+							walk(vd.Value)
+						}
 					case *ast.ExprStmt:
 						walk(s.Expr)
 					}
@@ -1545,10 +1549,17 @@ func (s *Server) buildPopulateStructLitAction(
 				walk(v.Tail)
 			case *ast.StmtBodyExpr:
 				switch s := v.Stmt.(type) {
+				case *ast.VarStmt:
+					walk(s.Value)
 				case *ast.AssignStmt:
+					walk(s.Target)
 					walk(s.Value)
 				case *ast.UnwindStmt:
 					walk(s.Value)
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok {
+						walk(vd.Value)
+					}
 				case *ast.ExprStmt:
 					walk(s.Expr)
 				}
@@ -1605,6 +1616,8 @@ func (s *Server) buildPopulateStructLitAction(
 			case *ast.UnaryExpr:
 				walk(v.Operand)
 			case *ast.UnsafeExpr:
+				walk(v.Expr)
+			case *ast.ComptimeExpr:
 				walk(v.Expr)
 			}
 		}
@@ -2007,6 +2020,10 @@ func exprRootSym(bm *sema.BodyMaps, e ast.Expr) *sema.Symbol {
 			e = v.Base
 		case *ast.UnaryExpr:
 			e = v.Operand
+		case *ast.UnsafeExpr:
+			e = v.Expr
+		case *ast.ComptimeExpr:
+			e = v.Expr
 		default:
 			return nil
 		}
@@ -2056,6 +2073,10 @@ func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) b
 			}
 		case *ast.UnwindStmt:
 			walkExpr(s.Value)
+		case *ast.DeclStmt:
+			if vd, ok := s.Decl.(*ast.VarDecl); ok {
+				walkExpr(vd.Value)
+			}
 		case *ast.ExprStmt:
 			walkExpr(s.Expr)
 		}
@@ -2073,6 +2094,8 @@ func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) b
 		case *ast.StmtBodyExpr:
 			walkStmt(v.Stmt)
 		case *ast.UnsafeExpr:
+			walkExpr(v.Expr)
+		case *ast.ComptimeExpr:
 			walkExpr(v.Expr)
 		case *ast.UnaryExpr:
 			if v.Op == token.Amp && exprRootSym(bm, v.Operand) == target {
@@ -2348,6 +2371,10 @@ func (s *Server) tryToggleBlockBracesAction(uri, src, ind string, body ast.Expr,
 					if walk(s.Value) {
 						return true
 					}
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok && walk(vd.Value) {
+						return true
+					}
 				case *ast.ExprStmt:
 					if walk(s.Expr) {
 						return true
@@ -2355,6 +2382,10 @@ func (s *Server) tryToggleBlockBracesAction(uri, src, ind string, body ast.Expr,
 				}
 			}
 			return walk(v.Tail)
+		case *ast.UnsafeExpr:
+			return walk(v.Expr)
+		case *ast.ComptimeExpr:
+			return walk(v.Expr)
 		case *ast.IfExpr:
 			if v.Then != nil && spanContainsOffset(v.Then.GetSpan(), off) {
 				if walk(v.Then) {
@@ -2426,9 +2457,17 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 					walk(es.Expr)
 				} else if vs, ok := st.(*ast.VarStmt); ok {
 					walk(vs.Value)
+				} else if ds, ok := st.(*ast.DeclStmt); ok {
+					if vd, ok := ds.Decl.(*ast.VarDecl); ok {
+						walk(vd.Value)
+					}
 				}
 			}
 			walk(v.Tail)
+		case *ast.UnsafeExpr:
+			walk(v.Expr)
+		case *ast.ComptimeExpr:
+			walk(v.Expr)
 		case *ast.IfExpr:
 			walk(v.Then)
 			walk(v.Else)
@@ -2552,6 +2591,8 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 			return findExactExpr(v.Operand)
 		case *ast.UnsafeExpr:
 			return findExactExpr(v.Expr)
+		case *ast.ComptimeExpr:
+			return findExactExpr(v.Expr)
 		case *ast.MemberExpr:
 			return findExactExpr(v.Base)
 		case *ast.IndexExpr:
@@ -2610,6 +2651,14 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 				targetStmt = st
 				return true
 			}
+		case *ast.DeclStmt:
+			if vd, ok := vs.Decl.(*ast.VarDecl); ok {
+				if r := findExactExpr(vd.Value); r != nil {
+					targetExpr = r
+					targetStmt = st
+					return true
+				}
+			}
 		case *ast.ExprStmt:
 			if r := findExactExpr(vs.Expr); r != nil {
 				targetExpr = r
@@ -2639,6 +2688,10 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 					if walkBlk(s.Value) {
 						return true
 					}
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok && walkBlk(vd.Value) {
+						return true
+					}
 				}
 			}
 			if blk.Tail != nil {
@@ -2653,6 +2706,10 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 			}
 		}
 		switch v := e.(type) {
+		case *ast.UnsafeExpr:
+			return walkBlk(v.Expr)
+		case *ast.ComptimeExpr:
+			return walkBlk(v.Expr)
 		case *ast.IfExpr:
 			return walkBlk(v.Then) || walkBlk(v.Else)
 		case *ast.ForExpr:

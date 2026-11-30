@@ -592,6 +592,7 @@ func CloneDecl(d Decl) Decl {
 	case *MethodDecl:
 		cp := *v
 		cp.RecvTypeParams = append([]string(nil), v.RecvTypeParams...)
+		cp.RecvTypeParamDecls = cloneTypeParams(v.RecvTypeParamDecls)
 		cp.TypeParams = cloneTypeParams(v.TypeParams)
 		cp.RecvExplicitTy = CloneTypeExpr(v.RecvExplicitTy)
 		cp.Params = cloneParams(v.Params)

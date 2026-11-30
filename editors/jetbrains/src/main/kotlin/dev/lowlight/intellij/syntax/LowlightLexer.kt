@@ -40,11 +40,22 @@ class LowlightLexer : LexerBase() {
             "print", "println", "eprint", "eprintln", "panic", "assert", "exit",
             "parse_int", "parse_float", "sqrt", "abs", "min", "max",
             "read_file", "write_file", "args",
-            "caller_location", "caller_file", "caller_line", "caller_col", "compile_error",
-            "size_of", "align_of", "alloc_raw", "realloc_raw", "free_raw",
+            "caller_location", "caller_file", "caller_line", "caller_col",
+            "variant_index", "make_variant",
+            "alloc_raw", "realloc_raw", "free_raw",
             "null_ptr", "is_null", "addr_of", "ptr_add", "ptr_read",
             "ptr_write", "ptr_cast", "ptr_addr", "copy_bytes", "zero_bytes",
-            "alloc_uninit", "fill_bytes", "is_plain"
+            "alloc_uninit", "fill_bytes", "syscall", "ref_from_ptr"
+        )
+
+        private val COMP_MEMBERS = setOf(
+            "TARGET", "embed_str", "embed_bytes", "type_name", "kind_of",
+            "fields_of", "variants_of", "elems_of", "underlying_of",
+            "attrs_of", "implements", "compile_error", "log"
+        )
+
+        private val TYPE_MEMBERS = setOf(
+            "size_of", "align_of", "is_plain"
         )
     }
 
@@ -169,11 +180,19 @@ class LowlightLexer : LexerBase() {
                 return
             }
             tokenEnd = p
+            val precededByCompDot = pos >= 5 && buffer[pos - 1] == '.' && buffer.subSequence(pos - 5, pos - 1).toString() == "comp" &&
+                (pos == 5 || !isIdentPart(buffer[pos - 6]))
+            val precededByTypeDot = pos >= 5 && buffer[pos - 1] == '.' && buffer.subSequence(pos - 5, pos - 1).toString() == "type" &&
+                (pos == 5 || !isIdentPart(buffer[pos - 6]))
+            val followedByDot = p < endOffset && buffer[p] == '.'
             tokenType = when {
                 word in KEYWORDS -> LowlightTokenTypes.KEYWORD
                 word == "result" && precededByDefineName(pos) -> LowlightTokenTypes.KEYWORD
                 word == "default" && isDefaultArm(p) -> LowlightTokenTypes.KEYWORD
                 word == "panic" && isDefaultPanic(pos, p) -> LowlightTokenTypes.KEYWORD
+                (word == "comp" || word == "type") && followedByDot -> LowlightTokenTypes.PRIMITIVE_TYPE
+                precededByCompDot && word in COMP_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
+                precededByTypeDot && word in TYPE_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
                 word in PRIMITIVES -> LowlightTokenTypes.PRIMITIVE_TYPE
                 word in INTERFACES -> LowlightTokenTypes.INTERFACE_TYPE
                 word in BUILTINS -> LowlightTokenTypes.BUILTIN_FUNC

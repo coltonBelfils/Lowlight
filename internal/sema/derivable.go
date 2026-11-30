@@ -765,7 +765,16 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 			for i, ta := range v.TypeArgs {
 				args[i] = a.typeExprFromInterfaceType(ta, selfTE, span)
 			}
-			return &ast.NamedType{Name: v.Name, TypeArgs: args, Span: span}
+			nt := &ast.NamedType{Name: stripGenericSuffix(v.Name), TypeArgs: args, Span: span}
+			if sMod := a.Prog.StructMods[v]; sMod != nil {
+				if tmpl := sMod.GenericStructs[stripGenericSuffix(v.Name)]; tmpl != nil {
+					if a.synthGenericStructs == nil {
+						a.synthGenericStructs = make(map[ast.TypeExpr]*GenericStructTemplate)
+					}
+					a.synthGenericStructs[nt] = tmpl
+				}
+			}
+			return nt
 		}
 		ph := &ast.NamedType{Name: ty.String(), Span: span}
 		a.synthTypeExprs[ph] = ty
@@ -776,7 +785,16 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 			for i, ta := range v.TypeArgs {
 				args[i] = a.typeExprFromInterfaceType(ta, selfTE, span)
 			}
-			return &ast.NamedType{Name: v.Name, TypeArgs: args, Span: span}
+			nt := &ast.NamedType{Name: stripGenericSuffix(v.Name), TypeArgs: args, Span: span}
+			if eMod := a.Prog.EnumMods[v]; eMod != nil {
+				if tmpl := eMod.GenericEnums[stripGenericSuffix(v.Name)]; tmpl != nil {
+					if a.synthGenericEnums == nil {
+						a.synthGenericEnums = make(map[ast.TypeExpr]*GenericEnumTemplate)
+					}
+					a.synthGenericEnums[nt] = tmpl
+				}
+			}
+			return nt
 		}
 		ph := &ast.NamedType{Name: ty.String(), Span: span}
 		a.synthTypeExprs[ph] = ty

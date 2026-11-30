@@ -366,25 +366,54 @@ func cloneDiagnostic(d diag.Diagnostic) diag.Diagnostic {
 
 func lookupIDEProgCache(key ideProgBucketKey, overlays map[string]string) *ideProgEntry {
 	ideProgMu.Lock()
-	defer ideProgMu.Unlock()
-
+	var candidates []*ideProgEntry
 	for i := len(ideProgCache) - 1; i >= 0; i-- {
-		ent := ideProgCache[i]
-		if ent.key != key {
-			continue
+		if ideProgCache[i].key == key {
+			candidates = append(candidates, ideProgCache[i])
 		}
-		if !ideEntryValid(ent, overlays) {
-			ideProgCache = append(ideProgCache[:i], ideProgCache[i+1:]...)
-			continue
-		}
-		// Move hit entry to MRU back.
-		if i != len(ideProgCache)-1 {
-			copy(ideProgCache[i:], ideProgCache[i+1:])
-			ideProgCache[len(ideProgCache)-1] = ent
-		}
-		return ent
 	}
-	return nil
+	ideProgMu.Unlock()
+
+	var hit *ideProgEntry
+	var invalid []*ideProgEntry
+	for _, ent := range candidates {
+		if ideEntryValid(ent, overlays) {
+			hit = ent
+			break
+		}
+		invalid = append(invalid, ent)
+	}
+	if hit == nil && len(invalid) == 0 {
+		return nil
+	}
+
+	ideProgMu.Lock()
+	defer ideProgMu.Unlock()
+	if len(invalid) > 0 {
+		invalidSet := make(map[*ideProgEntry]bool, len(invalid))
+		for _, bad := range invalid {
+			invalidSet[bad] = true
+		}
+		dst := ideProgCache[:0]
+		for _, ent := range ideProgCache {
+			if !invalidSet[ent] {
+				dst = append(dst, ent)
+			}
+		}
+		ideProgCache = dst
+	}
+	if hit != nil {
+		for i := len(ideProgCache) - 1; i >= 0; i-- {
+			if ideProgCache[i] == hit {
+				if i != len(ideProgCache)-1 {
+					copy(ideProgCache[i:], ideProgCache[i+1:])
+					ideProgCache[len(ideProgCache)-1] = hit
+				}
+				break
+			}
+		}
+	}
+	return hit
 }
 
 func ideEntryValid(ent *ideProgEntry, overlays map[string]string) bool {
@@ -487,6 +516,25 @@ func storeIDEProgCache(key ideProgBucketKey, prog *CheckedProgram, a *Analyzer, 
 	}
 
 	manPaths := collectManifestFilePaths(prog.ManifestCtx)
+	if len(manPaths) == 0 {
+		// Watch potential manifest locations so creating a new lowlight.toml invalidates the cache
+		// even when projectRoot was passed explicitly.
+		seenMan := make(map[string]bool)
+		addCandidate := func(dir string) {
+			if dir == "" {
+				return
+			}
+			p := normCleanAbs(filepath.Join(dir, "lowlight.toml"))
+			if p != "" && !seenMan[p] {
+				seenMan[p] = true
+				manPaths = append(manPaths, p)
+			}
+		}
+		addCandidate(a.projectRoot)
+		if key.entryAbs != "" {
+			addCandidate(filepath.Dir(key.entryAbs))
+		}
+	}
 	manifestFiles := make([]ideCachedFileHash, len(manPaths))
 	for i, mp := range manPaths {
 		sha, _, exists := currentFileHashAndText(overlays, mp)
@@ -871,13 +919,12 @@ func hydrateStaticToCtVal(st *ctState, sd *StaticData, ty types.Type, span diag.
 			return nil, false
 		}
 		if !en.IsTagged {
-			u := en.Underlying
-			if u == nil {
-				u = types.TypeInt
-			}
-			v := newCtInt(uint64(sd.VariantIdx), types.UnderlyingPrimitive(u))
-			v.ty = ty
-			return v, true
+			return &ctVal{
+				kind:       ctEnum,
+				ty:         ty,
+				en:         en,
+				variantIdx: sd.VariantIdx,
+			}, true
 		}
 		vr := en.Variants[sd.VariantIdx]
 		var payload *ctVal
@@ -1017,6 +1064,8 @@ func (a *Analyzer) lookupCachedPkgConst(tv *TopVarInit) (*ctVal, bool) {
 		statConstMisses.Add(1)
 		return nil, false
 	}
+	tv.Sym.ConstEmbeds = dedupeEmbeddedInfos(ent.embeds)
+	tv.Sym.ConstAttemptedEmbeds = dedupeStrings(ent.attemptedEmbeds)
 	for _, ef := range ent.embeds {
 		a.recordEmbeddedFileHash(ef.Path, ef.SHA256)
 	}

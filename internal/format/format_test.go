@@ -677,3 +677,58 @@ comptime if(true): {
 		t.Fatalf("format not idempotent:\nfirst:\n%s\nsecond:\n%s", out, out2)
 	}
 }
+
+func TestPhase8FormatReceiverConstParamAttrAndLoopElseComment(t *testing.T) {
+	// M12: const receiver type param preserved + numeric @comptime_limit with underscores not quoted.
+	// L5: comment before braced loop body keeps else: on a new line.
+	src := `define Buf[T, N: const int] struct [
+	data: [N: T],
+]
+
+const Buf[T, N: const int].size = fn(self) int: N
+
+@comptime_limit(steps: 1_000_000)
+const big_loop = fn() int: {
+	let acc = 0
+	for(i in 0..3):
+		// leading comment before loop body
+		{
+			acc += i
+		}
+	else: acc
+	acc
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "const Buf[T, N: const int].size") {
+		t.Fatalf("M12: expected receiver const type param preserved:\n%s", out)
+	}
+	if !strings.Contains(out, "@comptime_limit(steps: 1_000_000)") {
+		t.Fatalf("M12: expected unquoted 1_000_000 in @comptime_limit:\n%s", out)
+	}
+	if strings.Contains(out, "} else: acc") {
+		t.Fatalf("L5: expected else: on a new line after commented braced loop body:\n%s", out)
+	}
+}
+
+func TestInterpBangIdent(t *testing.T) {
+	src := `bind greet = fn(cfg!: Result[int]) string: {
+	"got ${cfg!}"
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, `"got ${cfg!}"`) {
+		t.Fatalf("expected ${cfg!} braces preserved, got:\n%s", out)
+	}
+}
+
+func TestResultChainScrutineeParens(t *testing.T) {
+	src := `bind f = fn(a?: ?Result[int], fallback!: Result[int]) int: {
+	(a? ?? fallback!): default panic
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "(a? ?? fallback!): default panic") {
+		t.Fatalf("expected parens preserved on result chain scrutinee, got:\n%s", out)
+	}
+}

@@ -57,27 +57,6 @@ func (g *cEmitter) emitVectorMethods(v *types.Vector) {
 	g.line("    v->len = 0;")
 	g.line("}")
 
-	// remove (shifts remaining elements left, returns owned element)
-	g.line("static inline %s ll_vec_remove__%s(%s* v, int64_t idx, int check, const char* f, int l) {", cElem, m, cVec)
-	g.line("    if (check) ll_check_bounds(idx, v->len, f, l);")
-	g.line("    if (v->cap <= 0) ll_vec_reserve__%s(v, v->len);", m)
-	g.line("    %s out = v->data[idx];", cElem)
-	g.line("    int64_t tail = v->len - idx - 1;")
-	g.line("    if (tail > 0) memmove(&v->data[idx], &v->data[idx + 1], (size_t)tail * sizeof(%s));", cElem)
-	g.line("    v->len--;")
-	g.line("    return out;")
-	g.line("}")
-
-	// swap_remove (O(1) unordered removal, returns owned element)
-	g.line("static inline %s ll_vec_swap_remove__%s(%s* v, int64_t idx, int check, const char* f, int l) {", cElem, m, cVec)
-	g.line("    if (check) ll_check_bounds(idx, v->len, f, l);")
-	g.line("    if (v->cap <= 0) ll_vec_reserve__%s(v, v->len);", m)
-	g.line("    %s out = v->data[idx];", cElem)
-	g.line("    v->len--;")
-	g.line("    if (idx < v->len) v->data[idx] = v->data[v->len];")
-	g.line("    return out;")
-	g.line("}")
-
 	// slice_view & slice_owned
 	g.line("static inline %s ll_vec_slice_view__%s(%s v, int64_t lo, int64_t hi, int check, const char* f, int l) {", cVec, m, cVec)
 	g.line("    if (LL_UNLIKELY(check && (lo < 0 || hi < lo || hi > v.len))) ll_panic_cstr(\"vector slice bounds out of range\", f, l);")

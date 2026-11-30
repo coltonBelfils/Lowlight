@@ -39,13 +39,13 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 // -----------------------------------------------------------------------------
 
 // Seek origin from the start of the file (`0`), used with [`File.seek`].
-bind SEEK_SET: i32 = 0
+const SEEK_SET: i32 = 0
 
 // Seek origin relative to the current cursor offset (`1`), used with [`File.seek`].
-bind SEEK_CUR: i32 = 1
+const SEEK_CUR: i32 = 1
 
 // Seek origin relative to the end of the file (`2`), used with [`File.seek`].
-bind SEEK_END: i32 = 2
+const SEEK_END: i32 = 2
 
 // -----------------------------------------------------------------------------
 // Results

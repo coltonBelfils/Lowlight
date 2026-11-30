@@ -166,7 +166,7 @@ func runCLI(args []string) int {
 			return runWorkspaceBuild(opts)
 		}
 		if _, err := driver.Build(opts); err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return 0
@@ -179,7 +179,7 @@ func runCLI(args []string) int {
 		}
 		code, err := driver.Run(opts, progArgs, os.Stdout, os.Stderr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return code
@@ -192,7 +192,7 @@ func runCLI(args []string) int {
 		}
 		code, err := driver.Test(opts, os.Stdout, os.Stderr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return code
@@ -234,6 +234,14 @@ func runCLI(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: unknown subcommand %q\n\n", sub)
 		printUsage(os.Stderr)
 		return 1
+	}
+}
+
+func printStderrLine(msg string) {
+	if strings.HasSuffix(msg, "\n") {
+		fmt.Fprint(os.Stderr, msg)
+	} else {
+		fmt.Fprintln(os.Stderr, msg)
 	}
 }
 
@@ -288,7 +296,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 				fmt.Fprint(os.Stderr, warnings)
 			}
 			if checkErr != nil {
-				fmt.Fprintln(os.Stderr, checkErr.Error())
+				printStderrLine(checkErr.Error())
 				exitCode = 1
 			}
 			continue
@@ -298,7 +306,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 			fmt.Fprint(os.Stderr, warnings)
 		}
 		if checkErr != nil {
-			fmt.Fprintln(os.Stderr, checkErr.Error())
+			printStderrLine(checkErr.Error())
 			exitCode = 1
 		}
 	}

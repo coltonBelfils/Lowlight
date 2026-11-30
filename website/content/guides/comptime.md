@@ -29,8 +29,8 @@ const fib = fn(n: int) int:
 const FIB_12 = fib(12)
 
 // Default compile-time limits are 1_000_000 steps and 64 MB of simulated heap.
-// Override per declaration when building large generated data:
-@comptime_limit(steps: 5_000_000, memory: 128_000_000)
+// Override per declaration (steps, memory, and/or unroll) when building large generated data:
+@comptime_limit(steps: 5_000_000, memory: 128_000_000, unroll: 4096)
 @comptime_only
 const _heavy_builder = fn() [int]: { ... }
 ```
@@ -109,6 +109,7 @@ Without emitting runtime metadata (RTTI), `@comptime_only` reflection lets gener
 | `comp.fields_of[T]()` | `[comp.FieldInfo]` for structs (`name`, `type_name`, `is_opt`, `is_public`, `has_default`, `attrs`) |
 | `comp.variants_of[T]()` | `[comp.VariantInfo]` for enums and `result` types |
 | `comp.elems_of[T]()` | `[comp.ElemInfo]` for tuples and `[N: T]` fixed arrays |
+| `comp.underlying_of[T]()` · `d.underlying()` | Inspect a `distinct` type's underlying type (`comp.DistinctInfo`) and unwrap a distinct value generically |
 | `comp.attrs_of[T]()` · `comp.implements[T, I]()` | Declaration attributes (`AttrInfo`) and structural interface satisfaction |
 | `v.field(f)` · `t.elem(e)` | Access, borrow (`&`), assign, or move a reflected struct field or tuple/array element |
 | `variant_index(v)` · `v.is_variant(vr)` · `v.payload(vr)` · `v.as_variant(vr)` · `make_variant[T](vr [, own p])` | Inspect, narrow, extract, or construct enum/result variants generically |

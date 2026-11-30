@@ -1256,22 +1256,18 @@ func IsHashable(t Type) bool {
 
 // SupportsEq reports whether `==` and `!=` are defined on `t`.
 func SupportsEq(t Type) bool {
-	return supportsEqVisited(t, make(map[Type]bool))
-}
-
-func supportsEqVisited(t Type, seen map[Type]bool) bool {
 	switch v := t.(type) {
 	case *Primitive:
 		return v.Kind != PrimVoid
 	case *Ptr, *Ref:
 		return true
 	case *Distinct:
-		return supportsEqVisited(v.Base, seen)
+		return SupportsEq(v.Base)
 	case *Optional:
-		return supportsEqVisited(v.Elem, seen)
+		return SupportsEq(v.Elem)
 	case *Tuple:
 		for _, el := range v.Elems {
-			if !supportsEqVisited(el, seen) {
+			if !SupportsEq(el) {
 				return false
 			}
 		}
@@ -1291,6 +1287,8 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 	switch v := t.(type) {
 	case *Ref:
 		return true
+	case *Ptr:
+		return containsRefVisited(v.Elem, seen)
 	case *Optional:
 		return containsRefVisited(v.Elem, seen)
 	case *Vector:
@@ -1311,10 +1309,18 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 	case *Distinct:
 		return containsRefVisited(v.Base, seen)
 	case *Enum:
-		if !v.IsTagged || seen[v] {
+		if seen[v] {
 			return false
 		}
 		seen[v] = true
+		for _, ta := range v.TypeArgs {
+			if containsRefVisited(ta, seen) {
+				return true
+			}
+		}
+		if !v.IsTagged {
+			return false
+		}
 		for _, vr := range v.Variants {
 			if vr.Kind == VariantTuple && vr.Payload != nil && containsRefVisited(vr.Payload, seen) {
 				return true
@@ -1326,6 +1332,11 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 			return false
 		}
 		seen[v] = true
+		for _, ta := range v.TypeArgs {
+			if containsRefVisited(ta, seen) {
+				return true
+			}
+		}
 		for _, f := range v.Fields {
 			if containsRefVisited(f.Type, seen) {
 				return true

@@ -1926,13 +1926,23 @@ const parse_float = fn(s: string) ?float: {
 // Core Utility Primitives
 // -----------------------------------------------------------------------------
 
-// Returns the smaller of two comparable values.
-const min[T: Comparable + Copyable] = fn(a: T, b: T) T:
+// Returns the smaller of two comparable values (propagating NaN symmetrically for floats).
+const min[T: Comparable + Copyable] = fn(a: T, b: T) T: {
+	comptime if(comp.type_name[T]() == "float" or comp.type_name[T]() == "f32"): {
+		if(a != a): func <- a.copy()
+		if(b != b): func <- b.copy()
+	}
 	if(a < b): a.copy() else: b.copy()
+}
 
-// Returns the larger of two comparable values.
-const max[T: Comparable + Copyable] = fn(a: T, b: T) T:
+// Returns the larger of two comparable values (propagating NaN symmetrically for floats).
+const max[T: Comparable + Copyable] = fn(a: T, b: T) T: {
+	comptime if(comp.type_name[T]() == "float" or comp.type_name[T]() == "f32"): {
+		if(a != a): func <- a.copy()
+		if(b != b): func <- b.copy()
+	}
 	if(a > b): a.copy() else: b.copy()
+}
 
 // Returns the absolute value of a signed integer.
 const abs = fn(x: int) int:

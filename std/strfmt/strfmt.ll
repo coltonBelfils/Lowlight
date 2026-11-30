@@ -48,6 +48,8 @@ const int.format_int_commas = fn(self) string: self.format_commas()
 // Formats this [`float`] with `precision` fractional digits and comma thousands separators.
 const float.format_commas = fn(self, precision: int) string: {
 	let s = self.format_float(precision)
+	if(not (self == self) or s.contains("e") or s.contains("E") or s.contains("inf") or s.contains("Inf") or s.contains("nan") or s.contains("NaN")):
+		func <- s
 	let dot_pos? = s.index_of(".")
 	if(dot_pos? as dot): {
 		let int_part = s[0..dot]
@@ -150,6 +152,12 @@ const pad_int_zeros = fn(val: int, width: int) string: {
 	let diff = width - s.len()
 	if(diff <= 0): func <- s
 	let out = ""
+	if(s.starts_with("-")): {
+		out.push("-")
+		for(i in 0..diff): out.push("0")
+		out.push(s[1..s.len()])
+		func <- out
+	}
 	for(i in 0..diff): out.push("0")
 	out.push(s)
 	out
@@ -232,13 +240,21 @@ const string.center_fill = fn(self, width: int, fill: string) string: {
 // Centers the string with spaces within `width` Unicode codepoints.
 const string.center = fn(self, width: int) string: self.center_fill(width, " ")
 
-// Truncates the string to `max_len` bytes, appending `ellipsis` when shortened.
+const _utf8_floor_boundary = fn(s: string, idx: int) int: {
+	if(idx <= 0): func <- 0
+	if(idx >= s.len()): func <- s.len()
+	let i = idx
+	for(i > 0 and (s.byte_at(i) & u8(0xc0)) == u8(0x80)): i -= 1
+	i
+}
+
+// Truncates the string to at most `max_len` bytes on a UTF-8 boundary, appending `ellipsis` when shortened.
 const string.truncate_with = fn(self, max_len: int, ellipsis: string) string:
 	if(max_len <= 0): ""
 	else if(self.len() <= max_len): self.copy()
-	else if(max_len <= ellipsis.len()): self[0..max_len]
+	else if(max_len <= ellipsis.len()): self[0.._utf8_floor_boundary(self, max_len)]
 	else: {
-		let keep = max_len - ellipsis.len()
+		let keep = _utf8_floor_boundary(self, max_len - ellipsis.len())
 		let out = self[0..keep]
 		out.push(ellipsis)
 		out
@@ -587,4 +603,20 @@ bind test_strfmt_high_precision = fn(): {
 	assert((-0.000123).format_float(20) == "-0.00012300000000000001", "negative")
 	assert((1e22).format_float(16) == "10000000000000000000000.0000000000000000", "large integer")
 	assert((0.1).format_float(2) == "0.10", "short precisions unchanged")
+}
+
+@test("strfmt pad_int_zeros negative, format_commas scientific/non-finite, and UTF-8 truncate_with")
+bind test_strfmt_phase8_fixes = fn(): {
+	assert(pad_int_zeros(-5, 4) == "-005", "H19 negative pad_int_zeros sign before zeros")
+	assert(pad_int_zeros(-12345, 4) == "-12345", "H19 negative pad_int_zeros already wider")
+	assert(pad_int_zeros(5, 4) == "0005", "positive pad_int_zeros unchanged")
+
+	let sci = (1e25).format_commas(-1)
+	assert(not sci.contains(","), "M22 scientific notation not corrupted with commas")
+	assert((12345.67).format_commas(2) == "12,345.67", "M22 normal float format_commas")
+	assert((0.0 / 0.0).format_commas(2) == "nan", "M22 NaN format_commas")
+	assert((1.0 / 0.0).format_commas(2) == "inf", "M22 Inf format_commas")
+
+	let utf = "héllo🚀world".truncate_with(6, "…")
+	assert(utf.ends_with("…") and utf.len() <= 6, "L13 truncate_with respects UTF-8 boundaries")
 }

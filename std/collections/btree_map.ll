@@ -15,7 +15,7 @@ define _BNode[K, V] struct [
 ]
 
 // The B-tree's minimum degree: every node but the root holds `_T - 1` to `2 * _T - 1` keys.
-bind _T = 6
+const _T = 6
 
 // A map that keeps its keys in sorted order, for ordered iteration, the smallest and largest
 // keys, and range queries. A B-tree, so lookups, inserts, and removals take O(log n).

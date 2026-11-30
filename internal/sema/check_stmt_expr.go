@@ -2343,6 +2343,11 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			fc.verifyAssignable(vTy, mapTy.Value, s.Value, s.Value.GetSpan(), "map value")
 			fc.consumeValue(s.Value, mapTy.Value, false)
 
+			mapRoot := fc.rootSymbolOfExpr(idx.Base)
+			if mapRoot != nil && fc.moves[mapRoot] != MoveAlive {
+				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", mapRoot.Name)
+			}
+
 			// Arena escape & pin propagation on `map[k] = v`!
 			kAd := fc.arenaDepthOfExpr(idx.Index)
 			vAd := fc.arenaDepthOfExpr(s.Value)
@@ -2350,7 +2355,6 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			if vAd > maxAd {
 				maxAd = vAd
 			}
-			mapRoot := fc.rootSymbolOfExpr(idx.Base)
 			mapArenaDepth := fc.arenaDepthOfExpr(idx.Base)
 			if maxAd > 0 {
 				if mapArenaDepth > 0 && mapArenaDepth < maxAd {
@@ -2454,7 +2458,11 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		if rootSym != nil && s.Op == token.Assign {
 			if _, isId := s.Target.(*ast.IdentExpr); isId {
 				fc.moves[rootSym] = MoveAlive
+			} else if fc.moves[rootSym] != MoveAlive {
+				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
 			}
+		} else if rootSym != nil && fc.moves[rootSym] != MoveAlive {
+			fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
 		}
 		return types.TypeVoid
 	}
@@ -2475,6 +2483,8 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		if rootSym != nil {
 			if _, isId := s.Target.(*ast.IdentExpr); isId {
 				fc.moves[rootSym] = MoveAlive
+			} else if fc.moves[rootSym] != MoveAlive {
+				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
 			}
 		}
 		return types.TypeVoid
@@ -2482,6 +2492,9 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 
 	// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
 	valTy := fc.checkExprExpect(s.Value, targetTy, true)
+	if rootSym != nil && fc.moves[rootSym] != MoveAlive {
+		fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
+	}
 	if s.Op == token.PlusEq && targetTy != types.TypeInvalid && valTy != types.TypeInvalid && targetTy.Equals(valTy) {
 		if lp := types.UnderlyingPrimitive(targetTy); lp == nil || !lp.IsNumeric() {
 			// `a += b` calls `add_assign` (`AddAssignable`), or else assigns `a.add(b)` (`Addable`).
@@ -4350,13 +4363,13 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		return v.Elem
 
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "list index")
 			inf.Type = v.TypeArgs[0]
 			return v.TypeArgs[0]
 		}
-		if (v.Name == "Array" || strings.HasPrefix(v.Name, "Array[")) && len(v.TypeArgs) >= 1 {
+		if v.Lang == "array" && len(v.TypeArgs) >= 1 {
 			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "array index")
 			elem := v.TypeArgs[len(v.TypeArgs)-1]
@@ -4513,7 +4526,7 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 	}
 
 	if st, isSt := target.(*types.Struct); isSt {
-		if (st.Name == "Array" || strings.HasPrefix(st.Name, "Array[")) && len(st.TypeArgs) >= 1 {
+		if st.Lang == "array" && len(st.TypeArgs) >= 1 {
 			target = &types.StackArray{Size: int64(len(v.Elems)), Elem: st.TypeArgs[len(st.TypeArgs)-1]}
 		}
 	}
@@ -4536,7 +4549,7 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 	var elemHint types.Type
 	if vecTy, isVec := target.(*types.Vector); isVec {
 		elemHint = vecTy.Elem
-	} else if st, isSt := target.(*types.Struct); isSt && (st.Name == "List" || strings.HasPrefix(st.Name, "List[")) && len(st.TypeArgs) == 1 {
+	} else if st, isSt := target.(*types.Struct); isSt && st.Lang == "list" && len(st.TypeArgs) == 1 {
 		elemHint = st.TypeArgs[0]
 	}
 
@@ -4587,7 +4600,7 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 	var elemHint types.Type
 	if arr, isArr := expected.(*types.StackArray); isArr {
 		elemHint = arr.Elem
-	} else if st, isSt := expected.(*types.Struct); isSt && (st.Name == "Array" || strings.HasPrefix(st.Name, "Array[")) && len(st.TypeArgs) >= 1 {
+	} else if st, isSt := expected.(*types.Struct); isSt && st.Lang == "array" && len(st.TypeArgs) >= 1 {
 		elemHint = st.TypeArgs[len(st.TypeArgs)-1]
 	}
 
@@ -6062,14 +6075,14 @@ func (fc *funcChecker) resolveIterVars(h loopHeaderInfo, colTy types.Type, id in
 			}
 			return mkSym(h.var1, h.var1IsOpt, handleTy, false), mkSym(h.var2, h.var2IsOpt, elem, h.var2Mut)
 		}
-		if (c.Name == "List" || strings.HasPrefix(c.Name, "List[")) && len(c.TypeArgs) == 1 {
+		if c.Lang == "list" && len(c.TypeArgs) == 1 {
 			elem := c.TypeArgs[0]
 			if h.var2 == "" {
 				return mkSym(h.var1, h.var1IsOpt, elem, h.var1Mut), nil
 			}
 			return mkSym(h.var1, h.var1IsOpt, types.TypeInt, false), mkSym(h.var2, h.var2IsOpt, elem, h.var2Mut)
 		}
-		if (c.Name == "Array" || strings.HasPrefix(c.Name, "Array[")) && len(c.TypeArgs) >= 1 {
+		if c.Lang == "array" && len(c.TypeArgs) >= 1 {
 			elem := c.TypeArgs[len(c.TypeArgs)-1]
 			if h.var2 == "" {
 				return mkSym(h.var1, h.var1IsOpt, elem, h.var1Mut), nil

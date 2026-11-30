@@ -133,8 +133,15 @@ func (l *Lexer) pushDelim(d delimKind) {
 }
 
 func (l *Lexer) popDelim(expected delimKind) {
-	if len(l.delims) > 0 && l.delims[len(l.delims)-1] == expected {
-		l.delims = l.delims[:len(l.delims)-1]
+	for i := len(l.delims) - 1; i >= 0; i-- {
+		if l.delims[i] == expected {
+			l.delims = l.delims[:i]
+			return
+		}
+		// Do not pop past an enclosing `{` when recovering from a mismatched `)` or `]`.
+		if l.delims[i] == delimBrace && expected != delimBrace {
+			return
+		}
 	}
 }
 

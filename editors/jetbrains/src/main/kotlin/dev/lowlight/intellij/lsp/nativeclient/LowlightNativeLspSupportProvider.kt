@@ -27,6 +27,7 @@ import dev.lowlight.intellij.syntax.LowlightTextAttributes
 import dev.lowlight.intellij.util.LowlightPaths
 import org.eclipse.lsp4j.Command
 import org.eclipse.lsp4j.DidChangeConfigurationParams
+import org.eclipse.lsp4j.ExecuteCommandParams
 
 class LowlightNativeLspSupportProvider : LspServerSupportProvider {
     override fun fileOpened(
@@ -140,5 +141,32 @@ class LowlightNativeBackendBridge : LowlightLspBackendBridge {
         }
         @Suppress("DEPRECATION")
         DaemonCodeAnalyzer.getInstance(project).restart()
+    }
+
+    override fun expandDocument(project: Project, fileUri: String): Pair<String, String>? {
+        if (!LowlightPaths.isNativeLspAvailable()) return null
+        val manager = LspServerManager.getInstance(project)
+        for (server in manager.getServersForProvider(LowlightNativeLspSupportProvider::class.java)) {
+            val result = server.sendRequestSync { ls ->
+                ls.workspaceService.executeCommand(
+                    ExecuteCommandParams("lowlight.expandDocument", listOf(fileUri))
+                )
+            }
+            when (result) {
+                is Map<*, *> -> {
+                    val text = result["text"] as? String
+                    val target = (result["target"] as? String).orEmpty()
+                    if (text != null) return text to target
+                }
+                is com.google.gson.JsonObject -> {
+                    if (result.has("text")) {
+                        val text = result.get("text").asString
+                        val target = if (result.has("target")) result.get("target").asString else ""
+                        return text to target
+                    }
+                }
+            }
+        }
+        return null
     }
 }

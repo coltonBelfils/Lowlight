@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"lowlight/internal/diag"
 	"lowlight/internal/lexer"
@@ -31,7 +32,9 @@ func Highlight(lang, code string) (string, bool) {
 }
 
 func looksLikeLowlight(code string) bool {
-	return strings.Contains(code, "bind ") || strings.Contains(code, "define ") || strings.Contains(code, "let ")
+	return strings.Contains(code, "bind ") || strings.Contains(code, "const ") ||
+		strings.Contains(code, "comptime ") || strings.Contains(code, "define ") ||
+		strings.Contains(code, "let ")
 }
 
 var primitiveNames = map[string]bool{
@@ -196,10 +199,10 @@ func highlightRegex(code string, rules []hlRule) string {
 			atWordStart = false
 			continue
 		}
-		c := code[i]
-		atWordStart = !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_')
-		sb.WriteString(markdown.Escape(string(c)))
-		i++
+		r, size := utf8.DecodeRuneInString(code[i:])
+		atWordStart = !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_')
+		sb.WriteString(markdown.Escape(code[i : i+size]))
+		i += size
 	}
 	return sb.String()
 }

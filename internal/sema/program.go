@@ -71,7 +71,9 @@ type Symbol struct {
 	IsTopLevel    bool
 	IsConstInt    bool
 	ConstIntVal   int64
-	ConstVal      any // *ctVal when evaluated at compile time
+	ConstVal             any // *ctVal when evaluated at compile time
+	ConstEmbeds          []EmbeddedFileInfo
+	ConstAttemptedEmbeds []string
 	ScopeDepth    int
 	ArenaDepth    int // > 0 if this value holds `ref[T]` tied to a local Arena at ArenaDepth
 	DeclFuncDepth int // function/lambda nesting level where declared
@@ -645,7 +647,9 @@ type Analyzer struct {
 	ifaceDecls         map[*types.Interface]*ast.InterfaceDecl
 	derivable          map[*types.Interface]map[string]*derivableEntry
 	deriveCallBindings map[*ast.CallExpr]*deriveCallBinding
-	synthTypeExprs     map[ast.TypeExpr]types.Type
+	synthTypeExprs      map[ast.TypeExpr]types.Type
+	synthGenericStructs map[ast.TypeExpr]*GenericStructTemplate
+	synthGenericEnums   map[ast.TypeExpr]*GenericEnumTemplate
 	inDeriveTrial      int
 	trialUndos         []func()
 
@@ -710,6 +714,18 @@ func (a *Analyzer) recordEmbeddedFileHash(absPath, digest string) {
 		Path:   cleanPath,
 		SHA256: digest,
 	})
+}
+
+func (a *Analyzer) propagateSymEmbeds(sym *Symbol) {
+	if a == nil || sym == nil {
+		return
+	}
+	for _, ef := range sym.ConstEmbeds {
+		a.recordEmbeddedFileHash(ef.Path, ef.SHA256)
+	}
+	for _, att := range sym.ConstAttemptedEmbeds {
+		a.recordAttemptedEmbed(att)
+	}
 }
 
 func (a *Analyzer) recordAttemptedEmbed(absPath string) {

@@ -61,7 +61,11 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 		opts.AllowNetwork = false
 	}
 	if opts.Target.OS == "" {
-		opts.Target = ParseTarget("")
+		if ctx.ActiveManifest != nil && strings.TrimSpace(ctx.ActiveManifest.Build.Target) != "" {
+			opts.Target = ParseTarget(ctx.ActiveManifest.Build.Target)
+		} else {
+			opts.Target = ParseTarget("")
+		}
 	}
 	cacheRoot := opts.CacheRoot
 	if cacheRoot == "" {

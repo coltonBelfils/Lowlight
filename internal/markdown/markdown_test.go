@@ -58,3 +58,16 @@ func TestResolveRef(t *testing.T) {
 		t.Fatalf("unresolved ref should stay literal: %s", got)
 	}
 }
+
+func TestNegativeShiftHeadings(t *testing.T) {
+	got := Render("# Title\n## Sub\n###### Six\n", Options{ShiftHeadings: -2}).HTML
+	if strings.Contains(got, "<h0") || strings.Contains(got, "<h-1") {
+		t.Fatalf("heading level was not clamped to >= 1: %s", got)
+	}
+	if !strings.Contains(got, `<h1 id="title">`) || !strings.Contains(got, `<h1 id="sub">`) {
+		t.Fatalf("expected shifted headings to clamp to <h1>, got:\n%s", got)
+	}
+	if !strings.Contains(got, `<h4 id="six">`) {
+		t.Fatalf("expected h6 shifted by -2 to be h4, got:\n%s", got)
+	}
+}

@@ -34,7 +34,7 @@ func (a *Analyzer) typeParamHasBound(t types.Type, ifc *types.Interface) bool {
 		return false
 	}
 	for _, b := range tp.Bounds {
-		if b == ifc || b.Name == ifc.Name {
+		if b == ifc || (b != nil && b.Equals(ifc)) {
 			return true
 		}
 	}

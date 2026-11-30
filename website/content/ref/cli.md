@@ -36,7 +36,7 @@ Flags shared by these commands:
 | `--all-targets` | check every canonical platform target (`lowlight check`) |
 | `--cc <compiler>` | the C or LLVM compiler to invoke (default `$LOWLIGHT_CC`, `$CC`, `clang`, then `cc`) |
 | `-p, --package <name>` | select a workspace member |
-| `--workspace` | act on every workspace member (`build`, `test`, `check`) |
+| `--workspace` | act on every workspace member (`build`, `test`, `check`, `expand`) |
 | `--locked` | require `lowlight.lock` to match `lowlight.toml` |
 | `--offline` | forbid network access |
 

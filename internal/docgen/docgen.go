@@ -114,7 +114,9 @@ func Load(paths []string, projectRoot string) (*Loaded, error) {
 	// receive full semantic analysis and active `comptime if` declarations are resolved.
 	var primary *sema.CheckedProgram
 	seenMod := make(map[string]bool)
+	seenFunc := make(map[string]bool)
 	var allMods []*sema.Module
+	var allFuncs []*sema.FuncInstance
 	for _, f := range files {
 		abs, absErr := filepath.Abs(f)
 		if absErr != nil {
@@ -142,10 +144,25 @@ func Load(paths []string, projectRoot string) (*Loaded, error) {
 					allMods = append(allMods, m)
 				}
 			}
+			for _, fi := range p.Funcs {
+				if fi == nil {
+					continue
+				}
+				key := fmt.Sprintf("%s:%d:%d:%s", fi.DeclSpan.Start.File, fi.DeclSpan.Start.Offset, fi.DeclSpan.End.Offset, fi.CName)
+				if !seenFunc[key] {
+					seenFunc[key] = true
+					allFuncs = append(allFuncs, fi)
+				}
+			}
 		}
 	}
-	if primary != nil && len(allMods) > 0 {
-		primary.Modules = allMods
+	if primary != nil {
+		if len(allMods) > 0 {
+			primary.Modules = allMods
+		}
+		if len(allFuncs) > 0 {
+			primary.Funcs = allFuncs
+		}
 	}
 	idx := BuildSymbolIndex(rootDir, primary, files, overlays)
 	return &Loaded{Files: files, RootDir: rootDir, Overlays: overlays, Index: idx}, nil
@@ -394,7 +411,11 @@ func (idx *SymbolIndex) ValidateLinks(targetMods map[string]bool) []BrokenLink {
 				}
 			}
 		}
-		walkDecls(f.Decls)
+		if active, hasActive := idx.ActiveDecls[p]; hasActive {
+			walkDecls(active)
+		} else {
+			walkDecls(f.Decls)
+		}
 	}
 	return broken
 }

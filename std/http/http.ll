@@ -207,7 +207,7 @@ bind Url.query_param = fn(self, key: string) ?string: self.query[key]
 
 // Returns the default port of a URL scheme: `80` for `http` and `ws`, `443` for
 // `https` and `wss`, and `0` for unknown schemes.
-bind default_port = fn(scheme: string) int:
+const default_port = fn(scheme: string) int:
 	match(scheme.to_lower()):
 		when "http", "ws": 80
 		when "https", "wss": 443
@@ -235,13 +235,13 @@ bind Url.to_string = fn(self) string: {
 	out
 }
 
-bind _hex_digit_val = fn(b: u8) ?int:
+const _hex_digit_val = fn(b: u8) ?int:
 	if(b >= 48 and b <= 57): int(b - 48)
 	else if(b >= 97 and b <= 102): int(b - 97 + 10)
 	else if(b >= 65 and b <= 70): int(b - 65 + 10)
 	else: none
 
-bind _byte_to_hex_str = fn(b: u8) string: {
+const _byte_to_hex_str = fn(b: u8) string: {
 	let digits = "0123456789ABCDEF"
 	let hi = int(b >> 4)
 	let lo = int(b & 0x0F)
@@ -251,10 +251,10 @@ bind _byte_to_hex_str = fn(b: u8) string: {
 	out
 }
 
-bind _is_url_unreserved = fn(b: u8) bool: (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+const _is_url_unreserved = fn(b: u8) bool: (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
 
 // Percent-encodes non-unreserved bytes in `s` (encoding spaces as `"%20"`).
-bind url_encode = fn(s: string) string: {
+const url_encode = fn(s: string) string: {
 	let out = ""
 	let bytes = s.bytes()
 	for(b in bytes):
@@ -268,7 +268,7 @@ bind url_encode = fn(s: string) string: {
 }
 
 // Decodes `%XX` hex escape sequences and `'+'` spaces in `s`.
-bind url_decode = fn(s: string) string: {
+const url_decode = fn(s: string) string: {
 	let out = ""
 	let n = s.len()
 	let i = 0
@@ -296,7 +296,7 @@ bind url_decode = fn(s: string) string: {
 
 // Decodes `%XX` hex escape sequences in a URL path. Unlike [`url_decode`], `'+'` is kept
 // as a literal plus sign, since only query strings use `'+'` for spaces.
-bind url_path_decode = fn(s: string) string: {
+const url_path_decode = fn(s: string) string: {
 	let out = ""
 	let n = s.len()
 	let i = 0
@@ -373,11 +373,24 @@ bind parse_url = fn(raw: string) Result[Url]: {
 			let close = host.index_of("]") ?? func <- err(Error.coded("invalid_url", "missing ']' in IPv6 host: $host"))
 			hostname = host[1..close]
 			let after = host[close + 1..]
-			if(after.starts_with(":")): port = parse_int(after[1..]) ?? scheme_port
-			else if(not after.is_empty()): func <- err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
+			if(after.starts_with(":")): {
+				let port_str = after[1..]
+				if(port_str.is_empty()): port = scheme_port
+				else: {
+					let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+					if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+					port = p
+				}
+			} else if(not after.is_empty()): func <- err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
 		} else if(host.index_of(":") as colon): {
 			hostname = host[0..colon]
-			port = parse_int(host[colon + 1..]) ?? scheme_port
+			let port_str = host[colon + 1..]
+			if(port_str.is_empty()): port = scheme_port
+			else: {
+				let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+				if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+				port = p
+			}
 		} else: hostname = host.copy()
 	} else: path_and_query = rest.copy()
 
@@ -450,7 +463,7 @@ define Headers struct [
 bind Headers.new = fn() Headers: Headers[_fields: []]
 
 // Reports whether two header names are equal ignoring ASCII case.
-bind header_name_eq = fn(a: string, b: string) bool: {
+const header_name_eq = fn(a: string, b: string) bool: {
 	if(a.len() != b.len()): func <- false
 	for(i in 0..a.len()): {
 		let x = a.byte_at(i)
@@ -521,20 +534,33 @@ bind Headers.is_empty = fn(self) bool: self._fields.is_empty()
 bind Headers.fields = fn(self) [HeaderField]: self._fields.copy()
 
 // Reports whether `name` is a valid field name: a non-empty RFC 9110 token.
-bind _is_token = fn(name: string) bool: {
+const _is_token = fn(name: string) bool: {
 	if(name.is_empty()): func <- false
 	for(i in 0..name.len()): {
 		let b = name.byte_at(i)
-		let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or "!#\$%&'*+-.^_`|~".contains(string_from_byte(b))
+		let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or "!#\$%&'*+-.^_`|~".contains(_string_from_byte(b))
 		if(not ok): func <- false
 	}
 	true
 }
 
-bind string_from_byte = fn(b: u8) string: {
+const _string_from_byte = fn(b: u8) string: {
 	let s = ""
 	s.push_byte(b)
 	s
+}
+
+const _parse_base10_uint = fn(s: string) ?int: {
+	if(s.is_empty()): func <- none
+	let acc = 0
+	for(i in 0..s.len()): {
+		let b = s.byte_at(i)
+		if(b < u8(48) or b > u8(57)): func <- none
+		let d = int(b - u8(48))
+		if(acc > (9223372036854775807 - d) / 10): func <- none
+		acc = acc * 10 + d
+	}
+	acc
 }
 
 const _MAX_HEADER_BYTES = 65536
@@ -644,7 +670,7 @@ bind Request.add_header = fn(&self, name: string, value: string): self.headers.a
 // Returns the URL query parameter value for `name`, or `none` if absent.
 bind Request.query_param = fn(self, name: string) ?string: self.query[name]
 
-bind _strip_crlf = fn(s: string) string: {
+const _strip_crlf = fn(s: string) string: {
 	let has_bad = false
 	for(b in s.bytes()):
 		if(b == 13 or b == 10 or b == 0): {
@@ -659,10 +685,10 @@ bind _strip_crlf = fn(s: string) string: {
 
 // Percent-encodes a decoded path for a request line: unreserved characters, `/`, and the
 // RFC 3986 sub-delimiters, `:`, and `@` stay as they are.
-bind _escape_path = fn(path: string) string: {
+const _escape_path = fn(path: string) string: {
 	let out = ""
 	for(b in path.bytes()): {
-		let keep = _is_url_unreserved(b) or "/!\$&'()*+,;=:@".contains(string_from_byte(b))
+		let keep = _is_url_unreserved(b) or "/!\$&'()*+,;=:@".contains(_string_from_byte(b))
 		if(keep): out.push_byte(b)
 		else: {
 			out.push("%")
@@ -810,7 +836,7 @@ bind Response.set_header = fn(&self, name: string, value: string): self.headers.
 bind Response.add_header = fn(&self, name: string, value: string): self.headers.add(name, value)
 
 // Reports whether `status_code` is in the 2xx success range (`200..300`).
-bind Response.is_success = fn(self) bool: self.status_code >= 200 and self.status_code < 300
+const Response.is_success = fn(self) bool: self.status_code >= 200 and self.status_code < 300
 
 // Returns a copy of the response body string.
 bind Response.text = fn(self) string: self.body.copy()
@@ -869,8 +895,9 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 	if(parts.len() < 2): func <- err(Error.new("invalid HTTP status line: $status_line"))
 
 	let proto = parts.get(0) ?? "HTTP/1.1"
-	let code_str = parts.get(1) ?? "200"
-	let status_code = parse_int(code_str) ?? 200
+	let code_str = parts.get(1) ?? ""
+	let status_code = _parse_base10_uint(code_str) ?? func <- err(Error.coded("malformed", "invalid HTTP status code: $code_str"))
+	if(status_code < 100 or status_code > 999): func <- err(Error.coded("malformed", "HTTP status code out of range (100..=999): $code_str"))
 
 	let status_msg = ""
 	if(parts.len() >= 3): {
@@ -1100,7 +1127,7 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 }
 
 // Reports whether a `Transfer-Encoding` value ends with the `chunked` coding.
-bind _is_chunked = fn(te: string) bool: {
+const _is_chunked = fn(te: string) bool: {
 	let codings = te.split(",")
 	if(codings.is_empty()): func <- false
 	codings[codings.len() - 1].trim().to_lower() == "chunked"
@@ -1115,7 +1142,7 @@ define _ChunkScan result [
 ]
 
 // Returns the index of the next `\n` at or after `from`, or `none`.
-bind _line_end = fn(data: string, from: int) ?int: {
+const _line_end = fn(data: string, from: int) ?int: {
 	for(i in from..data.len()): if(data.byte_at(i) == 10): func <- i
 	none
 }
@@ -1485,12 +1512,12 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 }
 
 // Reports whether `code` is a redirect that [`Client.do`] follows.
-bind is_redirect = fn(code: int) bool: code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+const is_redirect = fn(code: int) bool: code == 301 or code == 302 or code == 303 or code == 307 or code == 308
 
 // Resolves a `Location` value (or any URL reference) against `base`, as RFC 3986 §5.2 describes:
 // absolute URLs are returned unchanged, and `//host/path`, `/path`, `?query`, and relative
 // paths are combined with the base's scheme, host, and directory.
-bind resolve_reference = fn(base: Url, reference: string) string: {
+const resolve_reference = fn(base: Url, reference: string) string: {
 	if(reference.index_of("://") as i): if(not reference[..i].contains("/")): func <- reference.copy()
 	let origin = if(base.scheme.is_empty()): "" else: "${base.scheme}://${base.host}"
 	if(reference.starts_with("//")): func <- (if(base.scheme.is_empty()): "http" else: base.scheme.copy()) + ":" + reference
@@ -1502,7 +1529,7 @@ bind resolve_reference = fn(base: Url, reference: string) string: {
 	origin + _remove_dot_segments(dir + reference)
 }
 
-bind _last_slash = fn(s: string) int: {
+const _last_slash = fn(s: string) int: {
 	let at = -1
 	for(i in 0..s.len()): if(s.byte_at(i) == 47): at = i
 	at
@@ -1510,7 +1537,7 @@ bind _last_slash = fn(s: string) int: {
 
 // Removes `.` and `..` segments from an absolute path (RFC 3986 §5.2.4), leaving any query or
 // fragment untouched.
-bind _remove_dot_segments = fn(path: string) string: {
+const _remove_dot_segments = fn(path: string) string: {
 	let cut = path.len()
 	for(i in 0..path.len()): {
 		let b = path.byte_at(i)
@@ -1887,7 +1914,7 @@ bind Server.serve = fn(&self, handler: cl(Request, &ResponseWriter), max_request
 
 // Returns the next accept-retry delay in milliseconds: 5 ms after the first failure, then
 // doubling, capped at 1 s.
-bind _next_accept_backoff = fn(prev_ms: int) int:
+const _next_accept_backoff = fn(prev_ms: int) int:
 	if(prev_ms <= 0): 5 else: min(prev_ms * 2, 1000)
 
 // Starts a [`Server`] bound to `addr` and serves requests indefinitely using `handler`.
@@ -2431,4 +2458,21 @@ bind test_http_phase6_hardening = fn(): {
 	let big = ""
 	for(_ in 0..700): big.push("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
 	assert(Request.parse("GET / HTTP/1.1\r\nX-Big: $big\r\n\r\n").is_err(), "oversized request headers rejected")
+}
+
+@test("http rejects malformed status codes and out-of-range URL ports and supports const pure helpers")
+bind test_http_phase8_validation_and_const = fn(): {
+	assert(Response.parse("HTTP/1.1 abc OK\r\n\r\n").is_err(), "M21 non-numeric status code rejected")
+	assert(Response.parse("HTTP/1.1 99 Low\r\n\r\n").is_err(), "M21 <100 status code rejected")
+	assert(Response.parse("HTTP/1.1 1000 High\r\n\r\n").is_err(), "M21 >999 status code rejected")
+	assert(parse_url("http://example.com:abc/").is_err(), "M21 non-numeric port rejected")
+	assert(parse_url("http://example.com:0/").is_err(), "M21 port 0 rejected")
+	assert(parse_url("http://example.com:70000/").is_err(), "M21 port >65535 rejected")
+	assert(parse_url("http://[::1]:99999/").is_err(), "M21 IPv6 port >65535 rejected")
+	const DEF_HTTPS = default_port("https")
+	const ENCODED = url_encode("a b")
+	const DECODED = url_decode("a+b%21")
+	const HDR_EQ = header_name_eq("Content-Type", "content-type")
+	const REDIR = is_redirect(302)
+	assert(DEF_HTTPS == 443 and ENCODED == "a%20b" and DECODED == "a b!" and HDR_EQ and REDIR, "L12 const pure http helpers")
 }

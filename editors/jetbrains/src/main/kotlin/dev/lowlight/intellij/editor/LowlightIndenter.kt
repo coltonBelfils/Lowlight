@@ -184,6 +184,7 @@ class LowlightIndenter(private val lines: List<String>, private val unit: String
         while (decl < lines.size && lines[decl].trimStart().startsWith("//")) decl++
         val dline = if (decl < lines.size) lines[decl] else ""
         if (info[lnum].depth == 0 && (startsWithWord(dline, "bind") || startsWithWord(dline, "define") ||
+                startsWithWord(dline, "const") || startsWithWord(dline, "comptime") ||
                 startsWithWord(dline, "import") || startsWithWord(dline, "extern") || dline.trimStart().startsWith("@"))) {
             return 0
         }

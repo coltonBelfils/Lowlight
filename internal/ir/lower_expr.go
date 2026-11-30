@@ -2,7 +2,6 @@ package ir
 
 import (
 	"fmt"
-	"strings"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/sema"
@@ -289,7 +288,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 }
 
 func (fl *funcLowerer) lowerStackArrayAddr(e ast.Expr, arrTy *types.StackArray) Expr {
-	if fl.isAddressable(e) {
+	if fl.isAddressable(e) && !fl.involvesPackedStruct(e) {
 		return fl.lowerLValueAddr(e)
 	}
 	tmp := fl.allocSlot("_ll_arrview", arrTy)
@@ -339,8 +338,14 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 		// 1. Concrete value passed to read-only `Interface` parameter -> zero-allocation stack fat pointer!
 		if inf.BoxInterface != nil && !inf.Type.Equals(inf.BoxInterface) {
 			var addr Expr
-			if fl.isAddressable(e) {
+			if fl.isAddressable(e) && !fl.involvesPackedStruct(e) {
 				addr = fl.lowerLValueAddr(e)
+			} else if fl.isAddressable(e) && fl.involvesPackedStruct(e) {
+				// Stage `@packed` lvalue into an aligned non-owned slot so we neither take an unaligned address nor double-drop it.
+				baseVal := fl.lowerRawExpr(e, inf.Type, false)
+				tmp := fl.allocSlot("_ll_pview", inf.Type)
+				fl.assignLocal(tmp, baseVal)
+				addr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: inf.Type}}
 			} else {
 				// Materialize rvalue in a temp (dropped at statement end if Resource!)
 				baseVal := fl.lowerRawExpr(e, inf.Type, false)
@@ -447,6 +452,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		// plain `u.city` reads in-place!
 		return inf.IsOptChain || (inf.EnumVariant != nil && inf.EnumType != nil && inf.EnumType.IsTagged)
 	case *ast.IndexExpr:
+		if inf != nil && inf.TargetFunc != nil {
+			return true
+		}
 		// `map[k]` clones `?V`, whereas `vec[i]` / `arr[i]` reads in-place!
 		baseTy := fl.info(v.Base).Type
 		if rf, ok := baseTy.(*types.Ref); ok {
@@ -501,13 +509,25 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		return fl.isAddressable(mBase)
 	case *ast.IndexExpr:
+		if inf := fl.info(v); inf != nil && inf.TargetFunc != nil {
+			return false
+		}
 		baseTy := fl.info(v.Base).Type
+		isRef := false
 		if rf, ok := baseTy.(*types.Ref); ok {
 			baseTy = rf.Elem
+			isRef = true
 		}
-		switch baseTy.(type) {
+		switch bt := types.UnwrapDistinct(baseTy).(type) {
 		case *types.Vector, *types.StackArray, *types.Ptr:
 			return true
+		case *types.Struct:
+			if (bt.Lang == "list" && len(bt.TypeArgs) == 1) || (bt.Lang == "array" && len(bt.TypeArgs) >= 1) {
+				return true
+			}
+			return false
+		case *types.Tuple:
+			return isRef || fl.isAddressable(v.Base)
 		default:
 			// `map[k]` and `str[i]` return computed/cloned rvalues, NOT addressable places!
 			return false
@@ -551,10 +571,8 @@ func (fl *funcLowerer) ensureVecCoWPtr(colTy types.Type, colPtr Expr) Expr {
 	var vecTy *types.Vector
 	if v, ok := colTy.(*types.Vector); ok {
 		vecTy = v
-	} else if st, ok := colTy.(*types.Struct); ok && (st.Lang == "list" || ((st.Name == "List" || strings.HasPrefix(st.Name, "List[")) && len(st.TypeArgs) == 1)) {
-		if len(st.TypeArgs) == 1 {
-			vecTy = &types.Vector{Elem: st.TypeArgs[0]}
-		}
+	} else if st, ok := colTy.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+		vecTy = &types.Vector{Elem: st.TypeArgs[0]}
 	}
 	if vecTy != nil {
 		fl.tc.visit(vecTy)
@@ -624,7 +642,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
 				}
 			}
-			st := rf.Elem.(*types.Struct)
+			st := types.UnwrapDistinct(rf.Elem).(*types.Struct)
 			sf, _ := st.FieldByName(mName)
 			ptr := fl.lowerExprRead(mBase)
 			return &ExprAddrOf{
@@ -691,7 +709,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 					Typ:   &types.Ptr{Elem: inf.Type},
 				}
 			}
-			if st, ok := p.Elem.(*types.Struct); ok {
+			if st, ok := types.UnwrapDistinct(p.Elem).(*types.Struct); ok {
 				sf, _ := st.FieldByName(mName)
 				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
@@ -700,7 +718,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 				}
 			}
 		}
-		st := baseTy.(*types.Struct)
+		st := types.UnwrapDistinct(baseTy).(*types.Struct)
 		sf, _ := st.FieldByName(mName)
 		basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 		return &ExprAddrOf{
@@ -710,7 +728,18 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 
 	case *ast.IndexExpr:
 		baseTy := fl.info(v.Base).Type
-		if tup, isTup := baseTy.(*types.Tuple); isTup {
+		if rf, isRef := baseTy.(*types.Ref); isRef {
+			if tup, isTup := types.UnwrapDistinct(rf.Elem).(*types.Tuple); isTup {
+				fIdx := inf.TupleFieldIdx
+				fName := fmt.Sprintf("_%d", fIdx)
+				ptr := fl.lowerExprRead(v.Base)
+				return &ExprAddrOf{
+					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
+					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
+				}
+			}
+		}
+		if tup, isTup := types.UnwrapDistinct(baseTy).(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
 			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
 			fName := fmt.Sprintf("_%d", fIdx)
@@ -757,7 +786,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 				}
 				switch {
 				case inf.BuiltinName == "struct.field":
-					st := baseTy.(*types.Struct)
+					st := types.UnwrapDistinct(baseTy).(*types.Struct)
 					sf, _ := st.FieldByName(inf.ResolvedField)
 					if sf == nil && inf.TupleFieldIdx >= 0 && inf.TupleFieldIdx < len(st.Fields) {
 						sf = &st.Fields[inf.TupleFieldIdx]
@@ -831,7 +860,7 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 			Typ: &types.Ptr{Elem: c.Elem},
 		}
 	case *types.Struct:
-		if (c.Name == "List" || strings.HasPrefix(c.Name, "List[")) && len(c.TypeArgs) == 1 {
+		if c.Lang == "list" && len(c.TypeArgs) == 1 {
 			elem := c.TypeArgs[0]
 			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
@@ -845,7 +874,7 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 				Typ: &types.Ptr{Elem: elem},
 			}
 		}
-		if (c.Name == "Array" || strings.HasPrefix(c.Name, "Array[")) && len(c.TypeArgs) >= 1 {
+		if c.Lang == "array" && len(c.TypeArgs) >= 1 {
 			elem := c.TypeArgs[len(c.TypeArgs)-1]
 			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
@@ -1201,7 +1230,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 		optTy := fl.info(ie.Cond).Type.(*types.Optional)
 		fl.tc.visit(optTy)
 		if ie.MutUnwrap {
-			condPtr := fl.lowerLValueAddr(ie.Cond)
+			condPtr := fl.lowerLValueAddrMut(ie.Cond)
 			ptrTmp := fl.allocSlot("_ll_ifoptp", &types.Ptr{Elem: optTy})
 			fl.assignLocal(ptrTmp, condPtr)
 			condExpr = optHasValueExpr(&ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: optTy}, optTy)
@@ -1214,7 +1243,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 		} else {
 			// Evaluate `ie.Cond` into a dedicated slot kept alive across the `then` branch!
 			// Note: if `ie.Cond` is an lvalue (`user?`), borrow it without copying; if rvalue (`m["k"]`), own & drop after `if`!
-			if fl.isAddressable(ie.Cond) {
+			if fl.isAddressable(ie.Cond) && !fl.involvesPackedStruct(ie.Cond) {
 				condPtr := fl.lowerLValueAddr(ie.Cond)
 				ptrTmp := fl.allocSlot("_ll_ifoptp", &types.Ptr{Elem: optTy})
 				fl.assignLocal(ptrTmp, condPtr)
@@ -1226,15 +1255,19 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(&ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: optTy}, optTy), uLoc.Type)}
 				}
 			} else {
-				bindHoldSlot = fl.allocSlot("_ll_ifbind", optTy)
-				valStr := fl.lowerRawExpr(ie.Cond, optTy, true)
-				fl.assignLocal(bindHoldSlot, valStr)
-				condExpr = optHasValueExpr(NewLocalExpr(bindHoldSlot), optTy)
+				isBorrowedPacked := fl.isAddressable(ie.Cond) && fl.involvesPackedStruct(ie.Cond)
+				slot := fl.allocSlot("_ll_ifbind", optTy)
+				valStr := fl.lowerRawExpr(ie.Cond, optTy, !isBorrowedPacked)
+				fl.assignLocal(slot, valStr)
+				if !isBorrowedPacked && fl.isFreshResourceRValue(ie.Cond, fl.info(ie.Cond)) {
+					bindHoldSlot = slot
+				}
+				condExpr = optHasValueExpr(NewLocalExpr(slot), optTy)
 				if unwrapSym != nil {
 					uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type}
 					fl.locals = append(fl.locals, uLoc)
 					fl.symLocals[unwrapSym] = uLoc
-					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(NewLocalExpr(bindHoldSlot), optTy), uLoc.Type)}
+					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(NewLocalExpr(slot), optTy), uLoc.Type)}
 				}
 			}
 		}
@@ -1361,11 +1394,15 @@ func (fl *funcLowerer) lowerEnumVariantCondBind(ie *ast.IfExpr, en *types.Enum, 
 		}
 		return condExpr, nil, initInstr
 	}
-	holdSlot = fl.allocSlot("_ll_ifbind", en)
-	fl.assignLocal(holdSlot, fl.lowerRawExpr(recvExpr, en, true))
-	condExpr = enumVariantTagEqExpr(NewLocalExpr(holdSlot), en, vr)
+	isBorrowedPacked := fl.isAddressable(recvExpr) && fl.involvesPackedStruct(recvExpr)
+	slot := fl.allocSlot("_ll_ifbind", en)
+	fl.assignLocal(slot, fl.lowerRawExpr(recvExpr, en, !isBorrowedPacked))
+	condExpr = enumVariantTagEqExpr(NewLocalExpr(slot), en, vr)
 	if uLoc := bindLocal(false); uLoc != nil {
-		initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(&ExprField{Base: &ExprField{Base: NewLocalExpr(holdSlot), FieldName: "data"}, FieldName: vr.CName, Typ: vr.Payload}, uLoc.Type)}
+		initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(&ExprField{Base: &ExprField{Base: NewLocalExpr(slot), FieldName: "data"}, FieldName: vr.CName, Typ: vr.Payload}, uLoc.Type)}
+	}
+	if !isBorrowedPacked && fl.isFreshResourceRValue(recvExpr, fl.info(recvExpr)) {
+		holdSlot = slot
 	}
 	return condExpr, holdSlot, initInstr
 }

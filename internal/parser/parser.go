@@ -851,8 +851,10 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 			recvTok = p.advance()
 		}
 		var recvTParams []string
+		var recvTParamDecls []ast.TypeParam
 		if p.cur().Kind == token.LBracket {
 			tp := p.parseTypeParams()
+			recvTParamDecls = tp
 			for _, t := range tp {
 				if len(t.Bounds) > 0 {
 					p.rep.Errorf(t.Span, "interface bounds are not allowed on receiver type parameter `%s` (declare bounds on the type definition or the method's type parameters)", t.Name)
@@ -880,18 +882,19 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 			p.expect(token.Colon, "before method body")
 			body := p.parseExpr()
 			return &ast.MethodDecl{
-				IsConst:        isConst,
-				RecvModule:     recvMod,
-				RecvType:       recvTok.Text,
-				RecvTypeParams: recvTParams,
-				Name:           mNameTok.Text,
-				TypeParams:     methodTParams,
-				RecvMode:       recvMode,
-				RecvExplicitTy: recvExplicitTy,
-				Params:         params,
-				Ret:            ret,
-				Body:           body,
-				Span:           diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
+				IsConst:            isConst,
+				RecvModule:         recvMod,
+				RecvType:           recvTok.Text,
+				RecvTypeParams:     recvTParams,
+				RecvTypeParamDecls: recvTParamDecls,
+				Name:               mNameTok.Text,
+				TypeParams:         methodTParams,
+				RecvMode:           recvMode,
+				RecvExplicitTy:     recvExplicitTy,
+				Params:             params,
+				Ret:                ret,
+				Body:               body,
+				Span:               diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
 			}
 		}
 
@@ -906,17 +909,18 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		p.expect(token.Colon, "before method body")
 		body := p.parseExpr()
 		return &ast.MethodDecl{
-			IsConst:        isConst,
-			RecvModule:     recvMod,
-			RecvType:       recvTok.Text,
-			RecvTypeParams: recvTParams,
-			Name:           mNameTok.Text,
-			TypeParams:     methodTParams,
-			RecvMode:       ast.ReceiverMode(-1), // associated static function (`Type.fn(...)`)
-			Params:         params,
-			Ret:            ret,
-			Body:           body,
-			Span:           diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
+			IsConst:            isConst,
+			RecvModule:         recvMod,
+			RecvType:           recvTok.Text,
+			RecvTypeParams:     recvTParams,
+			RecvTypeParamDecls: recvTParamDecls,
+			Name:               mNameTok.Text,
+			TypeParams:         methodTParams,
+			RecvMode:           ast.ReceiverMode(-1), // associated static function (`Type.fn(...)`)
+			Params:             params,
+			Ret:                ret,
+			Body:               body,
+			Span:               diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
 		}
 	}
 

@@ -22,6 +22,7 @@ type astExpander struct {
 	prog            *CheckedProgram
 	mod             *Module
 	inDerivedExpand bool
+	typeSubst       map[string]types.Type
 }
 
 func collectModuleFuncsBySpan(prog *CheckedProgram, mod *Module) map[diag.Span][]*FuncInstance {
@@ -531,7 +532,10 @@ func (ex *astExpander) buildExpandedFuncSpec(orig *ast.VarDecl, fl *ast.FuncLit,
 				cfl.Ret = nil
 			}
 		}
+		prevSubst := ex.typeSubst
+		ex.typeSubst = fi.TypeSubst
 		expandedBody := ex.expandBodyWithBM(fl.Body, fi.BodyMaps, fl.Ret == nil)
+		ex.typeSubst = prevSubst
 		cfl.Body = ex.prependSpecTypeSubst(expandedBody, nil, orig.TypeParams, fi.TypeSubst)
 	}
 	return cloned
@@ -546,6 +550,7 @@ func (ex *astExpander) buildExpandedMethodSpec(orig *ast.MethodDecl, fi *FuncIns
 	cm.Name = ex.specializedName(orig.Name, fi.TypeSubst)
 	cm.TypeParams = nil
 	cm.RecvTypeParams = nil
+	cm.RecvTypeParamDecls = nil
 	argOffset := 0
 	if cm.RecvMode != ast.ReceiverMode(-1) {
 		argOffset = 1
@@ -572,7 +577,10 @@ func (ex *astExpander) buildExpandedMethodSpec(orig *ast.MethodDecl, fi *FuncIns
 			cm.Ret = nil
 		}
 	}
+	prevSubst := ex.typeSubst
+	ex.typeSubst = fi.TypeSubst
 	expandedBody := ex.expandBodyWithBM(orig.Body, fi.BodyMaps, cm.Ret == nil)
+	ex.typeSubst = prevSubst
 	cm.Body = ex.prependSpecTypeSubst(expandedBody, orig.RecvTypeParams, orig.TypeParams, fi.TypeSubst)
 	cm.Span = expandSynthSpan
 	return cm
@@ -709,7 +717,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		}
 		cp := *v
 		cp.Cond, _ = ex.expandExprWithBM(v.Cond, bm, false, false)
-		cp.EvalType = ast.CloneTypeExpr(v.EvalType)
+		cp.EvalType = ex.expandTypeExpr(v.EvalType)
 		cp.Then = ex.expandBodyWithBM(v.Then, bm, isVoid)
 		if v.Else != nil {
 			cp.Else = ex.expandBodyWithBM(v.Else, bm, isVoid)
@@ -742,7 +750,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		for i, sc := range v.Scrutinees {
 			cp.Scrutinees[i], _ = ex.expandExprWithBM(sc, bm, false, false)
 		}
-		cp.EvalType = ast.CloneTypeExpr(v.EvalType)
+		cp.EvalType = ex.expandTypeExpr(v.EvalType)
 		cp.Arms = make([]ast.MatchArm, len(v.Arms))
 		for i, arm := range v.Arms {
 			ca := arm
@@ -846,7 +854,116 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 					}
 					return &ast.VecLit{Elems: elems, Span: expandSynthSpan}, true
 				}
-				// General value-producing comptime for: show unrolled iteration sequence inside a block.
+				// General value-producing comptime for: materialize the target collection and push/insert each iteration.
+				if len(uf.Iters) == 0 && v.Else != nil {
+					elseExpr, _ := ex.expandExprWithBM(v.Else, bm, false, hasExpectedCtx)
+					return elseExpr, true
+				}
+				var targetTy types.Type
+				if inf := bm.ExprInfos[v]; inf != nil {
+					targetTy = inf.Type
+				}
+				if targetTy != nil && targetTy != types.TypeInvalid && targetTy != types.TypeVoid {
+					colName := "__comptime_col"
+					var initExpr ast.Expr
+					methodName := "push"
+					isMapCol := false
+					switch types.CollView(targetTy).(type) {
+					case *types.Vector:
+						initExpr = &ast.VecLit{Span: expandSynthSpan}
+					case *types.Set:
+						initExpr = &ast.SetLit{Span: expandSynthSpan}
+						methodName = "insert"
+					case *types.Map:
+						initExpr = &ast.MapLit{Span: expandSynthSpan}
+						methodName = "insert"
+						isMapCol = true
+					default:
+						initExpr = &ast.CallExpr{
+							Callee: &ast.MemberExpr{
+								Base:   ex.nominalTypeToValueExpr(targetTy),
+								Member: "new",
+								Span:   expandSynthSpan,
+							},
+							Span: expandSynthSpan,
+						}
+					}
+					stmts := make([]ast.Stmt, 0, len(uf.Iters)+2)
+					stmts = append(stmts, &ast.VarStmt{
+						Name:  colName,
+						Type:  ex.typeToASTTypeExpr(targetTy),
+						Value: initExpr,
+						Span:  expandSynthSpan,
+					})
+					for _, it := range uf.Iters {
+						itemExpr := ex.buildExpandedForIterExpr(it, bm, false)
+						var callArgs []ast.Expr
+						if isMapCol {
+							entName := "__comptime_entry"
+							stmts = append(stmts, &ast.VarStmt{
+								IsBind: true,
+								Name:   entName,
+								Value:  itemExpr,
+								Span:   expandSynthSpan,
+							})
+							callArgs = []ast.Expr{
+								&ast.MemberExpr{Base: &ast.IdentExpr{Name: entName, Span: expandSynthSpan}, Member: "key", Span: expandSynthSpan},
+								&ast.MemberExpr{Base: &ast.IdentExpr{Name: entName, Span: expandSynthSpan}, Member: "value", Span: expandSynthSpan},
+							}
+						} else {
+							callArgs = []ast.Expr{itemExpr}
+						}
+						stmts = append(stmts, &ast.ExprStmt{
+							Expr: &ast.CallExpr{
+								Callee: &ast.MemberExpr{
+									Base:   &ast.IdentExpr{Name: colName, Span: expandSynthSpan},
+									Member: methodName,
+									Span:   expandSynthSpan,
+								},
+								Args: callArgs,
+								Span: expandSynthSpan,
+							},
+							Span: expandSynthSpan,
+						})
+					}
+					if v.Else != nil {
+						elseVal, _ := ex.expandExprWithBM(v.Else, bm, false, true)
+						stmts = append(stmts, &ast.ExprStmt{
+							Expr: &ast.IfExpr{
+								Cond: &ast.BinaryExpr{
+									Op: token.Eq,
+									Left: &ast.CallExpr{
+										Callee: &ast.MemberExpr{
+											Base:   &ast.IdentExpr{Name: colName, Span: expandSynthSpan},
+											Member: "len",
+											Span:   expandSynthSpan,
+										},
+										Span: expandSynthSpan,
+									},
+									Right: &ast.IntLit{Val: 0, Span: expandSynthSpan},
+									Span:  expandSynthSpan,
+								},
+								Then: &ast.StmtBodyExpr{
+									Stmt: &ast.AssignStmt{
+										Target: &ast.IdentExpr{Name: colName, Span: expandSynthSpan},
+										Op:     token.Assign,
+										Value:  elseVal,
+										Span:   expandSynthSpan,
+									},
+									Span: expandSynthSpan,
+								},
+								Span: expandSynthSpan,
+							},
+							Span: expandSynthSpan,
+						})
+					}
+					return &ast.BlockExpr{
+						Stmts: stmts,
+						Tail:  &ast.IdentExpr{Name: colName, Span: expandSynthSpan},
+						Span:  expandSynthSpan,
+					}, true
+				}
+				// Fallback when target type is unknown: show unrolled iteration sequence inside a block.
 				stmts := make([]ast.Stmt, 0, len(uf.Iters)+1)
 				for _, it := range uf.Iters {
 					stmts = append(stmts, &ast.ExprStmt{Expr: ex.buildExpandedForIterExpr(it, bm, false), Span: expandSynthSpan})
@@ -861,7 +978,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		cp := *v
 		cp.CondOrIter, _ = ex.expandExprWithBM(v.CondOrIter, bm, false, false)
 		cp.RangeEnd, _ = ex.expandExprWithBM(v.RangeEnd, bm, false, false)
-		cp.EvalType = ast.CloneTypeExpr(v.EvalType)
+		cp.EvalType = ex.expandTypeExpr(v.EvalType)
 		cp.Body = ex.expandBodyWithBM(v.Body, bm, isVoid)
 		if v.Else != nil {
 			cp.Else = ex.expandBodyWithBM(v.Else, bm, isVoid)
@@ -872,7 +989,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		cp := *v
 		cp.CondOrIter, _ = ex.expandExprWithBM(v.CondOrIter, bm, false, false)
 		cp.RangeEnd, _ = ex.expandExprWithBM(v.RangeEnd, bm, false, false)
-		cp.EvalType = ast.CloneTypeExpr(v.EvalType)
+		cp.EvalType = ex.expandTypeExpr(v.EvalType)
 		cp.Body = ex.expandBodyWithBM(v.Body, bm, isVoid)
 		if v.Else != nil {
 			cp.Else = ex.expandBodyWithBM(v.Else, bm, isVoid)
@@ -928,8 +1045,36 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 			cp.Base, _ = ex.expandExprWithBM(inf.ResolvedBase, bm, false, false)
 			cp.BaseTypeArgs = nil
 		} else {
-			cp.Base, _ = ex.expandExprWithBM(v.Base, bm, false, false)
-			cp.BaseTypeArgs = cloneASTTypeExprs(v.BaseTypeArgs)
+			if id, isId := v.Base.(*ast.IdentExpr); isId && len(v.BaseTypeArgs) == 0 && len(ex.typeSubst) > 0 {
+				if sub, ok := ex.typeSubst[id.Name]; ok && sub != nil {
+					if _, isCV := sub.(*types.ConstValue); !isCV {
+						if nt, isNT := ex.typeToASTTypeExpr(sub).(*ast.NamedType); isNT {
+							if nt.Module != "" {
+								cp.Base = &ast.MemberExpr{
+									Base:   &ast.IdentExpr{Name: nt.Module, Span: id.Span},
+									Member: nt.Name,
+									Span:   id.Span,
+								}
+							} else {
+								cp.Base = &ast.IdentExpr{Name: nt.Name, Span: id.Span}
+							}
+							cp.BaseTypeArgs = nt.TypeArgs
+						} else {
+							cp.Base, _ = ex.expandExprWithBM(v.Base, bm, false, false)
+							cp.BaseTypeArgs = ex.expandTypeExprs(v.BaseTypeArgs)
+						}
+					} else {
+						cp.Base, _ = ex.expandExprWithBM(v.Base, bm, false, false)
+						cp.BaseTypeArgs = ex.expandTypeExprs(v.BaseTypeArgs)
+					}
+				} else {
+					cp.Base, _ = ex.expandExprWithBM(v.Base, bm, false, false)
+					cp.BaseTypeArgs = ex.expandTypeExprs(v.BaseTypeArgs)
+				}
+			} else {
+				cp.Base, _ = ex.expandExprWithBM(v.Base, bm, false, false)
+				cp.BaseTypeArgs = ex.expandTypeExprs(v.BaseTypeArgs)
+			}
 		}
 		if inf := bm.ExprInfos[v]; inf != nil && inf.ResolvedField != "" {
 			cp.Member = inf.ResolvedField
@@ -973,7 +1118,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 				}
 				return &ast.CallExpr{
 					Callee:   &ast.IdentExpr{Name: "make_variant", Span: v.Span},
-					TypeArgs: cloneASTTypeExprs(v.TypeArgs),
+					TypeArgs: ex.expandTypeExprs(v.TypeArgs),
 					Args:     args,
 					Span:     v.Span,
 				}, true
@@ -992,7 +1137,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 			cp.TypeArgs = nil
 		} else {
 			cp.Callee, _ = ex.expandExprWithBM(v.Callee, bm, false, false)
-			cp.TypeArgs = cloneASTTypeExprs(v.TypeArgs)
+			cp.TypeArgs = ex.expandTypeExprs(v.TypeArgs)
 		}
 		cp.Args = make([]ast.Expr, len(v.Args))
 		for i, a := range v.Args {
@@ -1071,7 +1216,21 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 
 	case *ast.StructLit:
 		cp := *v
-		cp.TypeArgs = cloneASTTypeExprs(v.TypeArgs)
+		if v.Module == "" && len(v.TypeArgs) == 0 && len(ex.typeSubst) > 0 {
+			if sub, ok := ex.typeSubst[v.TypeName]; ok && sub != nil {
+				if nt, isNT := ex.typeToASTTypeExpr(sub).(*ast.NamedType); isNT {
+					cp.Module = nt.Module
+					cp.TypeName = nt.Name
+					cp.TypeArgs = nt.TypeArgs
+				} else {
+					cp.TypeArgs = ex.expandTypeExprs(v.TypeArgs)
+				}
+			} else {
+				cp.TypeArgs = ex.expandTypeExprs(v.TypeArgs)
+			}
+		} else {
+			cp.TypeArgs = ex.expandTypeExprs(v.TypeArgs)
+		}
 		cp.Fields = make([]ast.StructFieldInit, len(v.Fields))
 		for i, f := range v.Fields {
 			fv, _ := ex.expandExprWithBM(f.Value, bm, false, true)
@@ -1092,10 +1251,10 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		cp := *v
 		cp.Params = make([]ast.Param, len(v.Params))
 		for i, p := range v.Params {
-			p.Type = ast.CloneTypeExpr(p.Type)
+			p.Type = ex.expandTypeExpr(p.Type)
 			cp.Params[i] = p
 		}
-		cp.Ret = ast.CloneTypeExpr(v.Ret)
+		cp.Ret = ex.expandTypeExpr(v.Ret)
 		cp.Body = ex.expandBodyWithBM(v.Body, bm, v.Ret == nil)
 		return &cp, true
 
@@ -1111,7 +1270,7 @@ func (ex *astExpander) expandStmtWithBM(st ast.Stmt, bm *BodyMaps) ast.Stmt {
 	switch s := st.(type) {
 	case *ast.VarStmt:
 		cp := *s
-		cp.Type = ast.CloneTypeExpr(s.Type)
+		cp.Type = ex.expandTypeExpr(s.Type)
 		if s.IsConst {
 			if sym := bm.VarSymbols[s]; sym != nil {
 				if folded := ex.evalSymToASTExpr(sym, cp.Type != nil); folded != nil {
@@ -1166,15 +1325,82 @@ func (ex *astExpander) expandStmtWithBM(st ast.Stmt, bm *BodyMaps) ast.Stmt {
 	}
 }
 
-func cloneASTTypeExprs(tes []ast.TypeExpr) []ast.TypeExpr {
+func (ex *astExpander) expandTypeExprs(tes []ast.TypeExpr) []ast.TypeExpr {
 	if tes == nil {
 		return nil
 	}
 	out := make([]ast.TypeExpr, len(tes))
 	for i, te := range tes {
-		out[i] = ast.CloneTypeExpr(te)
+		out[i] = ex.expandTypeExpr(te)
 	}
 	return out
+}
+
+func (ex *astExpander) expandTypeExpr(te ast.TypeExpr) ast.TypeExpr {
+	if te == nil {
+		return nil
+	}
+	if len(ex.typeSubst) == 0 {
+		return ast.CloneTypeExpr(te)
+	}
+	switch v := te.(type) {
+	case *ast.NamedType:
+		if v.Module == "" && len(v.TypeArgs) == 0 {
+			if sub, ok := ex.typeSubst[v.Name]; ok && sub != nil {
+				if mapped := ex.typeToASTTypeExpr(sub); mapped != nil {
+					return mapped
+				}
+			}
+		}
+		cp := *v
+		cp.TypeArgs = ex.expandTypeExprs(v.TypeArgs)
+		return &cp
+	case *ast.OptionalType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.VectorType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.StackArrayType:
+		cp := *v
+		cp.Size = ast.CloneExpr(v.Size)
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.SetType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.MapType:
+		cp := *v
+		cp.Key = ex.expandTypeExpr(v.Key)
+		cp.Value = ex.expandTypeExpr(v.Value)
+		return &cp
+	case *ast.TupleType:
+		cp := *v
+		cp.Elems = ex.expandTypeExprs(v.Elems)
+		return &cp
+	case *ast.FuncType:
+		cp := *v
+		cp.Params = make([]ast.Param, len(v.Params))
+		for i, p := range v.Params {
+			p.Type = ex.expandTypeExpr(p.Type)
+			cp.Params[i] = p
+		}
+		cp.Ret = ex.expandTypeExpr(v.Ret)
+		return &cp
+	case *ast.MutBorrowType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.OwnType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	default:
+		return ast.CloneTypeExpr(te)
+	}
 }
 
 func (ex *astExpander) buildExpandedForIterExpr(it UnrolledIter, bm *BodyMaps, isVoid bool) ast.Expr {
@@ -1241,40 +1467,44 @@ func wrapPrefixStmts(prefix []ast.Stmt, body ast.Expr) ast.Expr {
 }
 
 func (ex *astExpander) extractMatchArmConstStmts(arm ast.MatchArm, bm *BodyMaps) []ast.Stmt {
-	if bm == nil || len(arm.Cases) != 1 {
+	if bm == nil || len(arm.Cases) == 0 {
 		return nil
 	}
 	var stmts []ast.Stmt
-	for _, pat := range arm.Cases[0].Patterns {
-		var psyms []*Symbol
-		switch p := pat.(type) {
-		case *ast.VariantPattern:
-			psyms = bm.PatternSyms[p]
-		case *ast.MethodPattern:
-			if vp := bm.BareVariantPatterns[p]; vp != nil {
-				psyms = bm.PatternSyms[vp]
-			}
-		}
-		for _, sym := range psyms {
-			if sym == nil || sym.ConstVal == nil {
-				continue
-			}
-			if exprVal := ex.staticDataToASTExpr(ExportStaticData(sym.ConstVal, sym.Type), false); exprVal != nil {
-				var typeAnn ast.TypeExpr
-				if ex.needsExplicitDeclType(sym.Type, exprVal) {
-					typeAnn = ex.typeToASTTypeExpr(sym.Type)
-					if re := ex.staticDataToASTExpr(ExportStaticData(sym.ConstVal, sym.Type), true); re != nil {
-						exprVal = re
-					}
+	seenNames := make(map[string]bool)
+	for _, mc := range arm.Cases {
+		for _, pat := range mc.Patterns {
+			var psyms []*Symbol
+			switch p := pat.(type) {
+			case *ast.VariantPattern:
+				psyms = bm.PatternSyms[p]
+			case *ast.MethodPattern:
+				if vp := bm.BareVariantPatterns[p]; vp != nil {
+					psyms = bm.PatternSyms[vp]
 				}
-				stmts = append(stmts, &ast.VarStmt{
-					IsBind:  true,
-					IsConst: true,
-					Name:    sym.Name,
-					Type:    typeAnn,
-					Value:   exprVal,
-					Span:    expandSynthSpan,
-				})
+			}
+			for _, sym := range psyms {
+				if sym == nil || sym.ConstVal == nil || seenNames[sym.Name] {
+					continue
+				}
+				seenNames[sym.Name] = true
+				if exprVal := ex.staticDataToASTExpr(ExportStaticData(sym.ConstVal, sym.Type), false); exprVal != nil {
+					var typeAnn ast.TypeExpr
+					if ex.needsExplicitDeclType(sym.Type, exprVal) {
+						typeAnn = ex.typeToASTTypeExpr(sym.Type)
+						if re := ex.staticDataToASTExpr(ExportStaticData(sym.ConstVal, sym.Type), true); re != nil {
+							exprVal = re
+						}
+					}
+					stmts = append(stmts, &ast.VarStmt{
+						IsBind:  true,
+						IsConst: true,
+						Name:    sym.Name,
+						Type:    typeAnn,
+						Value:   exprVal,
+						Span:    expandSynthSpan,
+					})
+				}
 			}
 		}
 	}
@@ -1658,7 +1888,7 @@ func (ex *astExpander) wrapValueTypeConversion(ty types.Type, inner ast.Expr) as
 	}
 	if dist, isDist := ty.(*types.Distinct); isDist {
 		return &ast.CallExpr{
-			Callee: ex.nominalTypeToValueExpr(dist, nil),
+			Callee: ex.nominalTypeToValueExpr(dist),
 			Args:   []ast.Expr{inner},
 			Span:   expandSynthSpan,
 		}
@@ -1675,7 +1905,7 @@ func (ex *astExpander) wrapValueTypeConversion(ty types.Type, inner ast.Expr) as
 	return inner
 }
 
-func (ex *astExpander) nominalTypeToValueExpr(ty types.Type, typeArgs []types.Type) ast.Expr {
+func (ex *astExpander) nominalTypeToValueExpr(ty types.Type) ast.Expr {
 	alias := ex.nominalModAlias(ty)
 	var rawName string
 	switch v := ty.(type) {
@@ -1694,7 +1924,6 @@ func (ex *astExpander) nominalTypeToValueExpr(ty types.Type, typeArgs []types.Ty
 			Span:   expandSynthSpan,
 		}
 	}
-	_ = typeArgs
 	return root
 }
 
@@ -1913,7 +2142,7 @@ func (ex *astExpander) staticDataToASTExpr(sd *StaticData, hasExpectedCtx bool) 
 			baseTypeArgs = append(baseTypeArgs, te)
 		}
 		mem := &ast.MemberExpr{
-			Base:         ex.nominalTypeToValueExpr(en, en.TypeArgs),
+			Base:         ex.nominalTypeToValueExpr(en),
 			BaseTypeArgs: baseTypeArgs,
 			Member:       vr.Name,
 			Span:         expandSynthSpan,

@@ -2467,6 +2467,12 @@ func (s *Server) computeDocumentSymbols(filePath string, src string) []DocumentS
 			rng := SpanToLSP(src, decl.Span)
 			kind := SymConstant
 			detail := "bind"
+			if decl.IsConst {
+				detail = "const"
+			} else if !decl.IsBind {
+				kind = SymVariable
+				detail = "let"
+			}
 			if fl, ok := decl.Value.(*ast.FuncLit); ok {
 				kind = SymFunction
 				var ps []string
@@ -2612,9 +2618,14 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 	// Case 1: Member call `expr.method(` or `mod.fn(` or `Arena.with_capacity(`
 	if calleeEndIdx >= 2 && (toks[calleeEndIdx-1].Kind == token.Dot || toks[calleeEndIdx-1].Kind == token.QuestDot) {
 		dotTok := toks[calleeEndIdx-1]
-		// Check `mod.fn(` or `Arena.with_capacity(` when preceded by a plain identifier
+		// Check `comp.*`, `type.*`, `mod.fn(` or `Arena.with_capacity(` when preceded by an identifier
 		if calleeEndIdx >= 2 && (toks[calleeEndIdx-2].Kind == token.Ident || toks[calleeEndIdx-2].Kind == token.OptIdent) {
 			recvIdent := toks[calleeEndIdx-2].Text
+			if recvIdent == "comp" || recvIdent == "type" {
+				if bf := LookupBuiltinFunc(recvIdent + "." + calleeName); bf != nil {
+					return makeSimpleSigHelp(bf.Signature, bf.Params, activeParam, bf.Summary)
+				}
+			}
 			if mod != nil {
 				if targetMod, isMod := mod.Aliased[recvIdent]; isMod {
 					if sym := targetMod.Symbols[calleeName]; sym != nil && sym.FuncInst != nil {

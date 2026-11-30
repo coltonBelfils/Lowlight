@@ -449,7 +449,7 @@ Moving an existing resource variable always needs `own`: `let b = own a`, `[own 
 | `@derive(Equatable, ...)` | struct, enum | derives the listed interfaces ([§12.2](#122-deriving-methods)) |
 | `@derivable(m: fn_path, ...)` | interface | names generic derivation functions for `@derive` ([§12.2](#122-deriving-methods)) |
 | `@comptime_only` | `const` decl, type | available only at compile time (never emitted or callable at runtime) |
-| `@comptime_limit(steps: N, memory: M)` | `const` decl | override the default compile-time step (`1_000_000`) and memory (`64 MB`) budgets (single integer `@comptime_limit(N)` sets steps) |
+| `@comptime_limit(steps: N, memory: M, unroll: U)` | `const` decl | override the default compile-time step (`1_000_000`), memory (`64 MB`), and loop-unroll budgets (single integer `@comptime_limit(N)` sets steps) |
 | `@lang("name")` | prelude declaration | binds a language hook (prelude only) |
 
 See [§4.8](#48-attributes).
@@ -1200,7 +1200,7 @@ An attribute is `@name` or `@name(args)` written before a declaration (or a stru
 | `@derive(I, ...)` | struct, enum, result | generate the listed interfaces' methods via their `@derivable` generic implementations ([§12.2](#122-deriving-methods)) |
 | `@derivable(m: fn_path, ...)` | interface | attach generic compile-time derivation function(s) to an interface so structs/enums/results can `@derive` it ([§12.2](#122-deriving-methods)) |
 | `@comptime_only` | `const` decl, type | restrict a `const` function/constant or type (`struct`, `enum`, `interface`, distinct) strictly to compile time; rejected in runtime code, runtime signatures, and non-`@comptime_only` crossing values |
-| `@comptime_limit(steps: N, memory: M)` | `const` decl | set the compile-time step and/or memory byte budget for evaluating that `const` function or constant (defaults: `1_000_000` steps, `64 MB` heap; `@comptime_limit(N)` sets steps) |
+| `@comptime_limit(steps: N, memory: M, unroll: U)` | `const` decl | set the compile-time step, memory byte, and/or loop-unroll budget for evaluating that `const` function or constant (defaults: `1_000_000` steps, `64 MB` heap; `@comptime_limit(N)` sets steps) |
 | `@lang("hook")` | prelude declaration | binds a declaration to a language feature ([§12.1](#121-core-interfaces)); reserved for `std/core` |
 
 An attribute on a kind of declaration it does not apply to is an error.

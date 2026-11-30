@@ -34,7 +34,9 @@ var knownOSGroups = map[string]bool{
 
 var knownArch = map[string]bool{
 	"amd64":   true,
+	"x86_64":  true,
 	"arm64":   true,
+	"aarch64": true,
 	"riscv64": true,
 	"x86":     true,
 	"386":     true,
@@ -53,16 +55,22 @@ func ParseTarget(triple string) TargetInfo {
 	if archName == "" {
 		archName = "unknown"
 	}
+	rawArch := strings.ToLower(runtime.GOARCH)
 	endian := "little"
+	if isBigEndianArch(rawArch) {
+		endian = "big"
+	}
 	if t != "" {
 		lower := strings.ToLower(t)
 		parts := strings.Split(lower, "-")
 		foundArch := false
 		foundOS := false
+		rawArch = ""
 		for _, part := range parts {
 			if !foundArch {
 				if a := normalizeArch(part); a != "" {
 					archName = a
+					rawArch = part
 					foundArch = true
 				}
 			}
@@ -77,6 +85,9 @@ func ParseTarget(triple string) TargetInfo {
 			// Single-token OS specifiers like ParseTarget("linux") preserve host arch; full triples mark unknown.
 			if len(parts) > 1 || !foundOS {
 				archName = "unknown"
+				rawArch = parts[0]
+			} else {
+				rawArch = strings.ToLower(runtime.GOARCH)
 			}
 		}
 		if !foundOS {
@@ -86,15 +97,17 @@ func ParseTarget(triple string) TargetInfo {
 				osName = "unknown"
 			}
 		}
-		if isBigEndianTriple(parts) {
+		if isBigEndianArch(rawArch) {
 			endian = "big"
+		} else {
+			endian = "little"
 		}
 	}
 	if t == "" {
 		t = canonicalTriple(osName, archName)
 	}
 	ptrSize := 8
-	if archName == "x86" || archName == "wasm32" {
+	if is32BitArch(archName, rawArch) {
 		ptrSize = 4
 	}
 	return TargetInfo{
@@ -138,20 +151,31 @@ func canonicalTriple(osName, archName string) string {
 	}
 }
 
-func isBigEndianTriple(parts []string) bool {
-	for _, p := range parts {
-		if strings.HasSuffix(p, "le") || strings.HasSuffix(p, "el") {
-			continue
-		}
-		switch p {
-		case "s390x", "mips", "mips64", "powerpc", "ppc", "ppc64", "powerpc64", "sparc", "sparc64":
-			return true
-		}
-		if strings.HasSuffix(p, "_be") || strings.HasSuffix(p, "eb") {
-			return true
-		}
+func isBigEndianArch(arch string) bool {
+	p := strings.ToLower(strings.TrimSpace(arch))
+	if p == "" || strings.HasSuffix(p, "le") || strings.HasSuffix(p, "el") {
+		return false
 	}
-	return false
+	switch p {
+	case "s390x", "mips", "mips64", "powerpc", "ppc", "ppc64", "powerpc64", "sparc", "sparc64",
+		"armeb", "arm64be", "aarch64_be", "mipsbe", "mipseb", "mips64be", "mips64eb":
+		return true
+	}
+	return strings.HasSuffix(p, "_be")
+}
+
+func is32BitArch(normArch, rawArch string) bool {
+	if normArch == "x86" || normArch == "wasm32" {
+		return true
+	}
+	p := strings.ToLower(strings.TrimSpace(rawArch))
+	switch p {
+	case "x86", "386", "i386", "i486", "i586", "i686", "wasm32",
+		"arm", "armeb", "mips", "mipsle", "mipsel", "mipsbe", "mipseb",
+		"riscv32", "ppc", "powerpc", "sparc":
+		return true
+	}
+	return strings.HasPrefix(p, "armv")
 }
 
 func normalizeOS(s string) string {
@@ -222,6 +246,9 @@ func TargetSelectorSpecificity(selector string) int {
 		if normalizeOS(sel) != "" {
 			return 3
 		}
+		if osPart, archPart, ok := splitOSArchSelector(sel); ok && (osPart == "unix" || normalizeOS(osPart) != "") && normalizeArch(archPart) != "" {
+			return 4
+		}
 		return 0
 	}
 	parts := strings.Split(sel, "-")
@@ -229,6 +256,20 @@ func TargetSelectorSpecificity(selector string) int {
 		return 5
 	}
 	return 4
+}
+
+func splitOSArchSelector(sel string) (string, string, bool) {
+	if idx := strings.IndexByte(sel, '-'); idx > 0 && idx < len(sel)-1 && !strings.Contains(sel[idx+1:], "-") {
+		return sel[:idx], sel[idx+1:], true
+	}
+	// Support underscore pairs like `linux_amd64`, `unix_arm64`, `macos_aarch64`, `linux_x86_64`.
+	if idx := strings.IndexByte(sel, '_'); idx > 0 && idx < len(sel)-1 {
+		left, right := sel[:idx], sel[idx+1:]
+		if (left == "unix" || normalizeOS(left) != "") && normalizeArch(right) != "" {
+			return left, right, true
+		}
+	}
+	return "", "", false
 }
 
 // SortTargetSelectors orders selectors from least specific to most specific
@@ -247,22 +288,48 @@ func SortTargetSelectors(selectors []string) {
 // MatchesSelector checks whether a `[target.<selector>]` selector matches target.
 func (ti TargetInfo) MatchesSelector(selector string) bool {
 	sel := strings.ToLower(strings.TrimSpace(selector))
-	if sel == "" {
+	if sel == "" || sel == "unknown" {
 		return false
 	}
 	if sel == "unix" {
 		return ti.IsUnix
 	}
-	if sel == ti.OS || sel == ti.Arch {
+	if normOS := normalizeOS(sel); normOS != "" && ti.OS != "" && ti.OS != "unknown" && normOS == ti.OS {
+		return true
+	}
+	if normArch := normalizeArch(sel); normArch != "" && ti.Arch != "" && ti.Arch != "unknown" && normArch == ti.Arch {
 		return true
 	}
 	if ti.Triple != "" && strings.EqualFold(sel, ti.Triple) {
 		return true
 	}
-	// Support `os_arch` or triple-like selectors (`linux-amd64`, `aarch64-unknown-linux-gnu`).
+	// Support `os-arch`, `os_arch`, `unix-arch`, `unix_arch` pairs (including aliases like `macos-aarch64` / `linux_x86_64`).
+	if left, right, ok := splitOSArchSelector(sel); ok {
+		osMatch := false
+		if left == "unix" {
+			osMatch = ti.IsUnix
+		} else if normOS := normalizeOS(left); normOS != "" && ti.OS != "" && ti.OS != "unknown" {
+			osMatch = normOS == ti.OS
+		}
+		normArch := normalizeArch(right)
+		if osMatch && normArch != "" && ti.Arch != "" && ti.Arch != "unknown" && normArch == ti.Arch {
+			return true
+		}
+		// Also support reversed `arch-os` pairs like `amd64-linux`.
+		if normA := normalizeArch(left); normA != "" && ti.Arch != "" && ti.Arch != "unknown" && normA == ti.Arch {
+			if right == "unix" && ti.IsUnix {
+				return true
+			}
+			if normO := normalizeOS(right); normO != "" && ti.OS != "" && ti.OS != "unknown" && normO == ti.OS {
+				return true
+			}
+		}
+	}
+	// Full target triple selector (e.g. `aarch64-unknown-linux-gnu`).
 	if strings.Contains(sel, "-") {
 		parsed := ParseTarget(sel)
-		if parsed.OS == ti.OS && parsed.Arch == ti.Arch {
+		if parsed.OS != "" && parsed.OS != "unknown" && parsed.Arch != "" && parsed.Arch != "unknown" &&
+			parsed.OS == ti.OS && parsed.Arch == ti.Arch {
 			return true
 		}
 	}
@@ -318,10 +385,10 @@ func MatchesTargetSuffix(filename string, target TargetInfo) bool {
 }
 
 func archMatches(tag, targetArch string) bool {
-	if tag == "386" {
-		tag = "x86"
+	if norm := normalizeArch(tag); norm != "" {
+		tag = norm
 	}
-	return tag == targetArch
+	return tag != "" && tag != "unknown" && tag == targetArch
 }
 
 func osOrGroupMatches(tag string, target TargetInfo) bool {

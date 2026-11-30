@@ -192,11 +192,28 @@ class LowlightExpandDocumentAction : AnAction(
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val file = e.getData(CommonDataKeys.VIRTUAL_FILE) ?: return
-        FileDocumentManager.getInstance().saveAllDocuments()
         val target = LowlightSettingsState.getInstance().targetTriple.trim()
 
         object : Task.Backgroundable(project, "Expanding Lowlight file", false) {
             override fun run(indicator: ProgressIndicator) {
+                // Prefer the live LSP server (`lowlight.expandDocument` / `lowlight/expandDocument`)
+                // so unsaved editor buffers expand cleanly without forcing a disk save.
+                val lspExpanded = LowlightLspBackendBridge.expandDocument(project, file.url)
+                if (lspExpanded != null) {
+                    val (expanded, resolvedTarget) = lspExpanded
+                    ApplicationManager.getApplication().invokeLater {
+                        val targetLabel = resolvedTarget.ifBlank { target.ifBlank { "host" } }
+                        val header = "// Expanded by Lowlight (target: $targetLabel)\n"
+                        val previewFile = LightVirtualFile("${file.nameWithoutExtension}.expanded.ll", LowlightLanguage, header + expanded)
+                        previewFile.isWritable = false
+                        FileEditorManager.getInstance(project).openFile(previewFile, true)
+                    }
+                    return
+                }
+
+                ApplicationManager.getApplication().invokeAndWait {
+                    FileDocumentManager.getInstance().saveAllDocuments()
+                }
                 val args = mutableListOf("expand")
                 if (target.isNotEmpty()) {
                     args.add("--target=$target")

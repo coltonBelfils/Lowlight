@@ -270,6 +270,11 @@ func (s *Server) computeFoldingRanges(filePath, src string) []FoldingRange {
 			walkExpr(v.Tail)
 		case *ast.StmtBodyExpr:
 			walkStmt(v.Stmt)
+		case *ast.ComptimeExpr:
+			if sp.Start.Line > 0 && sp.End.Line > sp.Start.Line {
+				addFold(sp.Start.Line-1, sp.End.Line-1, "region")
+			}
+			walkExpr(v.Expr)
 		case *ast.IfExpr:
 			if v.Then != nil {
 				tsp := v.Then.GetSpan()
@@ -581,6 +586,8 @@ func collectEnclosingASTSpans(af *ast.File, offset int) []diag.Span {
 			walkExpr(v.Tail)
 		case *ast.StmtBodyExpr:
 			walkStmt(v.Stmt)
+		case *ast.ComptimeExpr:
+			walkExpr(v.Expr)
 		case *ast.IfExpr:
 			walkExpr(v.Cond)
 			walkExpr(v.Then)

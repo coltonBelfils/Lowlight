@@ -693,7 +693,7 @@
 <span class="src-line" id="L682"><span class="m">// Panics with the failure&#39;s error and trace if `res` holds a failure.</span></span>
 <span class="src-line" id="L683"><span class="a">@test_only</span></span>
 <span class="src-line" id="L684"><span class="a">@track_caller</span></span>
-<span class="src-line" id="L685"><span class="k">bind</span> assert_is_ok[<span class="t">T</span>] = <span class="k">fn</span>(res!: &amp;<span class="t">Result</span>[<span class="t">T</span>]):</span>
+<span class="src-line" id="L685"><span class="k">bind</span> assert_is_ok[<span class="t">T</span>] = <span class="k">fn</span>(res!: <span class="t">Result</span>[<span class="t">T</span>]):</span>
 <span class="src-line" id="L686">	res!:</span>
 <span class="src-line" id="L687">		<span class="k">default</span> <span class="f">err</span>(e): <span class="f">panic</span>(</span>
 <span class="src-line" id="L688">			<span class="s">&quot;assertion failed: expected a value, but the Result holds a failure\n&quot;</span> + <span class="f">_format_error_block</span>(</span>
@@ -707,7 +707,7 @@
 <span class="src-line" id="L696"><span class="m">// Panics with `msg` and the failure&#39;s error if `res` holds a failure.</span></span>
 <span class="src-line" id="L697"><span class="a">@test_only</span></span>
 <span class="src-line" id="L698"><span class="a">@track_caller</span></span>
-<span class="src-line" id="L699"><span class="k">bind</span> assert_is_ok_msg[<span class="t">T</span>] = <span class="k">fn</span>(res!: &amp;<span class="t">Result</span>[<span class="t">T</span>], msg: <span class="t">string</span>):</span>
+<span class="src-line" id="L699"><span class="k">bind</span> assert_is_ok_msg[<span class="t">T</span>] = <span class="k">fn</span>(res!: <span class="t">Result</span>[<span class="t">T</span>], msg: <span class="t">string</span>):</span>
 <span class="src-line" id="L700">	res!:</span>
 <span class="src-line" id="L701">		<span class="k">default</span> <span class="f">err</span>(e): <span class="f">panic</span>(</span>
 <span class="src-line" id="L702">			<span class="s">&quot;assertion failed: &quot;</span> + msg + <span class="s">&quot; (expected a value, but the Result holds a failure)\n&quot;</span> + <span class="f">_format_error_block</span>(</span>
@@ -721,7 +721,7 @@
 <span class="src-line" id="L710"><span class="m">// Panics if `res` holds a value.</span></span>
 <span class="src-line" id="L711"><span class="a">@test_only</span></span>
 <span class="src-line" id="L712"><span class="a">@track_caller</span></span>
-<span class="src-line" id="L713"><span class="k">bind</span> assert_is_err[<span class="t">T</span>] = <span class="k">fn</span>(res!: &amp;<span class="t">Result</span>[<span class="t">T</span>]): <span class="k">if</span>(res!.<span class="f">is_ok</span>()): <span class="f">panic</span>(</span>
+<span class="src-line" id="L713"><span class="k">bind</span> assert_is_err[<span class="t">T</span>] = <span class="k">fn</span>(res!: <span class="t">Result</span>[<span class="t">T</span>]): <span class="k">if</span>(res!.<span class="f">is_ok</span>()): <span class="f">panic</span>(</span>
 <span class="src-line" id="L714">	<span class="s">&quot;assertion failed: expected a failure, but the Result holds a value&quot;</span></span>
 <span class="src-line" id="L715">)</span>
 <span class="src-line" id="L716"></span>
@@ -731,7 +731,7 @@
 <span class="src-line" id="L720"><span class="m">// Panics with `msg` if `res` holds a value.</span></span>
 <span class="src-line" id="L721"><span class="a">@test_only</span></span>
 <span class="src-line" id="L722"><span class="a">@track_caller</span></span>
-<span class="src-line" id="L723"><span class="k">bind</span> assert_is_err_msg[<span class="t">T</span>] = <span class="k">fn</span>(res!: &amp;<span class="t">Result</span>[<span class="t">T</span>], msg: <span class="t">string</span>): <span class="k">if</span>(res!.<span class="f">is_ok</span>()): <span class="f">panic</span>(</span>
+<span class="src-line" id="L723"><span class="k">bind</span> assert_is_err_msg[<span class="t">T</span>] = <span class="k">fn</span>(res!: <span class="t">Result</span>[<span class="t">T</span>], msg: <span class="t">string</span>): <span class="k">if</span>(res!.<span class="f">is_ok</span>()): <span class="f">panic</span>(</span>
 <span class="src-line" id="L724">	<span class="s">&quot;assertion failed: &quot;</span> + msg + <span class="s">&quot; (expected a failure, but the Result holds a value)&quot;</span></span>
 <span class="src-line" id="L725">)</span>
 <span class="src-line" id="L726"></span>
@@ -2155,12 +2155,12 @@
 <span class="src-line" id="L2144"><span class="a">@test</span>(<span class="s">&quot;assert_is_ok and assert_is_err result assertions&quot;</span>)</span>
 <span class="src-line" id="L2145"><span class="k">bind</span> test_result_assertions = <span class="k">fn</span>(): {</span>
 <span class="src-line" id="L2146">	<span class="k">let</span> ok_res! = <span class="t">Result</span>[<span class="t">int</span>].<span class="f">value</span>(<span class="n">123</span>)</span>
-<span class="src-line" id="L2147">	<span class="f">assert_is_ok</span>(&amp;ok_res!)</span>
-<span class="src-line" id="L2148">	<span class="f">assert_is_ok_msg</span>(&amp;ok_res!, <span class="s">&quot;result should be ok&quot;</span>)</span>
+<span class="src-line" id="L2147">	<span class="f">assert_is_ok</span>(ok_res!)</span>
+<span class="src-line" id="L2148">	<span class="f">assert_is_ok_msg</span>(ok_res!, <span class="s">&quot;result should be ok&quot;</span>)</span>
 <span class="src-line" id="L2149"></span>
 <span class="src-line" id="L2150">	<span class="k">let</span> err_res! = <span class="t">Result</span>[<span class="t">int</span>].<span class="f">fail_msg</span>(<span class="s">&quot;failure&quot;</span>)</span>
-<span class="src-line" id="L2151">	<span class="f">assert_is_err</span>(&amp;err_res!)</span>
-<span class="src-line" id="L2152">	<span class="f">assert_is_err_msg</span>(&amp;err_res!, <span class="s">&quot;result should be err&quot;</span>)</span>
+<span class="src-line" id="L2151">	<span class="f">assert_is_err</span>(err_res!)</span>
+<span class="src-line" id="L2152">	<span class="f">assert_is_err_msg</span>(err_res!, <span class="s">&quot;result should be err&quot;</span>)</span>
 <span class="src-line" id="L2153">}</span>
 <span class="src-line" id="L2154"></span>
 <span class="src-line" id="L2155"><span class="a">@test</span>(<span class="s">&quot;assert_some and assert_none optional assertions&quot;</span>)</span>

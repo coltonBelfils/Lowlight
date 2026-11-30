@@ -169,7 +169,13 @@ func (g *cEmitter) emitEnumsAndForwardDecls() {
 		for _, en := range g.prog.Enums {
 			g.line("typedef %s %s;", CType(en.Underlying), en.CName)
 			for _, v := range en.Variants {
-				g.line("#define %s__%s ((%s)%dLL)", en.CName, v.Name, en.CName, v.Value)
+				var lit string
+				if v.Value < 0 {
+					lit = formatCIntLit(uint64(-v.Value), true, en.Underlying)
+				} else {
+					lit = formatCIntLit(uint64(v.Value), false, en.Underlying)
+				}
+				g.line("#define %s__%s ((%s)%s)", en.CName, v.Name, en.CName, lit)
 			}
 		}
 		g.line("")
@@ -184,7 +190,7 @@ func (g *cEmitter) emitEnumsAndForwardDecls() {
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				g.line("typedef struct ll_vec_%s %s;", v.TypeArgs[0].Mangled(), v.CName)
 				continue
 			}
@@ -268,7 +274,7 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				continue
 			}
 			attr := ""
@@ -293,7 +299,11 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 
 		case *types.StackArray:
 			cn := CType(v)
-			g.line("struct %s { %s data[%d]; };", cn, CType(v.Elem), v.Size)
+			arrLen := v.Size
+			if arrLen == 0 {
+				arrLen = 1
+			}
+			g.line("struct %s { %s data[%d]; };", cn, CType(v.Elem), arrLen)
 
 		case *types.Tuple:
 			cn := CType(v)
@@ -794,13 +804,19 @@ func (g *cEmitter) emitStackArrayHelpers(a *types.StackArray) {
 	if !a.IsPlain() {
 		g.line("static inline void %s(%s* p) {", ir.DropFnName(a), cArr)
 		g.line("    if (!p) return;")
-		g.line("    for (int64_t i = %dLL - 1LL; i >= 0; i--) %s(&p->data[i]);", a.Size, ir.DropFnName(a.Elem))
+		if a.Size > 0 {
+			g.line("    for (int64_t i = %dLL - 1LL; i >= 0; i--) %s(&p->data[i]);", a.Size, ir.DropFnName(a.Elem))
+		}
 		g.line("}")
 	}
 	if g.canCopy(a) && !a.IsPlain() {
 		g.line("static inline %s %s(%s v) {", cArr, ir.CopyFnName(a), cArr)
 		g.line("    %s out = (%s){0};", cArr, cArr)
-		g.line("    for (int64_t i = 0; i < %dLL; i++) out.data[i] = %s(v.data[i]);", a.Size, g.copyExpr(a.Elem))
+		if a.Size > 0 {
+			g.line("    for (int64_t i = 0; i < %dLL; i++) out.data[i] = %s(v.data[i]);", a.Size, g.copyExpr(a.Elem))
+		} else {
+			g.line("    (void)v;")
+		}
 		g.line("    return out;")
 		g.line("}")
 	}
@@ -1373,7 +1389,10 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 			}
 			return fmt.Sprintf("(%s){ .tag = %d }", CType(v.EnumType), v.Variant.Value)
 		}
-		return fmt.Sprintf("((%s)%dLL)", CType(v.EnumType), v.Variant.Value)
+		if v.Variant.Value < 0 {
+			return formatCIntLit(uint64(-v.Variant.Value), true, v.EnumType)
+		}
+		return formatCIntLit(uint64(v.Variant.Value), false, v.EnumType)
 	case *ir.ExprConstructArray:
 		elems := make([]string, len(v.Elems))
 		for i, el := range v.Elems {
@@ -1693,7 +1712,7 @@ func CType(t types.Type) string {
 	case *types.Distinct:
 		return v.CName
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			return "ll_vec_" + v.TypeArgs[0].Mangled()
 		}
 		return v.CName
@@ -2547,7 +2566,10 @@ func formatCStaticScalar(sv *ir.StaticVal, fallbackTy types.Type) string {
 		}
 		return fmt.Sprintf("((%s)%s)", CType(ty), sv.FnEntry)
 	case sema.StaticEnum:
-		return fmt.Sprintf("((%s)%dLL)", CType(ty), sv.VariantVal)
+		if sv.VariantVal < 0 {
+			return formatCIntLit(uint64(-sv.VariantVal), true, ty)
+		}
+		return formatCIntLit(uint64(sv.VariantVal), false, ty)
 	case sema.StaticOpt:
 		if sv.HasOpt {
 			panic(fmt.Sprintf("ICE: cannot emit non-none boxed StaticOpt %s as immediate C static", ty.String()))

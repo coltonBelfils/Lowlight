@@ -383,7 +383,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 		if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 			return
 		}
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			tc.visit(&types.Vector{Elem: v.TypeArgs[0]})
 		}
 		if !tc.stSeen[v] {

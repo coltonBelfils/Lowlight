@@ -55,9 +55,12 @@ type SymbolEntry struct {
 	Col          int
 	HTMLHref     string // relative HTML href inside output root, e.g., "std_core_list.html#List.push"
 	Anchor       string // anchor ID on module page, e.g., "List.push"
-	SearchDesc   string // short 1-line summary
-	IsConst      bool
-	ComptimeOnly bool
+	SearchDesc     string // short 1-line summary
+	IsConst        bool
+	ComptimeOnly   bool
+	ConstVal       string // formatted evaluated value for top-level `const` bindings, if available
+	ConstFail      bool   // true when a `const` generic fn/method downgraded to runtime `bind`
+	ConstDowngrade string // concise reason when ConstFail is true
 }
 
 // BrokenLink records an unresolved `[`Symbol`]` reference when running `--check-links`.
@@ -162,11 +165,12 @@ func hasOddBackticksBeforeOnLine(s string, pos int) bool {
 
 // SymbolIndex indexes all modules, declarations, methods, fields, and variants for link resolution and search.
 type SymbolIndex struct {
-	RootDir    string
-	Modules    map[string]*SymbolEntry // module absPath -> module entry
-	ByName     map[string][]*SymbolEntry
-	ModAliases map[string]*SymbolEntry // "std/fs", "fs", "std/core/list", "list" -> module entry
-	ModFiles   map[string]*ast.File    // module absPath -> AST file
+	RootDir     string
+	Modules     map[string]*SymbolEntry // module absPath -> module entry
+	ByName      map[string][]*SymbolEntry
+	ModAliases  map[string]*SymbolEntry // "std/fs", "fs", "std/core/list", "list" -> module entry
+	ModFiles    map[string]*ast.File    // module absPath -> AST file
+	ActiveDecls map[string][]ast.Decl   // checked module absPath -> active declarations
 }
 
 var builtinUniverseTargets = map[string]string{
@@ -213,26 +217,43 @@ var builtinUniverseTargets = map[string]string{
 // BuildSymbolIndex collects all declarations and doc comments from parsed/analyzed modules.
 func BuildSymbolIndex(rootDir string, prog *sema.CheckedProgram, modPaths []string, overlays map[string]string) *SymbolIndex {
 	idx := &SymbolIndex{
-		RootDir:    rootDir,
-		Modules:    make(map[string]*SymbolEntry),
-		ByName:     make(map[string][]*SymbolEntry),
-		ModAliases: make(map[string]*SymbolEntry),
-		ModFiles:   make(map[string]*ast.File),
+		RootDir:     rootDir,
+		Modules:     make(map[string]*SymbolEntry),
+		ByName:      make(map[string][]*SymbolEntry),
+		ModAliases:  make(map[string]*SymbolEntry),
+		ModFiles:    make(map[string]*ast.File),
+		ActiveDecls: make(map[string][]ast.Decl),
+	}
+
+	funcBySpan := make(map[diag.Span]*sema.FuncInstance)
+	if prog != nil {
+		for _, fi := range prog.Funcs {
+			if fi == nil || fi.DeclSpan.Start.File == "" {
+				continue
+			}
+			// Prefer a downgraded instance if any instantiation failed constness so docs report it.
+			if prev, exists := funcBySpan[fi.DeclSpan]; !exists || (prev.ConstFail == nil && fi.ConstFail != nil) {
+				funcBySpan[fi.DeclSpan] = fi
+			}
+		}
 	}
 
 	seenPaths := make(map[string]bool)
-	addMod := func(absPath string, astFile *ast.File, activeDecls []ast.Decl, src string) {
+	addMod := func(absPath string, astFile *ast.File, activeDecls []ast.Decl, hasChecked bool, semMod *sema.Module, src string) {
 		if absPath == "" || seenPaths[absPath] || astFile == nil {
 			return
 		}
 		seenPaths[absPath] = true
-		idx.indexASTFile(absPath, astFile, activeDecls, src)
+		if hasChecked {
+			idx.ActiveDecls[absPath] = activeDecls
+		}
+		idx.indexASTFile(absPath, astFile, activeDecls, hasChecked, semMod, funcBySpan, src)
 	}
 
 	if prog != nil {
 		for _, m := range prog.Modules {
 			if m != nil {
-				addMod(m.Path, m.File, m.ActiveDecls(), overlays[m.Path])
+				addMod(m.Path, m.File, m.ActiveDecls(), true, m, overlays[m.Path])
 			}
 		}
 	}
@@ -255,7 +276,7 @@ func BuildSymbolIndex(rootDir string, prog *sema.CheckedProgram, modPaths []stri
 		if af != nil {
 			decls = af.Decls
 		}
-		addMod(abs, af, decls, src)
+		addMod(abs, af, decls, false, nil, src)
 	}
 	return idx
 }
@@ -292,7 +313,7 @@ func (idx *SymbolIndex) addEntry(e *SymbolEntry) {
 	}
 }
 
-func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, activeDecls []ast.Decl, src string) {
+func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, activeDecls []ast.Decl, hasChecked bool, semMod *sema.Module, funcBySpan map[diag.Span]*sema.FuncInstance, src string) {
 	modName := ModuleDisplayName(idx.RootDir, absPath)
 	slug := ModuleSlug(idx.RootDir, absPath)
 	htmlPage := slug + ".html"
@@ -320,13 +341,14 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, activeDecls []
 	}
 
 	seenSyms := make(map[string]bool)
-	if len(activeDecls) > 0 {
-		idx.indexDecls(activeDecls, absPath, src, modName, slug, htmlPage, seenSyms)
+	if hasChecked {
+		idx.indexDecls(activeDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
+		return
 	}
-	idx.indexDecls(f.Decls, absPath, src, modName, slug, htmlPage, seenSyms)
+	idx.indexDecls(f.Decls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
 }
 
-func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug, htmlPage string, seenSyms map[string]bool) {
+func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug, htmlPage string, semMod *sema.Module, funcBySpan map[diag.Span]*sema.FuncInstance, seenSyms map[string]bool) {
 	addUnique := func(e *SymbolEntry) bool {
 		key := string(e.Kind) + ":" + e.FullName
 		if seenSyms[key] {
@@ -520,22 +542,30 @@ func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug
 				continue
 			}
 			fullName := v.RecvType + "." + v.Name
+			constFail := false
+			constDowngrade := ""
+			if fi := funcBySpan[v.Span]; fi != nil && !fi.IsConst && fi.ConstFail != nil {
+				constFail = true
+				constDowngrade = fi.ConstFail.Message
+			}
 			addUnique(&SymbolEntry{
-				Name:         v.Name,
-				FullName:     fullName,
-				Kind:         KindMethod,
-				ModuleSlug:   slug,
-				ModuleName:   modName,
-				Signature:    formatMethodSig(v),
-				Doc:          v.Doc,
-				FilePath:     absPath,
-				Line:         v.Span.Start.Line,
-				Col:          v.Span.Start.Col,
-				HTMLHref:     htmlPage + "#" + fullName,
-				Anchor:       fullName,
-				SearchDesc:   firstSentence(v.Doc),
-				IsConst:      v.IsConst,
-				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				Name:           v.Name,
+				FullName:       fullName,
+				Kind:           KindMethod,
+				ModuleSlug:     slug,
+				ModuleName:     modName,
+				Signature:      formatMethodSig(v),
+				Doc:            v.Doc,
+				FilePath:       absPath,
+				Line:           v.Span.Start.Line,
+				Col:            v.Span.Start.Col,
+				HTMLHref:       htmlPage + "#" + fullName,
+				Anchor:         fullName,
+				SearchDesc:     firstSentence(v.Doc),
+				IsConst:        v.IsConst,
+				ComptimeOnly:   ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				ConstFail:      constFail,
+				ConstDowngrade: constDowngrade,
 			})
 
 		case *ast.VarDecl:
@@ -547,30 +577,47 @@ func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug
 			if _, isFn := v.Value.(*ast.FuncLit); isFn {
 				kind = KindFunc
 			}
+			constVal := ""
+			constFail := false
+			constDowngrade := ""
+			if kind == KindConst && v.IsConst && semMod != nil {
+				if sym := semMod.Symbols[v.Name]; sym != nil && sym.ConstVal != nil {
+					constVal = sema.FormatComptimeValPreview(sym.ConstVal, 120)
+				}
+			}
+			if kind == KindFunc {
+				if fi := funcBySpan[v.Span]; fi != nil && !fi.IsConst && fi.ConstFail != nil {
+					constFail = true
+					constDowngrade = fi.ConstFail.Message
+				}
+			}
 			addUnique(&SymbolEntry{
-				Name:         v.Name,
-				FullName:     v.Name,
-				Kind:         kind,
-				ModuleSlug:   slug,
-				ModuleName:   modName,
-				Signature:    sig,
-				Doc:          v.Doc,
-				FilePath:     absPath,
-				Line:         v.Span.Start.Line,
-				Col:          v.Span.Start.Col,
-				HTMLHref:     htmlPage + "#" + v.Name,
-				Anchor:       v.Name,
-				SearchDesc:   firstSentence(v.Doc),
-				IsConst:      v.IsConst,
-				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				Name:           v.Name,
+				FullName:       v.Name,
+				Kind:           kind,
+				ModuleSlug:     slug,
+				ModuleName:     modName,
+				Signature:      sig,
+				Doc:            v.Doc,
+				FilePath:       absPath,
+				Line:           v.Span.Start.Line,
+				Col:            v.Span.Start.Col,
+				HTMLHref:       htmlPage + "#" + v.Name,
+				Anchor:         v.Name,
+				SearchDesc:     firstSentence(v.Doc),
+				IsConst:        v.IsConst,
+				ComptimeOnly:   ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				ConstVal:       constVal,
+				ConstFail:      constFail,
+				ConstDowngrade: constDowngrade,
 			})
 
 		case *ast.TopComptimeIfDecl:
-			idx.indexDecls(v.ThenDecls, absPath, src, modName, slug, htmlPage, seenSyms)
+			idx.indexDecls(v.ThenDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
 			if v.ElseIf != nil {
-				idx.indexDecls([]ast.Decl{v.ElseIf}, absPath, src, modName, slug, htmlPage, seenSyms)
+				idx.indexDecls([]ast.Decl{v.ElseIf}, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
 			}
-			idx.indexDecls(v.ElseDecls, absPath, src, modName, slug, htmlPage, seenSyms)
+			idx.indexDecls(v.ElseDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
 		}
 	}
 }
