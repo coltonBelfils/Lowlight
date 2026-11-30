@@ -106,6 +106,9 @@ func declRegion(src string, lo, hi int) (int, int) {
 		last--
 	}
 	end := starts[last] + len(lines[last])
+	if end < hi {
+		end = hi
+	}
 	if end > len(src) {
 		end = len(src)
 	}

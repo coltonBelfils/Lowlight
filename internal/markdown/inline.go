@@ -130,6 +130,9 @@ func parseDest(s string, i int) (dest, title string, end int, ok bool) {
 
 // findCloser finds a closing delimiter `delim` for emphasis opened just before s[from].
 func findCloser(s string, from int, delim string) int {
+	for from < len(s) && s[from] == delim[0] {
+		from++
+	}
 	for j := from; j+len(delim) <= len(s); j++ {
 		switch s[j] {
 		case '\\':
@@ -152,7 +155,10 @@ func findCloser(s string, from int, delim string) int {
 		after := j + len(delim)
 		// A single-char delimiter must not be part of a longer run.
 		if len(delim) == 1 && after < len(s) && s[after] == delim[0] {
-			j++
+			for after < len(s) && s[after] == delim[0] {
+				after++
+			}
+			j = after - 1
 			continue
 		}
 		if delim[0] == '_' && after < len(s) && isAlnum(s[after]) {
@@ -334,7 +340,13 @@ func (r *renderer) emphasis(s string, i int) (string, int, bool) {
 		if out, end, ok := try(3, "<strong><em>", "</em></strong>"); ok {
 			return out, end, true
 		}
-		fallthrough
+		if out, end, ok := try(1, "<em>", "</em>"); ok {
+			return out, end, true
+		}
+		if out, end, ok := try(2, "<strong>", "</strong>"); ok {
+			return out, end, true
+		}
+		return "", 0, false
 	case n == 2:
 		if out, end, ok := try(2, "<strong>", "</strong>"); ok {
 			return out, end, true

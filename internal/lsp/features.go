@@ -3135,7 +3135,14 @@ func extractQuotedWord(msg string) string {
 	return rest[:q2]
 }
 
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 func findWordRangeInSpan(src string, rng Range, word string) (Range, bool) {
+	if word == "" {
+		return Range{}, false
+	}
 	sOff := LSPToOffset(src, rng.Start)
 	eOff := LSPToOffset(src, rng.End)
 	if eOff > len(src) {
@@ -3144,16 +3151,25 @@ func findWordRangeInSpan(src string, rng Range, word string) (Range, bool) {
 	if sOff >= eOff {
 		return Range{}, false
 	}
-	idx := strings.Index(src[sOff:eOff], word)
-	if idx < 0 {
-		return Range{}, false
+	searchFrom := sOff
+	for searchFrom < eOff {
+		rel := strings.Index(src[searchFrom:eOff], word)
+		if rel < 0 {
+			return Range{}, false
+		}
+		wStart := searchFrom + rel
+		wEnd := wStart + len(word)
+		leftOK := wStart == 0 || (!isIdentByte(src[wStart-1]) && !(wStart > sOff && src[wStart-1] == '.'))
+		rightOK := wEnd == len(src) || !isIdentByte(src[wEnd])
+		if leftOK && rightOK {
+			return Range{
+				Start: OffsetToLSP(src, wStart),
+				End:   OffsetToLSP(src, wEnd),
+			}, true
+		}
+		searchFrom = wStart + 1
 	}
-	wStart := sOff + idx
-	wEnd := wStart + len(word)
-	return Range{
-		Start: OffsetToLSP(src, wStart),
-		End:   OffsetToLSP(src, wEnd),
-	}, true
+	return Range{}, false
 }
 
 func getLineIndent(src string, lineIdx int) string {

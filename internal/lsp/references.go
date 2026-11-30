@@ -713,6 +713,22 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 		return nil
 	}
 
+	resolveLoopHeaderSym := func(var1, var2 string, body ast.Expr, bodySpan diag.Span, bm *sema.BodyMaps, getSyms func() [2]*sema.Symbol) *refTarget {
+		if (var1 == "" || tok.Text != var1) && (var2 == "" || tok.Text != var2) {
+			return nil
+		}
+		if (body == nil || offset < body.GetSpan().Start.Offset) && bm != nil {
+			lsyms := getSyms()
+			if lsyms[0] != nil && lsyms[0].Name == tok.Text {
+				return resolveFromSym(lsyms[0], bodySpan, bm)
+			}
+			if lsyms[1] != nil && lsyms[1].Name == tok.Text {
+				return resolveFromSym(lsyms[1], bodySpan, bm)
+			}
+		}
+		return nil
+	}
+
 	inExpr = func(bm *sema.BodyMaps, e ast.Expr, bodySpan diag.Span) *refTarget {
 		if e == nil || !spanContainsOffset(e.GetSpan(), offset) {
 			return nil
@@ -755,18 +771,8 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			}
 			return inExpr(bm, v.Else, bodySpan)
 		case *ast.ForExpr:
-			if (v.Var1 != "" && tok.Text == v.Var1) || (v.Var2 != "" && tok.Text == v.Var2) {
-				if v.Body == nil || offset < v.Body.GetSpan().Start.Offset {
-					if bm != nil {
-						fsyms := bm.ForSymbols[v]
-						if fsyms[0] != nil && fsyms[0].Name == tok.Text {
-							return resolveFromSym(fsyms[0], bodySpan, bm)
-						}
-						if fsyms[1] != nil && fsyms[1].Name == tok.Text {
-							return resolveFromSym(fsyms[1], bodySpan, bm)
-						}
-					}
-				}
+			if r := resolveLoopHeaderSym(v.Var1, v.Var2, v.Body, bodySpan, bm, func() [2]*sema.Symbol { return bm.ForSymbols[v] }); r != nil {
+				return r
 			}
 			if r := inTypeExpr(v.EvalType); r != nil {
 				return r
@@ -782,6 +788,9 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			}
 			return inExpr(bm, v.Else, bodySpan)
 		case *ast.WhileExpr:
+			if r := resolveLoopHeaderSym(v.Var1, v.Var2, v.Body, bodySpan, bm, func() [2]*sema.Symbol { return bm.WhileSymbols[v] }); r != nil {
+				return r
+			}
 			if r := inTypeExpr(v.EvalType); r != nil {
 				return r
 			}
@@ -1721,6 +1730,23 @@ func collectOccsInModule(
 		}
 	}
 
+	collectLoopHeaderOccs := func(loopSpan diag.Span, body ast.Expr, syms [2]*sema.Symbol) {
+		hdrRng := loopSpan
+		if body != nil {
+			hdrRng.End = body.GetSpan().Start
+		}
+		for _, sym := range syms {
+			if sym == nil {
+				continue
+			}
+			if ok, unwrap := matchSym(sym); ok {
+				if tk, okTk := findFirstTokenNamed(toks, hdrRng, sym.Name); okTk {
+					addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
+				}
+			}
+		}
+	}
+
 	scanExpr = func(bm *sema.BodyMaps, e ast.Expr) {
 		if e == nil {
 			return
@@ -1768,25 +1794,7 @@ func collectOccsInModule(
 			scanExpr(bm, v.Else)
 		case *ast.ForExpr:
 			if bm != nil {
-				fsyms := bm.ForSymbols[v]
-				hdrRng := v.Span
-				if v.Body != nil {
-					hdrRng.End = v.Body.GetSpan().Start
-				}
-				if fsyms[0] != nil {
-					if ok, unwrap := matchSym(fsyms[0]); ok {
-						if tk, okTk := findFirstTokenNamed(toks, hdrRng, fsyms[0].Name); okTk {
-							addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
-						}
-					}
-				}
-				if fsyms[1] != nil {
-					if ok, unwrap := matchSym(fsyms[1]); ok {
-						if tk, okTk := findFirstTokenNamed(toks, hdrRng, fsyms[1].Name); okTk {
-							addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
-						}
-					}
-				}
+				collectLoopHeaderOccs(v.Span, v.Body, bm.ForSymbols[v])
 			}
 			scanTypeExpr(v.EvalType)
 			scanExpr(bm, v.CondOrIter)
@@ -1794,6 +1802,9 @@ func collectOccsInModule(
 			scanExpr(bm, v.Body)
 			scanExpr(bm, v.Else)
 		case *ast.WhileExpr:
+			if bm != nil {
+				collectLoopHeaderOccs(v.Span, v.Body, bm.WhileSymbols[v])
+			}
 			scanTypeExpr(v.EvalType)
 			scanExpr(bm, v.CondOrIter)
 			scanExpr(bm, v.RangeEnd)

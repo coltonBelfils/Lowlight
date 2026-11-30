@@ -2278,6 +2278,59 @@ func walkExprScopes(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.BodyMa
 	case *ast.ComptimeExpr:
 		walkExprScopes(prog, mod, bm, e.Expr, offset, out)
 
+	case *ast.MemberExpr:
+		walkExprScopes(prog, mod, bm, e.Base, offset, out)
+
+	case *ast.IndexExpr:
+		walkExprScopes(prog, mod, bm, e.Base, offset, out)
+		walkExprScopes(prog, mod, bm, e.Index, offset, out)
+
+	case *ast.SliceExpr:
+		walkExprScopes(prog, mod, bm, e.Base, offset, out)
+		walkExprScopes(prog, mod, bm, e.Low, offset, out)
+		walkExprScopes(prog, mod, bm, e.High, offset, out)
+
+	case *ast.RangeExpr:
+		walkExprScopes(prog, mod, bm, e.Low, offset, out)
+		walkExprScopes(prog, mod, bm, e.High, offset, out)
+
+	case *ast.VecLit:
+		for _, el := range e.Elems {
+			walkExprScopes(prog, mod, bm, el, offset, out)
+		}
+
+	case *ast.ArrayLit:
+		walkExprScopes(prog, mod, bm, e.Count, offset, out)
+		for _, el := range e.Elems {
+			walkExprScopes(prog, mod, bm, el, offset, out)
+		}
+
+	case *ast.SetLit:
+		for _, el := range e.Elems {
+			walkExprScopes(prog, mod, bm, el, offset, out)
+		}
+
+	case *ast.MapLit:
+		for _, ent := range e.Entries {
+			walkExprScopes(prog, mod, bm, ent.Key, offset, out)
+			walkExprScopes(prog, mod, bm, ent.Value, offset, out)
+		}
+
+	case *ast.TupleLit:
+		for _, el := range e.Elems {
+			walkExprScopes(prog, mod, bm, el, offset, out)
+		}
+
+	case *ast.StructLit:
+		for _, f := range e.Fields {
+			walkExprScopes(prog, mod, bm, f.Value, offset, out)
+		}
+
+	case *ast.InterpStringExpr:
+		for _, sub := range e.Exprs {
+			walkExprScopes(prog, mod, bm, sub, offset, out)
+		}
+
 	case *ast.StmtBodyExpr:
 		if s, ok := e.Stmt.(*ast.ExprStmt); ok {
 			walkExprScopes(prog, mod, bm, s.Expr, offset, out)

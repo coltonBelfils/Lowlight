@@ -43,18 +43,18 @@ const (
 
 // SymbolEntry describes one indexed module, declaration, method, field, or variant.
 type SymbolEntry struct {
-	Name         string
-	FullName     string // e.g., "List.push", "Error", or module slug name "std/fs"
-	Kind         ItemKind
-	ModuleSlug   string
-	ModuleName   string // e.g., "std/fs" or "fs"
-	Signature    string
-	Doc          string
-	FilePath     string
-	Line         int
-	Col          int
-	HTMLHref     string // relative HTML href inside output root, e.g., "std_core_list.html#List.push"
-	Anchor       string // anchor ID on module page, e.g., "List.push"
+	Name           string
+	FullName       string // e.g., "List.push", "Error", or module slug name "std/fs"
+	Kind           ItemKind
+	ModuleSlug     string
+	ModuleName     string // e.g., "std/fs" or "fs"
+	Signature      string
+	Doc            string
+	FilePath       string
+	Line           int
+	Col            int
+	HTMLHref       string // relative HTML href inside output root, e.g., "std_core_list.html#List.push"
+	Anchor         string // anchor ID on module page, e.g., "List.push"
 	SearchDesc     string // short 1-line summary
 	IsConst        bool
 	ComptimeOnly   bool
@@ -182,7 +182,7 @@ var builtinUniverseTargets = map[string]string{
 	"bool": "Boolean type", "char": "Unicode scalar value", "string": "UTF-8 owned string",
 	"void": "Unit void type", "never": "Bottom uninhabited type", "none": "Empty optional value",
 	"compile_error": "Compile-time fatal error intrinsic",
-	"ptr": "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]",
+	"ptr":           "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]",
 	"println": "Built-in print with newline", "print": "Built-in print",
 	"eprintln": "Built-in stderr print with newline", "eprint": "Built-in stderr print",
 	"panic": "Unrecoverable abort", "assert": "Runtime assertion",
@@ -191,25 +191,25 @@ var builtinUniverseTargets = map[string]string{
 	"sizeof": "Type size in bytes", "alignof": "Type alignment in bytes",
 	"caller_file": "Track-caller file path", "caller_line": "Track-caller line number",
 	"caller_col": "Track-caller column number", "caller_location": "Track-caller file:line:col location",
-	"exit":     "Process exit",
+	"exit":      "Process exit",
 	"Printable": "Built-in string formatting interface", "Copyable": "Built-in deep copy interface",
 	"Drop": "Built-in destructor interface", "Equatable": "Built-in equality interface",
 	"Hashable": "Built-in hashing interface", "Comparable": "Built-in ordering interface",
 	"Addable": "Built-in addition interface", "AddAssignable": "Built-in add-assign interface",
-	"Indexable": "Built-in indexing interface",
+	"Indexable":    "Built-in indexing interface",
 	"type.size_of": "Compile-time byte size intrinsic", "type.align_of": "Compile-time byte alignment intrinsic",
 	"type.is_plain": "Compile-time plain-type predicate intrinsic",
-	"comp.TARGET": "Compile-time target descriptor", "comp.Target": "Compile-time target struct",
+	"comp.TARGET":   "Compile-time target descriptor", "comp.Target": "Compile-time target struct",
 	"comp.TargetOs": "Compile-time OS enum", "comp.TargetArch": "Compile-time CPU architecture enum",
 	"comp.Endian": "Compile-time endianness enum", "comp.TypeKind": "Compile-time type kind enum",
 	"comp.AttrInfo": "Compile-time attribute descriptor", "comp.FieldInfo": "Compile-time struct field descriptor",
 	"comp.VariantInfo": "Compile-time enum variant descriptor", "comp.ElemInfo": "Compile-time element descriptor",
 	"comp.DistinctInfo": "Compile-time distinct type descriptor",
-	"comp.type_name": "Compile-time type name intrinsic", "comp.kind_of": "Compile-time type kind intrinsic",
+	"comp.type_name":    "Compile-time type name intrinsic", "comp.kind_of": "Compile-time type kind intrinsic",
 	"comp.fields_of": "Compile-time struct fields intrinsic", "comp.variants_of": "Compile-time enum variants intrinsic",
-	"comp.elems_of": "Compile-time sequence element descriptors intrinsic",
+	"comp.elems_of":      "Compile-time sequence element descriptors intrinsic",
 	"comp.underlying_of": "Compile-time distinct underlying descriptor intrinsic",
-	"comp.attrs_of": "Compile-time attribute reflection intrinsic", "comp.implements": "Compile-time interface satisfaction predicate",
+	"comp.attrs_of":      "Compile-time attribute reflection intrinsic", "comp.implements": "Compile-time interface satisfaction predicate",
 	"comp.compile_error": "Compile-time fatal error intrinsic", "comp.log": "Compile-time diagnostic note intrinsic",
 	"comp.embed_str": "Compile-time UTF-8 file embedding intrinsic", "comp.embed_bytes": "Compile-time binary file embedding intrinsic",
 }
@@ -338,6 +338,32 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, activeDecls []
 	base := strings.TrimSuffix(filepath.Base(absPath), ".ll")
 	if _, exists := idx.ModAliases[base]; !exists {
 		idx.ModAliases[base] = modEntry
+	}
+	// Register package-level alias for multi-file packages (e.g. "std/core" and "core" for std/core/list.ll,
+	// "std/collections" and "collections" for std/collections/deque.ll).
+	if slash := strings.LastIndexByte(modName, '/'); slash > 0 {
+		pkgDir := modName[:slash]
+		pkgBase := filepath.Base(pkgDir)
+		pkgSlug := strings.ReplaceAll(pkgDir, "/", "_")
+		pkgEntry := &SymbolEntry{
+			Name:       pkgBase,
+			FullName:   pkgDir,
+			Kind:       KindModule,
+			ModuleSlug: pkgSlug,
+			ModuleName: pkgDir,
+			Doc:        f.Doc,
+			FilePath:   absPath,
+			Line:       1,
+			Col:        1,
+			HTMLHref:   htmlPage,
+			SearchDesc: firstSentence(f.Doc),
+		}
+		if _, exists := idx.ModAliases[pkgDir]; !exists {
+			idx.ModAliases[pkgDir] = pkgEntry
+		}
+		if _, exists := idx.ModAliases[pkgBase]; !exists {
+			idx.ModAliases[pkgBase] = pkgEntry
+		}
 	}
 
 	seenSyms := make(map[string]bool)
@@ -685,7 +711,7 @@ func (idx *SymbolIndex) ResolveLink(target, currentModPath, currentType string) 
 
 func (idx *SymbolIndex) findInModule(modName, fullName string) *SymbolEntry {
 	for _, e := range idx.ByName[fullName] {
-		if e.ModuleName == modName && e.FullName == fullName {
+		if (e.ModuleName == modName || strings.HasPrefix(e.ModuleName, modName+"/")) && e.FullName == fullName {
 			return e
 		}
 	}

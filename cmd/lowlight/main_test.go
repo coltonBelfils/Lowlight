@@ -4,7 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+
+	"lowlight/internal/driver"
 )
 
 func TestNoIncrementalFlag(t *testing.T) {
@@ -181,5 +184,66 @@ func TestFmtFlags(t *testing.T) {
 	fZero, err := parseFmtFlags([]string{"--line-width=0", "a.ll"})
 	if err != nil || fZero.lineWidth != 0 {
 		t.Fatalf("expected --line-width=0 to set 0, got %+v err=%v", fZero, err)
+	}
+}
+
+func TestWorkspaceBuild(t *testing.T) {
+	ws := t.TempDir()
+	libDir := filepath.Join(ws, "mylib")
+	appDir := filepath.Join(ws, "myapp")
+	cmdDir := filepath.Join(appDir, "cmd", "tool")
+	for _, d := range []string{libDir, cmdDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ws, "lowlight.toml"), []byte("[workspace]\nmembers = [\"mylib\", \"myapp\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "lowlight.toml"), []byte("[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "mylib.ll"), []byte("bind add = fn(a: int, b: int) int: a + b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte("[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Include a discarded `@must_use` call to produce 1 compiler warning.
+	appSrc := "@must_use\nbind compute = fn() int: 7\nbind main = fn(): {\n\tcompute()\n\tprintln(\"done\")\n}\n"
+	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte(appSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	code := runWorkspaceBuild(driver.Options{Workspace: true})
+	_ = w.Close()
+	os.Stderr = origStderr
+	var buf [8192]byte
+	n, _ := r.Read(buf[:])
+	_ = r.Close()
+	stderrOut := string(buf[:n])
+
+	if code != 0 {
+		t.Fatalf("expected runWorkspaceBuild exit 0 (mylib lib skipped cleanly, myapp cmd/tool built), got %d stderr=%q", code, stderrOut)
+	}
+	if cnt := strings.Count(stderrOut, "@must_use"); cnt != 1 {
+		t.Fatalf("expected @must_use warning emitted once (not duplicated by double Check), got count=%d:\n%s", cnt, stderrOut)
 	}
 }

@@ -87,11 +87,11 @@ func (h *rpcHarness) request(method string, params any, out any) {
 	for {
 		raw := h.readFrame()
 		var env struct {
-			ID     *int                `json:"id"`
-			Method string              `json:"method"`
-			Params json.RawMessage     `json:"params"`
-			Result json.RawMessage     `json:"result"`
-			Error  *lsp.ResponseError  `json:"error"`
+			ID     *int               `json:"id"`
+			Method string             `json:"method"`
+			Params json.RawMessage    `json:"params"`
+			Result json.RawMessage    `json:"result"`
+			Error  *lsp.ResponseError `json:"error"`
 		}
 		if err := json.Unmarshal(raw, &env); err != nil {
 			h.t.Fatalf("unmarshal frame %s: %v", string(raw), err)
@@ -2341,7 +2341,6 @@ bind use_all = fn(flag: bool) int: {
 	}
 }
 
-
 func TestLSPComptimeEmbedOverlaysAndDynamicWatchers(t *testing.T) {
 	h := newHarness(t)
 	wsDir := t.TempDir()
@@ -3296,6 +3295,156 @@ bind check = fn(x: Box): {
 	}
 	if !foundBindDecl {
 		t.Fatalf("expected variable declaration+readonly semantic token on `as val` at line %d col %d", ifPos.Line, bindCol)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestWhileSymbols(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, &initRes)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "whilesym.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `bind main = fn(): {
+	let items = [10, 20, 30]
+	while(x in items): println("$x")
+	while(idx, val in items): println("$idx:$val")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	if diags := h.waitDiagnostics(srcURI); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+
+	xOff := strings.Index(src, "while(x in") + len("while(")
+	var xRefs []lsp.Location
+	h.request("textDocument/references", lsp.ReferenceParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+		Position:     lsp.OffsetToLSP(src, xOff),
+		Context:      lsp.ReferenceContext{IncludeDeclaration: true},
+	}, &xRefs)
+	if len(xRefs) < 2 {
+		t.Fatalf("expected >= 2 references for while-in binding `x`, got %+v", xRefs)
+	}
+
+	idxOff := strings.Index(src, "while(idx,") + len("while(")
+	var idxRefs []lsp.Location
+	h.request("textDocument/references", lsp.ReferenceParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+		Position:     lsp.OffsetToLSP(src, idxOff),
+		Context:      lsp.ReferenceContext{IncludeDeclaration: true},
+	}, &idxRefs)
+	if len(idxRefs) < 2 {
+		t.Fatalf("expected >= 2 references for while-in index `idx`, got %+v", idxRefs)
+	}
+
+	var semToks lsp.SemanticTokens
+	h.request("textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+	}, &semToks)
+	varTypeIdx := -1
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenTypes {
+		if name == "variable" {
+			varTypeIdx = i
+			break
+		}
+	}
+	var wantMods uint32
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenModifiers {
+		if name == "declaration" || name == "readonly" {
+			wantMods |= 1 << uint32(i)
+		}
+	}
+	xPos := lsp.OffsetToLSP(src, xOff)
+	idxPos := lsp.OffsetToLSP(src, idxOff)
+	valPos := lsp.OffsetToLSP(src, strings.Index(src, "idx, val in")+len("idx, "))
+	line, col := 0, 0
+	var gotX, gotIdx, gotVal bool
+	for i := 0; i < len(semToks.Data); i += 5 {
+		dLine, dCol, _, tokType, tokMods := semToks.Data[i], semToks.Data[i+1], semToks.Data[i+2], semToks.Data[i+3], semToks.Data[i+4]
+		line += int(dLine)
+		if dLine != 0 {
+			col = int(dCol)
+		} else {
+			col += int(dCol)
+		}
+		if tokType == uint32(varTypeIdx) && (tokMods&wantMods) == wantMods {
+			if line == xPos.Line && col == xPos.Character {
+				gotX = true
+			}
+			if line == idxPos.Line && col == idxPos.Character {
+				gotIdx = true
+			}
+			if line == valPos.Line && col == valPos.Character {
+				gotVal = true
+			}
+		}
+	}
+	if !gotX || !gotIdx || !gotVal {
+		t.Fatalf("expected semantic declaration tokens for while bindings (x=%v idx=%v val=%v)", gotX, gotIdx, gotVal)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestWalkExprScopesNested(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, nil)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "nested.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `define Pair struct [left: int, right: int]
+
+bind f = fn(nums: [int]): {
+	let target_val = 42
+	let a = [target_val]
+	let b = Pair[left: target_val, right: 1]
+	let c = nums[target_val]
+	let d = "$target_val"
+	println("$a $b $c $d")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(srcURI)
+
+	for _, marker := range []string{"[target_val]", "left: target_val", "nums[target_val]"} {
+		idx := strings.Index(src, marker)
+		pos := lsp.OffsetToLSP(src, idx+strings.Index(marker, "target_val")+len("tar"))
+		var list lsp.CompletionList
+		h.request("textDocument/completion", lsp.CompletionParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+			Position:     pos,
+		}, &list)
+		found := false
+		for _, item := range list.Items {
+			if item.Label == "target_val" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected local completion target_val inside %q", marker)
+		}
 	}
 
 	h.request("shutdown", nil, nil)

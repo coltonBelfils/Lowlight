@@ -900,6 +900,16 @@ func (c *semTokCollector) visitExpr(bm *sema.BodyMaps, e ast.Expr, isWrite bool)
 		c.visitExpr(bm, v.Else, false)
 
 	case *ast.WhileExpr:
+		hdrSpan := v.Span
+		if v.Body != nil && v.Body.GetSpan().Start.Offset > hdrSpan.Start.Offset {
+			hdrSpan.End = v.Body.GetSpan().Start
+		}
+		if v.Var1 != "" {
+			c.emitFirstIdentInSpan(hdrSpan, v.Var1, semTokVariable, semModDeclaration|semModReadonly)
+		}
+		if v.Var2 != "" {
+			c.emitFirstIdentInSpan(hdrSpan, v.Var2, semTokVariable, semModDeclaration|semModReadonly)
+		}
 		c.visitExpr(bm, v.CondOrIter, false)
 		c.visitExpr(bm, v.RangeEnd, false)
 		c.visitTypeExpr(v.EvalType)

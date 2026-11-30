@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"lowlight/internal/codegen"
 	"lowlight/internal/diag"
@@ -85,6 +86,9 @@ func (o Options) EffectiveBackend() BackendKind {
 	return BackendLLVM
 }
 
+// ErrNoMain indicates that an entry module or package defines no `main` function.
+var ErrNoMain = errors.New("entry package defines no 'main' function")
+
 // ErrNoTests indicates that an entry module or package defines no @test functions or custom test_main.
 var ErrNoTests = errors.New("no @test functions or 'test_main' found")
 
@@ -135,7 +139,7 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 			WorkspaceMembers:  ctx.WorkspaceMembers,
 		}
 		if opts.EntryPath == "" {
-			opts.EntryPath = member.Dir
+			opts.EntryPath = defaultPackageEntryDir(member.Dir)
 		}
 	}
 
@@ -568,7 +572,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		}
 	} else {
 		if checked.MainFunc == nil {
-			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: entry package defines no 'main' function", opts.EntryPath)
+			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: %w", opts.EntryPath, ErrNoMain)
 		}
 	}
 
@@ -673,7 +677,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		}
 	} else {
 		if checked.MainFunc == nil {
-			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: entry package defines no 'main' function", opts.EntryPath)
+			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: %w", opts.EntryPath, ErrNoMain)
 		}
 	}
 
@@ -789,6 +793,11 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 	if runErr := cmd.Run(); runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				sig := ws.Signal()
+				fmt.Fprintf(stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				return 128 + int(sig), nil
+			}
 			return exitErr.ExitCode(), nil
 		}
 		return 1, runErr
@@ -1060,6 +1069,11 @@ func runSingleTest(opts Options, stdout, stderr io.Writer) (int, error) {
 	if runErr := cmd.Run(); runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				sig := ws.Signal()
+				fmt.Fprintf(stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				return 128 + int(sig), nil
+			}
 			return exitErr.ExitCode(), nil
 		}
 		return 1, runErr

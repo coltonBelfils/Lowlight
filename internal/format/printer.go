@@ -2170,14 +2170,7 @@ func (p *printer) printMemberOrCallChain(e ast.Expr) {
 	root, links := extractMethodChain(e)
 	if len(links) >= 2 && p.opts.LineWidth > 0 {
 		if p.wasChainMultiline(root, links) {
-			p.printPostfixBase(root)
-			p.indent++
-			for _, lk := range links {
-				p.newline()
-				p.writeIndent()
-				p.printChainLink(lk)
-			}
-			p.indent--
+			p.printWrappedChain(root, links)
 			return
 		}
 		single, ok := p.trySingleLine(func(sub *printer) {
@@ -2193,25 +2186,11 @@ func (p *printer) printMemberOrCallChain(e ast.Expr) {
 			if prefix, okPrefix := p.trySingleLine(func(sub *printer) {
 				sub.printChainHeaderForWrapCheck(root, links)
 			}); !okPrefix || !p.fitsLineWidth(prefix) {
-				p.printPostfixBase(root)
-				p.indent++
-				for _, lk := range links {
-					p.newline()
-					p.writeIndent()
-					p.printChainLink(lk)
-				}
-				p.indent--
+				p.printWrappedChain(root, links)
 				return
 			}
 		} else if !p.fitsLineWidth(single) {
-			p.printPostfixBase(root)
-			p.indent++
-			for _, lk := range links {
-				p.newline()
-				p.writeIndent()
-				p.printChainLink(lk)
-			}
-			p.indent--
+			p.printWrappedChain(root, links)
 			return
 		}
 	}
@@ -2291,6 +2270,32 @@ func (p *printer) wasChainMultiline(root ast.Expr, links []chainLink) bool {
 		}
 	}
 	return false
+}
+
+func (p *printer) printWrappedChain(root ast.Expr, links []chainLink) {
+	p.printPostfixBase(root)
+	if len(links[0].member.BaseTypeArgs) > 0 {
+		p.printTypeArgList(links[0].member.BaseTypeArgs)
+	}
+	p.indent++
+	for i, lk := range links {
+		p.newline()
+		p.writeIndent()
+		if lk.member.QuestDot {
+			p.write("?.")
+		} else {
+			p.write(".")
+		}
+		p.write(lk.member.Member)
+		if lk.call != nil {
+			p.printTypeArgList(lk.call.TypeArgs)
+			p.printDelimExprList("(", ")", lk.call.Args, diag.Span{Start: lk.member.Span.End, End: lk.call.Span.End})
+		}
+		if i+1 < len(links) && len(links[i+1].member.BaseTypeArgs) > 0 {
+			p.printTypeArgList(links[i+1].member.BaseTypeArgs)
+		}
+	}
+	p.indent--
 }
 
 func (p *printer) printChainInline(root ast.Expr, links []chainLink) {

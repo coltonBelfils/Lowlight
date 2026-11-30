@@ -103,6 +103,9 @@ func BuildPackages(opts APIOptions) []*Package {
 	for _, e := range entries {
 		p := byDir[relDir(e.FilePath)]
 		if p == nil {
+			// Clear href for entries outside this site's packages (e.g. std/core prelude in user projects)
+			// so ResolveRef does not emit broken links like std_core_*.html.
+			e.HTMLHref = ""
 			continue
 		}
 		if e.Kind == docgen.KindModule {
@@ -129,6 +132,9 @@ func BuildPackages(opts APIOptions) []*Package {
 	for _, e := range entries {
 		p := byDir[relDir(e.FilePath)]
 		if p == nil {
+			// Clear href for entries outside this site's packages (e.g. std/core prelude in user projects)
+			// so ResolveRef does not emit broken links like std_core_*.html.
+			e.HTMLHref = ""
 			continue
 		}
 		owner, _, ok := strings.Cut(e.FullName, ".")

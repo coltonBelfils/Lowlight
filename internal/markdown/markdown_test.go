@@ -71,3 +71,19 @@ func TestNegativeShiftHeadings(t *testing.T) {
 		t.Fatalf("expected h6 shifted by -2 to be h4, got:\n%s", got)
 	}
 }
+
+func TestDelimiterRun(t *testing.T) {
+	got := Render("*a ***b*** c*", Options{}).HTML
+	want := "<p><em>a <strong><em>b</em></strong> c</em></p>\n"
+	if got != want {
+		t.Fatalf("TestDelimiterRun mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestTripleEmphasisFallback(t *testing.T) {
+	got := Render("***foo** bar*", Options{}).HTML
+	want := "<p><em><strong>foo</strong> bar</em></p>\n"
+	if got != want {
+		t.Fatalf("TestTripleEmphasisFallback mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}

@@ -773,3 +773,22 @@ bind main = fn(): {
 		t.Fatalf("expected idempotent formatting with import attributes:\nfirst:\n%s\nsecond:\n%s", out, out2)
 	}
 }
+
+func TestWrappedGenericMethodChain(t *testing.T) {
+	src := `bind main = fn(): {
+	let x = Pool[Node].new_with_capacity(128).build()
+}
+`
+	opts := format.Options{IndentStyle: "tabs", TabWidth: 4, LineWidth: 35}
+	out := mustFormat(t, src, opts)
+	if strings.Contains(out, "Pool\n\t") || strings.Contains(out, "\n\t[Node]") {
+		t.Fatalf("generic type args wrapped onto new line, causing ASI:\n%s", out)
+	}
+	if !strings.Contains(out, "Pool[Node]\n") {
+		t.Fatalf("expected Pool[Node] kept together before .new_with_capacity:\n%s", out)
+	}
+	out2 := mustFormat(t, out, opts)
+	if out != out2 {
+		t.Fatalf("expected idempotent wrapped generic chain:\nfirst:\n%s\nsecond:\n%s", out, out2)
+	}
+}

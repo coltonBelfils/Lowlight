@@ -12,9 +12,9 @@ import (
 type ResolveOptions struct {
 	Target       TargetInfo
 	IncludeDev   bool
-	AllowNetwork bool   // false for check/build/run/test/lsp; true for fetch/add/update/vendor
-	Locked       bool   // fail if lowlight.lock is missing or out of sync with lowlight.toml
-	Offline      bool   // hard forbid all network I/O
+	AllowNetwork bool     // false for check/build/run/test/lsp; true for fetch/add/update/vendor
+	Locked       bool     // fail if lowlight.lock is missing or out of sync with lowlight.toml
+	Offline      bool     // hard forbid all network I/O
 	UpdatePkgs   []string // non-empty during `lowlight update [pkg...]` (or UpdateAll=true)
 	UpdateAll    bool
 	CacheRoot    string
@@ -42,10 +42,10 @@ type ResolvedGraph struct {
 }
 
 // Resolve computes the unified dependency graph for `ctx` following `SPECIFICATION.md §12.5`:
-//   1. Root `[overrides]` (`path` or pinned `url`+`hash`)
-//   2. Matching `[workspace]` member packages
-//   3. `./vendor/<dep>/` (authoritative when `./vendor/` exists at project/workspace root)
-//   4. `lowlight.lock` + `$LOWLIGHT_CACHE` / `~/.lowlight/cache`
+//  1. Root `[overrides]` (`path` or pinned `url`+`hash`)
+//  2. Matching `[workspace]` member packages
+//  3. `./vendor/<dep>/` (authoritative when `./vendor/` exists at project/workspace root)
+//  4. `lowlight.lock` + `$LOWLIGHT_CACHE` / `~/.lowlight/cache`
 //
 // When `opts.AllowNetwork` is false (default for compiler/LSP builds), Resolve performs zero
 // network calls and fails loudly with actionable guidance if a remote dependency is uncached.
@@ -113,11 +113,11 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 
 	// Collect all root requirements from active manifest + workspace members.
 	type depReq struct {
-		fromPkg  string
-		fromDir  string
-		name     string
-		spec     DepSpec
-		isDev    bool
+		fromPkg string
+		fromDir string
+		name    string
+		spec    DepSpec
+		isDev   bool
 	}
 	var initialReqs []depReq
 	addManifestReqs := func(m *Manifest, includeDev bool) {
@@ -155,12 +155,12 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 
 	// Track per-dep accumulated constraints / exact pins for MVS + conflict detection.
 	type depState struct {
-		name           string
-		nonDevReach    bool
-		reqs           []depReq
-		resolved       *ResolvedPackage
-		expanded       bool
-		indexCache     *StaticIndex
+		name        string
+		nonDevReach bool
+		reqs        []depReq
+		resolved    *ResolvedPackage
+		expanded    bool
+		indexCache  *StaticIndex
 	}
 	states := make(map[string]*depState)
 	indexMemo := make(map[string]*StaticIndex)
@@ -275,16 +275,18 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 		// Expand transitive dependencies from the resolved package's manifest (or index version entry).
 		if st.resolved != nil && !st.expanded {
 			st.expanded = true
+			var subM *Manifest
 			var transDeps map[string]DepSpec
 			var transFromDir string
 			if st.resolved.Dir != "" {
-				if subM, err := LoadManifest(filepath.Join(st.resolved.Dir, ManifestFilename)); err == nil {
+				if loadedM, err := LoadManifest(filepath.Join(st.resolved.Dir, ManifestFilename)); err == nil {
+					subM = loadedM
 					transDeps, _ = subM.EffectiveDeps(opts.Target, false)
 					transFromDir = subM.Dir
 				}
 			}
 			// Fallback to static index embedded dependencies if present in memory.
-			if len(transDeps) == 0 && st.resolved.Index != "" {
+			if subM == nil && len(transDeps) == 0 && st.resolved.Index != "" {
 				if idx, ok := indexMemo[st.resolved.Index]; ok {
 					if iv, ok := idx.Versions[st.resolved.Version]; ok {
 						transDeps = iv.EffectiveDeps(opts.Target)
@@ -293,7 +295,7 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 			}
 			// Fallback to existing lowlight.lock transitive edges when resolving offline without a bundled manifest.
 			var depNames []string
-			if len(transDeps) == 0 && existingLock != nil {
+			if subM == nil && len(transDeps) == 0 && existingLock != nil {
 				if lp, ok := existingLock.FindByName(name); ok && len(lp.Dependencies) > 0 {
 					for _, dk := range lp.Dependencies {
 						depNames = append(depNames, dk)
@@ -419,19 +421,39 @@ func resolveOverride(name string, ov DepSpec, rootDir, cacheRoot string, fetcher
 	}
 }
 
-func isAllPathReqs[T interface{ ~struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool } }](reqs []T) bool {
+func isAllPathReqs[T interface {
+	~struct {
+		fromPkg, fromDir, name string
+		spec                   DepSpec
+		isDev                  bool
+	}
+}](reqs []T) bool {
 	for _, r := range reqs {
-		if struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(r).spec.Kind != DepPath {
+		if struct {
+			fromPkg, fromDir, name string
+			spec                   DepSpec
+			isDev                  bool
+		}(r).spec.Kind != DepPath {
 			return false
 		}
 	}
 	return len(reqs) > 0
 }
 
-func resolvePathReqs[T interface{ ~struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool } }](name string, reqs []T) (*ResolvedPackage, error) {
+func resolvePathReqs[T interface {
+	~struct {
+		fromPkg, fromDir, name string
+		spec                   DepSpec
+		isDev                  bool
+	}
+}](name string, reqs []T) (*ResolvedPackage, error) {
 	var canonical string
 	for _, raw := range reqs {
-		r := struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(raw)
+		r := struct {
+			fromPkg, fromDir, name string
+			spec                   DepSpec
+			isDev                  bool
+		}(raw)
 		p := r.spec.Path
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(r.fromDir, p)
@@ -457,7 +479,13 @@ func resolvePathReqs[T interface{ ~struct{ fromPkg, fromDir, name string; spec D
 	return &ResolvedPackage{Name: name, Version: ver, Dir: canonical, Source: "path"}, nil
 }
 
-func resolveStandardDep[T interface{ ~struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool } }](
+func resolveStandardDep[T interface {
+	~struct {
+		fromPkg, fromDir, name string
+		spec                   DepSpec
+		isDev                  bool
+	}
+}](
 	name string,
 	reqs []T,
 	existingLock *Lockfile,
@@ -468,9 +496,17 @@ func resolveStandardDep[T interface{ ~struct{ fromPkg, fromDir, name string; spe
 	updateSet map[string]bool,
 ) (*ResolvedPackage, error) {
 	// Ensure all requirements agree on source kind (no mixing raw URL and different index/path without [overrides]).
-	first := struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(reqs[0])
+	first := struct {
+		fromPkg, fromDir, name string
+		spec                   DepSpec
+		isDev                  bool
+	}(reqs[0])
 	for _, raw := range reqs[1:] {
-		r := struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(raw)
+		r := struct {
+			fromPkg, fromDir, name string
+			spec                   DepSpec
+			isDev                  bool
+		}(raw)
 		if r.spec.Kind != first.spec.Kind {
 			return nil, fmt.Errorf("conflicting dependency sources for %q (%s vs %s); resolve via [overrides] in root lowlight.toml",
 				name, first.fromPkg, r.fromPkg)
@@ -485,7 +521,11 @@ func resolveStandardDep[T interface{ ~struct{ fromPkg, fromDir, name string; spe
 		urlVal := first.spec.URL
 		hashVal := first.spec.Hash
 		for _, raw := range reqs[1:] {
-			r := struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(raw)
+			r := struct {
+				fromPkg, fromDir, name string
+				spec                   DepSpec
+				isDev                  bool
+			}(raw)
 			if r.spec.URL != urlVal || r.spec.Hash != hashVal {
 				return nil, fmt.Errorf("conflicting `url`/`hash` for dependency %q between %q (%s) and %q (%s); resolve via [overrides] in root lowlight.toml",
 					name, first.fromPkg, hashVal, r.fromPkg, r.spec.Hash)
@@ -505,7 +545,11 @@ func resolveStandardDep[T interface{ ~struct{ fromPkg, fromDir, name string; spe
 		indexURL := first.spec.Index
 		var constraints []VersionConstraint
 		for _, raw := range reqs {
-			r := struct{ fromPkg, fromDir, name string; spec DepSpec; isDev bool }(raw)
+			r := struct {
+				fromPkg, fromDir, name string
+				spec                   DepSpec
+				isDev                  bool
+			}(raw)
 			if r.spec.Index != indexURL {
 				return nil, fmt.Errorf("conflicting static `index` URLs for dependency %q between %q (%s) and %q (%s); resolve via [overrides] in root lowlight.toml",
 					name, first.fromPkg, indexURL, r.fromPkg, r.spec.Index)

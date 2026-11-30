@@ -200,3 +200,35 @@ func TestPhase8SiteRelativeLinksUTF8AndExampleCategories(t *testing.T) {
 		t.Fatalf("L14: expected example summaries rendered in index:\n%s", body)
 	}
 }
+
+func TestPreludeLinksInUserProject(t *testing.T) {
+	tmp := t.TempDir()
+	modPath := filepath.Join(tmp, "main.ll")
+	src := `// User module referencing prelude [` + "`List`" + `] and [` + "`Error`" + `].
+
+// Returns an [` + "`Error`" + `] or [` + "`List`" + `].
+bind make_it = fn() int: 1
+`
+	if err := os.WriteFile(modPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ld, err := docgen.Load([]string{modPath}, tmp)
+	if err != nil {
+		t.Fatalf("docgen.Load: %v", err)
+	}
+	outDir := filepath.Join(tmp, "site")
+	_, probs, err := BuildAPIDocs(APIDocsConfig{Loaded: ld, OutDir: outDir, Title: "userproj"})
+	if err != nil {
+		t.Fatalf("BuildAPIDocs: %v", err)
+	}
+	if len(probs) != 0 {
+		t.Fatalf("expected 0 broken links/problems, got %+v", probs)
+	}
+	pageBytes, err := os.ReadFile(filepath.Join(outDir, "pkg", "userproj.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(pageBytes), "std_core_") {
+		t.Fatalf("user project HTML must not emit broken std_core_*.html prelude link:\n%s", string(pageBytes))
+	}
+}

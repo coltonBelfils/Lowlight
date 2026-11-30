@@ -681,3 +681,60 @@ func TestCaretZeroConstraint(t *testing.T) {
 		}
 	}
 }
+
+func TestLockfileTransitiveFallback(t *testing.T) {
+	ws := t.TempDir()
+	appDir := filepath.Join(ws, "app")
+	libDir := filepath.Join(ws, "lib")
+	oldDepDir := filepath.Join(ws, "olddep")
+	for _, d := range []string{appDir, libDir, oldDepDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// App depends on local path ../lib.
+	appToml := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n"
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte(appToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// lib previously depended on olddep, but now removed all dependencies!
+	libToml := "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n"
+	if err := os.WriteFile(filepath.Join(libDir, "lowlight.toml"), []byte(libToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldDepToml := "[package]\nname = \"olddep\"\nversion = \"0.1.0\"\n"
+	if err := os.WriteFile(filepath.Join(oldDepDir, "lowlight.toml"), []byte(oldDepToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale lockfile still lists lib -> olddep.
+	staleLock := `version = 1
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+path = "../lib"
+dependencies = ["olddep"]
+
+[[package]]
+name = "olddep"
+version = "0.1.0"
+path = "../olddep"
+`
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.lock"), []byte(staleLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, err := manifest.DiscoverProject(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := manifest.Resolve(ctx, manifest.ResolveOptions{Offline: true})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if _, hasOld := graph.Lockfile.FindByName("olddep"); hasOld {
+		t.Fatalf("expected removed transitive dep `olddep` not to be resurrected from stale lockfile when lib manifest exists cleanly")
+	}
+}

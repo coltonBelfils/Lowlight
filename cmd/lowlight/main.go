@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -284,7 +285,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 		mOpts := opts
 		mOpts.Workspace = false
 		mOpts.Package = m.Package.Name
-		mOpts.EntryPath = m.Dir
+		mOpts.EntryPath = ""
 		mOpts.ManifestCtx = &manifest.ProjectContext{
 			ActiveManifest:    m,
 			WorkspaceManifest: ctx.WorkspaceManifest,
@@ -330,27 +331,16 @@ func runWorkspaceBuild(opts driver.Options) int {
 		mOpts := opts
 		mOpts.Workspace = false
 		mOpts.Package = m.Package.Name
-		mOpts.EntryPath = m.Dir
+		mOpts.EntryPath = ""
 		mOpts.OutPath = ""
 		mOpts.ManifestCtx = &manifest.ProjectContext{
 			ActiveManifest:    m,
 			WorkspaceManifest: ctx.WorkspaceManifest,
 			WorkspaceMembers:  ctx.WorkspaceMembers,
 		}
-		checked, warnings, checkErr := driver.Check(mOpts)
-		if warnings != "" {
-			fmt.Fprint(os.Stderr, warnings)
-		}
-		if checkErr != nil {
-			fmt.Fprintln(os.Stderr, checkErr.Error())
+		if _, buildErr := driver.Build(mOpts); buildErr != nil && !errors.Is(buildErr, driver.ErrNoMain) {
+			printStderrLine(buildErr.Error())
 			exitCode = 1
-			continue
-		}
-		if checked.MainFunc != nil {
-			if _, buildErr := driver.Build(mOpts); buildErr != nil {
-				fmt.Fprintln(os.Stderr, buildErr.Error())
-				exitCode = 1
-			}
 		}
 	}
 	return exitCode

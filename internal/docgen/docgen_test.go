@@ -372,3 +372,24 @@ comptime if(false): {
 		t.Fatalf("H15: expected evaluated ConstVal and downgrade badge in markdown:\n%s", md)
 	}
 }
+
+func TestMultiFilePackageModAliases(t *testing.T) {
+	root := filepath.Join("..", "..")
+	stdDir := filepath.Join(root, "std")
+	if _, err := os.Stat(stdDir); err != nil {
+		t.Skipf("std dir not found: %v", err)
+	}
+	ld, err := docgen.Load([]string{
+		filepath.Join(stdDir, "core", "list.ll"),
+		filepath.Join(stdDir, "collections", "deque.ll"),
+	}, root)
+	if err != nil {
+		t.Fatalf("docgen.Load: %v", err)
+	}
+	if e, _ := ld.Index.ResolveLink("collections", "", ""); e == nil || e.ModuleName != "std/collections" {
+		t.Fatalf("expected [`collections`] to resolve to std/collections, got %+v", e)
+	}
+	if e, _ := ld.Index.ResolveLink("core.List", "", ""); e == nil || e.FullName != "List" {
+		t.Fatalf("expected [`core.List`] to resolve to List, got %+v", e)
+	}
+}

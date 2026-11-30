@@ -381,7 +381,6 @@ bind main = fn(): {
 	}
 }
 
-
 func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	if libs := targetSystemLibs(manifest.ParseTarget("aarch64-apple-darwin")); len(libs) != 2 || libs[0] != "-lm" || libs[1] != "-ldl" {
 		t.Fatalf("expected darwin system libs [-lm -ldl], got %v", libs)
@@ -664,5 +663,70 @@ bind main = fn(): {}
 	}
 	if !strings.Contains(err.Error(), "[targets:") || !strings.Contains(err.Error(), "apple-darwin") {
 		t.Fatalf("expected [targets: ...apple-darwin...] header in CheckAllTargets output:\n%v", err)
+	}
+}
+
+func TestRunSignalExit(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "sig.ll")
+	// Trigger SIGABRT (6) cleanly via C abort().
+	src := `extern "stdlib.h"
+extern abort: fn()
+
+bind main = fn(): {
+	unsafe { abort() }
+}
+`
+	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := Run(Options{EntryPath: srcFile}, nil, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if code <= 128 {
+		t.Fatalf("expected signal exit code > 128, got %d (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "program terminated by signal") {
+		t.Fatalf("expected signal termination message on stderr, got %q", stderr.String())
+	}
+}
+
+func TestWorkspaceEntryDir(t *testing.T) {
+	ws := t.TempDir()
+	appDir := filepath.Join(ws, "app")
+	cmdDir := filepath.Join(appDir, "cmd", "mycli")
+	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "lowlight.toml"), []byte("[workspace]\nmembers = [\"app\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte("bind main = fn(): println(\"hello cmd\")\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	opts, _, err := ResolveOptions(Options{Package: "app"})
+	if err != nil {
+		t.Fatalf("ResolveOptions -p app: %v", err)
+	}
+	if !strings.HasSuffix(opts.EntryPath, filepath.Join("cmd", "mycli")) {
+		t.Fatalf("expected EntryPath resolved to cmd/mycli, got %q", opts.EntryPath)
+	}
+	if _, _, err := Check(Options{Package: "app"}); err != nil {
+		t.Fatalf("Check -p app on cmd/<app> layout failed: %v", err)
 	}
 }
