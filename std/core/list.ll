@@ -145,6 +145,17 @@ const List[T].get = fn(self, idx: int) ?T: {
 	unsafe self.data[idx].copy()
 }
 
+// Returns a copy of the element at `idx`.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const List[T].must_get = fn(self, idx: int) T: {
+	if(idx < 0 or idx >= self.len):
+		panic("List.must_get: index $idx out of bounds for length ${self.len}")
+	unsafe self.data[idx].copy()
+}
+
 // Replaces the element at `idx` with `val`, dropping the previous element. `xs[idx] = val` is the
 // form that panics on a bad index.
 //

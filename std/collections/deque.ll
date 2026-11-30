@@ -88,6 +88,18 @@ bind Deque[T].pop_back = fn(&self) ?T: {
 bind Deque[T].get = fn(self, i: int) ?T:
 	if(i < 0 or i >= self._len): none else: unsafe self._data[self._slot(i)].copy()
 
+// Returns a copy of the element at position `i` (the front is `0`).
+//
+// # Panics
+// If `i < 0` or `i >= len` (attributed to the caller).
+@track_caller
+bind Deque[T].must_get = fn(self, i: int) T: {
+	if(i < 0 or i >= self._len): panic(
+		"Deque.must_get: index $i out of bounds for length ${self._len}"
+	)
+	unsafe self._data[self._slot(i)].copy()
+}
+
 // Returns a copy of the front element, or `none` if the deque is empty.
 bind Deque[T].front = fn(self) ?T: self.get(0)
 
@@ -197,6 +209,7 @@ bind test_deque = fn(): {
 	assert(d.len() == 20, "len after mixed pushes")
 	assert(d.front() == 19 and d.back() == 18, "front and back")
 	assert(d.get(0) == 19 and d.get(19) == 18 and d.get(20) == none, "get by position")
+	assert(d.must_get(0) == 19 and d.must_get(19) == 18, "must_get by position")
 	let order = for(x in d.to_list()) [int]: x
 	assert(order.len() == 20 and order[9] == 1 and order[10] == 0, "iteration goes front to back")
 	assert(d.pop_front() == 19 and d.pop_back() == 18, "pops")

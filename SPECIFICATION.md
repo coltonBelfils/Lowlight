@@ -2256,7 +2256,7 @@ The prelude is ordinary Lowlight source in `std/core`. Where the language relies
 | `Iterator[T]` | `next: fn(&self) ?T` | `iterator` | stepping through `for` and `while` loops |
 | `Iterable[T]` | `iter: fn(self) Iterator[T]` | `iterable` | `for(x in v)` over any type |
 | `Collectable[T]` | `push: fn(&self, item: own T)` | `collectable` | the collection a `for` loop builds |
-| `Indexable[T]` | `len: fn(self) int`, `get: fn(self, idx: int) ?T` | `indexable` | `v[i]` on user types |
+| `Indexable[T]` | `len: fn(self) int`, `get: fn(self, idx: int) ?T`, `must_get: fn(self, idx: int) T` | `indexable` | `v[i]` on user types |
 | `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V` | `key_indexable` | `v[k]` on user types |
 | `Containable[T]` | `contains: fn(self, item: T) bool` | `containable` | `when in v:` patterns |
 
@@ -3144,7 +3144,8 @@ A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract
 | Unwrap error | `called Result.unwrap_err on a value` | `Result.unwrap_err()` |
 | Assertion | `assertion failed`, or the given message | `assert(cond)`, `assert(cond, msg)` |
 | Invalid character | `invalid char code point N` | `char(n)` with `n` outside the Unicode scalar values |
-| List index | `List.must_insert: index I out of bounds for length L` (also `List.must_remove`, `List.must_swap_remove`) | `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller |
+| List index | `List.must_insert: index I out of bounds for length L` (also `List.must_remove`, `List.must_swap_remove`, `List.must_get`) | `must_insert`, `must_remove`, `must_swap_remove`, `must_get`, attributed to the caller |
+| Indexable index | `T.must_get: index I out of bounds for length L` (`Array`, `string`, `Deque`) | `must_get`, attributed to the caller; through an `Indexable[T]` value the location is unknown |
 | Out of memory | `out of memory (requested N bytes)` | any allocation; aborts the process ([§19](#19-the-runtime-contract)) |
 
 Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-arithmetic)).

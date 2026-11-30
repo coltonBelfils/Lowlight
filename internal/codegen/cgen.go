@@ -1165,6 +1165,10 @@ func (g *cEmitter) emitVTables() {
 			targetFn := ""
 			if fi != nil {
 				targetFn = fi.CName
+				if fi.TrackCaller {
+					// A dynamic call has no static call site to report; pass an unknown location.
+					callArgs = append(callArgs, "ll_str_lit(\"\", 0LL)", "0LL", "0LL")
+				}
 			} else if im.Name == "to_string" {
 				targetFn = g.toStrFn(vt.Concrete)
 			}

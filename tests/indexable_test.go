@@ -41,11 +41,24 @@ bind sum_via_indexing = fn(col: Indexable[int]) int: {
     total
 }
 
+bind sum_must_get = fn(col: Indexable[int]) int: {
+    let total = 0
+    let n = col.len()
+    let i = 0
+    for (i < n): {
+        total += col.must_get(i)
+        i += 1
+    }
+    total
+}
+
 bind main = fn(): {
     let lst = [10, 20, 30, 40]
 
     assert(sum_indexable(lst) == 100)
     assert(sum_via_indexing(lst) == 100)
+    assert(sum_must_get(lst) == 100)
+    assert(lst.must_get(3) == 40)
 
     let empty: [int] = []
     assert(sum_indexable(empty) == 0)
@@ -65,10 +78,14 @@ bind first_and_last = fn(col: Indexable[int]) int: {
     first + last
 }
 
+bind middle_sum = fn(col: Indexable[int]) int: col.must_get(1) + col.must_get(2)
+
 bind main = fn(): {
     let arr = [4: 100, 200, 300, 400]
 
     assert(first_and_last(arr) == 500)
+    assert(middle_sum(arr) == 500)
+    assert(arr.must_get(0) == 100)
 }
 `
 	runInlineStrict(t, "indexable_array", src, false)
@@ -90,11 +107,15 @@ bind count_matching_bytes = fn(s: Indexable[u8], target: u8) int: {
     count
 }
 
+bind first_byte = fn(s: Indexable[u8]) u8: s.must_get(0)
+
 bind main = fn(): {
     let text = "hello world"
     assert(count_matching_bytes(text, u8('l')) == 3)
     assert(count_matching_bytes(text, u8('o')) == 2)
     assert(count_matching_bytes(text, u8('z')) == 0)
+    assert(first_byte(text) == u8('h'))
+    assert(text.must_get(4) == u8('o'))
 }
 `
 	runInlineStrict(t, "indexable_string", src, false)
@@ -119,9 +140,19 @@ bind CustomSeq.get = fn(self, idx: int) ?int: {
         default: none
 }
 
+bind CustomSeq.must_get = fn(self, idx: int) int: {
+    match (idx):
+        when 0: self.first
+        when 1: self.second
+        when 2: self.third
+        default: panic("CustomSeq.must_get: index $idx out of bounds for length 3")
+}
+
 bind get_second = fn(col: Indexable[int]) ?int: {
     col[1]
 }
+
+bind must_get_second = fn(col: Indexable[int]) int: col.must_get(1)
 
 bind main = fn(): {
     let seq = CustomSeq[first: 7, second: 14, third: 21]
@@ -133,6 +164,8 @@ bind main = fn(): {
     assert(seq.get(3) == none)
 
     assert(get_second(seq) == 14)
+    assert(seq.must_get(2) == 21)
+    assert(must_get_second(seq) == 14)
 }
 `
 	runInlineStrict(t, "indexable_custom_struct", src, false)
