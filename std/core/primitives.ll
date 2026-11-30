@@ -239,7 +239,9 @@ const _format_float_fixed = fn(v: float, prec: int) string: {
 	let scale = _pow10_u64(p)
 	let ip = u64(abs_v)
 	let rem = abs_v - float(ip)
-	let frac = u64(rem * float(scale) + 0.5)
+	let scaled = rem * float(scale)
+	let frac = u64(scaled)
+	if(scaled - float(frac) >= 0.5): frac += u64(1)
 	if(frac >= scale): {
 		ip += u64(1)
 		frac -= scale
@@ -354,7 +356,9 @@ const _format_exp_f64 = fn(v: float, prec: int) string: {
 	let scale = _pow10_u64(p)
 	let ip = u64(norm)
 	let rem = norm - float(ip)
-	let frac = u64(rem * float(scale) + 0.5)
+	let scaled = rem * float(scale)
+	let frac = u64(scaled)
+	if(scaled - float(frac) >= 0.5): frac += u64(1)
 	if(frac >= scale): {
 		ip += u64(1)
 		frac -= scale
@@ -395,7 +399,9 @@ const format_float_prec = fn(v: float, prec: int) string: {
 	let scale = u64(100000)
 	let ip = u64(norm)
 	let rem = norm - float(ip)
-	let frac = u64(rem * float(scale) + 0.5)
+	let scaled = rem * float(scale)
+	let frac = u64(scaled)
+	if(scaled - float(frac) >= 0.5): frac += u64(1)
 	if(frac >= scale): {
 		ip += u64(1)
 		frac -= scale

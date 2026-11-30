@@ -23,6 +23,8 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern ll_rt_fcntl as _fs_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 	extern remove as _fs_remove: fn(path: ptr[u8]) i32
 	extern rename as _fs_rename: fn(old_path: ptr[u8], new_path: ptr[u8]) i32
+	extern symlink as _fs_symlink: fn(target: ptr[u8], linkpath: ptr[u8]) i32
+	extern readlink as _fs_readlink: fn(path: ptr[u8], buf: ptr[u8], bufsize: int) int
 	comptime if(comp.TARGET.arch == comp.TargetArch.amd64): {
 		extern "stat\$INODE64" as _fs_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
 		extern "fstat\$INODE64" as _fs_fstat: fn(fd: i32, buf: ptr[u8]) i32
@@ -1314,6 +1316,117 @@ bind test_fs_safety_zero_copy_and_buffering = fn(): {
 	let back = rw.read_to_string(): default panic
 	assert(back.len() == 400 and back.starts_with("abababab"), "read sees flushed writes")
 	rw.close(): default panic
+
+	let _ = os.remove_all(base)
+}
+
+// Creates a symbolic link at `link_path` pointing to `target`.
+//
+// # Errors
+// Returns [`Status.err`] if `target` or `link_path` is invalid, `link_path` already exists,
+// or the OS rejects creating the symlink.
+bind symlink = fn(target: string, link_path: string) Status: {
+	if(target.len() == 0 or target.contains_byte(u8(0)) or link_path.len() == 0 or link_path.contains_byte(u8(0))): {
+		os.set_last_errno(22)
+		func <- err(os.error_from_errno(22, "failed to create symlink \"$link_path\" -> \"$target\""))
+	}
+	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
+		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+			let sys_symlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 36 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 266 else: comp.compile_error("std/fs: unsupported Linux architecture for symlinkat")
+			let rc = unsafe syscall(
+				sys_symlinkat,
+				int(ptr_addr(target.c_str())),
+				-100,
+				int(ptr_addr(link_path.c_str())),
+				0,
+				0,
+				0,
+			)
+			if(rc == 0): func <- value
+			let c = -rc
+			os.set_last_errno(c)
+			c
+		} else: {
+			if(unsafe _fs_symlink(target.c_str(), link_path.c_str()) == i32(0)): func <- value
+			os.last_errno()
+		}
+		err(os.error_from_errno(code, "failed to create symlink \"$link_path\" -> \"$target\""))
+	} else: {
+		let _ = target.len() + link_path.len()
+		err(Error.new("symlink is unsupported on this target"))
+	}
+}
+
+// Reads the target path stored in the symbolic link at `path`.
+//
+// # Errors
+// Returns [`Result.err`] if `path` does not exist, is not a symbolic link, or cannot be read.
+bind read_link = fn(path: string) Result[string]: {
+	if(path.len() == 0 or path.contains_byte(u8(0))): {
+		os.set_last_errno(22)
+		func <- err(os.error_from_errno(22, "failed to read symlink \"$path\""))
+	}
+	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
+		let cap = 4096
+		for(true): {
+			let buf = unsafe alloc_raw[u8](cap)
+			let n = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+				let sys_readlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 78 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 267 else: comp.compile_error("std/fs: unsupported Linux architecture for readlinkat")
+				unsafe syscall(
+					sys_readlinkat,
+					-100,
+					int(ptr_addr(path.c_str())),
+					int(ptr_addr(buf)),
+					cap,
+					0,
+					0,
+				)
+			} else: {
+				unsafe _fs_readlink(path.c_str(), buf, cap)
+			}
+			if(n < 0): {
+				let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+					let c = -n
+					os.set_last_errno(c)
+					c
+				} else: os.last_errno()
+				unsafe free_raw(buf)
+				func <- err(os.error_from_errno(code, "failed to read symlink \"$path\""))
+			}
+			if(n < cap or cap >= 65536): {
+				let out = string.with_capacity(n)
+				for(i in 0..n): out.push_byte(unsafe ptr_read(ptr_add(buf, i)))
+				unsafe free_raw(buf)
+				func <- value(own out)
+			}
+			unsafe free_raw(buf)
+			cap *= 2
+		}
+		err(Error.new("failed to read symlink \"$path\""))
+	} else: {
+		let _ = path.len()
+		err(Error.new("read_link is unsupported on this target"))
+	}
+}
+
+@test("fs symlink and read_link")
+bind test_fs_symlink_and_read_link = fn(): {
+	let base = _test_tmp_path("symlink")
+	let _ = os.remove_all(base)
+	os.mkdir_p(base): default panic
+
+	let target = "${base}/target.txt"
+	let link = "${base}/link.txt"
+	write_file(target, "linked"): default panic
+	symlink(target, link): default panic
+	let resolved = read_link(link): default panic
+	assert(resolved == target, "read_link returns symlink target")
+	let content = read_file(link): default panic
+	assert(content == "linked", "reading through symlink returns target content")
+
+	assert(read_link("${base}/missing").is_err(), "read_link on missing path fails")
+	assert(read_link(target).is_err(), "read_link on regular file fails")
+	assert(symlink(target, link).is_err(), "symlink fails when destination already exists")
 
 	let _ = os.remove_all(base)
 }

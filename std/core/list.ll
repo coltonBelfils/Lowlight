@@ -412,13 +412,15 @@ const List[T].extend = fn(&self, other: own List[T]): {
 
 // Drops all elements in reverse order and resets length to `0` while keeping capacity allocated.
 const List[T].clear = fn(&self): {
-	if(self.cap > 0): {
-		let i = self.len - 1
-		for(i >= 0): {
-			unsafe {
-				let _ = ptr_read(ptr_add(self.data, i))
+	comptime if(not type.is_plain[T]()): {
+		if(self.cap > 0): {
+			let i = self.len - 1
+			for(i >= 0): {
+				unsafe {
+					let _ = ptr_read(ptr_add(self.data, i))
+				}
+				i -= 1
 			}
-			i -= 1
 		}
 	}
 	self.len = 0
@@ -486,12 +488,14 @@ const List[T].iter = fn(self) Iterator[T]:
 // Drops all remaining elements in reverse order and frees the backing heap allocation.
 const List[T].drop = fn(&self): {
 	if(self.cap > 0): {
-		let i = self.len - 1
-		for(i >= 0): {
-			unsafe {
-				let _ = ptr_read(ptr_add(self.data, i))
+		comptime if(not type.is_plain[T]()): {
+			let i = self.len - 1
+			for(i >= 0): {
+				unsafe {
+					let _ = ptr_read(ptr_add(self.data, i))
+				}
+				i -= 1
 			}
-			i -= 1
 		}
 		unsafe free_raw(self.data)
 	}

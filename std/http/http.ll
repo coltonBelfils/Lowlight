@@ -1934,15 +1934,15 @@ const _next_accept_backoff = fn(prev_ms: int) int:
 	if(prev_ms <= 0): 5 else: min(prev_ms * 2, 1000)
 
 // Starts a [`Server`] bound to `addr` and serves requests indefinitely using `handler`.
-bind listen_and_serve = fn(addr: string, handler: cl(Request, &ResponseWriter)) Result[bool]: {
+bind listen_and_serve = fn(addr: string, handler: cl(Request, &ResponseWriter)) Status: {
 	let s = Server.new(addr)
 	s.serve(handler, 0):
 		default err(own e): func <- err(e.wrap("server error"))
-	value(true)
+	value
 }
 
 // Starts a [`Server`] bound to `addr` and dispatches requests through `mux`.
-bind listen_and_serve_mux = fn(addr: string, mux: ServeMux) Result[bool]: {
+bind listen_and_serve_mux = fn(addr: string, mux: ServeMux) Status: {
 	let mux_copy = mux.copy()
 	listen_and_serve(
 		addr,

@@ -207,9 +207,9 @@ const _strfmt_first_char = fn(fill: string) char: {
 const string.pad_left_fill = fn(self, width: int, fill: string) string: {
 	let diff = width - _strfmt_char_count(self)
 	if(diff <= 0): func <- self.copy()
-	let fill_ch = _strfmt_first_char(fill)
-	let out = ""
-	for(i in 0..diff): out.push_char(fill_ch)
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(self.len() + diff * fill_unit.len())
+	for(i in 0..diff): out.push(fill_unit)
 	out.push(self)
 	out
 }
@@ -221,9 +221,10 @@ const string.pad_left = fn(self, width: int) string: self.pad_left_fill(width, "
 const string.pad_right_fill = fn(self, width: int, fill: string) string: {
 	let diff = width - _strfmt_char_count(self)
 	if(diff <= 0): func <- self.copy()
-	let fill_ch = _strfmt_first_char(fill)
-	let out = self.copy()
-	for(i in 0..diff): out.push_char(fill_ch)
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(self.len() + diff * fill_unit.len())
+	out.push(self)
+	for(i in 0..diff): out.push(fill_unit)
 	out
 }
 
@@ -236,11 +237,11 @@ const string.center_fill = fn(self, width: int, fill: string) string: {
 	if(diff <= 0): func <- self.copy()
 	let left_pad = diff / 2
 	let right_pad = diff - left_pad
-	let fill_ch = _strfmt_first_char(fill)
-	let out = ""
-	for(i in 0..left_pad): out.push_char(fill_ch)
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(self.len() + diff * fill_unit.len())
+	for(i in 0..left_pad): out.push(fill_unit)
 	out.push(self)
-	for(i in 0..right_pad): out.push_char(fill_ch)
+	for(i in 0..right_pad): out.push(fill_unit)
 	out
 }
 
@@ -632,6 +633,9 @@ bind test_strfmt_phase8_fixes = fn(): {
 
 	let sci = (1e25).format_commas(-1)
 	assert(not sci.contains(","), "M22 scientific notation not corrupted with commas")
+	assert((1e6).format_commas(-1) == "1e+06", "1e+06 format_commas keeps scientific notation")
+	assert((1e6).format_currency("\$", -1) == "\$1e+06", "1e+06 format_currency keeps scientific notation")
+	assert((1e25).format_currency("\$", -1) == "\$$sci", "1e+25 format_currency keeps scientific notation")
 	assert((12345.67).format_commas(2) == "12,345.67", "M22 normal float format_commas")
 	assert((0.0 / 0.0).format_commas(2) == "nan", "M22 NaN format_commas")
 	assert((1.0 / 0.0).format_commas(2) == "inf", "M22 Inf format_commas")

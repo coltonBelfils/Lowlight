@@ -5,7 +5,7 @@
 
 
 // Internal entry slot stored in a [`Set`]'s entry table.
-define SetEntry[T: Hashable] struct [
+define _SetEntry[T: Hashable] struct [
 	// Whether this slot holds a live element (`false` when removed tombstone).
 	alive: bool,
 	// Cached 64-bit hash digest of `key`.
@@ -32,7 +32,7 @@ define Set[T: Hashable] struct [
 	// Allocated bucket table size (power of two).
 	buck_cap: int,
 	// Dense entry array holding element keys and cached hashes.
-	entries: ptr[SetEntry[T]],
+	entries: ptr[_SetEntry[T]],
 	// Allocated capacity of `entries`.
 	ent_cap: int,
 	// High-water mark of used/tombstoned slots in `entries`.
@@ -46,7 +46,7 @@ const Set[T].new = fn() Set[T]:
 	Set[T][
 		buckets: unsafe null_ptr[int](),
 		buck_cap: 0,
-		entries: unsafe null_ptr[SetEntry[T]](),
+		entries: unsafe null_ptr[_SetEntry[T]](),
 		ent_cap: 0,
 		ent_len: 0,
 		len: 0,
@@ -65,7 +65,7 @@ const Set[T].with_capacity = fn(cap: int) Set[T]: {
 		}
 		i += 1
 	}
-	let e = unsafe alloc_raw[SetEntry[T]](cap)
+	let e = unsafe alloc_raw[_SetEntry[T]](cap)
 	Set[T][
 		buckets: b,
 		buck_cap: bcap,
@@ -83,7 +83,7 @@ const Set[T].len = fn(self) int: self.len
 const Set[T].is_empty = fn(self) bool: self.len == 0
 
 // Internal probe lookup returning the entry index of `needle` with hash `h`, or `-1`.
-const Set[T].find_entry = fn(self, needle: T, h: u64) int: {
+const Set[T]._find_entry = fn(self, needle: T, h: u64) int: {
 	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- -1
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
@@ -103,14 +103,14 @@ const Set[T].find_entry = fn(self, needle: T, h: u64) int: {
 // Reports whether `val` is present in the set.
 const Set[T].has = fn(self, val: T) bool: {
 	let h = val.hash()
-	self.find_entry(val, h) >= 0
+	self._find_entry(val, h) >= 0
 }
 
 // Reports whether `val` is present in the set (satisfies [`Containable`]).
 const Set[T].contains = fn(self, val: T) bool: self.has(val)
 
 // Internal helper that compacts tombstoned entries and rebuilds the hash bucket table at `new_bcap`.
-const Set[T].rehash = fn(&self, new_bcap: int): {
+const Set[T]._rehash = fn(&self, new_bcap: int): {
 	if(self.len < self.ent_len): {
 		let w = 0
 		let r = 0
@@ -121,7 +121,7 @@ const Set[T].rehash = fn(&self, new_bcap: int): {
 						copy_bytes(
 							ptr_cast[u8](ptr_add(self.entries, w)),
 							ptr_cast[u8](ptr_add(self.entries, r)),
-							type.size_of[SetEntry[T]](),
+							type.size_of[_SetEntry[T]](),
 						)
 					w += 1
 				}
@@ -131,7 +131,7 @@ const Set[T].rehash = fn(&self, new_bcap: int): {
 		if(w < self.ent_len): {
 			unsafe zero_bytes(
 				ptr_cast[u8](ptr_add(self.entries, w)),
-				(self.ent_len - w) * type.size_of[SetEntry[T]](),
+				(self.ent_len - w) * type.size_of[_SetEntry[T]](),
 			)
 		}
 		self.ent_len = w
@@ -172,26 +172,26 @@ const Set[T].rehash = fn(&self, new_bcap: int): {
 // Consumes `val` into the set's entry storage.
 const Set[T].insert = fn(&self, val: own T) bool: {
 	let h = val.hash()
-	let existing = self.find_entry(val, h)
+	let existing = self._find_entry(val, h)
 	if(existing >= 0): func <- false
 
 	if(self.buck_cap == 0 or (self.ent_len + 1) * 10 >= self.buck_cap * 7): {
 		let target_bcap = if(self.buck_cap == 0): 16 else: {
 			if(self.len * 2 >= self.buck_cap): self.buck_cap * 2 else: self.buck_cap
 		}
-		self.rehash(target_bcap)
+		self._rehash(target_bcap)
 	}
 	if(self.ent_len + 1 > self.ent_cap): {
 		let old_cap = self.ent_cap
 		let ncap = if(old_cap > 0): old_cap * 2 else: 8
 		let ne = unsafe {
 			if(old_cap == 0): {
-				alloc_raw[SetEntry[T]](ncap)
+				alloc_raw[_SetEntry[T]](ncap)
 			} else: {
 				let p = realloc_raw(self.entries, ncap)
 				zero_bytes(
 					ptr_cast[u8](ptr_add(p, old_cap)),
-					(ncap - old_cap) * type.size_of[SetEntry[T]](),
+					(ncap - old_cap) * type.size_of[_SetEntry[T]](),
 				)
 				p
 			}
@@ -202,7 +202,7 @@ const Set[T].insert = fn(&self, val: own T) bool: {
 	let idx = self.ent_len
 	self.ent_len += 1
 	// `ptr_write` fills the empty slot without dropping its old bytes as a value.
-	unsafe ptr_write(ptr_add(self.entries, idx), SetEntry[T][alive: true, hash: h, key: own val])
+	unsafe ptr_write(ptr_add(self.entries, idx), _SetEntry[T][alive: true, hash: h, key: own val])
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(unsafe self.buckets[slot] >= 0): slot = slot + 1 & mask
@@ -231,7 +231,7 @@ const Set[T].remove = fn(&self, val: T) bool: {
 			unsafe {
 				if(self.entries[idx].alive and self.entries[idx].hash == h and self.entries[idx].key == val): {
 					let _ = ptr_read(ptr_add(self.entries, idx))
-					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[SetEntry[T]]())
+					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[_SetEntry[T]]())
 					self.buckets[slot] = -2
 					self.len -= 1
 					func <- true
@@ -251,7 +251,7 @@ const Set[T].clear = fn(&self): {
 				if(self.entries[i].alive): {
 					let _ = ptr_read(ptr_add(self.entries, i))
 				}
-				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[SetEntry[T]]())
+				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[_SetEntry[T]]())
 			}
 			i += 1
 		}
@@ -379,7 +379,7 @@ const Set[T].to_string = fn(self) string: {
 // Stateful forward iterator yielding copies of live elements from a [`Set`].
 define SetIterator[T: Hashable] struct [
 	// Pointer to the backing set entry array.
-	entries: ptr[SetEntry[T]],
+	entries: ptr[_SetEntry[T]],
 	// Number of entry slots to scan.
 	ent_len: int,
 	// Next slot index to check.
@@ -421,7 +421,7 @@ const Set[T].drop = fn(&self): {
 		unsafe free_raw(self.entries)
 	}
 	if(not unsafe is_null(self.buckets)): unsafe free_raw(self.buckets)
-	self.entries = unsafe null_ptr[SetEntry[T]]()
+	self.entries = unsafe null_ptr[_SetEntry[T]]()
 	self.buckets = unsafe null_ptr[int]()
 	self.buck_cap = 0
 	self.ent_cap = 0

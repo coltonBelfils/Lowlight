@@ -165,7 +165,8 @@ bind _sockaddr_is_inet = fn(sa: ptr[u8]) bool: {
 	}
 }
 
-// Closes raw socket descriptor `fd` when non-negative.
+// Low-level POSIX socket primitive: closes raw socket descriptor `fd` when non-negative.
+// Most callers should prefer [`TcpStream`] / [`TcpListener`] (which close via [`Drop`]).
 bind raw_close = fn(fd: int): {
 	if(fd < 0): func <-
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -176,7 +177,8 @@ bind raw_close = fn(fd: int): {
 	}
 }
 
-// Sends all `len` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
+// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
+// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.send`] / [`TcpStream.send_bytes`] in application code.
 bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
@@ -215,8 +217,9 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 	} else: -1
 }
 
-// Receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
+// Low-level POSIX socket primitive: receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
 // waits indefinitely). Returns `> 0` bytes read, `0` on EOF, `-2` on timeout, or `-1` on error.
+// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.recv`] in application code.
 bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 	if(fd < 0 or max_len <= 0 or unsafe is_null(buf)): func <- -1
 	if(timeout_ms >= 0): {
@@ -247,7 +250,8 @@ bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 	} else: -1
 }
 
-// Queries bound local port of TCP socket `fd`, or `-1` on error.
+// Low-level POSIX socket primitive: queries bound local port of TCP socket `fd`, or `-1` on error.
+// Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.port`] in application code.
 bind raw_tcp_port = fn(fd: int) int: {
 	if(fd < 0): func <- -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
@@ -272,7 +276,8 @@ bind raw_tcp_port = fn(fd: int) int: {
 	} else: -1
 }
 
-// Binds and listens on `host:port`, returning listener fd or `-1` on failure.
+// Low-level POSIX socket primitive: binds and listens on `host:port`, returning listener fd or `-1` on failure.
+// Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.listen`] in application code.
 bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 	if(host.contains_byte(u8(0)) or port < 0 or port > 65535): {
 		os.set_last_errno(22)
@@ -371,8 +376,8 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 	}
 }
 
-// Accepts next connection on `listener_fd` within `timeout_ms`. Returns client fd, `-2` on
-// timeout, or `-1` on error.
+// Low-level POSIX socket primitive: accepts next connection on `listener_fd` within `timeout_ms`.
+// Returns client fd, `-2` on timeout, or `-1` on error. Prefer [`TcpListener.accept`] in application code.
 bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 	if(listener_fd < 0): func <- -1
 	if(timeout_ms >= 0): {
@@ -734,7 +739,7 @@ define Shutdown enum [
 //
 // # Errors
 // Fails if the stream is closed or the OS rejects the call (for example, if not connected).
-bind TcpStream.shutdown = fn(&self, how: Shutdown) Result[bool]: {
+bind TcpStream.shutdown = fn(&self, how: Shutdown) Status: {
 	if(self._fd < 0): func <- err(Error.new("shutdown on closed TcpStream"))
 	let code = match(how):
 		when read: 0
@@ -746,7 +751,7 @@ bind TcpStream.shutdown = fn(&self, how: Shutdown) Result[bool]: {
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		int(unsafe _net_shutdown(i32(self._fd), i32(code)))
 	} else: -1
-	if(rc == 0): value(true) else: err(Error.new("failed to shut down TCP stream"))
+	if(rc == 0): value else: err(Error.new("failed to shut down TCP stream"))
 }
 
 // Returns the remote address as `"a.b.c.d:port"` or `"[v6]:port"`, or `none` if unknown.
@@ -760,7 +765,7 @@ bind TcpStream.local_addr = fn(self) ?string: local_addr_of(self._fd)
 //
 // # Errors
 // Fails if the stream is closed or the socket does not support the option.
-bind TcpStream.set_nodelay = fn(&self, on: bool) Result[bool]: {
+bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 	if(self._fd < 0): func <- err(Error.new("set_nodelay on closed TcpStream"))
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
@@ -774,7 +779,7 @@ bind TcpStream.set_nodelay = fn(&self, on: bool) Result[bool]: {
 			r
 		}
 	} else: -1
-	if(rc == 0): value(true) else: err(Error.new("failed to set TCP_NODELAY"))
+	if(rc == 0): value else: err(Error.new("failed to set TCP_NODELAY"))
 }
 
 bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
@@ -834,10 +839,12 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	}
 }
 
-// Returns the remote address of connected socket descriptor `fd`, or `none` if unknown.
+// Low-level POSIX socket primitive: returns the remote address of connected socket descriptor `fd`, or `none` if unknown.
+// Prefer [`TcpStream.peer_addr`] in application code.
 bind peer_addr_of = fn(fd: int) ?string: _format_sock_addr(fd, true)
 
-// Returns the local address of socket descriptor `fd`, or `none` if unknown.
+// Low-level POSIX socket primitive: returns the local address of socket descriptor `fd`, or `none` if unknown.
+// Prefer [`TcpStream.local_addr`] in application code.
 bind local_addr_of = fn(fd: int) ?string: _format_sock_addr(fd, false)
 
 bind _format_ipv4 = fn(ip: int) string: "${(ip >> 24) & 255}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"

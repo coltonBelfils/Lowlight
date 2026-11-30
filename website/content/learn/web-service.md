@@ -145,7 +145,7 @@ bind main = fn() int: {
 	})
 	let addr = "127.0.0.1:8080"
 	println("listening on http://$addr")
-	let served = http.listen_and_serve_mux(addr, mux):
+	http.listen_and_serve_mux(addr, mux):
 		default err(own e): {
 			eprintln(e.wrap("serving $addr").summary())
 			func <- 1
@@ -159,7 +159,7 @@ lowlight run server.ll
 curl 'localhost:8080/greet?name=Ada'
 ```
 
-`listen_and_serve_mux` returns a `Result`, because binding the port can fail (for example, when another program already uses it). The result chain turns that into a message and an exit status.
+`listen_and_serve_mux` returns a `Status`, because binding the port can fail (for example, when another program already uses it). The result chain turns that into a message and an exit status.
 
 ## 4. Calling other services
 

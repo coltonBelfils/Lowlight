@@ -589,6 +589,15 @@ func (fl *funcLowerer) lowerLoopDriver(
 			&InstrAssign{Dst: NewLocalExpr(loc1), Expr: NewLocalExpr(curIdx)},
 		}
 		incExpr := &ExprBinary{Op: token.Plus, Left: NewLocalExpr(curIdx), Right: NewLitInt(1, false, elemTy), Typ: elemTy}
+		advCur := []Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: incExpr}}
+		if types.UnwrapDistinct(elemTy).Equals(types.TypeChar) {
+			// Skip UTF-16 surrogate gap 0xD800..=0xDFFF when stepping char ranges.
+			advCur = append(advCur, NewInstrIf(
+				&ExprBinary{Op: token.Eq, Left: NewLocalExpr(curIdx), Right: NewLitInt(0xD800, false, elemTy), Typ: types.TypeBool},
+				[]Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: NewLitInt(0xE000, false, elemTy)}},
+				nil,
+			))
+		}
 		stepAdv := []Instr{
 			NewInstrIf(
 				NewLocalExpr(incSlot),
@@ -596,17 +605,14 @@ func (fl *funcLowerer) lowerLoopDriver(
 					NewInstrIf(
 						&ExprBinary{Op: token.Eq, Left: NewLocalExpr(curIdx), Right: NewLocalExpr(endIdx), Typ: types.TypeBool},
 						[]Instr{&InstrAssign{Dst: NewLocalExpr(doneSlot), Expr: NewLitBool(true)}},
-						[]Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: incExpr}},
+						advCur,
 					),
 				},
-				[]Instr{
-					&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: incExpr},
-					NewInstrIf(
-						&ExprBinary{Op: token.Gte, Left: NewLocalExpr(curIdx), Right: NewLocalExpr(endIdx), Typ: types.TypeBool},
-						[]Instr{&InstrAssign{Dst: NewLocalExpr(doneSlot), Expr: NewLitBool(true)}},
-						nil,
-					),
-				},
+				append(append([]Instr{}, advCur...), NewInstrIf(
+					&ExprBinary{Op: token.Gte, Left: NewLocalExpr(curIdx), Right: NewLocalExpr(endIdx), Typ: types.TypeBool},
+					[]Instr{&InstrAssign{Dst: NewLocalExpr(doneSlot), Expr: NewLitBool(true)}},
+					nil,
+				)),
 			),
 		}
 		emitBodyIteration(stepInit, stepAdv, &ExprUnary{Op: token.KwNot, Operand: NewLocalExpr(doneSlot), Typ: types.TypeBool})

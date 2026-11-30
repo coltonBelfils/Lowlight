@@ -856,3 +856,38 @@ bind test_core_derive = fn(): {
 	let t = _CoreTree.node([_CoreTree.leaf(1), _CoreTree.node([])])
 	assert("${t.copy()}" == "_CoreTree.node([_CoreTree.leaf(1), _CoreTree.node([])])", "recursive enum")
 }
+
+@test("core float rounding at 0.49999999999999994 and Range[char] surrogate gap")
+bind test_core_float_rounding_and_char_range = fn(): {
+	let edge = 0.49999999999999994
+	assert(format_float_prec(edge, 0) == "0", "format_float_prec(0.49999999999999994, 0) == 0")
+	assert(_format_float_fixed(edge, 0) == "0", "_format_float_fixed(0.49999999999999994, 0) == 0")
+	assert(_format_exp_f64(1.4999999999999998, 0) == "1e+00", "_format_exp_f64 rounds halves cleanly")
+
+	let inc_r = '\u{D7FE}'..='\u{E001}'
+	assert(inc_r.len() == 4, "inclusive Range[char] skips UTF-16 surrogate gap")
+	let got: [char] = []
+	for(ch in inc_r): got.push(ch)
+	assert(
+		got.len() == 4 and got[0] == '\u{D7FE}' and got[1] == '\u{D7FF}' and got[2] == '\u{E000}' and got[3] == '\u{E001}',
+		"RangeIterator[char] skips 0xD800..=0xDFFF",
+	)
+	let exc_r = '\u{D7FE}'..'\u{E001}'
+	assert(exc_r.len() == 3, "exclusive Range[char] skips UTF-16 surrogate gap")
+	let it = inc_r.iter()
+	let it_got: [char] = []
+	for(true): {
+		if(it.next() as ch): it_got.push(ch)
+		else: for <-
+	}
+	assert(
+		it_got.len() == 4 and it_got[0] == '\u{D7FE}' and it_got[1] == '\u{D7FF}' and it_got[2] == '\u{E000}' and it_got[3] == '\u{E001}',
+		"RangeIterator[char].next skips 0xD800..=0xDFFF",
+	)
+
+	let plain_list = [1, 2, 3, 4]
+	plain_list.clear()
+	assert(plain_list.len() == 0, "Plain List.clear")
+	plain_list.push(9)
+	assert(plain_list.len() == 1 and plain_list[0] == 9, "Plain List reusable after clear")
+}

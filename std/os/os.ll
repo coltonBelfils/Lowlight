@@ -25,6 +25,8 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern rmdir as _os_rmdir: fn(path: ptr[u8]) i32
 	extern closedir as _os_closedir: fn(dir: ptr[u8]) i32
 	extern sysconf as _os_sysconf: fn(name: i32) int
+	extern getpid as _os_getpid: fn() i32
+	extern getenv as _os_getenv: fn(name: ptr[u8]) ptr[u8]
 	comptime if(comp.TARGET.arch == comp.TargetArch.amd64): {
 		extern "stat\$INODE64" as _os_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
 		extern "fdopendir\$INODE64" as _os_fdopendir: fn(fd: i32) ptr[u8]
@@ -46,6 +48,7 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern ferror as _os_ferror: fn(stream: ptr[u8]) i32
 	extern clearerr as _os_clearerr: fn(stream: ptr[u8])
 	extern system as _os_system: fn(cmd: ptr[u8]) i32
+	extern getenv as _os_getenv: fn(name: ptr[u8]) ptr[u8]
 }
 
 // -----------------------------------------------------------------------------
@@ -741,6 +744,34 @@ const arch = fn() string:
 		when comp.TargetArch.wasm64: "wasm64"
 		default: "unknown"
 
+// Returns the host process identifier (`pid`) of the running process.
+bind pid = fn() int: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		int(unsafe _os_getpid())
+	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_getpid = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 172 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 39 else: comp.compile_error("std/os: unsupported Linux architecture for getpid")
+		int(unsafe syscall(sys_getpid, 0, 0, 0, 0, 0, 0))
+	} else: 0
+}
+
+// Returns the host system temporary directory path (checking `TMPDIR`, `TEMP`, `TMP`, falling back to `"/tmp"`).
+bind temp_dir = fn() string: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		for(name in ["TMPDIR", "TEMP", "TMP"]): {
+			let p = unsafe _os_getenv(name.c_str())
+			if(not unsafe is_null(p)): {
+				let s = str_from_cstr(p)
+				if(s.len() > 0): {
+					if(s.len() > 1 and s.byte_at(s.len() - 1) == u8(47)):
+						func <- s[0..s.len() - 1]
+					func <- s
+				}
+			}
+		}
+	}
+	"/tmp"
+}
+
 // -----------------------------------------------------------------------------
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
@@ -772,6 +803,9 @@ bind _test_tmp_path = fn(name: string) string: {
 @test("os system metadata: num_cpus, os_name, arch, and args")
 bind test_os_metadata = fn(): {
 	assert(num_cpus() >= 1, "num_cpus >= 1")
+	assert(pid() > 0, "pid() > 0")
+	let td = temp_dir()
+	assert(td.len() > 0 and file_exists(td), "temp_dir resolves to an existing directory")
 	let os = os_name()
 	assert(os.len() > 0, "os_name non-empty")
 	let a = arch()

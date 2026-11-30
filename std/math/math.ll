@@ -642,6 +642,8 @@ const atan = fn(x: float) float: {
 	if(is_neg): -res else: res
 }
 
+const _is_neg_sign = fn(v: float) bool: v < 0.0 or (v == 0.0 and (1.0 / v) < 0.0)
+
 // Computes the four-quadrant inverse tangent of `y / x` in radians (`-PI..=PI`), returning `0.0` at `(0, 0)`.
 const atan2 = fn(y: float, x: float) float: {
 	if(is_nan(x) or is_nan(y)): func <- NAN
@@ -652,12 +654,13 @@ const atan2 = fn(y: float, x: float) float: {
 	if(is_inf(y)): func <- if(y > 0.0): PI * 0.5 else: -PI * 0.5
 	if(x > 0.0): func <- atan(y / x)
 	if(x < 0.0): {
-		if(y >= 0.0): func <- atan(y / x) + PI
+		if(not _is_neg_sign(y)): func <- atan(y / x) + PI
 		func <- atan(y / x) - PI
 	}
 	if(y > 0.0): func <- PI * 0.5
 	if(y < 0.0): func <- -PI * 0.5
-	0.0
+	if(_is_neg_sign(x)): func <- if(_is_neg_sign(y)): -PI else: PI
+	if(_is_neg_sign(y)): -0.0 else: 0.0
 }
 
 // Computes the inverse sine (`arcsin(x)`) in radians, clamping inputs outside `-1.0..=1.0`.
@@ -1118,4 +1121,8 @@ bind test_math_phase8_ieee754 = fn(): {
 
 	assert(is_nan(asin(NAN)) and _close(asin(2.0), PI * 0.5, 1e-15) and _close(asin(-2.0), -PI * 0.5, 1e-15), "asin NaN and clamping")
 	assert(is_nan(acos(NAN)) and acos(2.0) == 0.0 and _close(acos(-2.0), PI, 1e-15), "acos NaN and clamping")
+	assert(_close(atan2(0.0, -0.0), PI, 1e-15), "atan2(+0.0, -0.0) == pi")
+	assert(_close(atan2(-0.0, -0.0), -PI, 1e-15), "atan2(-0.0, -0.0) == -pi")
+	assert(_close(atan2(-0.0, -1.0), -PI, 1e-15), "atan2(-0.0, -1.0) == -pi")
+	assert(1.0 / atan2(0.0, 0.0) == INF and 1.0 / atan2(-0.0, 0.0) == -INF, "atan2(±0.0, +0.0) preserves sign")
 }

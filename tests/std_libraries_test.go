@@ -36,6 +36,7 @@ func TestStandardLibraryInlineSuites(t *testing.T) {
 		"http",
 		"unicode",
 		"collections",
+		"derive",
 		"json",
 	}
 

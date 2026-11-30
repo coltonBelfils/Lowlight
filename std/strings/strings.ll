@@ -89,7 +89,7 @@ const string.capitalize = fn(self) string: {
 // Returns the string concatenated `count` times (empty when `count <= 0`).
 const string.repeat = fn(self, count: int) string: {
 	if(count <= 0 or self.len() == 0): func <- ""
-	let out = ""
+	let out = string.with_capacity(self.len() * count)
 	for(i in 0..count): out.push(self)
 	out
 }
@@ -98,7 +98,7 @@ const string.repeat = fn(self, count: int) string: {
 const string.reverse = fn(self) string: {
 	if(self.len() <= 1): func <- self.copy()
 	let cps = self.chars()
-	let out = ""
+	let out = string.with_capacity(self.len())
 	let i = cps.len() - 1
 	while(i >= 0): {
 		out.push_char(cps[i])
@@ -123,7 +123,7 @@ const string.pad_left_char = fn(self, total_len: int, pad_char: char) string: {
 	if(char_len >= total_len): func <- self.copy()
 	let pad_count = total_len - char_len
 	let pad_str = pad_char.to_string().repeat(pad_count)
-	let out = ""
+	let out = string.with_capacity(pad_str.len() + self.len())
 	out.push(pad_str)
 	out.push(self)
 	out
@@ -135,7 +135,7 @@ const string.pad_right_char = fn(self, total_len: int, pad_char: char) string: {
 	if(char_len >= total_len): func <- self.copy()
 	let pad_count = total_len - char_len
 	let pad_str = pad_char.to_string().repeat(pad_count)
-	let out = ""
+	let out = string.with_capacity(self.len() + pad_str.len())
 	out.push(self)
 	out.push(pad_str)
 	out
@@ -149,7 +149,7 @@ const string.center_char = fn(self, total_len: int, pad_char: char) string: {
 	let left_pad = total_pad / 2
 	let right_pad = total_pad - left_pad
 	let pad_unit = pad_char.to_string()
-	let out = ""
+	let out = string.with_capacity(self.len() + total_pad * pad_unit.len())
 	out.push(pad_unit.repeat(left_pad))
 	out.push(self)
 	out.push(pad_unit.repeat(right_pad))

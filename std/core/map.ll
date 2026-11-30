@@ -5,7 +5,7 @@
 
 
 // Internal entry slot stored in a [`Map`]'s entry table.
-define MapSlot[K: Hashable, V] struct [
+define _MapSlot[K: Hashable, V] struct [
 	// Whether this slot holds a live key-value pair (`false` when tombstoned).
 	alive: bool,
 	// Cached 64-bit hash digest of `key`.
@@ -35,7 +35,7 @@ define Map[K: Hashable, V] struct [
 	// Allocated bucket table size (power of two).
 	buck_cap: int,
 	// Dense entry array holding key-value slots and cached hashes.
-	entries: ptr[MapSlot[K, V]],
+	entries: ptr[_MapSlot[K, V]],
 	// Allocated capacity of `entries`.
 	ent_cap: int,
 	// High-water mark of used/tombstoned slots in `entries`.
@@ -49,7 +49,7 @@ const Map[K, V].new = fn() Map[K, V]:
 	Map[K, V][
 		buckets: unsafe null_ptr[int](),
 		buck_cap: 0,
-		entries: unsafe null_ptr[MapSlot[K, V]](),
+		entries: unsafe null_ptr[_MapSlot[K, V]](),
 		ent_cap: 0,
 		ent_len: 0,
 		len: 0,
@@ -68,7 +68,7 @@ const Map[K, V].with_capacity = fn(cap: int) Map[K, V]: {
 		}
 		i += 1
 	}
-	let e = unsafe alloc_raw[MapSlot[K, V]](cap)
+	let e = unsafe alloc_raw[_MapSlot[K, V]](cap)
 	Map[K, V][
 		buckets: b,
 		buck_cap: bcap,
@@ -86,7 +86,7 @@ const Map[K, V].len = fn(self) int: self.len
 const Map[K, V].is_empty = fn(self) bool: self.len == 0
 
 // Internal probe lookup returning the entry index of `needle` with hash `h`, or `-1`.
-const Map[K, V].find_entry = fn(self, needle: K, h: u64) int: {
+const Map[K, V]._find_entry = fn(self, needle: K, h: u64) int: {
 	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- -1
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
@@ -106,7 +106,7 @@ const Map[K, V].find_entry = fn(self, needle: K, h: u64) int: {
 // Reports whether `key` exists in the map.
 const Map[K, V].has = fn(self, key: K) bool: {
 	let h = key.hash()
-	self.find_entry(key, h) >= 0
+	self._find_entry(key, h) >= 0
 }
 
 // Reports whether `key` exists in the map (satisfies [`Containable`]).
@@ -115,13 +115,13 @@ const Map[K, V].contains = fn(self, key: K) bool: self.has(key)
 // Returns a copy of the value mapped to `key`, or `none` if `key` is absent.
 const Map[K, V].get = fn(self, key: K) ?V: {
 	let h = key.hash()
-	let idx = self.find_entry(key, h)
+	let idx = self._find_entry(key, h)
 	if(idx < 0): func <- none
 	unsafe self.entries[idx].val.copy()
 }
 
 // Internal helper that compacts tombstoned slots and rebuilds the bucket table at `new_bcap`.
-const Map[K, V].rehash = fn(&self, new_bcap: int): {
+const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 	if(self.len < self.ent_len): {
 		let w = 0
 		let r = 0
@@ -132,7 +132,7 @@ const Map[K, V].rehash = fn(&self, new_bcap: int): {
 						copy_bytes(
 							ptr_cast[u8](ptr_add(self.entries, w)),
 							ptr_cast[u8](ptr_add(self.entries, r)),
-							type.size_of[MapSlot[K, V]](),
+							type.size_of[_MapSlot[K, V]](),
 						)
 					w += 1
 				}
@@ -142,7 +142,7 @@ const Map[K, V].rehash = fn(&self, new_bcap: int): {
 		if(w < self.ent_len): {
 			unsafe zero_bytes(
 				ptr_cast[u8](ptr_add(self.entries, w)),
-				(self.ent_len - w) * type.size_of[MapSlot[K, V]](),
+				(self.ent_len - w) * type.size_of[_MapSlot[K, V]](),
 			)
 		}
 		self.ent_len = w
@@ -183,7 +183,7 @@ const Map[K, V].rehash = fn(&self, new_bcap: int): {
 // Consumes ownership of both `key` and `val`.
 const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 	let h = key.hash()
-	let existing = self.find_entry(key, h)
+	let existing = self._find_entry(key, h)
 	if(existing >= 0): {
 		// Writing through a raw pointer does not drop what it overwrites, so drop the old value first.
 		unsafe {
@@ -198,19 +198,19 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 		let target_bcap = if(self.buck_cap == 0): 16 else: {
 			if(self.len * 2 >= self.buck_cap): self.buck_cap * 2 else: self.buck_cap
 		}
-		self.rehash(target_bcap)
+		self._rehash(target_bcap)
 	}
 	if(self.ent_len + 1 > self.ent_cap): {
 		let old_cap = self.ent_cap
 		let ncap = if(old_cap > 0): old_cap * 2 else: 8
 		let ne = unsafe {
 			if(old_cap == 0): {
-				alloc_raw[MapSlot[K, V]](ncap)
+				alloc_raw[_MapSlot[K, V]](ncap)
 			} else: {
 				let p = realloc_raw(self.entries, ncap)
 				zero_bytes(
 					ptr_cast[u8](ptr_add(p, old_cap)),
-					(ncap - old_cap) * type.size_of[MapSlot[K, V]](),
+					(ncap - old_cap) * type.size_of[_MapSlot[K, V]](),
 				)
 				p
 			}
@@ -221,7 +221,7 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 	let idx = self.ent_len
 	self.ent_len += 1
 	// `ptr_write` fills the empty slot without dropping its old bytes as a value.
-	unsafe ptr_write(ptr_add(self.entries, idx), MapSlot[K, V][alive: true, hash: h, key: own key, val: own val])
+	unsafe ptr_write(ptr_add(self.entries, idx), _MapSlot[K, V][alive: true, hash: h, key: own key, val: own val])
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(unsafe self.buckets[slot] >= 0): slot = slot + 1 & mask
@@ -255,7 +255,7 @@ const Map[K, V].remove = fn(&self, key: K) ?V: {
 					// Move the value out and drop the key, so `V` need not be copyable.
 					let out = ptr_read(addr_of(self.entries[idx].val))
 					let _ = ptr_read(addr_of(self.entries[idx].key))
-					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[MapSlot[K, V]]())
+					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[_MapSlot[K, V]]())
 					self.buckets[slot] = -2
 					self.len -= 1
 					func <- out
@@ -275,7 +275,7 @@ const Map[K, V].clear = fn(&self): {
 				if(self.entries[i].alive): {
 					let _ = ptr_read(ptr_add(self.entries, i))
 				}
-				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[MapSlot[K, V]]())
+				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[_MapSlot[K, V]]())
 			}
 			i += 1
 		}
@@ -300,7 +300,7 @@ const Map[K, V].clear = fn(&self): {
 // let port = settings.get_or_insert("port", 8080)
 // ```
 const Map[K, V].get_or_insert = fn(&self, key: own K, val: own V) V: {
-	let idx = self.find_entry(key, key.hash())
+	let idx = self._find_entry(key, key.hash())
 	if(idx >= 0): func <- unsafe self.entries[idx].val.copy()
 	let out = val.copy()
 	self.insert(own key, own val)
@@ -315,7 +315,7 @@ const Map[K, V].get_or_insert = fn(&self, key: own K, val: own V) V: {
 // groups.update(key, cl(names: &[string]): names.push(name.copy()))
 // ```
 const Map[K, V].update = fn(&self, key: K, f: cl(&V)) bool: {
-	let idx = self.find_entry(key, key.hash())
+	let idx = self._find_entry(key, key.hash())
 	if(idx < 0): func <- false
 	unsafe f(&self.entries[idx].val)
 	true
@@ -329,7 +329,7 @@ const Map[K, V].update = fn(&self, key: K, f: cl(&V)) bool: {
 // let user = sessions.with(id, cl(s: Session) string: s.user.copy()) ?? "nobody"
 // ```
 const Map[K, V].with[R] = fn(self, key: K, f: cl(V) R) ?R: {
-	let idx = self.find_entry(key, key.hash())
+	let idx = self._find_entry(key, key.hash())
 	if(idx < 0): func <- none
 	unsafe f(self.entries[idx].val)
 }
@@ -418,7 +418,7 @@ const Map[K, V].to_string = fn(self) string: {
 // Stateful forward iterator yielding copied [`MapEntry`] pairs from a [`Map`].
 define MapIterator[K: Hashable, V] struct [
 	// Pointer to the backing map slot array.
-	entries: ptr[MapSlot[K, V]],
+	entries: ptr[_MapSlot[K, V]],
 	// Number of entry slots to scan.
 	ent_len: int,
 	// Next slot index to inspect.
@@ -464,7 +464,7 @@ const Map[K, V].drop = fn(&self): {
 		unsafe free_raw(self.entries)
 	}
 	if(not unsafe is_null(self.buckets)): unsafe free_raw(self.buckets)
-	self.entries = unsafe null_ptr[MapSlot[K, V]]()
+	self.entries = unsafe null_ptr[_MapSlot[K, V]]()
 	self.buckets = unsafe null_ptr[int]()
 	self.buck_cap = 0
 	self.ent_cap = 0
