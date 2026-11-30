@@ -3300,6 +3300,8 @@ func (fc *funcChecker) adaptIntLit(val uint64, negated bool, expected types.Type
 		if !negated {
 			// Large unsigned hex/int literal that only fits u64: if no expected type, error unless u64(lit)
 			fc.a.Rep.Errorf(span, "integer literal %d overflows `int` (`i64`); annotate as `u64` if unsigned", val)
+		} else {
+			fc.a.Rep.Errorf(span, "integer literal -%d overflows `int` (`i64`)", val)
 		}
 	}
 	return types.TypeInt

@@ -977,6 +977,64 @@ bind assert_err_contains_msg[T] = fn(res!: Result[T], substring: string, msg: st
 			"assertion failed: " + msg + " (expected a failure, but the Result holds a value)"
 		)
 
+// Asserts that [`Status`] `res` holds a success value.
+//
+// # Panics
+// Panics with the failure's error if `res` holds a failure.
+@test_only
+@track_caller
+bind assert_status_ok = fn(res!: Status):
+	res!:
+		default err(e): _panic_result_not_ok(e, "")
+
+// Asserts that [`Status`] `res` holds a success value, failing with context `msg`.
+//
+// # Panics
+// Panics with `msg` and the failure's error if `res` holds a failure.
+@test_only
+@track_caller
+bind assert_status_ok_msg = fn(res!: Status, msg: string):
+	res!:
+		default err(e): _panic_result_not_ok(e, msg)
+
+// Asserts that [`Status`] `res` holds a failure.
+//
+// # Panics
+// Panics if `res` holds a success value.
+@test_only
+@track_caller
+bind assert_status_err = fn(res!: Status): if(res!.is_ok()): panic(
+	"assertion failed: expected a failure, but the Status holds value"
+)
+
+// Asserts that [`Status`] `res` holds a failure, failing with context `msg`.
+//
+// # Panics
+// Panics with `msg` if `res` holds a success value.
+@test_only
+@track_caller
+bind assert_status_err_msg = fn(res!: Status, msg: string): if(res!.is_ok()): panic(
+	"assertion failed: " + msg + " (expected a failure, but the Status holds value)"
+)
+
+// Asserts that [`Status`] `res` holds a failure and its formatted error contains `substring`.
+@test_only
+@track_caller
+bind assert_status_err_contains = fn(res!: Status, substring: string):
+	match(res!):
+		when err(e): assert_contains(e.to_string(), substring)
+		default value: panic("assertion failed: expected a failure, but the Status holds value")
+
+// Asserts that [`Status`] `res` holds a failure and its formatted error contains `substring`, prefixing failures with `msg`.
+@test_only
+@track_caller
+bind assert_status_err_contains_msg = fn(res!: Status, substring: string, msg: string):
+	match(res!):
+		when err(e): assert_contains_msg(e.to_string(), substring, msg)
+		default value: panic(
+			"assertion failed: " + msg + " (expected a failure, but the Status holds value)"
+		)
+
 // Asserts that an optional value is present (`val? != none`).
 //
 // # Panics
@@ -2235,6 +2293,13 @@ bind test_combined_result_assertions = fn(): {
 	let r_err! = Result[int].fail_msg("boom on port 8080")
 	assert_err_contains(r_err!, "port 8080")
 	assert_err_contains_msg(r_err!, "boom", "error mentions boom")
+
+	assert_status_ok(Status.value)
+	assert_status_ok_msg(Status.value, "status ok")
+	assert_status_err(Status.fail_msg("disk full"))
+	assert_status_err_msg(Status.fail_msg("disk full"), "status err")
+	assert_status_err_contains(Status.fail_msg("disk full"), "disk")
+	assert_status_err_contains_msg(Status.fail_msg("disk full"), "full", "status contains")
 
 	// Existing comparison _msg variants
 	assert_gt_msg(10, 5, "10 > 5")

@@ -10,49 +10,10 @@ import (
 )
 
 func runDoc(args []string) int {
-	opts := docgen.Options{
-		OutputDir: "docs",
-		Format:    "html",
-	}
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "-o", "--out", "--output":
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: -o expects an output directory path")
-				return 1
-			}
-			i++
-			opts.OutputDir = args[i]
-		case "--format":
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --format expects \"html\" or \"md\"")
-				return 1
-			}
-			i++
-			opts.Format = args[i]
-		case "--check-links":
-			opts.CheckLinks = true
-		case "--project-root":
-			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --project-root expects a directory path")
-				return 1
-			}
-			i++
-			opts.ProjectRoot = args[i]
-		default:
-			if strings.HasPrefix(arg, "-") {
-				fmt.Fprintf(os.Stderr, "error: unknown doc flag %q\n", arg)
-				return 1
-			}
-			opts.Paths = append(opts.Paths, arg)
-		}
-	}
-
-	if opts.CheckLinks && !hasOutFlag(args) {
-		// Allow `--check-links` to verify links cleanly without polluting workspace unless `-o` was passed.
-		opts.OutputDir = ""
+	opts, err := parseDocFlags(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
 
 	// Markdown output and link checking are handled by docgen; HTML by the shared site builder.
@@ -117,9 +78,64 @@ func runDoc(args []string) int {
 	return 0
 }
 
+func parseDocFlags(args []string) (docgen.Options, error) {
+	opts := docgen.Options{
+		OutputDir: "docs",
+		Format:    "html",
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-o" || arg == "--out" || arg == "--output":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("-o expects an output directory path")
+			}
+			i++
+			opts.OutputDir = args[i]
+		case strings.HasPrefix(arg, "-o="):
+			opts.OutputDir = strings.TrimPrefix(arg, "-o=")
+		case strings.HasPrefix(arg, "--out="):
+			opts.OutputDir = strings.TrimPrefix(arg, "--out=")
+		case strings.HasPrefix(arg, "--output="):
+			opts.OutputDir = strings.TrimPrefix(arg, "--output=")
+		case arg == "--format":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("--format expects \"html\" or \"md\"")
+			}
+			i++
+			opts.Format = args[i]
+		case strings.HasPrefix(arg, "--format="):
+			opts.Format = strings.TrimPrefix(arg, "--format=")
+		case arg == "--check-links":
+			opts.CheckLinks = true
+		case arg == "--project-root":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("--project-root expects a directory path")
+			}
+			i++
+			opts.ProjectRoot = args[i]
+		case strings.HasPrefix(arg, "--project-root="):
+			opts.ProjectRoot = strings.TrimPrefix(arg, "--project-root=")
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return opts, fmt.Errorf("unknown doc flag %q", arg)
+			}
+			opts.Paths = append(opts.Paths, arg)
+		}
+	}
+
+	if opts.CheckLinks && !hasOutFlag(args) {
+		// Allow `--check-links` to verify links cleanly without polluting workspace unless `-o` was passed.
+		opts.OutputDir = ""
+	}
+	return opts, nil
+}
+
 func hasOutFlag(args []string) bool {
 	for _, a := range args {
-		if a == "-o" || a == "--out" || a == "--output" {
+		if a == "-o" || a == "--out" || a == "--output" ||
+			strings.HasPrefix(a, "-o=") || strings.HasPrefix(a, "--out=") || strings.HasPrefix(a, "--output=") {
 			return true
 		}
 	}

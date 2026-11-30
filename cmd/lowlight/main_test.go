@@ -136,3 +136,50 @@ func TestFmtDotDir(t *testing.T) {
 		t.Fatalf("expected --check .. to exit 0 after format, got %d", code)
 	}
 }
+
+func TestDocFlags(t *testing.T) {
+	optsSpace, err := parseDocFlags([]string{"-o", "out1", "--format", "md", "--project-root", "/repo", "--check-links", "std/core"})
+	if err != nil {
+		t.Fatalf("parseDocFlags space form: %v", err)
+	}
+	optsEq, err := parseDocFlags([]string{"--out=out1", "--format=md", "--project-root=/repo", "--check-links", "std/core"})
+	if err != nil {
+		t.Fatalf("parseDocFlags equals form: %v", err)
+	}
+	if !reflect.DeepEqual(optsSpace, optsEq) {
+		t.Fatalf("doc flags mismatch: space=%+v eq=%+v", optsSpace, optsEq)
+	}
+	if optsEq.OutputDir != "out1" || optsEq.Format != "md" || optsEq.ProjectRoot != "/repo" || !optsEq.CheckLinks {
+		t.Fatalf("unexpected doc opts: %+v", optsEq)
+	}
+
+	optsShortEq, err := parseDocFlags([]string{"-o=out2", "--check-links"})
+	if err != nil {
+		t.Fatalf("parseDocFlags -o=out2: %v", err)
+	}
+	if optsShortEq.OutputDir != "out2" {
+		t.Fatalf("expected -o=out2 to preserve OutputDir, got %q", optsShortEq.OutputDir)
+	}
+}
+
+func TestFmtFlags(t *testing.T) {
+	fSpace, err := parseFmtFlags([]string{"-w", "--indent", "spaces", "--tab-width", "2", "--line-width", "80", "a.ll"})
+	if err != nil {
+		t.Fatalf("parseFmtFlags space form: %v", err)
+	}
+	fEq, err := parseFmtFlags([]string{"-w", "--indent=spaces", "--tab-width=2", "--line-width=80", "a.ll"})
+	if err != nil {
+		t.Fatalf("parseFmtFlags equals form: %v", err)
+	}
+	if !reflect.DeepEqual(fSpace, fEq) {
+		t.Fatalf("fmt flags mismatch: space=%+v eq=%+v", fSpace, fEq)
+	}
+	if fEq.indent != "spaces" || fEq.tabWidth != 2 || fEq.lineWidth != 80 || !fEq.writeBack {
+		t.Fatalf("unexpected fmt flags: %+v", fEq)
+	}
+
+	fZero, err := parseFmtFlags([]string{"--line-width=0", "a.ll"})
+	if err != nil || fZero.lineWidth != 0 {
+		t.Fatalf("expected --line-width=0 to set 0, got %+v err=%v", fZero, err)
+	}
+}

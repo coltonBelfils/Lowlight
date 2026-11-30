@@ -732,3 +732,44 @@ func TestResultChainScrutineeParens(t *testing.T) {
 		t.Fatalf("expected parens preserved on result chain scrutinee, got:\n%s", out)
 	}
 }
+
+func TestFormatLineWidthZero(t *testing.T) {
+	tmpZero := t.TempDir()
+	tomlZero := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[format]\nline_width = 0\n"
+	if err := os.WriteFile(filepath.Join(tmpZero, "lowlight.toml"), []byte(tomlZero), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optsZero, found := format.LoadConfigFound(tmpZero)
+	if !found || optsZero.LineWidth != 0 {
+		t.Fatalf("expected explicit [format].line_width = 0 to produce LineWidth=0, got found=%v LineWidth=%d", found, optsZero.LineWidth)
+	}
+
+	tmpOmit := t.TempDir()
+	tomlOmit := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[format]\nindent_style = \"spaces\"\n"
+	if err := os.WriteFile(filepath.Join(tmpOmit, "lowlight.toml"), []byte(tomlOmit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optsOmit, found := format.LoadConfigFound(tmpOmit)
+	if !found || optsOmit.LineWidth != 100 {
+		t.Fatalf("expected omitted [format].line_width to keep default 100, got found=%v LineWidth=%d", found, optsOmit.LineWidth)
+	}
+}
+
+func TestImportAttributes(t *testing.T) {
+	src := `import "std/os"
+@test_only
+import "std/test"
+
+bind main = fn(): {
+	println("ok")
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "@test_only\nimport \"std/test\"") {
+		t.Fatalf("expected @test_only attribute preserved on import, got:\n%s", out)
+	}
+	out2 := mustFormat(t, out, format.DefaultOptions())
+	if out != out2 {
+		t.Fatalf("expected idempotent formatting with import attributes:\nfirst:\n%s\nsecond:\n%s", out, out2)
+	}
+}

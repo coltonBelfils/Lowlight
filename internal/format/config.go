@@ -111,7 +111,7 @@ func LoadConfigFound(dir string) (Options, bool) {
 			if m.Format.TabWidth > 0 {
 				opts.TabWidth = m.Format.TabWidth
 			}
-			if m.Format.LineWidth > 0 {
+			if m.Format.HasLineWidth || m.Format.LineWidth > 0 {
 				opts.LineWidth = m.Format.LineWidth
 			}
 			return opts.Normalized(), true

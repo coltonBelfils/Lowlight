@@ -80,10 +80,11 @@ type BuildConfig struct {
 
 // FormatConfig corresponds to `[format]` in `lowlight.toml`.
 type FormatConfig struct {
-	HasSection  bool
-	IndentStyle string
-	TabWidth    int
-	LineWidth   int
+	HasSection   bool
+	HasLineWidth bool
+	IndentStyle  string
+	TabWidth     int
+	LineWidth    int
 }
 
 // TargetConfig corresponds to `[target.<selector>]` in `lowlight.toml`.
@@ -354,11 +355,13 @@ func ParseManifest(path, raw string) (*Manifest, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s: [format] must be a table", path)
 		}
+		_, hasLineWidth := ft["line_width"]
 		m.Format = FormatConfig{
-			HasSection:  true,
-			IndentStyle: getString(ft, "indent_style"),
-			TabWidth:    int(getInt(ft, "tab_width")),
-			LineWidth:   int(getInt(ft, "line_width")),
+			HasSection:   true,
+			HasLineWidth: hasLineWidth,
+			IndentStyle:  getString(ft, "indent_style"),
+			TabWidth:     int(getInt(ft, "tab_width")),
+			LineWidth:    int(getInt(ft, "line_width")),
 		}
 	}
 

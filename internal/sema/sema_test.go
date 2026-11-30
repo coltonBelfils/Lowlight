@@ -503,3 +503,27 @@ bind main = fn(): {
 		t.Fatalf("expected whole-var reassignment to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestNegatedInt64Overflow(t *testing.T) {
+	badSrc := `bind main = fn(): {
+	let x = -9223372036854775809
+	println("$x")
+}
+`
+	rep := checkSrc(badSrc)
+	if !rep.HasErrors() {
+		t.Fatalf("expected overflow error for unannotated -9223372036854775809")
+	}
+	if !strings.Contains(rep.Format(), "overflows") {
+		t.Fatalf("expected overflow diagnostic, got:\n%s", rep.Format())
+	}
+
+	goodSrc := `bind main = fn(): {
+	let x = -9223372036854775808
+	println("$x")
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected -9223372036854775808 (min int64) to succeed, got:\n%s", rep.Format())
+	}
+}

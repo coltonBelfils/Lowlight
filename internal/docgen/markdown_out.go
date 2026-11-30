@@ -197,11 +197,19 @@ func renderModuleMarkdown(pg modulePageData, idx *SymbolIndex) string {
 	}
 
 	writeEntry := func(level string, e *SymbolEntry, enclosingType string) {
-		srcLink := pg.ModName + ".ll"
-		if rel, err := filepath.Rel(idx.RootDir, e.FilePath); err == nil && !strings.HasPrefix(rel, "..") {
-			srcLink = filepath.ToSlash(rel)
+		srcLink := pg.ModName + "/" + filepath.Base(pg.ModName) + ".ll"
+		if e.FilePath != "" && idx.RootDir != "" {
+			if rel, err := filepath.Rel(idx.RootDir, e.FilePath); err == nil && !strings.HasPrefix(rel, "..") {
+				srcLink = filepath.ToSlash(rel)
+			} else {
+				srcLink = filepath.Base(e.FilePath)
+			}
 		} else if e.FilePath != "" {
 			srcLink = filepath.Base(e.FilePath)
+		} else if pg.AbsPath != "" && idx.RootDir != "" {
+			if rel, err := filepath.Rel(idx.RootDir, pg.AbsPath); err == nil && !strings.HasPrefix(rel, "..") {
+				srcLink = filepath.ToSlash(rel)
+			}
 		}
 		sb.WriteString(fmt.Sprintf("%s `%s`%s ([src](%s#L%d))\n\n", level, e.FullName, docEntryBadges(e), srcLink, e.Line))
 		sb.WriteString("```lowlight\n" + e.Signature + "\n```\n\n")

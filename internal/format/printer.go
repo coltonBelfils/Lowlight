@@ -440,7 +440,7 @@ func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEm
 	for _, d := range decls {
 		imp := d.(*ast.ImportDecl)
 		impStartOff := declStartPos(imp).Offset
-		impStartLine := imp.Span.Start.Line
+		impStartLine := declStartPos(imp).Line
 
 		var leading []int
 		// Walk backward among unused comments before impStartOff with no blank line gap.
@@ -547,6 +547,7 @@ func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEm
 				p.emitCommentText(p.comments[ci], p.indent)
 				p.newline()
 			}
+			p.printAttributes(it.decl.Attributes)
 			p.printImportDecl(it.decl)
 			if it.trailing >= 0 {
 				p.write(" ")

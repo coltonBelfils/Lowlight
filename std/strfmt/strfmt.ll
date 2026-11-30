@@ -94,19 +94,26 @@ const float.format_commas = fn(self, precision: int) string: {
 // Alias for [`float.format_commas`].
 const float.format_float_commas = fn(self, precision: int) string: self.format_commas(precision)
 
-// Formats this byte size in human-readable units (`B`, `KB`, `MB`, or `GB`).
-const int.format_bytes = fn(self) string:
-	if(self < 1024): "$self B"
-	else if(self < 1048576): {
-		let kb = float(self) / 1024.0
-		"${kb.format_float(2)} KB"
-	} else if(self < 1073741824): {
-		let mb = float(self) / 1048576.0
-		"${mb.format_float(2)} MB"
+// Formats this byte size in human-readable units (`B`, `KB`, `MB`, `GB`, or `TB`).
+const int.format_bytes = fn(self) string: {
+	let neg = self < 0
+	let sign = if(neg): "-" else: ""
+	let mag = if(neg): -float(self) else: float(self)
+	if(mag < 1024.0): "$self B"
+	else if(mag < 1048576.0): {
+		let kb = mag / 1024.0
+		"$sign${kb.format_float(2)} KB"
+	} else if(mag < 1073741824.0): {
+		let mb = mag / 1048576.0
+		"$sign${mb.format_float(2)} MB"
+	} else if(mag < 1099511627776.0): {
+		let gb = mag / 1073741824.0
+		"$sign${gb.format_float(2)} GB"
 	} else: {
-		let gb = float(self) / 1073741824.0
-		"${gb.format_float(2)} GB"
+		let tb = mag / 1099511627776.0
+		"$sign${tb.format_float(2)} TB"
 	}
+}
 
 // Scales this fraction (`0.25` -> `"25%"`) and formats it as a percentage with `precision` decimals.
 const float.format_percent = fn(self, precision: int) string: {
@@ -327,16 +334,28 @@ const string.to_camel_case = fn(self) string: {
 	out
 }
 
-// Wraps the string in double quotes and escapes `\"`, `\\`, `\n`, `\t`, and `\r`.
+// Wraps the string in double quotes and escapes `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, and other ASCII control characters as `\u00XX`.
 const string.quote = fn(self) string: {
+	let hex = "0123456789abcdef"
 	let out = "\""
-	for(ch in self):
+	for(ch in self): {
+		let code = int(ch)
 		if(ch == '"'): out.push("\\\"")
 		else if(ch == '\\'): out.push("\\\\")
 		else if(ch == '\n'): out.push("\\n")
 		else if(ch == '\t'): out.push("\\t")
 		else if(ch == '\r'): out.push("\\r")
-		else: out.push_char(ch)
+		else if(code == 0): out.push("\\0")
+		else if(code == 8): out.push("\\b")
+		else if(code == 12): out.push("\\f")
+		else if(code < 32 or code == 127): {
+			let hi = hex.byte_at((code >> 4) & 0x0f)
+			let lo = hex.byte_at(code & 0x0f)
+			out.push("\\u00")
+			out.push_byte(hi)
+			out.push_byte(lo)
+		} else: out.push_char(ch)
+	}
 	out.push("\"")
 	out
 }
@@ -619,4 +638,26 @@ bind test_strfmt_phase8_fixes = fn(): {
 
 	let utf = "héllo🚀world".truncate_with(6, "…")
 	assert(utf.ends_with("…") and utf.len() <= 6, "L13 truncate_with respects UTF-8 boundaries")
+}
+
+@test("strfmt format_bytes negative/TB and quote/unquote ASCII control round-trips")
+bind test_strfmt_bytes_and_quote_controls = fn(): {
+	assert((-512).format_bytes() == "-512 B", "negative bytes")
+	assert((-2048).format_bytes() == "-2.00 KB", "negative kilobytes")
+	assert((-1048576).format_bytes() == "-1.00 MB", "negative megabytes")
+	assert((1099511627776).format_bytes() == "1.00 TB", "one terabyte")
+	assert((-2199023255552).format_bytes() == "-2.00 TB", "negative two terabytes")
+
+	for(c in 0..32): {
+		let s = ""
+		s.push_byte(u8(c))
+		let q = s.quote()
+		let u? = q.unquote()
+		assert(u? == s, "quote/unquote round-trip control byte $c: $q")
+	}
+	let del_s = ""
+	del_s.push_byte(u8(127))
+	let del_q = del_s.quote()
+	assert(del_q == "\"\\u007f\"", "DEL quote escaping")
+	assert(del_q.unquote() == del_s, "DEL unquote round-trip")
 }
