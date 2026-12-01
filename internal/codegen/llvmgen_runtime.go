@@ -225,7 +225,11 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 			}
 			var paramTypes []string
 			for _, p := range ef.Sig.Params {
-				paramTypes = append(paramTypes, g.llvmType(p.Type))
+				if p.Mode == types.ModeMut {
+					paramTypes = append(paramTypes, "ptr")
+				} else {
+					paramTypes = append(paramTypes, g.llvmType(p.Type))
+				}
 			}
 			retTy := g.llvmType(ef.Sig.Ret)
 			g.declareBuiltin(ef.Name, fmt.Sprintf("declare %s %s(%s)", retTy, llvmGlobalRef(ef.Name), strings.Join(paramTypes, ", ")))

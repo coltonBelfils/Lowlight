@@ -700,3 +700,24 @@ bind main = fn(): {
 		}
 	}
 }
+
+// LOW-529
+func TestExternMutParam(t *testing.T) {
+	src := `
+extern modf: fn(x: f64, iptr: &f64) f64
+
+bind main = fn(): {
+	let whole = 0.0
+	let frac = unsafe modf(3.75, &whole)
+	println("${int(whole)}:${int(frac * 100.0)}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "extern_mut_param", src, release, backend)
+			if got := strings.TrimSpace(out); got != "3:75" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "3:75")
+			}
+		}
+	}
+}
