@@ -755,6 +755,66 @@ func runSingleTestJSON(
 		}
 	}
 
+	if current != nil && !current.inFailBody {
+		failedCount++
+		msg := "test binary exited before completing test"
+		if waitErr != nil {
+			msg = fmt.Sprintf("test binary crashed or exited unexpectedly (%v)", waitErr)
+		}
+		emitTestJSONEvent(stdout, TestEvent{
+			Event:    "fail",
+			Package:  current.meta.Package,
+			File:     current.meta.File,
+			RelFile:  current.meta.RelFile,
+			Line:     current.meta.Line,
+			Col:      current.meta.Col,
+			Name:     current.meta.Name,
+			Desc:     current.meta.Desc,
+			FailFile: current.meta.File,
+			FailLine: current.meta.Line,
+			FailCol:  current.meta.Col,
+			Message:  msg,
+			Output:   strings.Join(current.outLines, "\n"),
+		})
+		current = nil
+	} else if exitCode != 0 && failedCount == 0 {
+		hasTestMain := false
+		for _, d := range discovered {
+			if d.IsTestMain {
+				hasTestMain = true
+				break
+			}
+		}
+		if !hasTestMain {
+			meta := DiscoveredTest{
+				Package: pkgLabel,
+				File:    filepath.ToSlash(absCand),
+				RelFile: relativeToBase(absCand, baseDir),
+				Name:    filepath.Base(absCand),
+				Desc:    filepath.Base(absCand),
+			}
+			for _, d := range discovered {
+				meta = d
+				break
+			}
+			failedCount++
+			emitTestJSONEvent(stdout, TestEvent{
+				Event:    "fail",
+				Package:  meta.Package,
+				File:     meta.File,
+				RelFile:  meta.RelFile,
+				Line:     meta.Line,
+				Col:      meta.Col,
+				Name:     meta.Name,
+				Desc:     meta.Desc,
+				FailFile: meta.File,
+				FailLine: meta.Line,
+				FailCol:  meta.Col,
+				Message:  fmt.Sprintf("test binary crashed or exited with status %d", exitCode),
+			})
+		}
+	}
+
 	// Handle custom `test_main` programs, which execute directly without `@test` runner banners.
 	if passedCount == 0 && failedCount == 0 {
 		for _, d := range discovered {

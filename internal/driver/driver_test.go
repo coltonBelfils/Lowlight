@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -728,5 +729,58 @@ func TestWorkspaceEntryDir(t *testing.T) {
 	}
 	if _, _, err := Check(Options{Package: "app"}); err != nil {
 		t.Fatalf("Check -p app on cmd/<app> layout failed: %v", err)
+	}
+}
+
+func TestJSONCrashEvent(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "crash_test.ll")
+	src := `@test("crashes mid-test")
+bind test_crash = fn(): {
+	println("before crash")
+	exit(1)
+}
+`
+	if err := os.WriteFile(testFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code, err := Test(Options{Targets: []string{testFile}, TestJSON: true}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("unexpected Test error: %v (stderr=%q)", err, stderr.String())
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for crashed test, got 0 (stdout=%s)", stdout.String())
+	}
+
+	sawFail := false
+	sawSummary := false
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev TestEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid JSON event line %q: %v", line, err)
+		}
+		if ev.Event == "fail" && ev.Desc == "crashes mid-test" {
+			sawFail = true
+			if !strings.Contains(ev.Output, "before crash") {
+				t.Fatalf("expected captured stdout in fail event output, got %q", ev.Output)
+			}
+		}
+		if ev.Event == "summary" {
+			sawSummary = true
+			if ev.Failed < 1 {
+				t.Fatalf("expected summary failed >= 1, got %+v", ev)
+			}
+		}
+	}
+	if !sawFail {
+		t.Fatalf("expected fail JSON event for mid-test crash, got stdout:\n%s", stdout.String())
+	}
+	if !sawSummary {
+		t.Fatalf("expected summary JSON event, got stdout:\n%s", stdout.String())
 	}
 }
