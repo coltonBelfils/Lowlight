@@ -472,3 +472,37 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestMatchNegZero(t *testing.T) {
+	t.Parallel()
+	src := `
+bind match_int_neg0 = fn(x: int) int:
+	match(x):
+		when -0: 111
+		when -1: 222
+		default: 333
+
+bind match_float_neg0 = fn(f: float) int:
+	match(f):
+		when -0.0: 444
+		default: 555
+
+bind main = fn(): {
+	let a = match_int_neg0(0)
+	let b = match_int_neg0(-0)
+	let c = match_int_neg0(1)
+	let d = match_float_neg0(0.0)
+	let e = match_float_neg0(-0.0)
+	let f = match_float_neg0(1.25)
+	println("${a}:${b}:${c}:${d}:${e}:${f}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "match_neg_zero", src, release, backend)
+			if got := strings.TrimSpace(out); got != "111:111:333:444:444:555" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "111:111:333:444:444:555")
+			}
+		}
+	}
+}

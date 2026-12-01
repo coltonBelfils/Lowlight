@@ -2002,3 +2002,83 @@ bind main = fn(): {}
 		t.Fatalf("expected distinct match arms to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestMatchNegZero(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "zero_and_neg_zero_int",
+			src: `
+bind check = fn(x: int) int:
+	match(x):
+		when 0: 1
+		when -0: 2
+		default: 3
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "neg_zero_and_zero_int",
+			src: `
+bind check = fn(x: int) int:
+	match(x):
+		when -0: 1
+		when 0: 2
+		default: 3
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "zero_and_neg_zero_float",
+			src: `
+bind check = fn(f: float) int:
+	match(f):
+		when 0.0: 1
+		when -0.0: 2
+		default: 3
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "multi_arg_zero_and_neg_zero",
+			src: `
+bind check = fn(x: int, b: bool) int:
+	match(x, b):
+		when 0, true: 1
+		when -0, true: 2
+		default: 3
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected duplicate zero/-0 error, got none", tc.name)
+			}
+		})
+	}
+
+	goodSrc := `
+bind check_i = fn(x: int) int:
+	match(x):
+		when -0: 10
+		default: 20
+
+bind check_f = fn(f: float) int:
+	match(f):
+		when -0.0: 30
+		default: 40
+
+bind main = fn(): {
+	let _ = check_i(0) + check_f(0.0)
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected standalone -0 / -0.0 arms to succeed, got:\n%s", rep.Format())
+	}
+}

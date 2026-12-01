@@ -8738,6 +8738,9 @@ func (fc *funcChecker) matchExprPatternKey(e ast.Expr, enumScrut *types.Enum, sc
 			}
 		case token.Minus:
 			if il, ok := v.Operand.(*ast.IntLit); ok {
+				if il.Val == 0 {
+					return "int:0", "int:0", "duplicate integer pattern `0` (equivalent to `-0`) in `match`"
+				}
 				k := fmt.Sprintf("int:-%d", il.Val)
 				return k, k, fmt.Sprintf("duplicate integer pattern `-%d` in `match`", il.Val)
 			}
