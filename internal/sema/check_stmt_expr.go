@@ -47,6 +47,8 @@ type cfTarget struct {
 	breakColTypes      []types.Type       // collected collection types from `for <- col_val` when `collectColType` was initially inferred
 	yieldExprs         []inferredYield
 	hitValueExit       bool
+	exitMoves          []map[*Symbol]MoveState
+	continueMoves      []map[*Symbol]MoveState
 }
 
 type scopeFrame struct {
@@ -3107,6 +3109,12 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 		resTy = tgt.yieldTypes[0]
 	}
 
+	if isCont {
+		tgt.continueMoves = append(tgt.continueMoves, fc.cloneMoves())
+	} else {
+		tgt.exitMoves = append(tgt.exitMoves, fc.cloneMoves())
+	}
+
 	fc.a.curBM.UnwindInfos[u] = &UnwindInfo{
 		TargetID:             tgt.id,
 		TargetKind:           u.Target,
@@ -5628,7 +5636,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	switch ie.CondKind {
 	case ast.IfCondBool:
 		cty := fc.checkExprExpect(ie.Cond, types.TypeBool, true)
-		if cty != types.TypeInvalid && !cty.Equals(types.TypeBool) {
+		if cty != types.TypeInvalid && cty != types.TypeNever && !cty.Equals(types.TypeBool) {
 			if _, isOpt := cty.(*types.Optional); isOpt {
 				fc.a.Rep.ErrorWithHint(
 					ie.Cond.GetSpan(),
@@ -5652,6 +5660,8 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 			} else {
 				if ie.MutUnwrap && orig.IsBind {
 					fc.a.Rep.Errorf(ie.Span, "cannot mutably unwrap `if (&%s)` because %q is immutable (`bind`)", ie.OptVar, ie.OptVar)
+				} else if ie.MutUnwrap && fc.activeBorrows[orig] > 0 {
+					fc.a.Rep.Errorf(ie.Span, "cannot mutably unwrap `if (&%s)` while %q is currently borrowed", ie.OptVar, ie.OptVar)
 				}
 				lockedOrigin = orig
 				bkind := BindReadBorrow
@@ -5714,19 +5724,13 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				fc.a.Rep.ErrorWithHint(ie.Cond.GetSpan(),
 					fmt.Sprintf("%s is a unit result: its `value` has nothing to bind to `%s`", cty.String(), ie.BindName),
 					"handle the failures with a chain (`expr: when ... default ...`) or a `match`")
-			} else if cty != types.TypeInvalid {
+			} else if cty != types.TypeInvalid && cty != types.TypeNever {
 				fc.a.Rep.Errorf(ie.Cond.GetSpan(), "`if (expr as %s)` requires an optional `?T` or result expression, got %s", ie.BindName, cty.String())
 			}
 		} else {
 			if ie.MutUnwrap {
 				if asVariantRecv != nil {
-					if recvInf := fc.a.infoFor(asVariantRecv); recvInf != nil {
-						if _, isRef := recvInf.Type.(*types.Ref); isRef {
-							lockedOrigin = fc.rootSymbolOfExpr(asVariantRecv)
-						} else {
-							lockedOrigin = fc.checkMutablePlace(asVariantRecv, "mutably unwrap")
-						}
-					}
+					lockedOrigin = fc.checkMutablePlace(asVariantRecv, "mutably unwrap")
 				} else {
 					lockedOrigin = fc.checkMutablePlace(ie.Cond, "mutably unwrap")
 				}
@@ -5821,11 +5825,12 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 
 	if ie.Else == nil {
 		elseMoves = preMoves
-		if thenTy == types.TypeNever {
-			fc.moves = elseMoves
-		} else {
-			fc.moves = mergeMoveMaps(thenMoves, elseMoves)
+		liveMaps := []map[*Symbol]MoveState{elseMoves}
+		if thenTy != types.TypeNever {
+			liveMaps = append(liveMaps, thenMoves)
 		}
+		liveMaps = append(liveMaps, tgt.exitMoves...)
+		fc.moves = mergeMoveMaps(liveMaps...)
 		if !needValue {
 			inf.Type = types.TypeVoid
 			return types.TypeVoid
@@ -5887,6 +5892,8 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		} else if branchExp != nil && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 			fc.verifyAssignable(elseTy, branchExp, ie.Else, ie.Else.GetSpan(), "`if` else-branch")
 			fc.consumeValue(ie.Else, branchExp, false)
+		} else if elseTy != types.TypeNever && elseTy != types.TypeInvalid {
+			fc.consumeValue(ie.Else, elseTy, false)
 		}
 	}
 	elseAd := fc.arenaDepthOfExpr(ie.Else)
@@ -5911,16 +5918,17 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		thenTy = fc.checkExprExpect(ie.Then, thenHint, true)
 	}
 
-	// Diverging branch shouldn't taint post-if move state!
-	switch {
-	case thenTy == types.TypeNever && elseTy == types.TypeNever:
-		// Both diverge
-	case thenTy == types.TypeNever:
-		fc.moves = elseMoves
-	case elseTy == types.TypeNever:
-		fc.moves = thenMoves
-	default:
-		fc.moves = mergeMoveMaps(thenMoves, elseMoves)
+	// Diverging branch shouldn't taint post-if move state unless it exited via `if <- val`!
+	var liveMaps []map[*Symbol]MoveState
+	if thenTy != types.TypeNever {
+		liveMaps = append(liveMaps, thenMoves)
+	}
+	if elseTy != types.TypeNever {
+		liveMaps = append(liveMaps, elseMoves)
+	}
+	liveMaps = append(liveMaps, tgt.exitMoves...)
+	if len(liveMaps) > 0 {
+		fc.moves = mergeMoveMaps(liveMaps...)
 	}
 
 	if !needValue {
@@ -5973,7 +5981,6 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		}
 		if elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 			fc.verifyAssignable(elseTy, resTy, ie.Else, ie.Else.GetSpan(), "`if` else-branch")
-			fc.consumeValue(ie.Else, resTy, false)
 		}
 	}
 	if thenTy == types.TypeNever && elseTy == types.TypeNever && !tgt.hitValueExit {

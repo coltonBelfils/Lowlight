@@ -1605,3 +1605,119 @@ bind main = fn(): {
 		t.Fatalf("expected exact &int -> &int to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestCheckIfExprMoves(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "else_tail_move_marks_var_moved",
+			src: `
+bind check = fn(c: bool): {
+	let a = "hello".copy()
+	let b = "world".copy()
+	let x = if(c): a else: b
+	let _ = x
+	let _ = b.len()
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "if_unwind_move_rejects_after_use",
+			src: `
+bind take = fn(s: own string): {}
+bind check = fn(c: bool): {
+	let s = "hello".copy()
+	let _ = if(c): {
+		take(own s)
+		if <- 1
+	}
+	let _ = s.len()
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "mut_unwrap_as_variant_on_readonly_ref",
+			src: `
+define E enum [A: int, B]
+bind bad = fn(r: ref[E]): {
+	comptime for(vr in comp.variants_of[E]()): {
+		comptime if(vr.name == "A"): {
+			if(&r.as_variant(vr) as v): {
+				v += 1
+			}
+		}
+	}
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "mut_unwrap_already_borrowed_opt",
+			src: `
+bind use_two = fn(a: string, b: &int): {}
+bind main = fn(): {
+	let o?: ?string = "hi".copy()
+	if(o?): {
+		if(&o?): {
+			let _ = o.len()
+		}
+	}
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected error, got none", tc.name)
+			}
+		})
+	}
+
+	goodCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "diverging_cond",
+			src: `
+bind f = fn() int: {
+	let x = if({ func <- 0 }): 1 else: 2
+	x
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "then_moves_b_else_returns_b",
+			src: `
+bind take = fn(s: own string): {}
+bind check = fn(c: bool): {
+	let a = "a".copy()
+	let b = "b".copy()
+	let x = if(c): {
+		take(own b)
+		a
+	} else: b
+	let _ = x
+}
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range goodCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if rep.HasErrors() {
+				t.Fatalf("%s: unexpected errors:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+}
