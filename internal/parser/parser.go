@@ -2723,6 +2723,8 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 	mutUnwrap := false
 	optVar := ""
 	bindName := ""
+	bindIsOpt := false
+	var bindSpan diag.Span
 	var condExpr ast.Expr
 
 	if p.cur().Kind == token.OptIdent && p.peekAt(1).Kind == token.RParen {
@@ -2749,17 +2751,14 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 				mutUnwrap = true
 			}
 			if p.cur().Kind == token.OptIdent {
-				bad := p.advance()
-				p.rep.Report(diag.Diagnostic{
-					Severity: diag.Error,
-					Span:     bad.Span,
-					Message:  fmt.Sprintf("unwrapped `as` binding %q must be a non-optional identifier (omit `?`)", bad.Text),
-					Hint:     fmt.Sprintf("inside the `if` body the value is already unwrapped; write `%s` without `?`", strings.TrimSuffix(bad.Text, "?")),
-					Data:     map[string]string{"kind": "strip_opt_suffix", "name": bad.Text},
-				})
-				bindName = strings.TrimSuffix(bad.Text, "?")
+				tok := p.advance()
+				bindName = tok.Text
+				bindIsOpt = true
+				bindSpan = tok.Span
 			} else {
-				bindName = p.expect(token.Ident, "unwrapped identifier after `as`").Text
+				tok := p.expect(token.Ident, "unwrapped identifier after `as`")
+				bindName = tok.Text
+				bindSpan = tok.Span
 			}
 		} else {
 			condKind = ast.IfCondBool
@@ -2812,6 +2811,8 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 		MutUnwrap:  mutUnwrap,
 		OptVar:     optVar,
 		BindName:   bindName,
+		BindIsOpt:  bindIsOpt,
+		BindSpan:   bindSpan,
 		Cond:       condExpr,
 		EvalType:   evalType,
 		Then:       thenBody,

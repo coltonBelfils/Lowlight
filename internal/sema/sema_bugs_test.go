@@ -2513,3 +2513,104 @@ bind main = fn(): {
 		t.Fatalf("expected unexported error for cross-pkg contextual failure pattern, got:\n%s", badPattern.Format())
 	}
 }
+
+// LOW-524
+func TestIfCondBindIdentRule(t *testing.T) {
+	// 1. `if (opt? as v?)` where `opt?` is `?int` -> error (non-optional unwrapped value with `?`)
+	if rep := checkSrc(`
+bind main = fn(): {
+	let opt?: ?int = 1
+	if(opt? as v?): println(v?)
+}
+`); !rep.HasErrors() {
+		t.Fatalf("expected error for `if (opt? as v?)` when unwrapped type is `int`")
+	}
+
+	// 2. `if (res! as v)` where `res!` is `result [value: ?int, err: string]` -> error (missing `?`)
+	if rep := checkSrc(`
+define OptValRes result [
+	value: ?int,
+	err: string,
+]
+bind main = fn(): {
+	let r!: OptValRes = value(1)
+	if(r! as v): println(v)
+}
+`); !rep.HasErrors() {
+		t.Fatalf("expected error for `if (res! as v)` when unwrapped value is `?int`")
+	}
+
+	// 3. `if (res! as v?)` where `res!` is `result [value: ?int, err: string]` -> OK
+	if rep := checkSrc(`
+define OptValRes result [
+	value: ?int,
+	err: string,
+]
+bind main = fn(): {
+	let r!: OptValRes = value(1)
+	if(r! as v?): {
+		if(v?): println(v)
+	}
+}
+`); rep.HasErrors() {
+		t.Fatalf("expected `if (res! as v?)` with `value: ?int` to pass, got:\n%s", rep.Format())
+	}
+
+	// 4. `if (opt? as r)` where `opt?` is `?MyRes` -> error (result unwrapped value missing `!`)
+	if rep := checkSrc(`
+define MyRes result [
+	value: int,
+	err: string,
+]
+bind main = fn(): {
+	let o?: ?MyRes = MyRes.value(1)
+	if(o? as r): { let _ = r }
+}
+`); !rep.HasErrors() {
+		t.Fatalf("expected error for `if (opt? as r)` when unwrapped value is result `MyRes`")
+	}
+
+	// 5. `if (opt? as r!)` where `opt?` is `?MyRes` -> OK
+	if rep := checkSrc(`
+define MyRes result [
+	value: int,
+	err: string,
+]
+bind main = fn(): {
+	let o?: ?MyRes = MyRes.value(1)
+	if(o? as r!): {
+		let _ = r!: when err(_): -1 default: 0
+	}
+}
+`); rep.HasErrors() {
+		t.Fatalf("expected `if (opt? as r!)` with `?MyRes` to pass, got:\n%s", rep.Format())
+	}
+
+	// 6. `if (res! as v!)` where `res!` is `result [value: int, err: string]` -> error (`!` on non-result)
+	if rep := checkSrc(`
+define PlainRes result [
+	value: int,
+	err: string,
+]
+bind main = fn(): {
+	let r!: PlainRes = value(1)
+	if(r! as v!): println(v!)
+}
+`); !rep.HasErrors() {
+		t.Fatalf("expected error for `if (res! as v!)` when unwrapped value is `int`")
+	}
+
+	// 7. `if (res! as v)` where `res!` is `result [value: int, err: string]` -> OK
+	if rep := checkSrc(`
+define PlainRes result [
+	value: int,
+	err: string,
+]
+bind main = fn(): {
+	let r!: PlainRes = value(1)
+	if(r! as v): println(v)
+}
+`); rep.HasErrors() {
+		t.Fatalf("expected `if (res! as v)` with `value: int` to pass, got:\n%s", rep.Format())
+	}
+}

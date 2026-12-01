@@ -5799,6 +5799,25 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 			} else {
 				lockedOrigin = fc.rootSymbolOfExpr(ie.Cond)
 			}
+			bindSpan := ie.BindSpan
+			if bindSpan.Start.File == "" {
+				bindSpan = ie.Span
+			}
+			bindName := ie.BindName
+			_, isOptElem := optTy.Elem.(*types.Optional)
+			if ie.BindIsOpt && !isOptElem && optTy.Elem != types.TypeInvalid {
+				fc.a.Rep.Report(diag.Diagnostic{
+					Severity: diag.Error,
+					Span:     bindSpan,
+					Message:  fmt.Sprintf("unwrapped `as` binding %q must be a non-optional identifier (omit `?`)", ie.BindName),
+					Hint:     fmt.Sprintf("inside the `if` body the value is already unwrapped; write `%s` without `?`", strings.TrimSuffix(ie.BindName, "?")),
+					Data:     map[string]string{"kind": "strip_opt_suffix", "name": ie.BindName},
+				})
+				bindName = strings.TrimSuffix(ie.BindName, "?")
+				fc.a.checkResultIdentRule(bindName, optTy.Elem, bindSpan, "`if` binding")
+			} else {
+				fc.a.checkOptionalIdentRule(bindName, ie.BindIsOpt, optTy.Elem, bindSpan, "`if` binding")
+			}
 			bkind := BindReadBorrow
 			isBind := true
 			if ie.MutUnwrap {
@@ -5806,8 +5825,8 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				isBind = false
 			}
 			unwrapSym = &Symbol{
-				Name:          ie.BindName,
-				CName:         fmt.Sprintf("%s_as_%d", types.SanitizeCIdent(ie.BindName), id),
+				Name:          bindName,
+				CName:         fmt.Sprintf("%s_as_%d", types.SanitizeCIdent(bindName), id),
 				Type:          optTy.Elem,
 				IsBind:        isBind,
 				BindKind:      bkind,

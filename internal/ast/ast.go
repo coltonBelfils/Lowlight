@@ -824,7 +824,9 @@ type IfExpr struct {
 	CondKind   IfCondKind
 	MutUnwrap bool     // true for `if (&user?)` or `if (&expr as name)`
 	OptVar    string   // e.g., `"user?"` for IfCondOptVar
-	BindName  string   // unwrapped non-optional name (`"user"` or `as name`)
+	BindName  string    // unwrapped non-optional name (`"user"` or `as name`)
+	BindIsOpt bool      // true when BindName was written with a `?` suffix (token.OptIdent)
+	BindSpan  diag.Span // span of BindName token (used for diagnostics / quickfixes)
 	Cond      Expr     // boolean expression (IfCondBool) or optional expression (IfCondOptBind)
 	EvalType  TypeExpr // optional explicit evaluation type
 	Then      Expr
