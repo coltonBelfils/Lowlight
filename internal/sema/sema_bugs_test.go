@@ -2082,3 +2082,78 @@ bind main = fn(): {
 		t.Fatalf("expected standalone -0 / -0.0 arms to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestMultiMatchOwnership(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "scrutinee_read_then_own_same_var",
+			src: `
+define Box enum [Val: string, Empty]
+bind main = fn(): {
+	let a = Box.Val("hi".copy())
+	match(a, own a):
+		when Val(x), Val(own y): {
+			let _ = x.len() + y.len()
+		}
+		default: {}
+}
+`,
+		},
+		{
+			name: "multi_arm_own_same_var_both_slots",
+			src: `
+define Box enum [Val: string, Empty]
+bind main = fn(): {
+	let a = Box.Val("hi".copy())
+	match(a, a):
+		when Val(own x), Val(own y): {
+			let _ = x.len() + y.len()
+		}
+		default: {}
+}
+`,
+		},
+		{
+			name: "mut_destructure_readonly_ref_enum",
+			src: `
+define Box enum [Val: int, Empty]
+bind bad = fn(r: ref[Box]): {
+	match(r):
+		when Val(&x): { x += 1 }
+		default: {}
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "post_match_use_after_arm_own_move",
+			src: `
+define Box enum [Val: string, Empty]
+bind main = fn(): {
+	let a = Box.Val("hi".copy())
+	let b = Box.Empty
+	match(a, b):
+		when Val(own s), Empty: {
+			let _ = s.len()
+		}
+		default: {}
+	match(a):
+		when Val(s): { let _ = s.len() }
+		default: {}
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected multi-match ownership error, got none", tc.name)
+			}
+		})
+	}
+}

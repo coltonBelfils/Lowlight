@@ -7716,6 +7716,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	isRefScrut := make([]bool, numScrut)
 	enumScrut := make([]*types.Enum, numScrut)
 
+	var scrutLocked []*Symbol
 	for i, s := range me.Scrutinees {
 		st := fc.checkExpr(s, true)
 		scrutRoots[i] = fc.rootSymbolOfExpr(s)
@@ -7723,6 +7724,9 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 		if u, isOwn := s.(*ast.UnaryExpr); isOwn && u.Op == token.KwOwn {
 			isExplicitOwnScrut[i] = true
 			fc.consumeValue(s, st, false)
+		} else if r := scrutRoots[i]; r != nil && st != nil && st != types.TypeInvalid && !st.IsPlain() {
+			fc.activeBorrows[r]++
+			scrutLocked = append(scrutLocked, r)
 		}
 		if rf, ok := st.(*types.Ref); ok {
 			if _, isEn := rf.Elem.(*types.Enum); isEn {
@@ -7734,6 +7738,9 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 			enumScrut[i] = en
 		}
 		scrutTys[i] = st
+	}
+	for _, r := range scrutLocked {
+		fc.activeBorrows[r]--
 	}
 
 	if me.ResultChain {
@@ -7835,9 +7842,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					}
 					if pHasMut {
 						inf.MatchMutScrut = true
-						if !isRefScrut[i] {
-							_ = fc.checkMutablePlace(me.Scrutinees[i], "mutably destructure")
-						}
+						_ = fc.checkMutablePlace(me.Scrutinees[i], "mutably destructure")
 					}
 					if pHasOwnRes {
 						if isRefScrut[i] {

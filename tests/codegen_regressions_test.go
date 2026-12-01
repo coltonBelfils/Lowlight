@@ -506,3 +506,41 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestMultiMatchOwnership(t *testing.T) {
+	t.Parallel()
+	src := `
+define Item enum [
+	Text: string,
+	NoneVal,
+]
+
+bind combine = fn(take_first: bool) string: {
+	let a = Item.Text("alpha".copy())
+	let b = Item.Text("beta".copy())
+	if(take_first): {
+		match(a, b):
+			when Text(own s), Text(r): s + ":" + r
+			default: "other".copy()
+	} else: {
+		match(a, b):
+			when Text(l), Text(own s): l + ":" + s
+			default: "other".copy()
+	}
+}
+
+bind main = fn(): {
+	let x = combine(true)
+	let y = combine(false)
+	println("${x}|${y}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "multi_match_ownership", src, release, backend)
+			if got := strings.TrimSpace(out); got != "alpha:beta|alpha:beta" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "alpha:beta|alpha:beta")
+			}
+		}
+	}
+}
