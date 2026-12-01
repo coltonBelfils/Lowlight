@@ -333,3 +333,37 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestBoolI1CastLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+bind G_FLAG: bool = (10 > 3)
+
+define Flags struct [
+	a: bool,
+	b: bool,
+]
+
+bind take_bool = fn(flag: bool) int:
+	if(flag): int(flag) + int(i32(flag)) + int(u8(flag)) + int(i8(flag)) + int(u64(flag)) else: 0
+
+bind flip = fn(b: &bool): { b = not b }
+
+bind main = fn(): {
+	let f = Flags[a: true, b: false]
+	let local_b = false
+	local_b = (5 == 5)
+	flip(&f.b)
+	let sum = int(G_FLAG) + int(f.a) + int(f.b) + int(local_b) + take_bool(f.a)
+	println("${sum}:${f.b}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "bool_i1_cast", src, release, backend)
+			if got := strings.TrimSpace(out); got != "9:true" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "9:true")
+			}
+		}
+	}
+}

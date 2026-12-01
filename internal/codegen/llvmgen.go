@@ -1568,16 +1568,7 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		}
 		val := g.emitExpr(v.Expr)
 		addr := g.emitLValueAddr(v.Dst)
-		dstTy := v.Dst.Type()
-		prim := types.UnderlyingPrimitive(dstTy)
-		if prim != nil && prim.Kind == types.PrimBool {
-			zReg := g.newReg()
-			g.indentLine(1, "%s = zext i1 %s to i8", zReg, val)
-			g.indentLine(1, "store i8 %s, ptr %s, align 1", zReg, addr)
-		} else {
-			align := g.lvalueAlign(v.Dst)
-			g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(dstTy), val, addr, align)
-		}
+		g.emitStoreAligned(addr, val, v.Dst.Type(), g.lvalueAlign(v.Dst))
 
 	case *ir.InstrCompoundAssign:
 		addr := g.emitLValueAddr(v.Dst)
@@ -2044,12 +2035,32 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 }
 
 func (g *llvmEmitter) emitLoadAligned(addr string, t types.Type, align int) string {
+	if prim := types.UnderlyingPrimitive(t); prim != nil && prim.Kind == types.PrimBool {
+		b := g.newReg()
+		r := g.newReg()
+		g.indentLine(1, "%s = load i8, ptr %s, align 1", b, addr)
+		g.indentLine(1, "%s = icmp ne i8 %s, 0", r, b)
+		return r
+	}
 	if align <= 0 {
 		align = 1
 	}
 	r := g.newReg()
 	g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(t), addr, align)
 	return r
+}
+
+func (g *llvmEmitter) emitStoreAligned(addr, val string, t types.Type, align int) {
+	if prim := types.UnderlyingPrimitive(t); prim != nil && prim.Kind == types.PrimBool {
+		zReg := g.newReg()
+		g.indentLine(1, "%s = zext i1 %s to i8", zReg, val)
+		g.indentLine(1, "store i8 %s, ptr %s, align 1", zReg, addr)
+		return
+	}
+	if align <= 0 {
+		align = 1
+	}
+	g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), val, addr, align)
 }
 
 func (g *llvmEmitter) emitExpr(e ir.Expr) string {
@@ -2203,18 +2214,14 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			g.indentLine(1, "%s = load ptr, ptr %s, align 8", ptrReg, slot)
 			return ptrReg
 		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Local.Type), slot, g.typeAlign(v.Local.Type))
-		return r
+		return g.emitLoadAligned(slot, v.Local.Type, g.typeAlign(v.Local.Type))
 
 	case *ir.ExprGlobal:
 		sym := v.Global.CName
 		if sym == "" {
 			sym = v.Global.Name
 		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr @%s, align 8", r, g.llvmType(v.Global.Type), sym)
-		return r
+		return g.emitLoadAligned("@"+sym, v.Global.Type, g.typeAlign(v.Global.Type))
 
 	case *ir.ExprFuncRef:
 		return "@" + v.Name
@@ -2381,7 +2388,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			if isPacked || fAlign <= 0 {
 				fAlign = 1
 			}
-			g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(f.Value.Type()), fVal, fp, fAlign)
+			g.emitStoreAligned(fp, fVal, f.Value.Type(), fAlign)
 		}
 		r := g.newReg()
 		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.StructType), sSlot, sAlign)
@@ -3781,7 +3788,7 @@ func (g *llvmEmitter) emitMain() {
 		}
 		if gl.InitExpr != nil {
 			initVal := g.emitExpr(gl.InitExpr)
-			g.indentLine(1, "store %s %s, ptr @%s, align 8", g.llvmType(gl.Type), initVal, gl.CName)
+			g.emitStoreAligned("@"+gl.CName, initVal, gl.Type, g.typeAlign(gl.Type))
 		}
 	}
 
