@@ -1629,10 +1629,14 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 						continue
 					}
 				}
-				if aty != types.TypeNever && param.Type != nil && param.Type != types.TypeInvalid {
-					fc.a.Rep.Errorf(arg.GetSpan(), "mutable argument %d requires exact type `&%s`, got `&%s` (mutable borrows are invariant)", i+1, param.Type.String(), aty.String())
+				if _, isIface := types.UnwrapDistinct(param.Type).(*types.Interface); isIface {
+					fc.verifyAssignable(aty, param.Type, u.Operand, arg.GetSpan(), fmt.Sprintf("mutable argument %d", i+1))
+				} else {
+					if aty != types.TypeNever && param.Type != nil && param.Type != types.TypeInvalid {
+						fc.a.Rep.Errorf(arg.GetSpan(), "mutable argument %d requires exact type `&%s`, got `&%s` (mutable borrows are invariant)", i+1, param.Type.String(), aty.String())
+					}
+					continue
 				}
-				continue
 			}
 			dupMut := false
 			if candRoot := fc.rootSymbolOfExpr(u.Operand); candRoot != nil {

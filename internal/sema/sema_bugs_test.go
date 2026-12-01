@@ -1545,19 +1545,6 @@ bind main = fn(): {
 `,
 		},
 		{
-			name: "mut_concrete_to_mut_interface",
-			src: `
-define Show interface [show: fn(self) int]
-define Box struct [v: int]
-bind Box.show = fn(self) int: self.v
-bind poke = fn(s: &Show): { let _ = s.show() }
-bind main = fn(): {
-	let b = Box[v: 1]
-	poke(&b)
-}
-`,
-		},
-		{
 			name: "mut_list_concrete_to_mut_list_interface",
 			src: `
 define Show interface [show: fn(self) int]
@@ -1595,14 +1582,20 @@ bind main = fn(): {
 	}
 
 	goodSrc := `
+define Show interface [show: fn(self) int]
+define Box struct [v: int]
+bind Box.show = fn(self) int: self.v
+bind poke = fn(s: &Show): { let _ = s.show() }
 bind inc = fn(x: &int): { x += 1 }
 bind main = fn(): {
 	let v = 1
 	inc(&v)
+	let b = Box[v: 1]
+	poke(&b)
 }
 `
 	if rep := checkSrc(goodSrc); rep.HasErrors() {
-		t.Fatalf("expected exact &int -> &int to succeed, got:\n%s", rep.Format())
+		t.Fatalf("expected exact &int -> &int and &Concrete -> &Interface to succeed, got:\n%s", rep.Format())
 	}
 }
 
