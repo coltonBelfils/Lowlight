@@ -1558,6 +1558,9 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 			}
 			if isAddr {
 				val := g.emitExpr(v.Expr)
+				if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+					return
+				}
 				slot := g.localSlots[loc.Local]
 				if slot == "" {
 					slot = fmt.Sprintf("%%%s.slot", loc.Local.CName)
@@ -1567,16 +1570,25 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 			}
 		}
 		val := g.emitExpr(v.Expr)
+		if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+			return
+		}
 		addr := g.emitLValueAddr(v.Dst)
 		g.emitStoreAligned(addr, val, v.Dst.Type(), g.lvalueAlign(v.Dst))
 
 	case *ir.InstrCompoundAssign:
+		rhsVal := g.emitExpr(v.Expr)
+		if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+			return
+		}
 		addr := g.emitLValueAddr(v.Dst)
 		align := g.lvalueAlign(v.Dst)
 		currVal := g.emitLoadAligned(addr, v.Dst.Type(), align)
-		rhsVal := g.emitExpr(v.Expr)
-		resVal := g.emitBinaryOp(v.Op, currVal, rhsVal, v.Dst.Type(), "", 0, v.Expr.Type())
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(v.Dst.Type()), resVal, addr, align)
+		resVal := g.emitBinaryOp(v.Op, currVal, rhsVal, v.Dst.Type(), v.File, v.Line, v.Expr.Type())
+		if g.isTerminated {
+			return
+		}
+		g.emitStoreAligned(addr, resVal, v.Dst.Type(), align)
 
 	case *ir.InstrExpr:
 		g.emitExpr(v.Expr)

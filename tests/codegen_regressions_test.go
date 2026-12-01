@@ -367,3 +367,36 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestDivergingAssignLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+bind assign_diverge = fn(early: bool) int: {
+	let x = 10
+	x = if(early): { func <- 42 } else: 5
+	x
+}
+
+bind compound_diverge = fn(early: bool) int: {
+	let x = 10
+	x += if(early): { func <- 77 } else: 3
+	x
+}
+
+bind main = fn(): {
+	let a = assign_diverge(true)
+	let b = assign_diverge(false)
+	let c = compound_diverge(true)
+	let d = compound_diverge(false)
+	println("${a}:${b}:${c}:${d}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "diverging_assign", src, release, backend)
+			if got := strings.TrimSpace(out); got != "42:5:77:13" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "42:5:77:13")
+			}
+		}
+	}
+}
