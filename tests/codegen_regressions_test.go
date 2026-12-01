@@ -305,3 +305,31 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestPrimitiveToStringLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+bind format_to_string_val = fn(x: &int) string: {
+	x += 1
+	x.to_string()
+}
+
+bind main = fn(): {
+	let n = 41
+	let s = format_to_string_val(&n)
+	let f = 3.5
+	let b = true
+	let u = u64(99)
+	let ch = 'A'
+	println("${s}:${b.to_string()}:${u.to_string()}:${f.to_string()}:${ch.to_string()}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "prim_to_string", src, release, backend)
+			if got := strings.TrimSpace(out); got != "42:true:99:3.5:A" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "42:true:99:3.5:A")
+			}
+		}
+	}
+}

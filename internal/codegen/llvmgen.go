@@ -1504,7 +1504,7 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	g.line("}")
 	g.line("")
 
-	if (strings.HasSuffix(fn.CName, "_to_string") || strings.Contains(fn.CName, "_to_string") || strings.HasSuffix(fn.Name, ".to_string")) && len(fn.Params) == 1 && fn.RetType != nil && fn.RetType.Equals(types.TypeString) {
+	if g.needsPointerToStringWrapper(fn) {
 		pTy := g.llvmType(fn.Params[0].Type)
 		align := g.typeAlign(fn.Params[0].Type)
 		g.line("define void @%s_p(ptr %%res, ptr %%self) {", fn.CName)
@@ -1516,6 +1516,21 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 		g.line("}")
 		g.line("")
 	}
+}
+
+func (g *llvmEmitter) needsPointerToStringWrapper(fn *ir.Function) bool {
+	if fn == nil || len(fn.Params) != 1 || fn.Params[0].IsMutPtr || fn.Params[0].Type == nil || fn.RetType == nil || !fn.RetType.Equals(types.TypeString) {
+		return false
+	}
+	if strings.HasSuffix(fn.Name, ".to_string") {
+		return true
+	}
+	if g.prog.Checked != nil {
+		if m := g.prog.Checked.LookupConcreteMethod(fn.Params[0].Type, "to_string"); m != nil && m.CName == fn.CName {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *llvmEmitter) emitInstr(instr ir.Instr) {

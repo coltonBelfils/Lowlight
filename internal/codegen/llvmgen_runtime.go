@@ -2478,7 +2478,11 @@ func (g *llvmEmitter) emitAppendValueToStrInline(outStrPtr, valPtr string, t typ
 func (g *llvmEmitter) emitPrimitiveHelpersLLVM() {
 	ptrFmtSym := g.internString("%p").symbol
 	nullPtrSym := g.internString("0x0").symbol
-	emptySym := g.internString("").symbol
+	lldFmtSym := g.internString("%lld").symbol
+	lluFmtSym := g.internString("%llu").symbol
+	gFmtSym := g.internString("%g").symbol
+	trueLitSym := g.internString("true").symbol
+	falseLitSym := g.internString("false").symbol
 
 	g.funcSet["ll_tostr_ptr_p"] = true
 	g.funcSet["ll_tostr__string"] = true
@@ -2688,22 +2692,156 @@ entry:
     ret void
 }`, p.mangled, p.llvmTy, toStrM.CName, p.llvmTy, p.mangled, p.llvmTy, p.align, toStrM.CName, p.llvmTy)
 		} else {
-			g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    ret %%struct.ll_string zeroinitializer
-}
-define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
-entry:
-    %%p0 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 0
-    %%p1 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 1
-    %%p2 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 2
-    store ptr %s, ptr %%p0, align 8
-    store i64 0, ptr %%p1, align 8
-    store i64 0, ptr %%p2, align 8
-    ret void
-}`, p.mangled, p.llvmTy, p.mangled, emptySym)
+			g.emitPrimitiveToStringFallback(p.mangled, p.llvmTy, p.align, p.isSigned, p.isFloat, sizeTyPtr, lldFmtSym, lluFmtSym, gFmtSym, trueLitSym, falseLitSym)
 		}
 	}
+}
+
+func (g *llvmEmitter) emitPrimitiveToStringFallback(mangled, llvmTy string, align int, isSigned, isFloat bool, sizeTyPtr, lldFmtSym, lluFmtSym, gFmtSym, trueLitSym, falseLitSym string) {
+	switch mangled {
+	case "bool":
+		g.line(`define internal void @ll_tostr_p__bool(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load i1, ptr %%p, align 1
+    br i1 %%v, label %%is_true, label %%is_false
+is_true:
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 4)
+    ret void
+is_false:
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 5)
+    ret void
+}`, trueLitSym, falseLitSym)
+	case "char":
+		g.line(`define internal void @ll_tostr_p__char(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%cp = load i32, ptr %%p, align 4
+    %%buf = alloca [4 x i8], align 1
+    %%is1 = icmp ult i32 %%cp, 128
+    br i1 %%is1, label %%len1, label %%chk2
+len1:
+    %%b0_1 = trunc i32 %%cp to i8
+    store i8 %%b0_1, ptr %%buf, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 1)
+    ret void
+chk2:
+    %%is2 = icmp ult i32 %%cp, 2048
+    br i1 %%is2, label %%len2, label %%chk3
+len2:
+    %%hi2 = lshr i32 %%cp, 6
+    %%hi2m = or i32 %%hi2, 192
+    %%b0_2 = trunc i32 %%hi2m to i8
+    %%lo2 = and i32 %%cp, 63
+    %%lo2m = or i32 %%lo2, 128
+    %%b1_2 = trunc i32 %%lo2m to i8
+    %%p0_2 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_2 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    store i8 %%b0_2, ptr %%p0_2, align 1
+    store i8 %%b1_2, ptr %%p1_2, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 2)
+    ret void
+chk3:
+    %%is3 = icmp ult i32 %%cp, 65536
+    br i1 %%is3, label %%len3, label %%len4
+len3:
+    %%s3_0 = lshr i32 %%cp, 12
+    %%m3_0 = or i32 %%s3_0, 224
+    %%b0_3 = trunc i32 %%m3_0 to i8
+    %%s3_1 = lshr i32 %%cp, 6
+    %%a3_1 = and i32 %%s3_1, 63
+    %%m3_1 = or i32 %%a3_1, 128
+    %%b1_3 = trunc i32 %%m3_1 to i8
+    %%a3_2 = and i32 %%cp, 63
+    %%m3_2 = or i32 %%a3_2, 128
+    %%b2_3 = trunc i32 %%m3_2 to i8
+    %%p0_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    %%p2_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 2
+    store i8 %%b0_3, ptr %%p0_3, align 1
+    store i8 %%b1_3, ptr %%p1_3, align 1
+    store i8 %%b2_3, ptr %%p2_3, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 3)
+    ret void
+len4:
+    %%s4_0 = lshr i32 %%cp, 18
+    %%a4_0 = and i32 %%s4_0, 7
+    %%m4_0 = or i32 %%a4_0, 240
+    %%b0_4 = trunc i32 %%m4_0 to i8
+    %%s4_1 = lshr i32 %%cp, 12
+    %%a4_1 = and i32 %%s4_1, 63
+    %%m4_1 = or i32 %%a4_1, 128
+    %%b1_4 = trunc i32 %%m4_1 to i8
+    %%s4_2 = lshr i32 %%cp, 6
+    %%a4_2 = and i32 %%s4_2, 63
+    %%m4_2 = or i32 %%a4_2, 128
+    %%b2_4 = trunc i32 %%m4_2 to i8
+    %%a4_3 = and i32 %%cp, 63
+    %%m4_3 = or i32 %%a4_3, 128
+    %%b3_4 = trunc i32 %%m4_3 to i8
+    %%p0_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    %%p2_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 2
+    %%p3_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 3
+    store i8 %%b0_4, ptr %%p0_4, align 1
+    store i8 %%b1_4, ptr %%p1_4, align 1
+    store i8 %%b2_4, ptr %%p2_4, align 1
+    store i8 %%b3_4, ptr %%p3_4, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 4)
+    ret void
+}`)
+	default:
+		if isFloat {
+			extLine := ""
+			argVal := "%v"
+			if llvmTy == "float" {
+				extLine = "\n    %vd = fpext float %v to double"
+				argVal = "%vd"
+			}
+			g.line(`define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load %s, ptr %%p, align %d%s
+    %%buf = alloca [64 x i8], align 1
+    %%n32 = call i32 (ptr, %s, ptr, ...) @snprintf(ptr %%buf, %s 64, ptr %s, double %s)
+    %%n64 = sext i32 %%n32 to i64
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 %%n64)
+    ret void
+}`, mangled, llvmTy, align, extLine, sizeTyPtr, sizeTyPtr, gFmtSym, argVal)
+		} else {
+			extLine := ""
+			argVal := "%v"
+			fmtSym := lluFmtSym
+			extOp := "zext"
+			if isSigned {
+				fmtSym = lldFmtSym
+				extOp = "sext"
+			}
+			if llvmTy != "i64" {
+				extLine = fmt.Sprintf("\n    %%v64 = %s %s %%v to i64", extOp, llvmTy)
+				argVal = "%v64"
+			}
+			g.line(`define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load %s, ptr %%p, align %d%s
+    %%buf = alloca [32 x i8], align 1
+    %%n32 = call i32 (ptr, %s, ptr, ...) @snprintf(ptr %%buf, %s 32, ptr %s, i64 %s)
+    %%n64 = sext i32 %%n32 to i64
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 %%n64)
+    ret void
+}`, mangled, llvmTy, align, extLine, sizeTyPtr, sizeTyPtr, fmtSym, argVal)
+		}
+	}
+	g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
+entry:
+    %%slot = alloca %s, align %d
+    store %s %%v, ptr %%slot, align %d
+    %%out = alloca %%struct.ll_string, align 8
+    call void @ll_tostr_p__%s(ptr %%out, ptr %%slot)
+    %%res = load %%struct.ll_string, ptr %%out, align 8
+    ret %%struct.ll_string %%res
+}`, mangled, llvmTy, llvmTy, align, llvmTy, align, mangled)
 }
 
 func (g *llvmEmitter) emitSimpleEnumHelpersLLVM(en *types.Enum) {

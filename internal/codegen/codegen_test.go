@@ -463,3 +463,28 @@ func TestUnifiedTargetAliasParity(t *testing.T) {
 		})
 	}
 }
+
+func TestPrimitiveToStringLLVM(t *testing.T) {
+	ll := codegen.EmitLLVM(&ir.Program{
+		Checked: &sema.CheckedProgram{},
+		Funcs: []*ir.Function{
+			{
+				Name:    "my_to_string_helper",
+				CName:   "my_to_string_helper",
+				Params:  []*ir.Local{{CName: "x", Type: types.TypeInt, IsMutPtr: true}},
+				RetType: types.TypeString,
+			},
+		},
+	})
+	if strings.Contains(ll, "@my_to_string_helper_p(") {
+		t.Fatalf("unexpected bogus _p wrapper emitted for non-method function my_to_string_helper:\n%s", ll)
+	}
+	if _, err := exec.LookPath("clang"); err == nil {
+		llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
+		cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+		cmd.Stdin = strings.NewReader(llMain)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected LLVM IR: %v\n%s", err, string(out))
+		}
+	}
+}
