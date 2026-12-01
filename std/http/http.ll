@@ -1796,19 +1796,30 @@ bind Server.listen = fn(&self) ListenResult: {
 		// An IPv6 address: `[addr]` or `[addr]:port`.
 		let close = self.addr.index_of("]") ?? func <- err(Error.new("invalid server address ${self.addr}"))
 		host = self.addr[1..close]
-		let rest = self.addr[close + 1..]
-		if(rest.starts_with(":")): port = parse_int(rest[1..]) ?? 8080
+		let rest = self.addr[close + 1..].trim()
+		if(rest.starts_with(":")): {
+			let p_str = rest[1..].trim()
+			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			port = p
+		} else if(not rest.is_empty()): {
+			func <- err(Error.coded("invalid_addr", "invalid server address ${self.addr}"))
+		}
 	} else if(not self.addr.is_empty()): {
 		let colon? = self.addr.index_of(":")
 		if(colon?): {
 			let h = self.addr[0..colon].trim()
 			if(not h.is_empty()): host = h
 			let p_str = self.addr[colon + 1..self.addr.len()].trim()
-			let p? = parse_int(p_str)
-			if(p? != none): port = p? ?? 8080
+			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			port = p
 		} else: {
-			let p? = parse_int(self.addr)
-			if(p? != none): port = p? ?? 8080 else: host = self.addr.copy()
+			let trimmed = self.addr.trim()
+			if(parse_int(trimmed) as p): {
+				if(p < 0 or p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${trimmed}"))
+				port = p
+			} else: host = self.addr.copy()
 		}
 	}
 
@@ -2501,9 +2512,24 @@ bind test_http_phase8_validation_and_const = fn(): {
 	assert(Response.parse("HTTP/1.1 99 Low\r\n\r\n").is_err(), "M21 <100 status code rejected")
 	assert(Response.parse("HTTP/1.1 1000 High\r\n\r\n").is_err(), "M21 >999 status code rejected")
 	assert(parse_url("http://example.com:abc/").is_err(), "M21 non-numeric port rejected")
+	assert(parse_url("http://host:-1/").is_err(), "negative URL port rejected")
 	assert(parse_url("http://example.com:0/").is_err(), "M21 port 0 rejected")
 	assert(parse_url("http://example.com:70000/").is_err(), "M21 port >65535 rejected")
 	assert(parse_url("http://[::1]:99999/").is_err(), "M21 IPv6 port >65535 rejected")
+	let listen_is_err = fn(addr: string) bool: {
+		let srv = Server.new(addr)
+		let _ = srv.listen():
+			when err(_): func <- true
+			default: func <- false
+		false
+	}
+	assert(listen_is_err("127.0.0.1:abc"), "Server.listen non-numeric port rejected")
+	assert(listen_is_err("127.0.0.1:-1"), "Server.listen negative port rejected")
+	assert(listen_is_err("127.0.0.1:70000"), "Server.listen >65535 port rejected")
+	assert(listen_is_err("127.0.0.1:"), "Server.listen empty port rejected")
+	assert(listen_is_err("[::1]:abc"), "Server.listen IPv6 non-numeric port rejected")
+	assert(listen_is_err("[::1]:-1"), "Server.listen IPv6 negative port rejected")
+	assert(listen_is_err("-1"), "Server.listen bare negative port rejected")
 	const DEF_HTTPS = default_port("https")
 	const ENCODED = url_encode("a b")
 	const DECODED = url_decode("a+b%21")
