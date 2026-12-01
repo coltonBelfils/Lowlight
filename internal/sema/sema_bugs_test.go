@@ -1528,3 +1528,80 @@ bind main = fn(): {
 		t.Fatalf("unexpected sema error in concurrent instantiateStruct: %s", msg)
 	}
 }
+
+func TestMutRefInvariance(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "mut_int_to_mut_opt_int",
+			src: `
+bind set_none = fn(p: &?int): { p = none }
+bind main = fn(): {
+	let x = 5
+	set_none(&x)
+}
+`,
+		},
+		{
+			name: "mut_concrete_to_mut_interface",
+			src: `
+define Show interface [show: fn(self) int]
+define Box struct [v: int]
+bind Box.show = fn(self) int: self.v
+bind poke = fn(s: &Show): { let _ = s.show() }
+bind main = fn(): {
+	let b = Box[v: 1]
+	poke(&b)
+}
+`,
+		},
+		{
+			name: "mut_list_concrete_to_mut_list_interface",
+			src: `
+define Show interface [show: fn(self) int]
+define Box struct [v: int]
+bind Box.show = fn(self) int: self.v
+bind push_other = fn(xs: &[Show]): { let _ = xs.len() }
+bind main = fn(): {
+	let xs: [Box] = [Box[v: 1]]
+	push_other(&xs)
+}
+`,
+		},
+		{
+			name: "mut_fn_to_mut_cl",
+			src: `
+bind zero = fn() int: 0
+bind swap = fn(f: &cl() int): {
+	let _ = f()
+}
+bind main = fn(): {
+	let g = zero
+	swap(&g)
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected mutable borrow invariance error, got none", tc.name)
+			}
+		})
+	}
+
+	goodSrc := `
+bind inc = fn(x: &int): { x += 1 }
+bind main = fn(): {
+	let v = 1
+	inc(&v)
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected exact &int -> &int to succeed, got:\n%s", rep.Format())
+	}
+}
