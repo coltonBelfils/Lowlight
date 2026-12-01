@@ -748,3 +748,42 @@ bind main = fn(): {
 		}
 	}
 }
+
+// LOW-623
+func TestDeriveDiagnostics(t *testing.T) {
+	src := `
+const shared_tag[T] = fn(v: T) string: {
+	let n = comptime comp.type_name[T]()
+	"${n}:${v.label}"
+}
+
+@derivable(tag_a: shared_tag)
+define TagA interface [
+	tag_a: fn(self) string,
+]
+
+@derivable(tag_b: shared_tag)
+define TagB interface [
+	tag_b: fn(self) string,
+]
+
+@derive(TagA)
+@derive(TagB)
+define Good struct [
+	label: string,
+]
+
+bind main = fn(): {
+	let g = Good[label: "ok"]
+	println("${g.tag_a()}|${g.tag_b()}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "derive_diagnostics", src, release, backend)
+			if got := strings.TrimSpace(out); got != "Good:ok|Good:ok" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "Good:ok|Good:ok")
+			}
+		}
+	}
+}

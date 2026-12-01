@@ -2704,3 +2704,54 @@ bind build = fn() Dst: {
 		t.Fatalf("expected matching comp.fields_of[Dst]() collecting comptime for to pass, got:\n%s", goodRep.Format())
 	}
 }
+
+// LOW-623
+func TestDeriveDiagnostics(t *testing.T) {
+	badSrc := `
+const shared_tag[T] = fn(v: T) string: v.to_string()
+
+@derivable(tag_a: shared_tag)
+define TagA interface [
+	tag_a: fn(self) string,
+]
+
+@derivable(tag_b: shared_tag)
+define TagB interface [
+	tag_b: fn(self) string,
+]
+
+define Inner struct [ n: int ]
+
+@derive(TagA)
+@derive(TagB)
+define Bad struct [ inner: Inner ]
+
+bind main = fn(): {
+	let b = Bad[inner: Inner[n: 1]]
+	let _ = b.tag_a()
+	let _ = b.tag_b()
+}
+`
+	rep := checkSrc(badSrc)
+	if !rep.HasErrors() {
+		t.Fatalf("expected derive errors for Bad deriving TagA and TagB")
+	}
+	var lineA, lineB int
+	for _, d := range rep.Diagnostics() {
+		if d.Severity != diag.Error {
+			continue
+		}
+		if strings.Contains(d.Message, "TagA") {
+			lineA = d.Span.Start.Line
+		}
+		if strings.Contains(d.Message, "TagB") {
+			lineB = d.Span.Start.Line
+		}
+	}
+	if lineA == 0 || lineB == 0 {
+		t.Fatalf("expected separate diagnostics mentioning TagA and TagB, got:\n%s", rep.Format())
+	}
+	if lineA == lineB {
+		t.Fatalf("expected distinct @derive lines for TagA (%d) and TagB (%d), got:\n%s", lineA, lineB, rep.Format())
+	}
+}

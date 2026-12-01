@@ -880,8 +880,14 @@ func (a *Analyzer) verifyGenericDerivedMethod(
 		return true
 	}
 
+	prevAttrSpan := fi.DeriveAttrSpan
+	prevIfaceName := fi.DeriveIfaceName
 	fi.DeriveAttrSpan = info.Span
 	fi.DeriveIfaceName = info.Iface
+	defer func() {
+		fi.DeriveAttrSpan = prevAttrSpan
+		fi.DeriveIfaceName = prevIfaceName
+	}()
 
 	a.deriveChecking[trialKey] = true
 	savedRep := a.Rep

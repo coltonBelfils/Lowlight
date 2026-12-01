@@ -197,13 +197,9 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 	if fc.a.deriveCallBindings != nil {
 		if db := fc.a.deriveCallBindings[call]; db != nil && fc.curFn != nil {
 			recvTy := fc.curFn.RecvType
-			fi := fc.a.instantiateGenericFuncWithDerive(db.ImplTmpl, []types.Type{recvTy}, call.Span, recvTy, derivePkgScopeID(db.ImplTmpl.Mod))
+			fi := fc.a.instantiateGenericFuncWithDeriveAttr(db.ImplTmpl, []types.Type{recvTy}, call.Span, recvTy, derivePkgScopeID(db.ImplTmpl.Mod), db.Iface.Name, db.AttrSpan)
 			if fi == nil {
 				return types.TypeInvalid
-			}
-			if fi.DeriveAttrSpan.Start.File == "" {
-				fi.DeriveAttrSpan = db.AttrSpan
-				fi.DeriveIfaceName = db.Iface.Name
 			}
 			fc.checkSignatureArgs(fi.Sig.Params, call.Args, nil, call.Span)
 			inf.CallKind = CallDirectFunc

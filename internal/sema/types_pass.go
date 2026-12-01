@@ -4645,6 +4645,10 @@ func (a *Analyzer) instantiateGenericFunc(tmpl *GenericFuncTemplate, typeArgs []
 }
 
 func (a *Analyzer) instantiateGenericFuncWithDerive(tmpl *GenericFuncTemplate, typeArgs []types.Type, span diag.Span, deriveTarget types.Type, derivePkg string) *FuncInstance {
+	return a.instantiateGenericFuncWithDeriveAttr(tmpl, typeArgs, span, deriveTarget, derivePkg, "", diag.Span{})
+}
+
+func (a *Analyzer) instantiateGenericFuncWithDeriveAttr(tmpl *GenericFuncTemplate, typeArgs []types.Type, span diag.Span, deriveTarget types.Type, derivePkg string, deriveIfaceName string, deriveAttrSpan diag.Span) *FuncInstance {
 	if a.monoDepth >= MaxMonomorphDepth {
 		a.Rep.Errorf(span, "generic instantiation recursion depth limit (%d) exceeded while instantiating %s", MaxMonomorphDepth, tmpl.VarDecl.Name)
 		return nil
@@ -4674,6 +4678,9 @@ func (a *Analyzer) instantiateGenericFuncWithDerive(tmpl *GenericFuncTemplate, t
 	if deriveTarget != nil {
 		key += "\x00derive\x00" + deriveTarget.Mangled() + "\x00" + derivePkg
 	}
+	if deriveIfaceName != "" {
+		key += "\x00iface\x00" + deriveIfaceName
+	}
 	if existing, ok := tmpl.Instances[key]; ok {
 		return existing
 	}
@@ -4691,6 +4698,8 @@ func (a *Analyzer) instantiateGenericFuncWithDerive(tmpl *GenericFuncTemplate, t
 	fi.IsGenericInst = true
 	fi.DeriveTarget = deriveTarget
 	fi.DerivePkg = derivePkg
+	fi.DeriveIfaceName = deriveIfaceName
+	fi.DeriveAttrSpan = deriveAttrSpan
 	humanParts := types.SanitizeCIdent(strings.Join(parts, "_"))
 	hashHex := fnv64aHex(key)
 	declCName := types.SanitizeCIdent(decl.Name)
@@ -4705,6 +4714,9 @@ func (a *Analyzer) instantiateGenericFuncWithDerive(tmpl *GenericFuncTemplate, t
 		cname = fmt.Sprintf("ll_gfn_%s_%s_%s", declCName, humanParts, hashHex)
 	} else {
 		cname = fmt.Sprintf("ll_gfn_%s_%s", declCName, hashHex)
+	}
+	if deriveIfaceName != "" {
+		cname += "__" + types.SanitizeCIdent(deriveIfaceName)
 	}
 	fi.CName = cname
 	a.checkAttributes(decl.Attributes, fi, decl.Span, "function")
