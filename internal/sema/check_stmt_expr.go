@@ -7134,10 +7134,16 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 		seenIdx := make(map[int]bool, needed)
 		for i, it := range items {
 			tIdx := i
+			reflMismatch := false
 			checkRefl := func(cv *ctVal) {
 				if cv != nil && cv.kind == ctStruct && cv.st != nil && cv.st.refl != nil {
-					if collectStruct != nil && cv.st.refl.Kind == "field" && cv.st.refl.TargetType.Equals(collectStruct) {
-						tIdx = cv.st.refl.Index
+					if collectStruct != nil && cv.st.refl.Kind == "field" {
+						if cv.st.refl.TargetType.Equals(collectStruct) {
+							tIdx = cv.st.refl.Index
+						} else {
+							fc.a.Rep.Errorf(fe.Span, "struct-collecting `comptime for` iterates `FieldInfo` of %s, which does not match target struct %s", cv.st.refl.TargetType.String(), collectStruct.String())
+							reflMismatch = true
+						}
 					} else if (collectTuple != nil || collectArr != nil) && cv.st.refl.Kind == "elem" && cv.st.refl.TargetType.Equals(collectFixedTy) {
 						tIdx = cv.st.refl.Index
 					}
@@ -7147,6 +7153,10 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 				checkRefl(it.itemVal)
 			} else {
 				checkRefl(it.idxVal)
+			}
+			if reflMismatch {
+				inf.Type = types.TypeInvalid
+				return types.TypeInvalid
 			}
 			if tIdx < 0 || tIdx >= needed || seenIdx[tIdx] {
 				fc.a.Rep.Errorf(fe.Span, "%s-collecting `comptime for` produced duplicate or out-of-range slot index %d for %s", kindDesc, tIdx, collectFixedTy.String())

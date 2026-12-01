@@ -2655,3 +2655,52 @@ func TestIDECacheManifest(t *testing.T) {
 		t.Fatalf("expected IDE cache invalidation after creating lowlight.toml, got errors:\n%s", rep2.Format())
 	}
 }
+
+// LOW-620
+func TestCollectingComptimeForFieldMismatch(t *testing.T) {
+	// Negative: iterating comp.fields_of[Src]() while collecting into Dst must reject mismatched TargetType.
+	badSrc := `
+define Src struct [a: int, b: int]
+define Dst struct [x: int, y: int]
+
+bind build = fn() Dst: {
+	comptime for(f in comp.fields_of[Src]()) Dst: {
+		if(f.name == "a"): 1 else: 2
+	}
+}
+`
+	badRep := checkSrc(badSrc)
+	if !badRep.HasErrors() || !strings.Contains(badRep.Format(), "does not match target struct") {
+		t.Fatalf("expected TargetType mismatch error in struct-collecting comptime for, got:\n%s", badRep.Format())
+	}
+
+	// Negative with swapped heterogeneous fields (same count, different order).
+	badSwapped := `
+define Src struct [a: int, b: string]
+define Dst struct [b: string, a: int]
+
+bind build = fn() Dst: {
+	comptime for(f in comp.fields_of[Src]()) Dst: {
+		comptime if(f.type_name == "string"): "ok" else: 42
+	}
+}
+`
+	badSwappedRep := checkSrc(badSwapped)
+	if !badSwappedRep.HasErrors() || !strings.Contains(badSwappedRep.Format(), "does not match target struct") {
+		t.Fatalf("expected TargetType mismatch error on swapped fields, got:\n%s", badSwappedRep.Format())
+	}
+
+	// Positive: iterating comp.fields_of[Dst]() while collecting into Dst passes.
+	goodSrc := `
+define Dst struct [b: string, a: int]
+
+bind build = fn() Dst: {
+	comptime for(f in comp.fields_of[Dst]()) Dst: {
+		comptime if(f.type_name == "string"): "ok" else: 42
+	}
+}
+`
+	if goodRep := checkSrc(goodSrc); goodRep.HasErrors() {
+		t.Fatalf("expected matching comp.fields_of[Dst]() collecting comptime for to pass, got:\n%s", goodRep.Format())
+	}
+}
