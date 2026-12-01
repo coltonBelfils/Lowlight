@@ -108,6 +108,7 @@ type ExternFunc struct {
 
 // GenericStructTemplate stores an uninstantiated `define Name[T...] struct [...]`.
 type GenericStructTemplate struct {
+	mu        sync.RWMutex
 	Decl      *ast.StructDecl
 	Mod       *Module
 	Instances map[string]*types.Struct

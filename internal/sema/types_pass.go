@@ -2892,8 +2892,64 @@ func typeExprToConstExpr(te ast.TypeExpr) (ast.Expr, bool) {
 	}, true
 }
 
+func containsTypeParam(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch v := t.(type) {
+	case *types.TypeParamVar:
+		return true
+	case *types.Optional:
+		return containsTypeParam(v.Elem)
+	case *types.Vector:
+		return containsTypeParam(v.Elem)
+	case *types.StackArray:
+		return containsTypeParam(v.Elem)
+	case *types.Set:
+		return containsTypeParam(v.Elem)
+	case *types.Map:
+		return containsTypeParam(v.Key) || containsTypeParam(v.Value)
+	case *types.Tuple:
+		for _, el := range v.Elems {
+			if containsTypeParam(el) {
+				return true
+			}
+		}
+		return false
+	case *types.Ref:
+		return containsTypeParam(v.Elem)
+	case *types.Ptr:
+		return containsTypeParam(v.Elem)
+	case *types.Func:
+		for _, p := range v.Params {
+			if containsTypeParam(p.Type) {
+				return true
+			}
+		}
+		return containsTypeParam(v.Ret)
+	case *types.Struct:
+		for _, ta := range v.TypeArgs {
+			if containsTypeParam(ta) {
+				return true
+			}
+		}
+		return false
+	case *types.Enum:
+		for _, ta := range v.TypeArgs {
+			if containsTypeParam(ta) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
 // instantiateStruct monomorphizes `define Name[T...] struct [...]` for concrete `typeArgs`.
 func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []types.Type, span diag.Span) *types.Struct {
+	if tmpl == nil || tmpl.Decl == nil || len(typeArgs) != len(tmpl.Decl.TypeParams) {
+		return nil
+	}
 	if a.monoDepth >= MaxMonomorphDepth {
 		a.Rep.Errorf(span, "generic instantiation recursion depth limit (%d) exceeded while instantiating %s", MaxMonomorphDepth, tmpl.Decl.Name)
 		return nil
@@ -2902,6 +2958,9 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 	defer func() { a.monoDepth-- }()
 
 	for i, tp := range tmpl.Decl.TypeParams {
+		if i < len(typeArgs) && typeArgs[i] == nil {
+			return nil
+		}
 		if i < len(typeArgs) && !a.verifyNonOptionalTypeArg(tp.Name, typeArgs[i], span, tmpl.Decl.Name) {
 			return nil
 		}
@@ -2917,21 +2976,28 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		}
 	}
 
-	// If any typeArg is still an uninstantiated TypeParamVar, create an uncached symbolic Struct for template checking.
+	// If any typeArg still contains an uninstantiated TypeParamVar, create an uncached symbolic Struct for template checking.
 	hasTypeParam := false
 	parts := make([]string, len(typeArgs))
 	for i, ta := range typeArgs {
+		if ta == nil {
+			return nil
+		}
 		parts[i] = ta.Mangled()
-		if _, ok := ta.(*types.TypeParamVar); ok {
+		if containsTypeParam(ta) {
 			hasTypeParam = true
 		}
 	}
 	key := strings.Join(parts, "__")
 	if !hasTypeParam {
-		if inst, ok := tmpl.Instances[key]; ok {
+		tmpl.mu.RLock()
+		inst, ok := tmpl.Instances[key]
+		instCount := len(tmpl.Instances)
+		tmpl.mu.RUnlock()
+		if ok {
 			return inst
 		}
-		if len(tmpl.Instances) >= MaxInstantiationsPerTemplate {
+		if instCount >= MaxInstantiationsPerTemplate {
 			a.Rep.Errorf(span, "generic struct %s instantiation limit (%d) exceeded", tmpl.Decl.Name, MaxInstantiationsPerTemplate)
 			return nil
 		}
@@ -2943,14 +3009,20 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		subst[tp.Name] = typeArgs[i]
 	}
 
+	var pkgDir string
+	if tmpl.Mod != nil {
+		pkgDir = tmpl.Mod.Dir
+	}
 	cname := fmt.Sprintf("ll_gs_%s__%s", tmpl.Decl.Name, key)
-	if tag := a.typeTag(tmpl.Mod, tmpl.Decl.Name); tag != "" {
-		cname = fmt.Sprintf("ll_gs_%s_%s__%s", tag, tmpl.Decl.Name, key)
+	if tmpl.Mod != nil {
+		if tag := a.typeTag(tmpl.Mod, tmpl.Decl.Name); tag != "" {
+			cname = fmt.Sprintf("ll_gs_%s_%s__%s", tag, tmpl.Decl.Name, key)
+		}
 	}
 	inst := &types.Struct{
 		Name:     tmpl.Decl.Name,
 		CName:    cname,
-		PkgDir:   tmpl.Mod.Dir,
+		PkgDir:   pkgDir,
 		Packed:   tmpl.Decl.Packed || ast.FindAttribute(tmpl.Decl.Attributes, "packed") != nil,
 		Doc:      tmpl.Decl.Doc,
 		TypeArgs: typeArgs,
@@ -2975,10 +3047,26 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 	}
 	a.checkAttributes(tmpl.Decl.Attributes, inst, tmpl.Decl.Span, "struct")
 	if !hasTypeParam {
+		tmpl.mu.Lock()
+		if tmpl.Instances == nil {
+			tmpl.Instances = make(map[string]*types.Struct)
+		}
+		if existing, ok := tmpl.Instances[key]; ok {
+			tmpl.mu.Unlock()
+			return existing
+		}
+		if len(tmpl.Instances) >= MaxInstantiationsPerTemplate {
+			tmpl.mu.Unlock()
+			a.Rep.Errorf(span, "generic struct %s instantiation limit (%d) exceeded", tmpl.Decl.Name, MaxInstantiationsPerTemplate)
+			return nil
+		}
 		tmpl.Instances[key] = inst
+		tmpl.mu.Unlock()
 	}
 
-	a.populateStructFields(tmpl.Mod, inst, tmpl.Decl, subst)
+	if tmpl.Mod != nil {
+		a.populateStructFields(tmpl.Mod, inst, tmpl.Decl, subst)
+	}
 	if !hasTypeParam {
 		a.Prog.StructDecls[inst] = tmpl.Decl
 		a.Prog.StructMods[inst] = tmpl.Mod
@@ -2987,6 +3075,9 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		a.checkSingleStructRecursion(inst)
 		// Check bounds after registration so methods are available if called during body checking
 		for i, tp := range tmpl.Decl.TypeParams {
+			if tmpl.Mod == nil {
+				continue
+			}
 			for _, bName := range tp.Bounds {
 				bTy := a.lookupTypeInModule(tmpl.Mod, "", bName)
 				ifc, ok := bTy.(*types.Interface)

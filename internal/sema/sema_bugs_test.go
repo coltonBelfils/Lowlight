@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"lowlight/internal/diag"
@@ -1489,5 +1490,41 @@ bind main = fn(): {}
 				t.Fatalf("%s: expected nested closure arena/borrow error, got none", tc.name)
 			}
 		})
+	}
+}
+
+func TestInstantiateStruct(t *testing.T) {
+	src := `
+define Inner[T] struct [
+	val: T,
+]
+define Outer[T] struct [
+	items: [Inner[T]],
+	pair: Inner[[T]],
+]
+bind make_outer[T] = fn(x: own T) Outer[T]:
+	Outer[T][items: [Inner[T][val: x]], pair: Inner[[T]][val: []]]
+bind main = fn(): {
+	let o = make_outer[int](42)
+	let _ = o.items.len()
+}
+`
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rep := checkSrc(src)
+			if rep.HasErrors() {
+				errs <- rep.Format()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("unexpected sema error in concurrent instantiateStruct: %s", msg)
 	}
 }
