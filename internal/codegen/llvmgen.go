@@ -1065,26 +1065,30 @@ func (g *llvmEmitter) emitGlobals() {
 	}
 	g.line("; Top-Level Constants")
 	for _, gl := range g.prog.Globals {
+		glAlign := g.typeAlign(gl.Type)
+		if glAlign <= 0 {
+			glAlign = 1
+		}
 		if gl.IsConst && gl.StaticInit != nil {
 			switch g.unitMode {
 			case UnitPackage:
-				g.line("@%s = external constant %s, align 8", gl.CName, g.llvmType(gl.Type))
+				g.line("@%s = external constant %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 			case UnitLinkMain:
 				gi := globalInits[gl]
-				g.line("@%s = constant %s %s, align 8", gl.CName, gi[0], gi[1])
+				g.line("@%s = constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
 			default:
 				gi := globalInits[gl]
-				g.line("@%s = internal constant %s %s, align 8", gl.CName, gi[0], gi[1])
+				g.line("@%s = internal constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
 			}
 			continue
 		}
 		switch g.unitMode {
 		case UnitPackage:
-			g.line("@%s = external global %s, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = external global %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		case UnitLinkMain:
-			g.line("@%s = global %s zeroinitializer, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		default:
-			g.line("@%s = internal global %s zeroinitializer, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = internal global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		}
 	}
 	g.line("")
@@ -2030,8 +2034,9 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 			return g.emitLValueAddr(v.Operand)
 		}
 		val := g.emitExpr(e)
-		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), 8)
-		g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(e.Type()), val, tmpSlot)
+		tmpAlign := g.typeAlign(e.Type())
+		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), tmpAlign)
+		g.emitStoreAligned(tmpSlot, val, e.Type(), tmpAlign)
 		return tmpSlot
 
 	case *ir.ExprDeref:
@@ -2040,8 +2045,9 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 	default:
 		// For non-memory places, allocate a temporary stack slot
 		val := g.emitExpr(e)
-		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), 8)
-		g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(e.Type()), val, tmpSlot)
+		tmpAlign := g.typeAlign(e.Type())
+		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), tmpAlign)
+		g.emitStoreAligned(tmpSlot, val, e.Type(), tmpAlign)
 		return tmpSlot
 	}
 }
@@ -2190,10 +2196,11 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.OptType != nil && v.OptType.IsBoxed() {
 			return "null"
 		}
-		optSlot := g.allocaEntry(g.llvmType(v.Type()), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.Type()), optSlot)
+		optAlign := g.typeAlign(v.Type())
+		optSlot := g.allocaEntry(g.llvmType(v.Type()), optAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.Type()), optSlot, optAlign)
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.Type()), optSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Type()), optSlot, optAlign)
 		return r
 
 	case *ir.ExprLitZero:
@@ -2210,10 +2217,11 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if strings.HasPrefix(tyStr, "i") {
 			return "0"
 		}
-		zSlot := g.allocaEntry(tyStr, 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", tyStr, zSlot)
+		zAlign := g.typeAlign(v.Type())
+		zSlot := g.allocaEntry(tyStr, zAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", tyStr, zSlot, zAlign)
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, tyStr, zSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, tyStr, zSlot, zAlign)
 		return r
 
 	case *ir.ExprLocal:
@@ -2410,8 +2418,9 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if !v.EnumType.IsTagged {
 			return fmt.Sprintf("%d", v.Variant.Value)
 		}
-		eSlot := g.allocaEntry(g.llvmType(v.EnumType), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.EnumType), eSlot)
+		eAlign := g.typeAlign(v.EnumType)
+		eSlot := g.allocaEntry(g.llvmType(v.EnumType), eAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.EnumType), eSlot, eAlign)
 		tagPtr := g.newReg()
 		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0",
 			tagPtr, g.llvmType(v.EnumType), eSlot)
@@ -2421,10 +2430,10 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			dataPtr := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1",
 				dataPtr, g.llvmType(v.EnumType), eSlot)
-			g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(v.Payload.Type()), pVal, dataPtr)
+			g.emitStoreAligned(dataPtr, pVal, v.Payload.Type(), g.typeAlign(v.Payload.Type()))
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.EnumType), eSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.EnumType), eSlot, eAlign)
 		return r
 
 	case *ir.ExprConstructArray:
@@ -2438,7 +2447,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 				ep := g.newReg()
 				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0, i64 %d",
 					ep, g.llvmType(v.ArrayType), arrSlot, i)
-				g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(el.Type()), elVal, ep, g.typeAlign(el.Type()))
+				g.emitStoreAligned(ep, elVal, el.Type(), g.typeAlign(el.Type()))
 			}
 		}
 		r := g.newReg()
@@ -2446,20 +2455,21 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		return r
 
 	case *ir.ExprConstructTuple:
-		tupSlot := g.allocaEntry(g.llvmType(v.TupleType), 8)
+		tupAlign := g.typeAlign(v.TupleType)
+		tupSlot := g.allocaEntry(g.llvmType(v.TupleType), tupAlign)
 		if len(v.Elems) == 0 {
-			g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.TupleType), tupSlot)
+			g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.TupleType), tupSlot, tupAlign)
 		} else {
 			for i, el := range v.Elems {
 				elVal := g.emitExpr(el)
 				ep := g.newReg()
 				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d",
 					ep, g.llvmType(v.TupleType), tupSlot, i)
-				g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(el.Type()), elVal, ep, g.typeAlign(el.Type()))
+				g.emitStoreAligned(ep, elVal, el.Type(), g.typeAlign(el.Type()))
 			}
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.TupleType), tupSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.TupleType), tupSlot, tupAlign)
 		return r
 
 	case *ir.ExprConstructClosure:

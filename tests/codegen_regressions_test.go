@@ -400,3 +400,45 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestAlignmentLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+bind G_BYTE: u8 = u8(7)
+bind G_SHORT: i16 = i16(-123)
+
+@packed
+define PackedBytes struct [
+	tag: u8,
+	num: u64,
+	tail: i16,
+]
+
+define SmallEnum enum [
+	Byte: u8,
+	Empty,
+]
+
+bind sum_pair = fn(p: +[u8, u8]) u8: p.0 + p.1
+
+bind main = fn(): {
+	let pb = PackedBytes[tag: u8(3), num: u64(9001), tail: i16(44)]
+	let tup = +[u8(10), u8(20)]
+	let opt?: ?u16 = u16(55)
+	let e = SmallEnum.Byte(u8(9))
+	let ev = match(e):
+		when Byte(x): int(x)
+		default: 0
+	let ov = opt? ?? u16(0)
+	println("${int(G_BYTE)}:${int(G_SHORT)}:${int(pb.tag)}:${pb.num}:${int(pb.tail)}:${int(sum_pair(tup))}:${int(ov)}:${ev}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "alignment_llvm", src, release, backend)
+			if got := strings.TrimSpace(out); got != "7:-123:3:9001:44:30:55:9" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "7:-123:3:9001:44:30:55:9")
+			}
+		}
+	}
+}
