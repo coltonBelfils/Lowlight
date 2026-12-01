@@ -67,6 +67,7 @@ type ideCachedPkgDir struct {
 type ideProgEntry struct {
 	key                  ideProgBucketKey
 	discoveredRoot       string
+	manifestRoot         string
 	resolvedStdDir       string
 	resolvedTargetTriple string
 	loadedFiles          []ideCachedFileHash
@@ -422,9 +423,12 @@ func ideEntryValid(ent *ideProgEntry, overlays map[string]string) bool {
 	if startDir == "" || startDir == "." {
 		startDir = "."
 	}
+	if normCleanAbs(findProjectRoot(startDir)) != ent.manifestRoot {
+		return false
+	}
 	curRoot := ent.key.projectRoot
 	if curRoot == "" {
-		curRoot = findProjectRoot(startDir)
+		curRoot = normCleanAbs(findProjectRoot(startDir))
 	}
 	if curRoot != ent.discoveredRoot {
 		return false
@@ -552,9 +556,14 @@ func storeIDEProgCache(key ideProgBucketKey, prog *CheckedProgram, a *Analyzer, 
 		clonedDiags[i] = cloneDiagnostic(d)
 	}
 
+	entryDir := filepath.Dir(key.entryAbs)
+	if entryDir == "" || entryDir == "." {
+		entryDir = "."
+	}
 	ent := &ideProgEntry{
 		key:                  key,
 		discoveredRoot:       normCleanAbs(a.projectRoot),
+		manifestRoot:         normCleanAbs(findProjectRoot(entryDir)),
 		resolvedStdDir:       normCleanAbs(prog.StdDir),
 		resolvedTargetTriple: a.target.Triple,
 		loadedFiles:          loadedFiles,

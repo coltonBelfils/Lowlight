@@ -2614,3 +2614,44 @@ bind main = fn(): {
 		t.Fatalf("expected `if (res! as v)` with `value: int` to pass, got:\n%s", rep.Format())
 	}
 }
+
+// LOW-619
+func TestIDECacheManifest(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(dir, "main.ll")
+	subPath := filepath.Join(subDir, "mod.ll")
+	mainSrc := "import \"app/sub\"\nbind main = fn(): { println(\"${sub.val()}\") }\n"
+	subSrc := "bind val = fn() int: 42\n"
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subPath, []byte(subSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	overlays := map[string]string{mainPath: mainSrc}
+
+	// First check without lowlight.toml: with ProjectRoot set, "app/sub" fails to resolve because
+	// there is no manifest yet naming package "app".
+	rep1 := diag.NewReporter()
+	_ = sema.CheckForIDE(mainPath, overlays, dir, rep1)
+	if !rep1.HasErrors() {
+		t.Fatalf("expected import error for \"app/sub\" before lowlight.toml is created")
+	}
+
+	// Create lowlight.toml under startDir; CheckForIDE with same ProjectRoot must invalidate cache.
+	manifestPath := filepath.Join(dir, "lowlight.toml")
+	if err := os.WriteFile(manifestPath, []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep2 := diag.NewReporter()
+	_ = sema.CheckForIDE(mainPath, overlays, dir, rep2)
+	if rep2.HasErrors() {
+		t.Fatalf("expected IDE cache invalidation after creating lowlight.toml, got errors:\n%s", rep2.Format())
+	}
+}
