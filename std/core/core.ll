@@ -714,7 +714,7 @@ bind test_core_set_map_native = fn(): {
 	let m: #[string: int] = Map[string, int].new()
 	m["a"] = 1
 	m["a"] = 2
-	assert(m.len() == 1 and (m["a"] ?? 0) == 2, "m[k] = v replaces")
+	assert(m.len() == 1 and m["a"] == 2, "m[k] = v replaces")
 	assert(m.to_string() == "#[a: 2]", "map to_string")
 
 	// Keys without a `hash` method of their own.
@@ -723,7 +723,7 @@ bind test_core_set_map_native = fn(): {
 	let c = #[_CoreColor.red, _CoreColor.green, _CoreColor.red]
 	assert(c.len() == 2 and c.has(_CoreColor.green), "enum keys")
 	let d = #[_CoreId(3): "three"]
-	assert((d[_CoreId(3)] ?? "") == "three", "distinct keys")
+	assert(d[_CoreId(3)] == "three", "distinct keys")
 
 	// Replacing and removing a resource value drops it exactly once (checked by the leak counter).
 	let r = #["k": _CoreRes[name: "one".copy()]]
@@ -753,7 +753,7 @@ bind test_core_literal_in_loop = fn(): {
 		assert(xs.len() == 1 and xs[0] == r, "list literal")
 		assert(ys.len() == 2 and ys[0] == r, "list comprehension")
 		assert(zs.len() == 2 and zs.has(r + 1), "set comprehension")
-		assert(ms.len() == 1 and (ms["r"] ?? -1) == r, "map literal")
+		assert(ms.len() == 1 and ms["r"] == r, "map literal")
 	}
 }
 

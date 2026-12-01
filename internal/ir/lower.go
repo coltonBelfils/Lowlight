@@ -950,6 +950,13 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 			fl.flushStmtTemps()
 			return
 		}
+		// `c[k] = v` on a user-defined, interface-typed, or generic container is the call
+		// `c.must_set(k, own v)` or `c.insert(own k, own v)` that sema synthesized.
+		if call := fl.info(idx).IndexAssignCall; call != nil {
+			fl.lowerVoidExpr(call)
+			fl.flushStmtTemps()
+			return
+		}
 	}
 
 	targetTy := fl.info(s.Target).Type

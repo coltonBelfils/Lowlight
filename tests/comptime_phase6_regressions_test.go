@@ -35,8 +35,8 @@ const check_optional_cmp_hash = fn() string: {
 	let s: #[OptKey] = #[OptKey[val?: none], OptKey[val?: 5], OptKey[val?: 9]]
 	assert(s.contains(k0) and s.contains(k1) and s.len() == 3)
 	let m: #[OptKey: int] = #[OptKey[val?: none]: 1, OptKey[val?: 5]: 2]
-	assert((m[k0] ?? 0) == 1 and (m[k1] ?? 0) == 2)
-	"${s.len()}:${m[k0] ?? 0}"
+	assert((m.get(k0) ?? 0) == 1 and (m.get(k1) ?? 0) == 2)
+	"${s.len()}:${m.get(k0) ?? 0}"
 }
 
 // D2: Distinct reflection (comp.underlying_of[D](), .implements, .underlying) + @derive
@@ -104,7 +104,7 @@ bind main = fn(): {
 	assert(Meter(3) == Meter(3) and Meter(2) < Meter(5))
 	assert("${Label("hi")}" == "Label(hi)")
 	let dmap: #[Meter: string] = #[Meter(4): "four".copy()]
-	assert((dmap[Meter(4)] ?? "") == "four")
+	assert((dmap.get(Meter(4)) ?? "") == "four")
 
 	// C5 & C6
 	let nc = NegCode.Fail

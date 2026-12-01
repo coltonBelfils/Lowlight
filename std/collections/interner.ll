@@ -25,7 +25,7 @@ bind StringInterner.is_empty = fn(self) bool: self._names.is_empty()
 
 // Returns the id of `s`, giving it the next id if it's new.
 bind StringInterner.intern = fn(&self, s: string) int: {
-	if(self._ids[s] as id): func <- id
+	if(self._ids.get(s) as id): func <- id
 	let id = self._names.len()
 	self._names.push(s.copy())
 	self._ids.insert(s.copy(), id)
@@ -33,7 +33,7 @@ bind StringInterner.intern = fn(&self, s: string) int: {
 }
 
 // Returns the id of `s` without interning it, or `none` if it hasn't been interned.
-bind StringInterner.id_of = fn(self, s: string) ?int: self._ids[s]
+bind StringInterner.id_of = fn(self, s: string) ?int: self._ids.get(s)
 
 // Reports whether `s` has been interned.
 bind StringInterner.contains = fn(self, s: string) bool: self._ids.has(s)

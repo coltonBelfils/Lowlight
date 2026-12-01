@@ -94,8 +94,12 @@ func (fc *funcChecker) isBracketIndexableType(base types.Type, span diag.Span) b
 			}
 		}
 	}
-	if fi := fc.a.LookupMethod(base, "get", nil, span); fi != nil && len(fi.Sig.Params) == 2 {
-		return true
+	// `c[k]` on any other type is `c.must_get(k)` (see checkIndexViaMustGet); a type with only
+	// `get` still counts, so indexing it reports the missing `must_get`.
+	for _, name := range []string{"must_get", "get"} {
+		if fi := fc.a.LookupMethod(base, name, nil, span); fi != nil && len(fi.Sig.Params) == 2 {
+			return true
+		}
 	}
 	return false
 }

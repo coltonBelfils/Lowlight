@@ -2,7 +2,7 @@
 //
 // Defines the foundational interfaces wired to compiler hooks via `@lang(...)`,
 // including [`Printable`], [`Copyable`], [`Drop`], [`Hashable`], [`Equatable`],
-// [`Comparable`], [`Addable`], [`AddAssignable`], [`Iterator`], [`Iterable`], [`Collectable`], and indexing/containment
+// [`Comparable`], [`Addable`], [`AddAssignable`], [`Iterator`], [`Iterable`], [`Collectable`], and indexing/assignment/containment
 // contracts.
 
 // Types that can format themselves as a human-readable [`string`].
@@ -105,6 +105,16 @@ define Indexable[T] interface [
 	len: fn(self) int,
 	// Returns a copy of the element at `idx`, or `none` if out of bounds.
 	get: fn(self, idx: int) ?T,
+	// Returns a copy of the element at `idx`, panicking if out of bounds.
+	must_get: fn(self, idx: int) T,
+]
+
+// Sequence containers whose elements can be replaced by integer position.
+define IndexAssignable[T] interface [
+	// Replaces the element at `idx` with `val`, failing (and dropping `val`) if out of bounds.
+	set: fn(&self, idx: int, val: own T) Status,
+	// Replaces the element at `idx` with `val`, panicking if out of bounds.
+	must_set: fn(&self, idx: int, val: own T),
 ]
 
 // Associative containers indexable by hashable keys of type [`K`].
@@ -116,6 +126,14 @@ define KeyIndexable[K, V] interface [
 	has: fn(self, key: K) bool,
 	// Returns a copy of the value mapped to `key`, or `none` if absent.
 	get: fn(self, key: K) ?V,
+	// Returns a copy of the value mapped to `key`, panicking if absent.
+	must_get: fn(self, key: K) V,
+]
+
+// Associative containers that accept `c[k] = v`.
+define KeyIndexAssignable[K, V] interface [
+	// Maps `key` to `val`, replacing (and dropping) any previous value.
+	insert: fn(&self, key: own K, val: own V),
 ]
 
 // Containers supporting `when in container` pattern matching and membership tests.

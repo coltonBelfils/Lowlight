@@ -51,7 +51,7 @@ bind main = fn(): {
 	let ages = #["ada": 36, "grace": 45]
 	ages["linus"] = 21
 	println(ages.len())
-	println(ages["ada"] ?? 0)
+	println(ages.get("ada") ?? 0)
 	println(ages.has("bob"))
 	for(name, age in ages): println("$name is $age")
 	let removed? = ages.remove("grace")
@@ -69,7 +69,7 @@ linus is 21
 45
 ```
 
-Reading `m[k]` always gives an optional, because the key may be missing. Maps and sets iterate in **insertion order**, so programs behave the same on every run.
+Reading `m[k]` gives the value itself and stops the program if the key is missing, just like an out-of-range `xs[i]`. When the key may be missing, use `m.get(k)`, which gives an optional. Maps and sets iterate in **insertion order**, so programs behave the same on every run.
 
 ## Sets
 
@@ -120,7 +120,7 @@ bind main = fn(): {
 	let index = for(i, w in words) #[string: int]: MapEntry[key: w.copy(), value: i]
 	println(lengths)
 	println(unique.len())
-	println(index["Bob"] ?? -1)
+	println(index.get("Bob") ?? -1)
 }
 ```
 

@@ -106,7 +106,7 @@ const control_flow_suite = fn() int: {
 	} else: 0
 
 	let fallback = opt? ?? 0
-	blk_res + loop_val + while_res + squares[3] + uniq.len() + (m["bb"] ?? 0) + c1 + c2 + mval + opt_bonus + fallback + parse_or_default(false) + parse_or_default(true)
+	blk_res + loop_val + while_res + squares[3] + uniq.len() + (m.get("bb") ?? 0) + c1 + c2 + mval + opt_bonus + fallback + parse_or_default(false) + parse_or_default(true)
 }
 
 const OUT = control_flow_suite()
@@ -125,7 +125,7 @@ const OUT = control_flow_suite()
 	// while_res: 100
 	// squares[3]: 16
 	// uniq.len(): 3
-	// m["bb"] ?? 0: 2
+	// m.get("bb") ?? 0: 2
 	// c1 + c2: 15 + 17 = 32
 	// mval: 1000
 	// opt_bonus: 18
@@ -527,9 +527,9 @@ const OK_FN = fn(x: int) int: x + 1
 bind main = fn(): {
 	let xs = comptime {
 		let m = #["x": 10, "y": 20]
-		[(m["x"] ?? 0), (m["y"] ?? 0)]
+		[(m.get("x") ?? 0), (m.get("y") ?? 0)]
 	}
-	let n = comptime ONLY_MAP["b"] ?? 0
+	let n = comptime ONLY_MAP.get("b") ?? 0
 }
 `)
 	if rep.HasErrors() {
@@ -611,8 +611,8 @@ const test_fixes = fn() bool: {
 
 	let m = #["x": 3, "y": 5]
 	let updated = m.update("x", cl(v: &int): { v += 7 })
-	assert(updated and (m["x"] ?? 0) == 10)
-	assert(m.update("y", double_entry) and (m["y"] ?? 0) == 10)
+	assert(updated and (m.get("x") ?? 0) == 10)
+	assert(m.update("y", double_entry) and (m.get("y") ?? 0) == 10)
 	let via_with = m.with("x", read_entry) ?? 0
 	assert(via_with == 20)
 
@@ -929,19 +929,19 @@ const b10_b = fn() int: {
 const b10_c = fn() string: {
 	let m = #["a": "x"]
 	m.insert("a", "y")
-	m["a"] ?? ""
+	m.get("a") ?? ""
 }
 const b10_d = fn() int: {
 	let m = Map[string, int].new()
 	m.push(MapEntry[string, int][key: "k", value: 1])
 	m.push(MapEntry[string, int][key: "k", value: 2])
-	m["k"] ?? 0
+	m.get("k") ?? 0
 }
 const b10_comp = fn() string: {
 	let m = for(k in ["x", "y"]) #[string: string]: MapEntry[string, string][key: k.copy(), value: "${k}!"]
 	let old? = m.remove("x")
 	m.insert("y", "updated")
-	"${old? ?? ""}:${m["y"] ?? ""}:${m.len()}"
+	"${old? ?? ""}:${m.get("y") ?? ""}:${m.len()}"
 }
 const R_A = b10_a()
 const R_B = b10_b()

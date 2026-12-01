@@ -185,7 +185,7 @@ bind parse_primary = fn(arena: &Arena, st: &ParserState) ref[ExprNode]: {
 bind eval_node = fn(node: ref[ExprNode], env: #[string: float]) float:
 	match(node.kind):
 		when lit: node.num
-		when var: env[node.name] ?? panic("unbound variable: ${node.name}")
+		when var: env.get(node.name) ?? panic("unbound variable: ${node.name}")
 		when neg: {
 			let l = node.left? ?? panic("missing neg operand")
 			-eval_node(l, env)

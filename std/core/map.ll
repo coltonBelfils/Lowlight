@@ -120,6 +120,18 @@ const Map[K, V].get = fn(self, key: K) ?V: {
 	unsafe self.entries[idx].val.copy()
 }
 
+// Returns a copy of the value mapped to `key`, like [`Map.get`], for a key known to be present.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+const Map[K, V].must_get = fn(self, key: K) V: {
+	let h = key.hash()
+	let idx = self._find_entry(key, h)
+	if(idx < 0): panic("Map.must_get: key not found")
+	unsafe self.entries[idx].val.copy()
+}
+
 // Internal helper that compacts tombstoned slots and rebuilds the bucket table at `new_bcap`.
 const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 	if(self.len < self.ent_len): {

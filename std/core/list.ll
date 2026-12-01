@@ -145,6 +145,17 @@ const List[T].get = fn(self, idx: int) ?T: {
 	unsafe self.data[idx].copy()
 }
 
+// Returns a copy of the element at `idx`, like [`List.get`], for an index known to be valid.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const List[T].must_get = fn(self, idx: int) T: {
+	if(idx < 0 or idx >= self.len):
+		panic("List.must_get: index $idx out of bounds for length ${self.len}")
+	unsafe self.data[idx].copy()
+}
+
 // Replaces the element at `idx` with `val`, dropping the previous element. `xs[idx] = val` is the
 // form that panics on a bad index.
 //
@@ -154,12 +165,28 @@ const List[T].set = fn(&self, idx: int, val: own T) Status: {
 	if(idx < 0 or idx >= self.len): func <- err(
 		Error.new("List.set: index $idx out of bounds for length ${self.len}")
 	)
+	self._set_at(idx, own val)
+	value
+}
+
+// Replaces the element at `idx` with `val`, like [`List.set`], for an index known to be valid.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const List[T].must_set = fn(&self, idx: int, val: own T): {
+	if(idx < 0 or idx >= self.len):
+		panic("List.must_set: index $idx out of bounds for length ${self.len}")
+	self._set_at(idx, own val)
+}
+
+// Drops the element at `idx` and writes `val` in its place. Assumes `0 <= idx < len`.
+const List[T]._set_at = fn(&self, idx: int, val: own T): {
 	let data = self._data_mut()
 	unsafe {
 		let _ = ptr_read(ptr_add(data, idx))
 		ptr_write(ptr_add(data, idx), own val)
 	}
-	value
 }
 
 // Moves the elements at `idx..len` one slot right and puts `item` at `idx` (`idx == len`
@@ -545,6 +572,11 @@ bind test_list_set_and_reserve = fn(): {
 	assert(ss.set(-1, "OOB_NEG").is_err(), "List[string] set(-1) drops val cleanly")
 	assert(ss.set(2, "OOB_HI").is_err(), "List[string] set(2) drops val cleanly")
 	assert(ss.get(0) == "ALPHA" and ss.get(1) == "BETA", "List[string] set values")
+
+	xs.must_set(1, 200)
+	assert(xs.must_get(1) == 200, "must_set updated value")
+	ss.must_set(0, "alpha_again")
+	assert(ss.must_get(0) == "alpha_again", "List[string] must_set drops the old value")
 }
 
 @test("List insert, remove, and swap_remove (Plain and Resource)")

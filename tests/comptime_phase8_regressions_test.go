@@ -65,7 +65,7 @@ define BoxInt struct [
 	val: int,
 ]
 
-bind BoxInt.get = fn(&self, idx: int) int: {
+bind BoxInt.must_get = fn(&self, idx: int) int: {
 	self.val += idx
 	self.val
 }

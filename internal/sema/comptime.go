@@ -5327,6 +5327,14 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return wrap(val), okSig()
 
 	case *ast.IndexExpr:
+		// `c[k]` on a map or an `Indexable` / `KeyIndexable` type is the checker's `c.must_get(k)`.
+		if inf := s.infoFor(v); inf != nil && inf.IndexCall != nil {
+			val, sig := s.evalExpr(inf.IndexCall)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			return wrap(val), okSig()
+		}
 		bv, sig := s.evalExpr(v.Base)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -6312,6 +6320,41 @@ func unwrapFallbackOrUnwind(val *ctVal, _ *ast.UnwindStmt, _ *ctState) (*ctVal, 
 }
 
 func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
+	// `c[k] = v` on a user-defined, interface-typed, or generic container is the checker's
+	// `c.must_set(k, own v)` / `c.insert(own k, own v)` call.
+	if idx, isIdx := as.Target.(*ast.IndexExpr); isIdx {
+		if inf := s.infoFor(idx); inf != nil && inf.IndexAssignCall != nil {
+			if _, sig := s.evalExpr(inf.IndexAssignCall); sig.kind != sigNone {
+				return nil, sig
+			}
+			return newCtVoid(), okSig()
+		}
+		// Built-in `m[k] = v` is `m.insert(own k, own v)`, as at run time.
+		if as.Op == token.Assign && as.FallbackUnwind == nil {
+			if baseInf := s.infoFor(idx.Base); baseInf != nil {
+				if _, isMap := types.CollView(baseInf.Type).(*types.Map); isMap {
+					if insFn := s.a.LookupMethod(baseInf.Type, "insert", nil, as.Span); insFn != nil {
+						pl, sig := s.evalPlace(idx.Base)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						kv, sig := s.evalExpr(idx.Index)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						vv, sig := s.evalExpr(as.Value)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						if _, sig := s.callFuncInstance(insFn, []ctArg{{place: &pl}, {val: kv.clone()}, {val: vv.clone()}}, as.Span); sig.kind != sigNone {
+							return nil, sig
+						}
+						return newCtVoid(), okSig()
+					}
+				}
+			}
+		}
+	}
 	if as.IsUnpack {
 		val, sig := s.evalExpr(as.Value)
 		if sig.kind != sigNone {

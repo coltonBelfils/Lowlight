@@ -203,7 +203,7 @@ define Url struct [
 ]
 
 // Returns the parsed query parameter value for `key`, or `none` if absent.
-bind Url.query_param = fn(self, key: string) ?string: self.query[key]
+bind Url.query_param = fn(self, key: string) ?string: self.query.get(key)
 
 // Returns the default port of a URL scheme: `80` for `http` and `ws`, `443` for
 // `https` and `wss`, and `0` for unknown schemes.
@@ -668,7 +668,7 @@ bind Request.set_header = fn(&self, name: string, value: string): self.headers.s
 bind Request.add_header = fn(&self, name: string, value: string): self.headers.add(name, value)
 
 // Returns the URL query parameter value for `name`, or `none` if absent.
-bind Request.query_param = fn(self, name: string) ?string: self.query[name]
+bind Request.query_param = fn(self, name: string) ?string: self.query.get(name)
 
 const _strip_crlf = fn(s: string) string: {
 	let has_bad = false

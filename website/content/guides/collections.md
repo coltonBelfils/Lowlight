@@ -13,7 +13,7 @@ group: Core ideas
 |---|---|---|
 | an ordered sequence that grows | `[T]` (`List[T]`) | `push`, `pop`, `insert`, `remove`; `xs[i]` panics out of range, `xs.get(i)` doesn't |
 | a fixed number of elements, inline | `[N: T]` (`Array[T]`) | no allocation; size is part of the type |
-| lookup by key | `#[K: V]` (`Map[K, V]`) | `K` must be `Hashable`; `m[k]` is `?V` |
+| lookup by key | `#[K: V]` (`Map[K, V]`) | `K` must be `Hashable`; `m[k]` traps when absent, `m.get(k)` is `?V` |
 | membership | `#[T]` (`Set[T]`) | `T` must be `Hashable` |
 | a span of numbers or characters | `a..b`, `a..=b` (`Range[T]`) | plain value; no allocation |
 | a fixed group of different types | `+[A, B]` (tuple) | access with `.0`, `.1`; unpack with `unpack` |
@@ -57,7 +57,7 @@ bind main = fn(): {
 	let by_index = for(i, n in nums) #[int: int]: MapEntry[key: n, value: i]
 	println(big)
 	println(set.len())
-	println(by_index[9] ?? -1)
+	println(by_index.get(9) ?? -1)
 }
 ```
 

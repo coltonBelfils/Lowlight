@@ -1477,16 +1477,16 @@ bind main = fn(): {
 
 	let k1 = "alpha"
 	let m1 = #[k1: { let x = 100; x + 1 }]
-	assert((m1["alpha"] ?? -1) == 101)
+	assert((m1.get("alpha") ?? -1) == 101)
 
 	let ka = "first"
 	let kb = "second"
 	let m2 = #[ka: { 11 }, kb: { let y = 20; y + 2 }]
-	assert((m2["first"] ?? -1) == 11 and (m2["second"] ?? -1) == 22)
+	assert((m2.get("first") ?? -1) == 11 and (m2.get("second") ?? -1) == 22)
 
 	let ik = 9
 	let m3 = #[5: 10, ik: { let n = 6; n * 7 }]
-	assert((m3[5] ?? -1) == 10 and (m3[ik] ?? -1) == 42)
+	assert((m3.get(5) ?? -1) == 10 and (m3.get(ik) ?? -1) == 42)
 
 	let v_lbl = [(blk: { if (true): blk <- 77; 0 })]
 	assert(v_lbl[0] == 77)

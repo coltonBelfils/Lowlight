@@ -144,7 +144,7 @@ bind main = fn() int: {
 	// M5: index-vs-generic call disambiguation on Distinct/Struct (`get`), Ref, and StackArray collections.
 	_, repIdx := checkComptimeSrc(t, `
 define FnBox [fn() int]
-bind FnBox.get = fn(self, i: int) fn() int: self.underlying()[i]
+bind FnBox.must_get = fn(self, i: int) fn() int: self.underlying()[i]
 bind call_distinct_vec = fn(box: FnBox) int: box[0]()
 bind call_ref_vec = fn(r: ref[[fn() int]]) int: r[0]()
 bind call_arr = fn(arr: [1: fn() int]) int: arr[0]()

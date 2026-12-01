@@ -4603,6 +4603,23 @@ func (a *Analyzer) instantiateGenericFuncWithDerive(tmpl *GenericFuncTemplate, t
 	return fi
 }
 
+// hasUserMustGet reports whether a user-defined struct or distinct type that structurally looks
+// indexable (`len` + `get`) also defines the `must_get` that `Indexable` and `KeyIndexable` require.
+// Built-in collections and strings always define it in std/core.
+func (a *Analyzer) hasUserMustGet(concrete types.Type) bool {
+	switch v := types.CollView(concrete).(type) {
+	case *types.Struct:
+		if v.Lang == "list" || v.Lang == "array" {
+			return true
+		}
+	case *types.Distinct:
+	default:
+		return true
+	}
+	fi := a.LookupMethod(concrete, "must_get", nil, diag.Span{})
+	return fi != nil && len(fi.Sig.Params) == 2
+}
+
 func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Type, span diag.Span, contextName string) {
 	if tp.IsConst {
 		return
@@ -4678,7 +4695,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 	}
 	if a.Prog.GenIfaceIndexable != nil && strings.HasPrefix(ifc.Name, a.Prog.GenIfaceIndexable.Decl.Name) {
-		if a.isIndexableType(concrete) {
+		if a.isIndexableType(concrete) && a.hasUserMustGet(concrete) {
 			itemTy := a.indexableItemType(concrete)
 			for _, m := range ifc.Methods {
 				if m.Name == "get" {
@@ -4693,7 +4710,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 	}
 	if a.Prog.GenIfaceKeyIndexable != nil && strings.HasPrefix(ifc.Name, a.Prog.GenIfaceKeyIndexable.Decl.Name) {
-		if a.isKeyIndexableType(concrete) {
+		if a.isKeyIndexableType(concrete) && a.hasUserMustGet(concrete) {
 			keyTy, valTy := a.keyIndexableTypes(concrete)
 			for _, m := range ifc.Methods {
 				if m.Name == "get" && len(m.Params) == 1 {

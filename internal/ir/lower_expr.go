@@ -452,7 +452,7 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		// plain `u.city` reads in-place!
 		return inf.IsOptChain || (inf.EnumVariant != nil && inf.EnumType != nil && inf.EnumType.IsTagged)
 	case *ast.IndexExpr:
-		if inf != nil && inf.TargetFunc != nil {
+		if inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
 			return true
 		}
 		// `map[k]` clones `?V`, whereas `vec[i]` / `arr[i]` reads in-place!
@@ -509,7 +509,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		return fl.isAddressable(mBase)
 	case *ast.IndexExpr:
-		if inf := fl.info(v); inf != nil && inf.TargetFunc != nil {
+		if inf := fl.info(v); inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
 			return false
 		}
 		baseTy := fl.info(v.Base).Type

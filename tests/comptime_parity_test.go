@@ -36,7 +36,7 @@ const compute_map_set_summary = fn() string: {
 	let u = s1.union(s2).to_list()
 	let d = s1.difference(s2).to_list()
 	let i = s1.intersection(s2).to_list()
-	"${m["alpha"] ?? 0}:${u.len()}:${d.len()}:${i.len()}"
+	"${m.get("alpha") ?? 0}:${u.len()}:${d.len()}:${i.len()}"
 }
 
 const compute_shared = fn() string: {
@@ -150,13 +150,13 @@ const compute_summary = fn() string: {
 	let pl = type.is_plain[Key]()
 	let err_msg = Error.new("bad").wrap("io").summary()
 	let rem_str = removed.to_string()
-	let m_str = m[Key[k: 1]] ?? []
+	let m_str = m.get(Key[k: 1]) ?? []
 	// B10: Map[string, string] remove, push, overwrite
 	let sm = #["a": "one", "b": "two"]
 	sm.insert("a", "ONE")
 	sm.push(MapEntry[string, string][key: "c", value: "three"])
 	let srem? = sm.remove("b")
-	let sm_out = "${sm["a"] ?? ""}:${srem? ?? ""}:${sm["c"] ?? ""}:${sm.len()}"
+	let sm_out = "${sm.get("a") ?? ""}:${srem? ?? ""}:${sm.get("c") ?? ""}:${sm.len()}"
 	"$f_str|$rem_str|$m_str|$sz:$al:$pl|$err_msg|$sm_out"
 }
 

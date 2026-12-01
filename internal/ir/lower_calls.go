@@ -55,11 +55,30 @@ func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) 
 		fl.tc.visit(p.Type)
 		switch p.Mode {
 		case types.ModeMut:
+			operand := arg
 			if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-				out[i] = fl.lowerLValueAddrMut(u.Operand)
-			} else {
-				out[i] = fl.lowerLValueAddrMut(arg)
+				operand = u.Operand
 			}
+			addr := fl.lowerLValueAddrMut(operand)
+			// Concrete value passed to a `&Interface` parameter: wrap its address in a non-owning
+			// interface value on the stack and pass that slot's address, so the callee's method
+			// calls mutate the caller's value through the vtable.
+			if ifc, isIfc := p.Type.(*types.Interface); isIfc {
+				if opTy := fl.info(operand).Type; opTy != nil && !opTy.Equals(ifc) {
+					if _, opIsIfc := opTy.(*types.Interface); !opIsIfc {
+						fl.tc.visit(ifc)
+						tmp := fl.allocSlot("_ll_ifcm", ifc)
+						fl.assignLocal(tmp, &ExprBoxInterface{
+							IfcType:      ifc,
+							ConcreteType: opTy,
+							Value:        addr,
+							Owned:        false,
+						})
+						addr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: ifc}}
+					}
+				}
+			}
+			out[i] = addr
 		case types.ModeOwn:
 			out[i] = fl.lowerExprOwned(arg, p.Type)
 		case types.ModeRead:

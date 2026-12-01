@@ -793,7 +793,7 @@ An array can be passed where a read-only `[T]` is expected.
 
 **Sets** `#[T]` (`Set[T]`): unordered unique elements; `T` must be `Hashable`. Literal `#[1, 2, 3]`; `#[]` needs a type from context.
 
-**Maps** `#[K: V]` (`Map[K, V]`): hash maps that iterate in insertion order; `K` must be `Hashable`. Literal `#["a": 1, "b": 2]`; `#[]` needs a type from context. `m[k]` means `m.get(k)` and yields `?V`. `m[k] = v` means `m.insert(k, v)`. Iterating a map yields `MapEntry[K, V]` values (fields `key` and `value`), or two variables with `for(k, v in m)`.
+**Maps** `#[K: V]` (`Map[K, V]`): hash maps that iterate in insertion order; `K` must be `Hashable`. Literal `#["a": 1, "b": 2]`; `#[]` needs a type from context. `m[k]` is the value itself and **traps** when `k` is absent (it means `m.must_get(k)`); `m.get(k)` yields `?V`. `m[k] = v` means `m.insert(k, v)`. Iterating a map yields `MapEntry[K, V]` values (fields `key` and `value`), or two variables with `for(k, v in m)`.
 
 **Tuples** `+[A, B, ...]`: fixed groups of two or more values of any types, stored inline. Literal `+[1, "a"]`. Elements are accessed by position, `t.0` and `t.1`; `t[0]` is not allowed. Unpack with `let a, b = unpack t` ([§4.2](#42-bind-const-and-let)). A tuple is plain if all its elements are, and is `Printable` (as `+[1, a]`), equatable, and `Hashable` when all its elements are.
 
@@ -1226,7 +1226,7 @@ A package that declares a top-level `main` is a program; one that doesn't is a l
 > - Operands are evaluated left to right, once.
 > - Integer arithmetic wraps; division by zero and out-of-range shifts trap.
 > - `==` and `<` work on numbers, strings, and types that implement `Equatable` / `Comparable`; structs and enums get them from `@derive` or a hand-written method.
-> - `xs[i]` traps when out of range; `xs.get(i)` returns `?T`. `m[k]` on a map is always `?V`.
+> - `c[k]` is the element itself and traps when it is absent, on every container (lists, arrays, strings, maps, and user types); `c.get(k)` is the optional form.
 > - `a?.b` reaches through an optional; `x ?? fallback` supplies a default for an optional or a result.
 
 ### 5.1 Evaluation order and precedence
@@ -1320,14 +1320,16 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 |---|---|---|
 | `xs[i]` | list `[T]`, array `[N: T]` | the element; **traps** unless `0 <= i < len`; assignable when `xs` is mutable |
 | `s[i]` | `string` | the byte at offset `i`, a `u8`; **traps** when out of range |
-| `m[k]` | map `#[K: V]` | `?V` (same as `m.get(k)`); assignment `m[k] = v` inserts or replaces |
-| `c[i]` | a type implementing `Indexable[T]` | `?T`, via `c.get(i)` |
-| `c[k]` | a type implementing `KeyIndexable[K, V]` | `?V`, via `c.get(k)` |
+| `m[k]` | map `#[K: V]` | a copy of the value, via `m.must_get(k)`; **traps** when `k` is absent; assignment `m[k] = v` inserts or replaces |
+| `c[i]` | a type implementing `Indexable[T]` | a copy of the element, via `c.must_get(i)`; assignment `c[i] = v` calls `c.must_set(i, v)` (`IndexAssignable[T]`) |
+| `c[k]` | a type implementing `KeyIndexable[K, V]` | a copy of the value, via `c.must_get(k)`; assignment `c[k] = v` calls `c.insert(k, v)` (`KeyIndexAssignable[K, V]`) |
 | `p[i]` | `ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
 | `xs[lo..hi]`, `xs[lo..=hi]` | list, array, string | the elements from `lo` up to `hi`; **traps** unless `0 <= lo <= hi <= len` |
 | `xs[..hi]`, `xs[lo..]` | list, array, string | a missing bound is `0` or `len` |
 
-The index must be an `int` (or an integer literal). A slice of a list or array is a read-only view of the original elements; a slice of a string is a `string`.
+`[]` means one thing everywhere: the element itself, trapping when it is absent; `.get(k)` is the optional form. On lists, arrays, and strings the element is read and assigned in place. On maps and user types `c[k]` is a copy returned by `must_get`, so it can't be changed in place: `m[k].push(x)`, `m[k].field = v`, and `m[k] += 1` are compile errors (assign the whole element, or use a method such as `Map.update`). In `c[k] = v`, the key and the value are moved into the container.
+
+The index of a list, array, or string must be an `int` (or an integer literal). A slice of a list or array is a read-only view of the original elements; a slice of a string is a `string`.
 
 ### 5.8 Optional chaining and fallback
 
@@ -2236,7 +2238,7 @@ The `std/test` assertions are listed in [§13](#13-the-standard-library).
 
 > **At a glance**
 > - `std/core` is imported into every file automatically, unqualified.
-> - It defines the interfaces that give meaning to operators, loops, and interpolation: `Printable`, `Equatable`, `Comparable`, `Addable`, `AddAssignable`, `Hashable`, `Copyable`, `Drop`, `Iterable`, `Iterator`, `Collectable`, `Indexable`, `KeyIndexable`, `Containable`.
+> - It defines the interfaces that give meaning to operators, loops, and interpolation: `Printable`, `Equatable`, `Comparable`, `Addable`, `AddAssignable`, `Hashable`, `Copyable`, `Drop`, `Iterable`, `Iterator`, `Collectable`, `Indexable`, `IndexAssignable`, `KeyIndexable`, `KeyIndexAssignable`, `Containable`.
 > - It provides the collection types behind `[T]`, `#[T]`, `#[K: V]`, `[N: T]`, and `lo..hi`, plus `Result[T]`, `Status`, `Error`, and the methods on primitive types.
 
 The prelude is ordinary Lowlight source in `std/core`. Where the language relies on a prelude declaration, the declaration is marked `@lang("hook")`. The compiler finds language features through these hooks rather than through names.
@@ -2256,8 +2258,10 @@ The prelude is ordinary Lowlight source in `std/core`. Where the language relies
 | `Iterator[T]` | `next: fn(&self) ?T` | `iterator` | stepping through `for` and `while` loops |
 | `Iterable[T]` | `iter: fn(self) Iterator[T]` | `iterable` | `for(x in v)` over any type |
 | `Collectable[T]` | `push: fn(&self, item: own T)` | `collectable` | the collection a `for` loop builds |
-| `Indexable[T]` | `len: fn(self) int`, `get: fn(self, idx: int) ?T` | `indexable` | `v[i]` on user types |
-| `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V` | `key_indexable` | `v[k]` on user types |
+| `Indexable[T]` | `len: fn(self) int`, `get: fn(self, idx: int) ?T`, `must_get: fn(self, idx: int) T` (panics when out of range) | `indexable` | `v[i]` on user types |
+| `IndexAssignable[T]` | `set: fn(&self, idx: int, val: own T) Status`, `must_set: fn(&self, idx: int, val: own T)` (panics when out of range) | — | `v[i] = x` on user types |
+| `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V`, `must_get: fn(self, key: K) V` (panics when absent) | `key_indexable` | `v[k]` on user types |
+| `KeyIndexAssignable[K, V]` | `insert: fn(&self, key: own K, val: own V)` | — | `v[k] = x` on user types |
 | `Containable[T]` | `contains: fn(self, item: T) bool` | `containable` | `when in v:` patterns |
 
 The prelude also binds `list`, `array`, `set`, `map`, and `range` hooks to the types `List`, `Array`, `Set`, `Map`, and `Range`, which implement `[T]`, `[N: T]`, `#[T]`, `#[K: V]`, and `lo..hi`. Implementing an interface's methods on your own type is all it takes for that type to work with the corresponding syntax.
@@ -2346,6 +2350,7 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 | `is_empty()` | `bool` | `len() == 0` |
 | `byte_at(i)` · `s[i]` | `u8` | byte at offset `i`; traps when out of range |
 | `get(i)` · `get_byte(i)` | `?u8` | byte at offset `i`, or `none` |
+| `must_get(i)` | `u8` | byte at offset `i`; traps when out of range |
 | `bytes()` · `chars()` | `[u8]` · `[char]` | the bytes, or the decoded characters |
 | `starts_with(p)` · `ends_with(p)` · `contains(sub)` | `bool` | substring tests |
 | `index_of(sub)` | `?int` | byte offset of the first occurrence |
@@ -2371,17 +2376,18 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 | `push(x)` · `pop() ?T` · `insert(i, x) Status` · `remove(i) ?T` · `swap_remove(i) ?T` | add and remove; an index out of range is a failure or `none` |
 | `must_insert(i, x)` · `must_remove(i) T` · `must_swap_remove(i) T` | the same for an index known to be valid; trap when out of range |
 | `get(i) ?T` · `set(i, x) Status` | checked access (`xs[i]` and `xs[i] = x` trap instead) |
+| `must_get(i) T` · `must_set(i, x)` | `get` and `set` for an index known to be valid; trap when out of range |
 | `first() ?T` · `last() ?T` · `index_of(x) ?int` | ends of the list; position of the first element equal to `x` |
 | `swap(i, j)` · `truncate(n)` · `extend(own other)` | exchange two elements (traps when out of range); drop elements past `n`; move all of `other` onto the end |
 | `reserve(n)` · `resize(n, v)` · `clear()` | capacity and length |
 | `contains(x)` | membership (`T` must support `==`) |
 | `copy()` · `to_string()` · `iter()` | |
 
-**Array** `[N: T]`: `len()`, `is_empty()`, `get(i) ?T`, `contains(x)`, `to_string()`, `iter()`.
+**Array** `[N: T]`: `len()`, `is_empty()`, `get(i) ?T`, `must_get(i) T` (traps when out of range), `contains(x)`, `to_string()`, `iter()`.
 
 **Set** `#[T]`: `Set[T].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `insert(x) bool` (false if already present), `has(x)` / `contains(x)`, `remove(x) bool`, `clear()`, `to_list()`, `copy()`, `to_string()`, `iter()`. Set algebra returns new sets of copied elements: `union(other)`, `intersection(other)`, `difference(other)`; `is_subset(other) bool`.
 
-**Map** `#[K: V]`: `Map[K, V].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `get(k) ?V`, `has(k)` / `contains(k)`, `insert(k, v)`, `remove(k) ?V`, `clear()`, `keys() [K]`, `values() [V]`, `entries() [MapEntry[K, V]]` (all in insertion order), `copy()`, `to_string()`, `iter()`. `get_or_insert(k, v) V` inserts `v` when `k` is absent and returns a copy of the value; `update(k, f) bool` runs `f: cl(&V)` on the value in place, and `with(k, f) ?R` lends the value read-only to `f: cl(V) R` and returns its result; neither copies the value, so they work for values that can't be copied.
+**Map** `#[K: V]`: `Map[K, V].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `get(k) ?V`, `must_get(k) V` (traps when `k` is absent), `has(k)` / `contains(k)`, `insert(k, v)`, `remove(k) ?V`, `clear()`, `keys() [K]`, `values() [V]`, `entries() [MapEntry[K, V]]` (all in insertion order), `copy()`, `to_string()`, `iter()`. `get_or_insert(k, v) V` inserts `v` when `k` is absent and returns a copy of the value; `update(k, f) bool` runs `f: cl(&V)` on the value in place, and `with(k, f) ?R` lends the value read-only to `f: cl(V) R` and returns its result; neither copies the value, so they work for values that can't be copied.
 
 **Range** `Range[T]`: `contains(x)`, `is_empty()`, `len()`, `to_string()`, `iter()`.
 
@@ -3144,7 +3150,8 @@ A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract
 | Unwrap error | `called Result.unwrap_err on a value` | `Result.unwrap_err()` |
 | Assertion | `assertion failed`, or the given message | `assert(cond)`, `assert(cond, msg)` |
 | Invalid character | `invalid char code point N` | `char(n)` with `n` outside the Unicode scalar values |
-| List index | `List.must_insert: index I out of bounds for length L` (also `List.must_remove`, `List.must_swap_remove`) | `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller |
+| List index | `List.must_insert: index I out of bounds for length L` (also `List.must_get`, `List.must_set`, `List.must_remove`, `List.must_swap_remove`, `Array.must_get`, `string.must_get`) | `must_get`, `must_set`, `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller (`<interface call>` when reached through `Indexable`) |
+| Missing key | `Map.must_get: key not found` (also `Pool.must_get: handle N is out of bounds or stale`) | `Map.must_get`, `Pool.must_get`, attributed to the caller |
 | Out of memory | `out of memory (requested N bytes)` | any allocation; aborts the process ([§19](#19-the-runtime-contract)) |
 
 Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-arithmetic)).

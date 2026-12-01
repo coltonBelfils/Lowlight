@@ -1325,6 +1325,13 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 		fc.checkUnalignedPackedFieldAddr(place, action)
 	}
 	if !isLval {
+		if ie := fc.copiedIndexIn(place); ie != nil {
+			baseTy := fc.a.infoFor(ie.Base).Type
+			fc.a.Rep.ErrorWithHint(place.GetSpan(),
+				fmt.Sprintf("cannot %s an element of %s in place: `c[k]` on it is a copy returned by `must_get`", action, baseTy.String()),
+				"assign the whole element with `c[k] = v`, or use a method that updates in place, such as `Map.update(k, f)`")
+			return nil
+		}
 		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s temporary rvalue expression", action)
 		return nil
 	}
@@ -1370,6 +1377,9 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		return fc.analyzePlace(v.Base)
 
 	case *ast.IndexExpr:
+		if fc.a.infoFor(v).IndexCall != nil {
+			return nil, false, false, "copied element"
+		}
 		baseTy := fc.a.infoFor(v.Base).Type
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			return nil, true, true, ""
@@ -1402,6 +1412,35 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		}
 	}
 	return nil, false, false, "rvalue expression"
+}
+
+// copiedIndexIn returns the `c[k]` index expression a place goes through when that element is a
+// copy (`c` is a map or an `Indexable` / `KeyIndexable` type), or nil.
+func (fc *funcChecker) copiedIndexIn(e ast.Expr) *ast.IndexExpr {
+	for e != nil {
+		switch v := e.(type) {
+		case *ast.IndexExpr:
+			if fc.a.infoFor(v).IndexCall != nil {
+				return v
+			}
+			e = v.Base
+		case *ast.MemberExpr:
+			e = fc.a.resolvedMemberBase(v)
+		case *ast.UnsafeExpr:
+			e = v.Expr
+		case *ast.CallExpr:
+			// Only field and element projections (`struct.field`, `seq.elem`) keep the place.
+			callInf := fc.a.infoFor(v)
+			if callInf == nil || callInf.MethodRecv == nil ||
+				(callInf.BuiltinName != "struct.field" && callInf.BuiltinName != "seq.elem") {
+				return nil
+			}
+			e = callInf.MethodRecv
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
@@ -2389,6 +2428,9 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				}
 			}
 			return types.TypeVoid
+		}
+		if !isBuiltinIndexBase(baseTy) {
+			return fc.checkIndexAssign(s, idx, baseTy)
 		}
 	}
 
@@ -4361,16 +4403,16 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		}
 
 	case *types.Map:
-		kTy := fc.checkExprExpect(idx.Index, v.Key, true)
-		fc.verifyAssignable(kTy, v.Key, idx.Index, idx.Index.GetSpan(), "map lookup key")
 		if !fc.a.supportsCopy(v.Value) {
-			fc.a.Rep.Errorf(idx.Span, "map value type %s does not support `.copy()` for `m[k]` lookup", v.Value.String())
-		} else {
-			fc.a.requireCollMethod(baseTy, "get", idx.Span)
+			_ = fc.checkExprExpect(idx.Index, v.Key, true)
+			fc.a.Rep.ErrorWithHint(idx.Span,
+				fmt.Sprintf("map value type %s does not support `.copy()` for `m[k]` lookup", v.Value.String()),
+				"borrow the value in place with `m.with(k, f)` or `m.update(k, f)`")
+			inf.Type = types.TypeInvalid
+			return types.TypeInvalid
 		}
-		res := types.NewOptional(v.Value)
-		inf.Type = res
-		return res
+		fc.a.requireCollMethod(baseTy, "must_get", idx.Span)
+		return fc.checkIndexViaMustGet(idx, baseTy)
 
 	case *types.Ptr:
 		if fc.unsafeDepth == 0 {
@@ -4397,60 +4439,130 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		}
 
 	case *types.Interface:
-		if fc.a.isIndexableType(v) {
-			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
-			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "indexable index")
-			itemTy := fc.a.indexableItemType(v)
-			res := types.NewOptional(itemTy)
-			inf.Type = res
-			return res
-		}
-		if fc.a.isKeyIndexableType(v) {
-			keyTy, valTy := fc.a.keyIndexableTypes(v)
-			kTy := fc.checkExprExpect(idx.Index, keyTy, true)
-			fc.verifyAssignable(kTy, keyTy, idx.Index, idx.Index.GetSpan(), "key_indexable key")
-			res := types.NewOptional(valTy)
-			inf.Type = res
-			return res
+		if fc.a.isIndexableType(v) || fc.a.isKeyIndexableType(v) {
+			return fc.checkIndexViaMustGet(idx, baseTy)
 		}
 
 	case *types.TypeParamVar:
 		for _, b := range v.Bounds {
-			if fc.a.isIndexableType(b) {
-				kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
-				fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "indexable index")
-				itemTy := fc.a.indexableItemType(b)
-				res := types.NewOptional(itemTy)
-				inf.Type = res
-				return res
-			}
-			if fc.a.isKeyIndexableType(b) {
-				keyTy, valTy := fc.a.keyIndexableTypes(b)
-				kTy := fc.checkExprExpect(idx.Index, keyTy, true)
-				fc.verifyAssignable(kTy, keyTy, idx.Index, idx.Index.GetSpan(), "key_indexable key")
-				res := types.NewOptional(valTy)
-				inf.Type = res
-				return res
+			if fc.a.isIndexableType(b) || fc.a.isKeyIndexableType(b) {
+				return fc.checkIndexViaMustGet(idx, baseTy)
 			}
 		}
 	}
 
-	if fi := fc.a.LookupMethod(baseTy, "get", nil, idx.Span); fi != nil && len(fi.Sig.Params) == 2 {
-		if fi.Sig.Params[0].Mode == types.ModeMut {
-			_ = fc.checkMutablePlace(idx.Base, "mutable index receiver")
-		}
-		kTy := fc.checkExprExpect(idx.Index, fi.Sig.Params[1].Type, true)
-		fc.verifyAssignable(kTy, fi.Sig.Params[1].Type, idx.Index, idx.Index.GetSpan(), "index")
-		inf.TargetFunc = fi
-		fc.checkFuncConstAndComptimeAccess(fi, idx.Span)
-		retTy := fc.a.ensureFuncRetResolved(fi, idx.Span)
-		inf.Type = retTy
-		return retTy
+	if fc.hasIndexMethod(baseTy, "must_get") || fc.hasIndexMethod(baseTy, "get") {
+		return fc.checkIndexViaMustGet(idx, baseTy)
 	}
 
 	fc.a.Rep.Errorf(idx.Span, "cannot index value of type %s", baseTy.String())
 	inf.Type = types.TypeInvalid
 	return types.TypeInvalid
+}
+
+// isBuiltinIndexBase reports whether `c[k]` on `t` is a built-in element access (lists, arrays,
+// strings, tuples, raw pointers) or the built-in map shorthand, rather than a call to the
+// `Indexable` / `IndexAssignable` / `KeyIndexable` / `KeyIndexAssignable` methods.
+func isBuiltinIndexBase(t types.Type) bool {
+	if r, ok := t.(*types.Ref); ok {
+		t = r.Elem
+	}
+	switch v := types.CollView(t).(type) {
+	case *types.Vector, *types.StackArray, *types.Ptr, *types.Map, *types.Tuple:
+		return true
+	case *types.Primitive:
+		return v.Kind == types.PrimString
+	case *types.Struct:
+		return v.Lang == "list" || v.Lang == "array"
+	case *types.Distinct:
+		_, isTup := v.Base.(*types.Tuple)
+		return isTup
+	}
+	return t == types.TypeInvalid
+}
+
+// checkIndexAssign checks `c[k] = v` on a user-defined, interface-typed, or generic container as
+// the call `c.must_set(k, own v)` (`IndexAssignable`, trapping when out of range) or
+// `c.insert(own k, own v)` (`KeyIndexAssignable`).
+func (fc *funcChecker) checkIndexAssign(s *ast.AssignStmt, idx *ast.IndexExpr, baseTy types.Type) types.Type {
+	ownArg := func(e ast.Expr) ast.Expr {
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.KwOwn {
+			return e
+		}
+		return &ast.UnaryExpr{Op: token.KwOwn, Operand: e, Span: e.GetSpan()}
+	}
+	var method string
+	var args []ast.Expr
+	switch {
+	case fc.hasIndexMethod(baseTy, "must_set"):
+		method, args = "must_set", []ast.Expr{idx.Index, ownArg(s.Value)}
+	case fc.hasIndexMethod(baseTy, "insert"):
+		method, args = "insert", []ast.Expr{ownArg(idx.Index), ownArg(s.Value)}
+	default:
+		_ = fc.checkExpr(idx.Index, true)
+		_ = fc.checkExpr(s.Value, true)
+		fc.a.Rep.ErrorWithHint(s.Span,
+			fmt.Sprintf("cannot assign to `c[k]` on %s: it defines neither `must_set` nor `insert`", baseTy.String()),
+			"implement `IndexAssignable` (`set`, `must_set`) for positions or `KeyIndexAssignable` (`insert`) for keys")
+		return types.TypeVoid
+	}
+	call := &ast.CallExpr{
+		Callee: &ast.MemberExpr{Base: idx.Base, Member: method, Span: idx.Span},
+		Args:   args,
+		Span:   s.Span,
+	}
+	_ = fc.checkExpr(call, false)
+	fc.a.infoFor(idx).IndexAssignCall = call
+	return types.TypeVoid
+}
+
+// hasIndexMethod reports whether `name` can be called on a value of type `t`: a method of an
+// interface (or of a type parameter's interface bounds), or a method of a concrete type.
+func (fc *funcChecker) hasIndexMethod(t types.Type, name string) bool {
+	if r, ok := t.(*types.Ref); ok {
+		t = r.Elem
+	}
+	switch v := t.(type) {
+	case *types.Interface:
+		for _, m := range v.Methods {
+			if m.Name == name {
+				return true
+			}
+		}
+		return false
+	case *types.TypeParamVar:
+		for _, b := range v.Bounds {
+			if fc.hasIndexMethod(b, name) {
+				return true
+			}
+		}
+		return false
+	}
+	return fc.a.LookupMethod(t, name, nil, diag.Span{}) != nil
+}
+
+// checkIndexViaMustGet checks a read of `c[k]`, where `c` is a map or an `Indexable` /
+// `KeyIndexable` type, as the call `c.must_get(k)`: the element itself, trapping when absent.
+// `c.get(k)` is the optional form.
+func (fc *funcChecker) checkIndexViaMustGet(idx *ast.IndexExpr, baseTy types.Type) types.Type {
+	inf := fc.a.infoFor(idx)
+	if !fc.hasIndexMethod(baseTy, "must_get") {
+		_ = fc.checkExpr(idx.Index, true)
+		fc.a.Rep.ErrorWithHint(idx.Span,
+			fmt.Sprintf("cannot index value of type %s: `c[k]` calls `must_get`, which %s does not define", baseTy.String(), baseTy.String()),
+			"define `must_get` (required by `Indexable` and `KeyIndexable`), or call `.get(k)` for an optional")
+		inf.Type = types.TypeInvalid
+		return types.TypeInvalid
+	}
+	call := &ast.CallExpr{
+		Callee: &ast.MemberExpr{Base: idx.Base, Member: "must_get", Span: idx.Span},
+		Args:   []ast.Expr{idx.Index},
+		Span:   idx.Span,
+	}
+	ty := fc.checkExpr(call, true)
+	inf.IndexCall = call
+	inf.Type = ty
+	return ty
 }
 
 func (fc *funcChecker) checkSliceExpr(sl *ast.SliceExpr) types.Type {

@@ -3907,6 +3907,13 @@ func (g *llvmEmitter) emitVTables() {
 					recvArg = fmt.Sprintf("%s %%selfVal", cTy)
 				}
 				allArgs := append([]string{recvArg}, callArgs...)
+				if fi.TrackCaller {
+					// See vtableCallerFile: no call site is available through dynamic dispatch.
+					entry := g.internString(vtableCallerFile)
+					allArgs = append(allArgs,
+						fmt.Sprintf("%%struct.ll_string { ptr %s, i64 %d, i64 0 }", entry.symbol, len(vtableCallerFile)),
+						"i64 0", "i64 0")
+				}
 				if im.Ret.Equals(types.TypeVoid) {
 					g.indentLine(1, "call void @%s(%s)", targetFn, strings.Join(allArgs, ", "))
 					g.indentLine(1, "ret void")

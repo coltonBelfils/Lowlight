@@ -1064,6 +1064,10 @@ func (g *cEmitter) emitCCallbackThunk(st *ir.StaticThunk) {
 	g.line("}")
 }
 
+// vtableCallerFile is the caller location passed to a `@track_caller` method invoked through an
+// interface vtable, where the real call site is not available.
+const vtableCallerFile = "<interface call>"
+
 func (g *cEmitter) emitVTables() {
 	if len(g.prog.VTables) == 0 {
 		return
@@ -1167,6 +1171,13 @@ func (g *cEmitter) emitVTables() {
 				targetFn = fi.CName
 			} else if im.Name == "to_string" {
 				targetFn = g.toStrFn(vt.Concrete)
+			}
+			if fi != nil && fi.TrackCaller {
+				// Interface method signatures carry no caller location, so a `@track_caller`
+				// implementation reached through dynamic dispatch reports the dispatch shim.
+				callArgs = append(callArgs,
+					fmt.Sprintf("ll_str_lit(%s, %dLL)", quoteCString(vtableCallerFile), len(vtableCallerFile)),
+					"0LL", "0LL")
 			}
 			if im.Ret.Equals(types.TypeVoid) {
 				g.line("    %s(%s);", targetFn, strings.Join(callArgs, ", "))

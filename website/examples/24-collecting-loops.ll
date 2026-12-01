@@ -18,5 +18,5 @@ bind main = fn(): {
 
 	// Any collection type works as the result: here a map.
 	let index = for(i, w in words) #[string: int]: MapEntry[key: w.copy(), value: i]
-	println(index["kiwi"] ?? -1)
+	println(index.get("kiwi") ?? -1)
 }

@@ -111,6 +111,18 @@ bind Pool[T].get = fn(self, h: Handle[T]) ?T: {
 	func <- none
 }
 
+// Returns a copy of the value referenced by `h`, like [`Pool.get`], for a handle known to be live.
+//
+// # Panics
+// If `h` is out of bounds or stale (attributed to the caller).
+@track_caller
+bind Pool[T].must_get = fn(self, h: Handle[T]) T: {
+	if(self.has(h)): {
+		if(self._slots[h.index].value? as val): func <- val.copy()
+	}
+	panic("Pool.must_get: handle ${h.index} is out of bounds or stale")
+}
+
 // Invokes `reader` with the live value referenced by `h` without copying it, returning `none` if `h` is stale.
 //
 // - `reader`: Read-only projection function receiving the stored value.
@@ -294,6 +306,7 @@ bind test_pool_alloc_and_get = fn(): {
 	assert(v1? == "first", "v1 matches")
 	let v2? = pool.get(h2)
 	assert(v2? == "second", "v2 matches")
+	assert(pool.must_get(h2) == "second", "must_get returns the live value")
 
 	assert(pool.set(h1, "first_updated"), "set succeeds")
 	let v1_up? = pool.get(h1)

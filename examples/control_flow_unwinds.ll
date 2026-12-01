@@ -27,7 +27,7 @@ bind find_in_grid = fn(grid: [[int]], target: int) string: {
 bind parse_and_scale = fn(raw: string, factor_table: #[string: int], key: string) ?int: {
 	// `?? func <- none` unwraps `?T` or exits the function cleanly on one line!
 	let base = parse_int(raw) ?? func <- none
-	let mult = factor_table[key] ?? func <- none
+	let mult = factor_table.get(key) ?? func <- none
 
 	// Value block + `if <-` + `match <-`
 	let bonus = {

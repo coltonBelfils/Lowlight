@@ -326,6 +326,16 @@ type ExprInfo struct {
 	ResolvedCallee ast.Expr   // index-call rewritten callee when `fns[idx](...)` was parsed with TypeArgs
 	ResolvedBase   ast.Expr   // index-base rewritten base when `xs[idx].m` was parsed with BaseTypeArgs
 
+	// IndexCall is the `c.must_get(k)` call a read of `c[k]` stands for when `c` is not a built-in
+	// list, array, string, or pointer (maps, `Indexable` / `KeyIndexable` types). It is a
+	// synthesized node, checked like any other call, so lowering just lowers it; the shared AST is
+	// never rewritten.
+	IndexCall *ast.CallExpr
+	// IndexAssignCall is the synthesized `c.must_set(k, own v)` (`IndexAssignable`) or
+	// `c.insert(k, own v)` (`KeyIndexAssignable`) call for `c[k] = v`, recorded on the target
+	// index expression of a user-defined or interface-typed container.
+	IndexAssignCall *ast.CallExpr
+
 	// OpMethod is the method an overloadable operator calls: `add` for `a + b` (on the binary
 	// expression), and `add_assign` or `add` for `a += b` (on the assignment target).
 	OpMethod *FuncInstance

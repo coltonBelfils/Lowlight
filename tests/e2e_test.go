@@ -182,7 +182,7 @@ bind main = fn(): {
     assert(int(guest) == 42)
 
     let roles = #[root: "admin", guest: "viewer"]
-    assert((roles[UserId(1)] ?? "") == "admin")
+    assert((roles.get(UserId(1)) ?? "") == "admin")
     assert(is_even(12) and not is_even(13))
     assert(is_odd(13) and not is_odd(12))
     println("primitives_ok")

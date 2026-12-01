@@ -9,8 +9,8 @@ bind main = fn(): {
 	stock["apples"] = 4
 
 	// Looking up a key gives an optional.
-	println(stock["pears"] ?? 0)
-	println(stock["kiwis"] ?? 0)
+	println(stock.get("pears") ?? 0)
+	println(stock.get("kiwis") ?? 0)
 	println(stock.has("plums"))
 
 	for(fruit, n in stock): println("$fruit: $n")

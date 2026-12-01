@@ -1217,6 +1217,18 @@ const string.get_byte = fn(self, idx: int) ?u8: {
 // Returns the byte at zero-based offset `idx`, or `none` if out of bounds (satisfies [`Indexable`]).
 const string.get = fn(self, idx: int) ?u8: self.get_byte(idx)
 
+// Returns the byte at zero-based offset `idx`, like [`string.get`], for an index known to be valid
+// (satisfies [`Indexable`]).
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const string.must_get = fn(self, idx: int) u8: {
+	if(idx < 0 or idx >= self.len()):
+		panic("string.must_get: index $idx out of bounds for length ${self.len()}")
+	self.byte_at(idx)
+}
+
 // Reports whether this string contains raw byte `b`.
 @inline
 const string.contains_byte = fn(self, b: u8) bool: {

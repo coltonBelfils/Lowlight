@@ -104,7 +104,7 @@ Combine bounds with `+`: `[K: Hashable + Printable, V]`.
 bind histogram[T: Hashable + Copyable] = fn(xs: [T]) #[T: int]: {
 	let counts: #[T: int] = #[]
 	for(x in xs): {
-		let n = counts[x] ?? 0
+		let n = counts.get(x) ?? 0
 		counts[x.copy()] = n + 1
 	}
 	counts
@@ -112,7 +112,7 @@ bind histogram[T: Hashable + Copyable] = fn(xs: [T]) #[T: int]: {
 
 bind main = fn(): {
 	let h = histogram(["a", "b", "a"])
-	println(h["a"] ?? 0)
+	println(h.get("a") ?? 0)
 }
 ```
 

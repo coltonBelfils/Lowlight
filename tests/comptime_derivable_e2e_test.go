@@ -107,7 +107,7 @@ bind main = fn(): {
 		ParseRes[int].value(1): "one".copy(),
 		ParseRes[int].Bad("x".copy()): "bad".copy(),
 	]
-	assert((rmap[ParseRes[int].value(1)] ?? "") == "one", "result map lookup")
+	assert((rmap.get(ParseRes[int].value(1)) ?? "") == "one", "result map lookup")
 	println("derives_ok")
 }
 `

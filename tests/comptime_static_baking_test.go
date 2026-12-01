@@ -40,7 +40,7 @@ const CT_DICT = #["alpha": 10, "beta": 20]
 @comptime_only
 const ct_secret_helper = fn(k: string) [string]: {
 	let tmp = TempGuard[id: 1]
-	let v = CT_DICT[k] ?? 0
+	let v = CT_DICT.get(k) ?? 0
 	[k.copy(), "$k:$v:${tmp.id}"]
 }
 
@@ -134,7 +134,7 @@ bind main = fn(): {
 	// 6. Runtime local const using compile-time only map via comptime folding
 	const LOCAL_SUM = comptime {
 		let m = #["k1": 5, "k2": 7]
-		(m["k1"] ?? 0) + (m["k2"] ?? 0)
+		(m.get("k1") ?? 0) + (m.get("k2") ?? 0)
 	}
 	assert(LOCAL_SUM == 12, "local const fold")
 

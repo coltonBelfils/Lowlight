@@ -248,7 +248,7 @@ bind main = fn(): {
     }
     assert(m.len() == 5)
     for (i in 0..5): {
-        let v?: ?int = m["active$i"]
+        let v?: ?int = m.get("active$i")
         assert(v? != none)
         assert((v? ?? 0) == i)
     }
