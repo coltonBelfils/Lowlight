@@ -6450,30 +6450,40 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 			fc.activeBorrows[lockedCol]++
 		}
 
-		fc.checkVoidOrDiscardedBody(fe.Body)
+		bodyTy := fc.checkVoidOrDiscardedBody(fe.Body)
 
 		if lockedCol != nil {
 			fc.activeBorrows[lockedCol]--
 		}
 		fc.popScope()
 
-		for sym, preState := range preLoopMoves {
-			if sym.ScopeDepth < loopScopeDepth && preState == MoveAlive && fc.moves[sym] != MoveAlive {
-				fc.a.Rep.ErrorWithHint(
-					fe.Span,
-					fmt.Sprintf("variable %q is moved inside a loop body without being reassigned before the next iteration", sym.Name),
-					"reassign the variable on every path of the loop or `.copy()` it instead of moving",
-				)
+		fc.checkLoopIterationMoves(preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+		postBodyMoves := fc.cloneMoves()
+
+		var liveMaps []map[*Symbol]MoveState
+		if fe.Else != nil {
+			fc.moves = fc.cloneMovesFrom(preLoopMoves)
+			fc.pushScope()
+			elseTy := fc.checkVoidOrDiscardedBody(fe.Else)
+			fc.popScope()
+			if elseTy != types.TypeNever {
+				liveMaps = append(liveMaps, fc.cloneMoves())
+			}
+		} else {
+			if !isInfiniteTrue {
+				liveMaps = append(liveMaps, preLoopMoves)
+			}
+			if bodyTy != types.TypeNever {
+				liveMaps = append(liveMaps, postBodyMoves)
 			}
 		}
-		postBodyMoves := fc.cloneMoves()
-		fc.moves = mergeMoveMaps(preLoopMoves, postBodyMoves)
-
-		if fe.Else != nil {
-			fc.checkVoidOrDiscardedBody(fe.Else)
+		liveMaps = append(liveMaps, tgt.exitMoves...)
+		if len(liveMaps) > 0 {
+			fc.moves = mergeMoveMaps(liveMaps...)
+		} else {
+			fc.moves = preLoopMoves
 		}
 
-		_ = isInfiniteTrue
 		inf.Type = types.TypeVoid
 		return types.TypeVoid
 	}
@@ -6546,6 +6556,11 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		fc.activeBorrows[lockedCol]--
 	}
 	if bodyTy != types.TypeVoid && bodyTy != types.TypeNever && bodyTy != types.TypeInvalid {
+		consumeTy := expectedItemTy
+		if consumeTy == nil {
+			consumeTy = bodyTy
+		}
+		fc.consumeValue(fe.Body, consumeTy, false)
 		bodyAd := fc.arenaDepthOfExpr(fe.Body)
 		if bodyAd > outerDepth {
 			fc.a.Rep.Errorf(fe.Body.GetSpan(), "arena reference `ref[T]` cannot escape `for` loop scope")
@@ -6555,25 +6570,42 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	}
 	fc.popScope()
 
-	for sym, preState := range preLoopMoves {
-		if sym.ScopeDepth < loopScopeDepth && preState == MoveAlive && fc.moves[sym] != MoveAlive {
-			fc.a.Rep.ErrorWithHint(
-				fe.Span,
-				fmt.Sprintf("variable %q is moved inside a loop body without being reassigned before the next iteration", sym.Name),
-				"reassign the variable on every path of the loop or `.copy()` it instead of moving",
-			)
+	fc.checkLoopIterationMoves(preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+	postBodyMoves := fc.cloneMoves()
+
+	mergeForMoves := func(hasElse bool, elseTy types.Type, elseMoves map[*Symbol]MoveState) {
+		var liveMaps []map[*Symbol]MoveState
+		if hasElse {
+			if elseTy != types.TypeNever && elseMoves != nil {
+				liveMaps = append(liveMaps, elseMoves)
+			}
+		} else {
+			if !isInfiniteTrue {
+				liveMaps = append(liveMaps, preLoopMoves)
+			}
+			if bodyTy != types.TypeNever {
+				liveMaps = append(liveMaps, postBodyMoves)
+			}
+		}
+		liveMaps = append(liveMaps, tgt.exitMoves...)
+		if len(liveMaps) > 0 {
+			fc.moves = mergeMoveMaps(liveMaps...)
+		} else {
+			fc.moves = preLoopMoves
 		}
 	}
-	postBodyMoves := fc.cloneMoves()
-	fc.moves = mergeMoveMaps(preLoopMoves, postBodyMoves)
 
 	if isVectorInferred {
 		if bodyTy == types.TypeVoid {
 			if allowVoid {
+				var elseTy types.Type
+				var elseMoves map[*Symbol]MoveState
 				if fe.Else != nil {
+					fc.moves = fc.cloneMovesFrom(preLoopMoves)
 					fc.pushScope()
-					elseTy := fc.checkInferOrValue(fe.Else, nil)
+					elseTy = fc.checkInferOrValue(fe.Else, nil)
 					fc.popScope()
+					elseMoves = fc.cloneMoves()
 					if elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 						fc.a.Rep.Errorf(fe.Else.GetSpan(), "`for ... else` branch must be `void` when `for` body is `void`")
 						inf.Type = types.TypeInvalid
@@ -6585,6 +6617,7 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 					inf.Type = types.TypeInvalid
 					return types.TypeInvalid
 				}
+				mergeForMoves(fe.Else != nil, elseTy, elseMoves)
 				inf.Type = types.TypeVoid
 				return types.TypeVoid
 			}
@@ -6608,16 +6641,21 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 			}
 			if targetColTy == nil {
 				if allowVoid {
+					var elseTy types.Type
+					var elseMoves map[*Symbol]MoveState
 					if fe.Else != nil {
+						fc.moves = fc.cloneMovesFrom(preLoopMoves)
 						fc.pushScope()
-						elseTy := fc.checkInferOrValue(fe.Else, nil)
+						elseTy = fc.checkInferOrValue(fe.Else, nil)
 						fc.popScope()
+						elseMoves = fc.cloneMoves()
 						if elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 							fc.a.Rep.Errorf(fe.Else.GetSpan(), "`for ... else` branch must be `void` when `for` body diverges")
 							inf.Type = types.TypeInvalid
 							return types.TypeInvalid
 						}
 					}
+					mergeForMoves(fe.Else != nil, elseTy, elseMoves)
 					inf.Type = types.TypeVoid
 					return types.TypeVoid
 				}
@@ -6636,7 +6674,6 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 
 	if bodyTy != types.TypeVoid && bodyTy != types.TypeNever && bodyTy != types.TypeInvalid && expectedItemTy != nil {
 		fc.verifyAssignable(bodyTy, expectedItemTy, fe.Body, fe.Body.GetSpan(), "`for` iteration item")
-		fc.consumeValue(fe.Body, expectedItemTy, false)
 	}
 	if targetColTy != nil {
 		if _, isVec := types.CollView(targetColTy).(*types.Vector); isVec {
@@ -6653,17 +6690,22 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	}
 
 	if fe.Else != nil {
+		fc.moves = fc.cloneMovesFrom(preLoopMoves)
 		fc.pushScope()
 		elseTy := fc.checkExprExpect(fe.Else, targetColTy, true)
 		elseAd := fc.arenaDepthOfExpr(fe.Else)
-		fc.popScope()
 		fc.verifyAssignable(elseTy, targetColTy, fe.Else, fe.Else.GetSpan(), "`for ... else` fallback")
 		fc.consumeValue(fe.Else, targetColTy, false)
+		fc.popScope()
+		elseMoves := fc.cloneMoves()
 		if elseAd > outerDepth {
 			fc.a.Rep.Errorf(fe.Else.GetSpan(), "arena reference `ref[T]` cannot escape `for ... else` scope")
 		} else if elseAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = elseAd
 		}
+		mergeForMoves(true, elseTy, elseMoves)
+	} else {
+		mergeForMoves(false, nil, nil)
 	}
 
 	if !needValue {
@@ -6676,6 +6718,30 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	}
 	inf.Type = targetColTy
 	return targetColTy
+}
+
+func (fc *funcChecker) checkLoopIterationMoves(preLoopMoves map[*Symbol]MoveState, loopScopeDepth int, bodyDiverged bool, continueMoves []map[*Symbol]MoveState, span diag.Span) {
+	for sym, preState := range preLoopMoves {
+		if sym.ScopeDepth >= loopScopeDepth || preState != MoveAlive {
+			continue
+		}
+		moved := !bodyDiverged && fc.moves[sym] != MoveAlive
+		if !moved {
+			for _, cm := range continueMoves {
+				if st, ok := cm[sym]; ok && st != MoveAlive {
+					moved = true
+					break
+				}
+			}
+		}
+		if moved {
+			fc.a.Rep.ErrorWithHint(
+				span,
+				fmt.Sprintf("variable %q is moved inside a loop body without being reassigned before the next iteration", sym.Name),
+				"reassign the variable on every path of the loop or `.copy()` it instead of moving",
+			)
+		}
+	}
 }
 
 func cloneForIterSym(base *Symbol, suffix int, val *ctVal) *Symbol {

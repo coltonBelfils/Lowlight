@@ -1721,3 +1721,88 @@ bind main = fn(): {}
 		})
 	}
 }
+
+func TestCheckForExprMoves(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "collecting_loop_moves_outer_var",
+			src: `
+bind main = fn(): {
+	let s = "hello".copy()
+	let xs = for(i in 0..3): s
+	let _ = xs.len()
+}
+`,
+		},
+		{
+			name: "move_before_for_break_rejects_after_use",
+			src: `
+bind take = fn(s: own string): {}
+bind main = fn(): {
+	let s = "hello".copy()
+	for(i in 0..3): {
+		if(i == 1): {
+			take(own s)
+			for <-
+		}
+	}
+	let _ = s.len()
+}
+`,
+		},
+		{
+			name: "move_before_next_continue_rejected",
+			src: `
+bind take = fn(s: own string): {}
+bind main = fn(): {
+	let s = "hello".copy()
+	for(i in 0..3): {
+		if(i == 0): {
+			take(own s)
+			next <-
+		}
+		if(i == 1): {
+			take(own s)
+		}
+		s = "reset".copy()
+	}
+}
+`,
+		},
+		{
+			name: "move_in_for_else_marks_moved_after",
+			src: `
+bind take = fn(s: own string): {}
+bind main = fn(): {
+	let s = "hello".copy()
+	for(i in 0..3): {} else: take(own s)
+	let _ = s.len()
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected error, got none", tc.name)
+			}
+		})
+	}
+
+	goodSrc := `
+bind collect_elems[T] = fn(xs: [T]) [T]:
+	for(x in xs): x
+bind main = fn(): {
+	let nums = collect_elems[int]([1, 2, 3])
+	let _ = nums.len()
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected generic for loop to succeed, got:\n%s", rep.Format())
+	}
+}
