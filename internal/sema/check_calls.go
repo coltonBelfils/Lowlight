@@ -360,9 +360,13 @@ func (fc *funcChecker) typeArgsToIndexExpr(typeArgs []ast.TypeExpr) (ast.Expr, d
 }
 
 func (fc *funcChecker) checkClosureValueCall(call *ast.CallExpr) types.Type {
-	inf := fc.a.infoFor(call)
 	calleeExpr := fc.a.resolvedCallee(call)
 	calleeTy := fc.checkExpr(calleeExpr, true)
+	return fc.checkClosureValueCallWithType(call, calleeExpr, calleeTy)
+}
+
+func (fc *funcChecker) checkClosureValueCallWithType(call *ast.CallExpr, calleeExpr ast.Expr, calleeTy types.Type) types.Type {
+	inf := fc.a.infoFor(call)
 	fnSig, ok := calleeTy.(*types.Func)
 	if !ok {
 		if calleeTy != types.TypeInvalid {
@@ -717,8 +721,9 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 					inf.Type = types.TypeInvalid
 					return types.TypeInvalid
 				}
-				if _, isFn := sf.Type.(*types.Func); isFn {
-					return fc.checkClosureValueCall(call)
+				if fnTy, isFn := sf.Type.(*types.Func); isFn {
+					fc.a.infoFor(mem).Type = fnTy
+					return fc.checkClosureValueCallWithType(call, mem, fnTy)
 				}
 				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(sf.Type, call.Span) {
 					inf.ResolvedCallee = &ast.IndexExpr{
@@ -740,8 +745,9 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		}
 		if tup != nil {
 			if idx, ok := IsCanonicalTupleIndex(mem.Member); ok && idx >= 0 && idx < len(tup.Elems) {
-				if _, isFn := tup.Elems[idx].(*types.Func); isFn {
-					return fc.checkClosureValueCall(call)
+				if fnTy, isFn := tup.Elems[idx].(*types.Func); isFn {
+					fc.a.infoFor(mem).Type = fnTy
+					return fc.checkClosureValueCallWithType(call, mem, fnTy)
 				}
 				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(tup.Elems[idx], call.Span) {
 					inf.ResolvedCallee = &ast.IndexExpr{

@@ -2226,3 +2226,29 @@ bind main = fn(): {
 		t.Fatalf("expected valid own-self and rvalue field moves to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestClosureFieldNoDoubleCheck(t *testing.T) {
+	src := `
+define Box struct [
+	label: string,
+	cb: cl(int) int,
+]
+
+bind make_box = fn(s: own string) Box:
+	Box[label: s, cb: cl(x: int) int: x + 1]
+
+bind make_tup = fn(s: own string) +[cl(int) int, string]:
+	+[cl(x: int) int: x + 2, s]
+
+bind main = fn(): {
+	let s1 = "first".copy()
+	let a = make_box(own s1).cb(10)
+	let s2 = "second".copy()
+	let b = make_tup(own s2).0(20)
+	let _ = a + b
+}
+`
+	if rep := checkSrc(src); rep.HasErrors() {
+		t.Fatalf("expected fn/cl field call without double-checking mem.Base to succeed, got:\n%s", rep.Format())
+	}
+}
