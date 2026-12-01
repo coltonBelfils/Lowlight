@@ -998,42 +998,6 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 	case "string.c_str":
 		return &ExprCall{Callee: &ExprFuncRef{Name: "ll_str_c_str"}, Args: []Expr{EnsureExpr(recvVal, types.TypeString)}, Typ: &types.Ptr{Elem: types.TypeU8}}, &types.Ptr{Elem: types.TypeU8}
 
-	// `Vector` read methods
-	case "vec.len":
-		return &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "len", Typ: types.TypeInt}, types.TypeInt
-	case "vec.cap":
-		return &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "cap", Typ: types.TypeInt}, types.TypeInt
-	case "vec.is_empty":
-		return &ExprBinary{Op: token.Eq, Left: &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "len", Typ: types.TypeInt}, Right: NewLitInt(0, false, types.TypeInt), Typ: types.TypeBool}, types.TypeBool
-	case "vec.get":
-		vecTy := recvTy.(*types.Vector)
-		optElem := types.NewOptional(vecTy.Elem)
-		fl.tc.visit(optElem)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_get__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, vecTy), EnsureExpr(idx, types.TypeInt)},
-			Typ:    optElem,
-		}, optElem
-	case "vec.contains":
-		vecTy := recvTy.(*types.Vector)
-		needle := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_contains__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, vecTy), EnsureExpr(needle, vecTy.Elem)},
-			Typ:    types.TypeBool,
-		}, types.TypeBool
-	case "vec.join":
-		sep := fl.lowerExprRead(call.Args[0])
-		if fi := fl.lookupCoreFunc("join_strings"); fi != nil {
-			return &ExprCall{
-				Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
-				Args:   []Expr{EnsureExpr(recvVal, recvTy), EnsureExpr(sep, types.TypeString)},
-				Typ:    types.TypeString,
-			}, types.TypeString
-		}
-		return nil, types.TypeString
-
 	// `StackArray` read methods
 	case "arr.len":
 		arrTy := recvTy.(*types.StackArray)
@@ -1071,38 +1035,6 @@ func (fl *funcLowerer) emitMutBuiltinMethodOnPtr(
 	recvPtr Expr,
 ) Expr {
 	fl.tc.visit(recvTy)
-
-	switch inf.BuiltinName {
-	// `Vector` mutating methods
-	case "vec.push":
-		vecTy := recvTy.(*types.Vector)
-		val := fl.lowerExprOwned(call.Args[0], vecTy.Elem)
-		return &ExprVecPush{VecPtr: EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), Item: EnsureExpr(val, vecTy.Elem), VecType: vecTy}
-	case "vec.pop":
-		vecTy := recvTy.(*types.Vector)
-		fl.tc.visit(inf.Type)
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_pop__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy})},
-			Typ:    inf.Type,
-		}
-	case "vec.clear":
-		vecTy := recvTy.(*types.Vector)
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_clear__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy})},
-			Typ:    types.TypeVoid,
-		}
-	case "vec.reserve":
-		vecTy := recvTy.(*types.Vector)
-		capVal := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_reserve__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(capVal, types.TypeInt)},
-			Typ:    types.TypeVoid,
-		}
-
-	}
 	return nil
 }
 

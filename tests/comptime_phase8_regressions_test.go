@@ -22,6 +22,7 @@ define BoxedRes result [
 	err: string,
 ]
 
+@derive(Copyable)
 define TaggedPayload enum [
 	Empty,
 	Msg: string,
@@ -180,10 +181,10 @@ bind main = fn(): {
 		default err(e): e.copy()
 	assert(ro_res_val == "init_mut", "C3 match (&v) CoW")
 
-	let ro_res2 = comptime { [BoxedRes.value("take_me")] }
-	let moved_out = match(ro_res2[0]):
-		when value(own s): s
-		default err(own e): e
+	let ro_res2 = comptime { [TaggedPayload.Msg("take_me")] }
+	let moved_out = match(ro_res2.remove(0) ?? TaggedPayload.Empty):
+		when Msg(own s): s
+		default: ""
 	assert(moved_out == "take_me", "C3 match (own v) CoW")
 
 	let ro_boxes = comptime { [BoxInt[val: 5]] }

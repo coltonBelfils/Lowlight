@@ -563,6 +563,21 @@ const _parse_base10_uint = fn(s: string) ?int: {
 	acc
 }
 
+const _parse_hex_uint = fn(s: string) ?int: {
+	if(s.is_empty()): func <- none
+	let acc = 0
+	for(i in 0..s.len()): {
+		let b = s.byte_at(i)
+		let d = if(b >= u8(48) and b <= u8(57)): int(b - u8(48))
+		else if(b >= u8(97) and b <= u8(102)): int(b - u8(97)) + 10
+		else if(b >= u8(65) and b <= u8(70)): int(b - u8(65)) + 10
+		else: func <- none
+		if(acc > (9223372036854775807 - d) / 16): func <- none
+		acc = acc * 16 + d
+	}
+	acc
+}
+
 const _MAX_HEADER_BYTES = 65536
 const _MAX_BODY_BYTES = 67108864
 
@@ -738,18 +753,15 @@ bind Request.parse = fn(raw: string) Result[Request]: {
 			header_end = lf_end? ?? 0
 			sep_len = 2
 		} else: {
-			if(raw.len() > _MAX_HEADER_BYTES): func <- err(
-				Error.coded("malformed", "HTTP request headers exceed maximum size")
-			)
+			if(raw.len() > _MAX_HEADER_BYTES):
+				func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
 			func <- err(Error.new("malformed HTTP request: missing header terminator"))
 		}
 	}
-	if(header_end > _MAX_HEADER_BYTES): func <- err(
-		Error.coded("malformed", "HTTP request headers exceed maximum size")
-	)
-	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES): func <- err(
-		Error.coded("malformed", "HTTP request body exceeds maximum size")
-	)
+	if(header_end > _MAX_HEADER_BYTES):
+		func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
+	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
+		func <- err(Error.coded("malformed", "HTTP request body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
@@ -871,18 +883,15 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 			header_end = lf_end? ?? 0
 			sep_len = 2
 		} else: {
-			if(raw.len() > _MAX_HEADER_BYTES): func <- err(
-				Error.coded("malformed", "HTTP response headers exceed maximum size")
-			)
+			if(raw.len() > _MAX_HEADER_BYTES):
+				func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
 			func <- err(Error.new("malformed HTTP response: missing header terminator"))
 		}
 	}
-	if(header_end > _MAX_HEADER_BYTES): func <- err(
-		Error.coded("malformed", "HTTP response headers exceed maximum size")
-	)
-	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES): func <- err(
-		Error.coded("malformed", "HTTP response body exceeds maximum size")
-	)
+	if(header_end > _MAX_HEADER_BYTES):
+		func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
+	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
+		func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
@@ -947,12 +956,8 @@ define ResponseWriter struct [
 ]
 
 // Creates a blank [`ResponseWriter`] initialized to `200 OK` with empty headers and body.
-bind ResponseWriter.new = fn() ResponseWriter: ResponseWriter[
-	status_code: 200,
-	headers: Headers.new(),
-	body: "",
-	_header_written: false,
-]
+bind ResponseWriter.new = fn() ResponseWriter:
+	ResponseWriter[status_code: 200, headers: Headers.new(), body: "", _header_written: false]
 
 // Records the HTTP status `code` if headers have not yet been written.
 //
@@ -1009,11 +1014,8 @@ define _Route struct [
 	handler: cl(Request, &ResponseWriter),
 ]
 
-bind _Route.copy = fn(self) _Route: _Route[
-	pattern: self.pattern.copy(),
-	is_prefix: self.is_prefix,
-	handler: self.handler.copy(),
-]
+bind _Route.copy = fn(self) _Route:
+	_Route[pattern: self.pattern.copy(), is_prefix: self.is_prefix, handler: self.handler.copy()]
 
 // HTTP path multiplexer routing incoming [`Request`] values to registered handlers.
 //
@@ -1159,7 +1161,7 @@ bind _scan_chunked = fn(data: string) _ChunkScan: {
 		if(eol - pos > _MAX_HEADER_BYTES): func <- malformed("chunk header exceeds maximum size")
 		let size_line = data[pos..eol].trim()
 		let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
-		let size = parse_int_radix(hex, 16) ?? func <- malformed("invalid chunk size '$hex'")
+		let size = _parse_hex_uint(hex) ?? func <- malformed("invalid chunk size '$hex'")
 		if(size < 0): func <- malformed("negative chunk size")
 		if(size > _MAX_BODY_BYTES - body.len()): func <- malformed("chunked body exceeds maximum size")
 		pos = eol + 1
@@ -1168,11 +1170,12 @@ bind _scan_chunked = fn(data: string) _ChunkScan: {
 			let trailer_bytes = 0
 			while(true): {
 				let tl_end = _line_end(data, pos) ?? {
-					if(trailer_bytes + (data.len() - pos) > _MAX_HEADER_BYTES): func <- malformed("chunked trailers exceed maximum size")
+					if(data.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
 					func <- incomplete
 				}
-				trailer_bytes += (tl_end - pos) + 1
-				if(trailer_bytes > _MAX_HEADER_BYTES): func <- malformed("chunked trailers exceed maximum size")
+				let line_len = tl_end - pos
+				if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
+				trailer_bytes += line_len + 1
 				let line = data[pos..tl_end].trim()
 				pos = tl_end + 1
 				if(line.is_empty()): while <-
@@ -1278,7 +1281,7 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 			}
 			let size_line = self.buf[pos..eol].trim()
 			let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
-			let size = parse_int_radix(hex, 16) ?? func <- err(Error.coded("malformed", "malformed chunked body: invalid chunk size '$hex'"))
+			let size = _parse_hex_uint(hex) ?? func <- err(Error.coded("malformed", "malformed chunked body: invalid chunk size '$hex'"))
 			if(size < 0): func <- err(Error.coded("malformed", "malformed chunked body: negative chunk size"))
 			if(size > _MAX_BODY_BYTES - body.len()): func <- err(Error.coded("malformed", "chunked body exceeds maximum size"))
 			pos = eol + 1
@@ -1289,15 +1292,17 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 					let tl_end = -1
 					while(tl_end < 0): {
 						if(_line_end(self.buf, pos) as found): {
-							if(trailer_bytes + (found - pos) > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+							if(found - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
 							tl_end = found
 							while <-
 						}
-						if(trailer_bytes + (self.buf.len() - pos) > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+						if(self.buf.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
 						let n = self.fill(timeout_ms): default err(own e): func <- err(e)
 						if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of chunked trailers"))
 					}
-					trailer_bytes += (tl_end - pos) + 1
+					let line_len = tl_end - pos
+					if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+					trailer_bytes += line_len + 1
 					let line = self.buf[pos..tl_end].trim()
 					pos = tl_end + 1
 					if(line.is_empty()): while <-
@@ -1347,7 +1352,7 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 		let length = -1
 		for(cl_hdr in fields.values("content-length")): {
 			for(part in cl_hdr.split(",")): {
-				let v = parse_int(part.trim()) ?? func <- err(Error.coded("malformed", "invalid Content-Length '$cl_hdr'"))
+				let v = _parse_base10_uint(part.trim()) ?? func <- err(Error.coded("malformed", "invalid Content-Length '$cl_hdr'"))
 				if(v < 0 or (length >= 0 and v != length)): func <- err(Error.coded("malformed", "conflicting or invalid Content-Length '$cl_hdr'"))
 				if(v > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP body exceeds maximum size"))
 				length = v
@@ -1512,7 +1517,8 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 }
 
 // Reports whether `code` is a redirect that [`Client.do`] follows.
-const is_redirect = fn(code: int) bool: code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+const is_redirect = fn(code: int) bool:
+	code == 301 or code == 302 or code == 303 or code == 307 or code == 308
 
 // Returns `true` when `s` matches RFC 3986 §3.1 scheme syntax: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 const _is_valid_scheme = fn(s: string) bool: {
@@ -1532,7 +1538,8 @@ const _is_valid_scheme = fn(s: string) bool: {
 // absolute URLs are returned unchanged, and `//host/path`, `/path`, `?query`, and relative
 // paths are combined with the base's scheme, host, and directory.
 const resolve_reference = fn(base: Url, reference: string) string: {
-	if(reference.index_of("://") as i): if(_is_valid_scheme(reference[..i])): func <- reference.copy()
+	if(reference.index_of("://") as i):
+		if(_is_valid_scheme(reference[..i])): func <- reference.copy()
 	let origin = if(base.scheme.is_empty()): "" else: "${base.scheme}://${base.host}"
 	if(reference.starts_with("//")): func <- (if(base.scheme.is_empty()): "http" else: base.scheme.copy()) + ":" + reference
 	let base_path = if(base.raw_path.is_empty()): base.path.copy() else: base.raw_path.copy()
@@ -1660,28 +1667,16 @@ bind Client._send_method = fn(self, method: string, url: string, content_type?: 
 bind Client.get = fn(self, url: string) RequestResult: self._send_method("GET", url, none, "")
 
 // Sends an HTTP `POST` request with `content_type` and `body` to `url`.
-bind Client.post = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"POST",
-	url,
-	content_type,
-	body,
-)
+bind Client.post = fn(self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("POST", url, content_type, body)
 
 // Sends an HTTP `PUT` request with `content_type` and `body` to `url`.
-bind Client.put = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"PUT",
-	url,
-	content_type,
-	body,
-)
+bind Client.put = fn(self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("PUT", url, content_type, body)
 
 // Sends an HTTP `PATCH` request with `content_type` and `body` to `url`.
-bind Client.patch = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"PATCH",
-	url,
-	content_type,
-	body,
-)
+bind Client.patch = fn(self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("PATCH", url, content_type, body)
 
 // Sends an HTTP `DELETE` request to `url` using this client's configuration.
 bind Client.delete = fn(self, url: string) RequestResult: self._send_method(
@@ -2472,8 +2467,27 @@ bind test_http_phase6_hardening = fn(): {
 	assert(streamed.body == "hello world", "incremental chunked body decoded cleanly")
 	assert(streamed.header("x-stream") == "ok", "chunked trailer preserved")
 
-	// 4. Oversized chunk size in Response.parse rejected cleanly (overflow / _MAX_BODY_BYTES).
+	// 4. Oversized chunk size in Response.parse and _MessageReader.read_message rejected cleanly (overflow / _MAX_BODY_BYTES).
 	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err(), "overflow chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8000000000000000\r\nabc\r\n0\r\n\r\n").is_err(), "uint64 sign-bit chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err(), "all-ones chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n").is_err(), "signed chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n").is_err(), "0x-prefixed chunk size rejected")
+
+	let pair_chunk_ovf = net.socketpair().unwrap()
+	let reader_chunk_ovf = _MessageReader.plain(pair_chunk_ovf.second.raw_fd())
+	let _ = pair_chunk_ovf.first.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n0\r\n\r\n") ?? 0
+	assert(reader_chunk_ovf.read_message("GET", 2000).is_err(), "reader INT64_MAX chunk size rejected cleanly")
+
+	let pair_cl_u64 = net.socketpair().unwrap()
+	let reader_cl_u64 = _MessageReader.plain(pair_cl_u64.second.raw_fd())
+	let _ = pair_cl_u64.first.send("POST /ovf2 HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\nhi") ?? 0
+	assert(reader_cl_u64.read_message("", 2000).is_err(), "reader >INT64_MAX Content-Length rejected cleanly")
+
+	let pair_cl_sign = net.socketpair().unwrap()
+	let reader_cl_sign = _MessageReader.plain(pair_cl_sign.second.raw_fd())
+	let _ = pair_cl_sign.first.send("POST /sign HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello") ?? 0
+	assert(reader_cl_sign.read_message("", 2000).is_err(), "signed Content-Length rejected cleanly")
 
 	// 5. Oversized header terminator missing (> 65536 bytes) rejected cleanly.
 	let big = ""

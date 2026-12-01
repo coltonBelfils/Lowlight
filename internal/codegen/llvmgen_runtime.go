@@ -2128,9 +2128,6 @@ func (g *llvmEmitter) emitSynthesizedHelpersLLVM() {
 		}
 	}
 
-	for _, vec := range g.prog.Vectors {
-		g.emitVectorMethodsLLVM(vec)
-	}
 	for _, arr := range g.prog.Arrays {
 		g.emitStackArrayMethodsLLVM(arr)
 	}
@@ -3255,28 +3252,27 @@ entry:
     store %s zeroinitializer, ptr %%dst, align 8
     %%s_data_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 0
     %%s_vt_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 1
-    %%s_own_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 2
+    %%data = load ptr, ptr %%s_data_p, align 8
+    %%vt = load ptr, ptr %%s_vt_p, align 8
+    %%c1 = icmp ne ptr %%data, null
+    %%c2 = icmp ne ptr %%vt, null
+    %%do_it = and i1 %%c1, %%c2
+    br i1 %%do_it, label %%check_clone, label %%done
+check_clone:
+    %%p_clone = getelementptr inbounds ptr, ptr %%vt, i64 1
+    %%clone_fn = load ptr, ptr %%p_clone, align 8
+    %%has_fn = icmp ne ptr %%clone_fn, null
+    br i1 %%has_fn, label %%clone_box, label %%done
+clone_box:
+    %%nd = call ptr %%clone_fn(ptr %%data)
     %%d_data_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 0
     %%d_vt_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 1
     %%d_own_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 2
-    %%data = load ptr, ptr %%s_data_p, align 8
-    %%vt = load ptr, ptr %%s_vt_p, align 8
-    %%own = load i1, ptr %%s_own_p, align 1
-    store ptr %%vt, ptr %%d_vt_p, align 8
-    store i1 %%own, ptr %%d_own_p, align 1
-    %%c1 = icmp ne ptr %%data, null
-    %%c2 = icmp ne ptr %%vt, null
-    %%c3 = and i1 %%own, %%c1
-    %%do_clone = and i1 %%c3, %%c2
-    br i1 %%do_clone, label %%clone_box, label %%copy_ptr
-clone_box:
-    %%p_clone = getelementptr inbounds ptr, ptr %%vt, i64 1
-    %%clone_fn = load ptr, ptr %%p_clone, align 8
-    %%nd = call ptr %%clone_fn(ptr %%data)
     store ptr %%nd, ptr %%d_data_p, align 8
-    ret void
-copy_ptr:
-    store ptr %%data, ptr %%d_data_p, align 8
+    store ptr %%vt, ptr %%d_vt_p, align 8
+    store i1 true, ptr %%d_own_p, align 1
+    br label %%done
+done:
     ret void
 }
 
@@ -3290,7 +3286,7 @@ entry:
     ret %s %%r
 }
 `, mangled, tyStr, tyStr, tyStr, tyStr,
-		mangled, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr,
+		mangled, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr,
 		tyStr, mangled, tyStr, tyStr, tyStr, tyStr, mangled, tyStr, tyStr)
 
 	toStrMethodIdx := -1
@@ -3579,372 +3575,6 @@ func (g *llvmEmitter) emitStoreOptSome(outPtr, src string, srcIsPtr bool, elem t
 	g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", oVal, optTyStr, outPtr)
 	g.indentLine(1, "store i1 true, ptr %s, align 1", oHas)
 	storeInto(oVal)
-}
-
-func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
-	mangled := vec.Mangled()
-	tyStr := g.llvmType(vec)
-	elem := vec.Elem
-	elemTyStr := g.llvmType(elem)
-	elemAlign := g.typeAlign(elem)
-	optElem := types.NewOptional(elem)
-	optTyStr := g.llvmType(optElem)
-	sliceOobSym := g.internString("vector slice bounds out of range").symbol
-
-	fns := []string{
-		"ll_vec_ensure_owned_cap__" + mangled,
-		"ll_vec_push_p__" + mangled,
-		"ll_vec_push__" + mangled,
-		"ll_vec_pop_p__" + mangled,
-		"ll_vec_pop__" + mangled,
-		"ll_vec_clear__" + mangled,
-		"ll_vec_slice_view_p__" + mangled,
-		"ll_vec_reserve__" + mangled,
-	}
-	if CanCopyType(g.prog, elem) {
-		fns = append(fns, "ll_vec_get__"+mangled)
-	}
-	for _, fn := range fns {
-		g.funcSet[fn] = true
-	}
-
-	// 1. ensure_owned_cap
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%min_cap) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%is_view = icmp sle i64 %%cap, 0")
-	g.indentLine(1, "br i1 %%is_view, label %%from_view, label %%chk_grow")
-	g.line("from_view:")
-	g.indentLine(1, "%%has_elems = icmp sgt i64 %%len, 0")
-	g.indentLine(1, "%%has_ptr = icmp ne ptr %%data, null")
-	g.indentLine(1, "%%do_cp = and i1 %%has_elems, %%has_ptr")
-	if !CanCopyType(g.prog, elem) && !elem.IsPlain() {
-		g.indentLine(1, "br i1 %%do_cp, label %%view_panic, label %%view_alloc")
-		g.line("view_panic:")
-		nonCopyViewSym := g.internString("cannot clone vector view of non-Copyable elements").symbol
-		coreSym := g.internString("<core>").symbol
-		g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr %s, i32 0)", nonCopyViewSym, coreSym)
-		g.indentLine(1, "unreachable")
-		g.line("view_alloc:")
-	}
-	g.indentLine(1, "%%c_init = select i1 true, i64 4, i64 4")
-	g.indentLine(1, "%%need1 = icmp slt i64 4, %%min_cap")
-	g.indentLine(1, "%%nc1 = select i1 %%need1, i64 %%min_cap, i64 4")
-	g.indentLine(1, "%%need2 = icmp slt i64 %%nc1, %%len")
-	g.indentLine(1, "%%nc = select i1 %%need2, i64 %%len, i64 %%nc1")
-	g.indentLine(1, "%%sz_p = getelementptr %s, ptr null, i64 %%nc", elemTyStr)
-	g.indentLine(1, "%%tot = ptrtoint ptr %%sz_p to i64")
-	g.indentLine(1, "%%nd = call ptr @ll_alloc(i64 %%tot)")
-	if CanCopyType(g.prog, elem) && !elem.IsPlain() {
-		g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
-		g.line("view_copy:")
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 0, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%vc_cond")
-		g.line("vc_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp slt i64 %%i, %%len")
-		g.indentLine(1, "br i1 %%more, label %%vc_body, label %%view_done")
-		g.line("vc_body:")
-		g.indentLine(1, "%%sp = getelementptr inbounds %s, ptr %%data, i64 %%i", elemTyStr)
-		g.indentLine(1, "%%dp = getelementptr inbounds %s, ptr %%nd, i64 %%i", elemTyStr)
-		g.emitValueCopyInline("%dp", "%sp", elem)
-		g.indentLine(1, "%%ni = add i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%vc_cond")
-	} else if elem.IsPlain() {
-		g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
-		g.line("view_copy:")
-		g.indentLine(1, "%%cp_p = getelementptr %s, ptr null, i64 %%len", elemTyStr)
-		g.indentLine(1, "%%cp_bytes = ptrtoint ptr %%cp_p to i64")
-		g.indentLine(1, "call void @llvm.memcpy.p0.p0.i64(ptr %%nd, ptr %%data, i64 %%cp_bytes, i1 false)")
-		g.indentLine(1, "br label %%view_done")
-	} else {
-		g.indentLine(1, "br label %%view_done")
-	}
-	g.line("view_done:")
-	g.indentLine(1, "store ptr %%nd, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 %%nc, ptr %%p_cap, align 8")
-	g.indentLine(1, "ret void")
-	g.line("chk_grow:")
-	g.indentLine(1, "%%need_grow = icmp slt i64 %%cap, %%min_cap")
-	g.indentLine(1, "br i1 %%need_grow, label %%do_grow, label %%done")
-	g.line("do_grow:")
-	g.indentLine(1, "%%cap_big = icmp sge i64 %%cap, 4611686018427387904")
-	g.indentLine(1, "br i1 %%cap_big, label %%grow_clamp, label %%grow_dbl")
-	g.line("grow_dbl:")
-	g.indentLine(1, "%%c2 = mul i64 %%cap, 2")
-	g.indentLine(1, "%%lt_min = icmp slt i64 %%c2, %%min_cap")
-	g.indentLine(1, "%%gcap_dbl = select i1 %%lt_min, i64 %%min_cap, i64 %%c2")
-	g.indentLine(1, "br label %%grow_alloc")
-	g.line("grow_clamp:")
-	g.indentLine(1, "br label %%grow_alloc")
-	g.line("grow_alloc:")
-	g.indentLine(1, "%%gcap = phi i64 [ %%gcap_dbl, %%grow_dbl ], [ %%min_cap, %%grow_clamp ]")
-	g.indentLine(1, "%%gsz_p = getelementptr %s, ptr null, i64 %%gcap", elemTyStr)
-	g.indentLine(1, "%%gtot = ptrtoint ptr %%gsz_p to i64")
-	g.indentLine(1, "%%gnd = call ptr @ll_realloc(ptr %%data, i64 %%gtot)")
-	g.indentLine(1, "store ptr %%gnd, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 %%gcap, ptr %%p_cap, align 8")
-	g.indentLine(1, "br label %%done")
-	g.line("done:")
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	// 2. push_p & push
-	g.line(`define internal void @ll_vec_push_p__%s(ptr %%v, ptr %%item) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%need = add i64 %%len, 1
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%need)
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%slot = getelementptr inbounds %s, ptr %%data, i64 %%len
-    %%val = load %s, ptr %%item, align %d
-    store %s %%val, ptr %%slot, align %d
-    store i64 %%need, ptr %%p_len, align 8
-    ret void
-}
-define internal void @ll_vec_push__%s(ptr %%v, %s %%item) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%item, ptr %%p, align %d
-    call void @ll_vec_push_p__%s(ptr %%v, ptr %%p)
-    ret void
-}`, mangled, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign,
-		mangled, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign, mangled)
-
-	// 3. pop_p & pop
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_pop_p__%s(ptr %%out, ptr %%v) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%empty = icmp sle i64 %%len, 0")
-	g.indentLine(1, "br i1 %%empty, label %%ret_none, label %%do_pop")
-	g.line("ret_none:")
-	if optElem.IsBoxed() {
-		g.indentLine(1, "store ptr null, ptr %%out, align 8")
-	} else {
-		g.indentLine(1, "store %s zeroinitializer, ptr %%out, align 8", optTyStr)
-	}
-	g.indentLine(1, "ret void")
-	g.line("do_pop:")
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%is_view = icmp eq i64 %%cap, 0")
-	g.indentLine(1, "br i1 %%is_view, label %%ensure_own, label %%pop_elem")
-	g.line("ensure_own:")
-	g.indentLine(1, "call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)", mangled)
-	g.indentLine(1, "br label %%pop_elem")
-	g.line("pop_elem:")
-	g.indentLine(1, "%%nlen = sub i64 %%len, 1")
-	g.indentLine(1, "store i64 %%nlen, ptr %%p_len, align 8")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%nlen", elemTyStr)
-	g.indentLine(1, "%%val = load %s, ptr %%ep, align %d", elemTyStr, elemAlign)
-	g.indentLine(1, "store %s zeroinitializer, ptr %%ep, align %d", elemTyStr, elemAlign)
-	g.emitStoreOptSome("%out", "%val", false, elem, optElem)
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	g.line(`define internal %s @ll_vec_pop__%s(ptr %%v) {
-entry:
-    %%out = alloca %s, align 8
-    call void @ll_vec_pop_p__%s(ptr %%out, ptr %%v)
-    %%r = load %s, ptr %%out, align 8
-    ret %s %%r
-}`, optTyStr, mangled, optTyStr, mangled, optTyStr, optTyStr)
-
-	if CanCopyType(g.prog, elem) {
-		g.nextRegID = 0
-		g.line("define internal %s @ll_vec_get__%s(%s %%v, i64 %%idx) {", optTyStr, mangled, tyStr)
-		g.line("entry:")
-		g.indentLine(1, "%%out = alloca %s, align 8", optTyStr)
-		g.indentLine(1, "%%vec_slot = alloca %s, align 8", tyStr)
-		g.indentLine(1, "store %s %%v, ptr %%vec_slot, align 8", tyStr)
-		g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%vec_slot, i32 0, i32 0", tyStr)
-		g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%vec_slot, i32 0, i32 1", tyStr)
-		g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-		g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-		g.indentLine(1, "%%c1 = icmp sge i64 %%idx, 0")
-		g.indentLine(1, "%%c2 = icmp slt i64 %%idx, %%len")
-		g.indentLine(1, "%%ok = and i1 %%c1, %%c2")
-		g.indentLine(1, "br i1 %%ok, label %%in_bounds, label %%oob")
-		g.line("oob:")
-		if optElem.IsBoxed() {
-			g.indentLine(1, "store ptr null, ptr %%out, align 8")
-		} else {
-			g.indentLine(1, "store %s zeroinitializer, ptr %%out, align 8", optTyStr)
-		}
-		g.indentLine(1, "br label %%done")
-		g.line("in_bounds:")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx", elemTyStr)
-		g.indentLine(1, "%%val_slot = alloca %s, align %d", elemTyStr, elemAlign)
-		g.emitValueCopyInline("%val_slot", "%ep", elem)
-		g.indentLine(1, "%%val = load %s, ptr %%val_slot, align %d", elemTyStr, elemAlign)
-		g.emitStoreOptSome("%out", "%val", false, elem, optElem)
-		g.indentLine(1, "br label %%done")
-		g.line("done:")
-		g.indentLine(1, "%%r = load %s, ptr %%out, align 8", optTyStr)
-		g.indentLine(1, "ret %s %%r", optTyStr)
-		g.line("}")
-	}
-
-	// 4. clear
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_clear__%s(ptr %%v) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%c1 = icmp sgt i64 %%cap, 0")
-	g.indentLine(1, "%%c2 = icmp ne ptr %%data, null")
-	g.indentLine(1, "%%owned = and i1 %%c1, %%c2")
-	g.indentLine(1, "br i1 %%owned, label %%drop_elems, label %%clear_view")
-	g.line("drop_elems:")
-	if !elem.IsPlain() {
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 %%len, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("loop_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp sgt i64 %%i, 0")
-		g.indentLine(1, "br i1 %%more, label %%loop_body, label %%set_zero")
-		g.line("loop_body:")
-		g.indentLine(1, "%%ni = sub i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%ni", elemTyStr)
-		g.emitValueDropInline("%ep", elem)
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("set_zero:")
-	}
-	g.indentLine(1, "store i64 0, ptr %%p_len, align 8")
-	g.indentLine(1, "ret void")
-	g.line("clear_view:")
-	g.indentLine(1, "store ptr null, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 0, ptr %%p_len, align 8")
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	// 5. contains_p & contains
-	if CanEqType(g.prog, elem) {
-		g.funcSet["ll_vec_contains_p__"+mangled] = true
-		g.funcSet["ll_vec_contains__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_vec_contains_p__%s(ptr %%v, ptr %%target) {", mangled)
-		g.line("entry:")
-		g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-		g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-		g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-		g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 0, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("loop_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp slt i64 %%i, %%len")
-		g.indentLine(1, "br i1 %%more, label %%loop_body, label %%ret_false")
-		g.line("loop_body:")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%i", elemTyStr)
-		eq := g.emitValueEqInline("%ep", "%target", elem)
-		g.indentLine(1, "br i1 %s, label %%ret_true, label %%next_iter", eq)
-		g.line("next_iter:")
-		g.indentLine(1, "%%ni = add i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("ret_true:")
-		g.indentLine(1, "ret i1 true")
-		g.line("ret_false:")
-		g.indentLine(1, "ret i1 false")
-		g.line("}")
-
-		g.line(`define internal i1 @ll_vec_contains__%s(%s %%v, %s %%target) {
-entry:
-    %%pv = alloca %s, align 8
-    %%pt = alloca %s, align %d
-    store %s %%v, ptr %%pv, align 8
-    store %s %%target, ptr %%pt, align %d
-    %%r = call i1 @ll_vec_contains_p__%s(ptr %%pv, ptr %%pt)
-    ret i1 %%r
-}`, mangled, tyStr, elemTyStr, tyStr, elemTyStr, elemAlign, tyStr, elemTyStr, elemAlign, mangled)
-	}
-
-	// 6. slice_view_p & slice_owned_p
-	g.line(`define internal void @ll_vec_slice_view_p__%s(ptr %%out, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%data = load ptr, ptr %%p_data, align 8
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i32 %%check, 0
-    br i1 %%do_chk, label %%chk_bounds, label %%make_view
-chk_bounds:
-    %%c1 = icmp slt i64 %%lo, 0
-    %%c2 = icmp slt i64 %%hi, %%lo
-    %%c3 = icmp sgt i64 %%hi, %%len
-    %%b1 = or i1 %%c1, %%c2
-    %%bad = or i1 %%b1, %%c3
-    br i1 %%bad, label %%panic, label %%make_view
-panic:
-    %%line32 = trunc i64 %%line to i32
-    call void @ll_panic_cstr(ptr %s, ptr %%file, i32 %%line32)
-    unreachable
-make_view:
-    %%slen = sub i64 %%hi, %%lo
-    %%has_data = icmp ne ptr %%data, null
-    br i1 %%has_data, label %%gep_ptr, label %%null_ptr
-gep_ptr:
-    %%gp = getelementptr inbounds %s, ptr %%data, i64 %%lo
-    br label %%store_out
-null_ptr:
-    br label %%store_out
-store_out:
-    %%sptr = phi ptr [ %%gp, %%gep_ptr ], [ null, %%null_ptr ]
-    %%o0 = getelementptr inbounds %s, ptr %%out, i32 0, i32 0
-    %%o1 = getelementptr inbounds %s, ptr %%out, i32 0, i32 1
-    %%o2 = getelementptr inbounds %s, ptr %%out, i32 0, i32 2
-    store ptr %%sptr, ptr %%o0, align 8
-    store i64 %%slen, ptr %%o1, align 8
-    store i64 0, ptr %%o2, align 8
-    ret void
-}`, mangled, tyStr, tyStr, sliceOobSym, elemTyStr, tyStr, tyStr, tyStr)
-
-	if CanCopyType(g.prog, vec) {
-		g.funcSet["ll_vec_slice_owned_p__"+mangled] = true
-		g.line(`define internal void @ll_vec_slice_owned_p__%s(ptr %%out, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%view = alloca %s, align 8
-    call void @ll_vec_slice_view_p__%s(ptr %%view, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line)
-    call void @ll_copy_p__%s(ptr %%out, ptr %%view)
-    ret void
-}`, mangled, tyStr, mangled, mangled)
-	}
-
-	// 7. reserve
-	g.line(`define internal void @ll_vec_reserve__%s(ptr %%v, i64 %%want) {
-entry:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%le = icmp sle i64 %%want, %%cap
-    br i1 %%le, label %%done, label %%do_res
-do_res:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%want)
-    br label %%done
-done:
-    ret void
-}`, mangled, tyStr, mangled)
 }
 
 func (g *llvmEmitter) emitStackArrayHelpersLLVM(arr *types.StackArray) {
@@ -4267,7 +3897,7 @@ func (g *llvmEmitter) emitSyscall() {
 	args := "i64 %n, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6"
 	var asm, constraints, pre string
 	tgt := targetInfoForProg(g.prog)
-	switch tgt.OS + "/" + tgt.Arch {
+	switch tgt.OSArch() {
 	case "darwin/arm64":
 		asm = `svc #0x80\0Ab.cc 1f\0Aneg x0, x0\0A1:`
 		constraints = "={x0},{x16},{x0},{x1},{x2},{x3},{x4},{x5},~{x1},~{memory},~{cc}"

@@ -453,23 +453,95 @@ bind main = fn(): {
 	}
 }
 
-// A single-line `if` body that overflows LineWidth stays on the header line and wraps its
-// call arguments; the second pass must not then move the (now multiline) call to its own line.
-func TestOverflowingIfBodyIsIdempotent(t *testing.T) {
+// A single-line `if` body that overflows LineWidth on the header line but fits on its own
+// line moves to the next line, indented, instead of wrapping its call arguments.
+func TestOverflowingIfBodyMovesToNextLine(t *testing.T) {
 	src := `bind check = fn(idx: int, len: int): {
 	if(idx < 0 or idx > len): panic("List.insert: index $idx out of bounds for length ${len} and some more text")
 	let ok = true
 }
 `
 	want := `bind check = fn(idx: int, len: int): {
+	if(idx < 0 or idx > len):
+		panic("List.insert: index $idx out of bounds for length $len and some more text")
+	let ok = true
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A body that an earlier formatter version wrapped on the header line is unwrapped onto its
+// own line once its flat form fits there; source line breaks in its arguments do not pin it.
+func TestWrappedIfBodyUnwrapsToNextLine(t *testing.T) {
+	src := `bind parse = fn(str: string, idx: int) Result[int]: {
+	let start = idx
+	match(idx):
+		when 0: {
+			if(idx + 3 >= str.len()): func <- Result.fail_msg(
+				"Json ended while parsing boolean true value"
+			)
+			value(1)
+		}
+		default: value(2)
+}
+`
+	want := `bind parse = fn(str: string, idx: int) Result[int]: {
+	let start = idx
+	match(idx):
+		when 0: {
+			if(idx + 3 >= str.len()):
+				func <- Result.fail_msg("Json ended while parsing boolean true value")
+			value(1)
+		}
+		default: value(2)
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A single-line body too long even for its own line stays on the header line and wraps its
+// call arguments; the second pass must not then move the (now multiline) call to its own line.
+func TestOverlongIfBodyWrapsInlineIdempotently(t *testing.T) {
+	src := `bind check = fn(idx: int, len: int): {
+	if(idx < 0 or idx > len): panic("List.insert: index $idx out of bounds for length ${len} and quite a lot of extra explanatory text")
+	let ok = true
+}
+`
+	want := `bind check = fn(idx: int, len: int): {
 	if(idx < 0 or idx > len): panic(
-		"List.insert: index $idx out of bounds for length $len and some more text"
+		"List.insert: index $idx out of bounds for length $len and quite a lot of extra explanatory text"
 	)
 	let ok = true
 }
 `
 	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
 		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// Types defined inside a function body are indented once, like any other statement.
+func TestLocalTypeDeclIndent(t *testing.T) {
+	src := `bind main = fn(): {
+	let before = 1
+	define Point struct [
+		x: int,
+		y: int,
+	]
+	define Color enum [
+		Red,
+		Green,
+	]
+	define Meters float
+	let p = Point[x: 1, y: 2]
+	println("$p")
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != src {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, src)
 	}
 }
 

@@ -3718,7 +3718,7 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 			if decl.Ret != nil {
 				ret = a.resolveReturnType(mod, decl.Ret, nil, false)
 			}
-			sig := &types.Func{Params: ps, Ret: ret}
+			sig := &types.Func{Params: ps, Ret: ret, Extern: true}
 			testOnly := ast.FindAttribute(decl.Attributes, "test_only") != nil || mod.IsTestFile
 			pkgID := ""
 			if mod != nil && mod.Pkg != nil {
@@ -4260,6 +4260,23 @@ func (a *Analyzer) LookupMethodWithDerive(recvTy types.Type, methodName string, 
 		return a.instantiateMethod(gtmpl, recvTy, methodTypeArgs, span)
 	}
 	if len(methodTypeArgs) == 0 {
+		if methodName == "join" && a.coreMod != nil {
+			var elemTy types.Type
+			if vec, ok := recvTy.(*types.Vector); ok {
+				elemTy = vec.Elem
+			} else if st, ok := recvTy.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+				elemTy = st.TypeArgs[0]
+			}
+			if elemTy != nil && elemTy.Equals(types.TypeString) {
+				sym := a.coreMod.Symbols["join_strings"]
+				if (sym == nil || sym.FuncInst == nil) && a.coreMod.Pkg != nil {
+					sym = a.coreMod.Pkg.Symbols["join_strings"]
+				}
+				if sym != nil && sym.FuncInst != nil {
+					return sym.FuncInst
+				}
+			}
+		}
 		switch tv := recvTy.(type) {
 		case *types.Tuple:
 			return a.lookupTupleMethod(tv, methodName, span)
@@ -4862,10 +4879,16 @@ func (a *Analyzer) RegisterVTable(concrete types.Type, ifc *types.Interface) {
 }
 
 func (a *Analyzer) supportsToString(t types.Type) bool {
-	// Check a set's or map's element types before instantiating its `to_string`,
+	// Check a list, set, or map's element types before instantiating its `to_string`,
 	// whose body calls `to_string` on them.
 	if view := types.CollView(t); view != t {
 		return a.supportsToString(view) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
+	}
+	if vec, ok := t.(*types.Vector); ok {
+		return a.supportsToString(vec.Elem)
+	}
+	if st, ok := t.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+		return a.supportsToString(st.TypeArgs[0]) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
 	}
 	if a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil {
 		return true
@@ -4911,10 +4934,16 @@ func (a *Analyzer) supportsCopy(t types.Type) bool {
 	if t.IsPlain() {
 		return true
 	}
-	// Check a set's or map's element types before instantiating its `copy`,
+	// Check a list, set, or map's element types before instantiating its `copy`,
 	// whose body copies them.
 	if view := types.CollView(t); view != t {
 		return a.supportsCopy(view) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
+	}
+	if vec, ok := t.(*types.Vector); ok {
+		return a.supportsCopy(vec.Elem)
+	}
+	if st, ok := t.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+		return a.supportsCopy(st.TypeArgs[0]) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
 	}
 	if a.LookupMethod(t, "copy", nil, diag.Span{}) != nil {
 		return true
@@ -5094,9 +5123,13 @@ func (a *Analyzer) checkCSignature(ft *types.Func, span diag.Span) {
 				"use numbers, `bool`, `char`, `ptr[T]`, `extern fn` types, or plain structs of those")
 		}
 	}
-	if ft.Ret != nil && ft.Ret != types.TypeVoid && ft.Ret != types.TypeInvalid && !cRepresentable(ft.Ret) {
+	a.checkCReturn(ft.Ret, span)
+}
+
+func (a *Analyzer) checkCReturn(ret types.Type, span diag.Span) {
+	if ret != nil && ret != types.TypeVoid && ret != types.TypeInvalid && !cRepresentable(ret) {
 		a.Rep.ErrorWithHint(span,
-			fmt.Sprintf("an `extern fn` can't return %s: C has no equivalent type", ft.Ret.String()),
+			fmt.Sprintf("an `extern fn` can't return %s: C has no equivalent type", ret.String()),
 			"return a number, `bool`, `char`, `ptr[T]`, or a plain struct")
 	}
 }

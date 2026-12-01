@@ -340,3 +340,1154 @@ bind main = fn(): {
 		t.Fatalf("expected tail result chain in inferred-return function to infer int, got:\n%s", rep.Format())
 	}
 }
+
+// LOW-503
+func TestExternFnAsValue(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "inferred_let_outside_unsafe",
+			src: `
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f = my_c_fn
+	let _ = f
+}
+`,
+			want: "outside `unsafe`",
+		},
+		{
+			name: "annotated_safe_fn_outside_unsafe",
+			src: `
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f: fn(i32) i32 = my_c_fn
+	let _ = f
+}
+`,
+			want: "type mismatch",
+		},
+		{
+			name: "annotated_safe_fn_inside_unsafe",
+			src: `
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f: fn(i32) i32 = unsafe my_c_fn
+	let _ = f
+}
+`,
+			want: "type mismatch",
+		},
+		{
+			name: "annotated_closure_inside_unsafe",
+			src: `
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f: cl(i32) i32 = unsafe my_c_fn
+	let _ = f
+}
+`,
+			want: "type mismatch",
+		},
+		{
+			name: "call_extern_fn_value_outside_unsafe",
+			src: `
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f = unsafe my_c_fn
+	let _ = f(i32(1))
+}
+`,
+			want: "requires `unsafe`",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected error containing %q, got none", tc.name, tc.want)
+			}
+			if !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got:\n%s", tc.name, tc.want, rep.Format())
+			}
+		})
+	}
+
+	// Module-qualified extern value outside unsafe
+	modRep := checkSrcInTempDir(t, map[string]string{
+		"lowlight.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+		"ffi/ffi.ll":    "extern my_c_fn: fn(x: i32) i32\n",
+		"main.ll": `
+import "app/ffi"
+bind main = fn(): {
+	let f = ffi.my_c_fn
+	let _ = f
+}
+`,
+	}, "main.ll")
+	if !modRep.HasErrors() || !strings.Contains(modRep.Format(), "outside `unsafe`") {
+		t.Fatalf("expected module-qualified extern value outside unsafe to fail, got:\n%s", modRep.Format())
+	}
+
+	// Valid unsafe usage: explicit `extern fn` type taken and called inside `unsafe`
+	okRep := checkSrc(`
+extern my_c_fn: fn(x: i32) i32
+bind main = fn(): {
+	let f: extern fn(i32) i32 = unsafe my_c_fn
+	let _ = unsafe f(i32(1))
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected valid unsafe extern fn value usage to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-504
+func TestTestOnlyExternGuard(t *testing.T) {
+	badDirect := checkSrc(`
+@test_only
+extern test_hook: fn(x: i32) i32
+bind main = fn(): {
+	let _ = unsafe test_hook(i32(1))
+}
+`)
+	if !badDirect.HasErrors() || !strings.Contains(badDirect.Format(), "@test_only") {
+		t.Fatalf("expected @test_only extern call in non-test main to fail, got:\n%s", badDirect.Format())
+	}
+
+	badMod := checkSrcInTempDir(t, map[string]string{
+		"lowlight.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+		"ffi/ffi.ll":    "@test_only\nextern mod_hook: fn(x: i32) i32\n",
+		"main.ll": `
+import "app/ffi"
+bind main = fn(): {
+	let _ = unsafe ffi.mod_hook(i32(1))
+}
+`,
+	}, "main.ll")
+	if !badMod.HasErrors() || !strings.Contains(badMod.Format(), "@test_only") {
+		t.Fatalf("expected module-qualified @test_only extern call in non-test main to fail, got:\n%s", badMod.Format())
+	}
+
+	okRep := checkSrc(`
+@test_only
+extern test_hook: fn(x: i32) i32
+@test("can call test_only extern inside test")
+bind test_it = fn(): {
+	let _ = unsafe test_hook(i32(1))
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected @test_only extern call inside @test to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-505
+func TestExternFnLiteralCSig(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "top_level_inferred_string",
+			src: `
+bind cb = extern fn(x: i32): "not_c_abi"
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "top_level_inferred_list",
+			src: `
+bind cb = extern fn(x: i32): [1, 2, 3]
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "top_level_inferred_optional",
+			src: `
+bind cb = extern fn(x: i32): { let v?: ?i32 = i32(1); v? }
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "inline_inferred_string",
+			src: `
+bind main = fn(): {
+	let cb = extern fn(x: i32): "not_c_abi"
+	let _ = cb
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), "can't return") {
+				t.Fatalf("%s: expected C ABI return error, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+bind cb_add = extern fn(x: i32): x + i32(1)
+bind cb_void = extern fn(x: i32): {}
+bind main = fn(): {
+	let cb_local = extern fn(x: i32): x * i32(2)
+	let _ = cb_local
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected valid inferred C-ABI extern fn literals to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-119
+func TestOperatorMethodParamMode(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "add_own_rhs",
+			src: `
+define Box struct [v: int]
+bind Box.add = fn(self, other: own Box) Box: Box[v: self.v + other.v]
+bind main = fn(): {
+	let a = Box[v: 1]
+	let b = Box[v: 2]
+	let c = a + b
+	let _ = c
+}
+`,
+			want: "not defined on",
+		},
+		{
+			name: "add_mut_rhs",
+			src: `
+define Box struct [v: int]
+bind Box.add = fn(self, other: &Box) Box: Box[v: self.v + other.v]
+bind main = fn(): {
+	let a = Box[v: 1]
+	let b = Box[v: 2]
+	let c = a + b
+	let _ = c
+}
+`,
+			want: "not defined on",
+		},
+		{
+			name: "add_assign_own_rhs",
+			src: `
+define Box struct [v: int]
+bind Box.add_assign = fn(&self, other: own Box): { self.v += other.v }
+bind main = fn(): {
+	let a = Box[v: 1]
+	let b = Box[v: 2]
+	a += b
+}
+`,
+			want: "not defined on",
+		},
+		{
+			name: "add_assign_mut_rhs",
+			src: `
+define Box struct [v: int]
+bind Box.add_assign = fn(&self, other: &Box): { self.v += other.v }
+bind main = fn(): {
+	let a = Box[v: 1]
+	let b = Box[v: 2]
+	a += b
+}
+`,
+			want: "not defined on",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got:\n%s", tc.name, tc.want, rep.Format())
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+define Box struct [v: int]
+bind Box.add = fn(self, other: Box) Box: Box[v: self.v + other.v]
+bind Box.add_assign = fn(&self, other: Box): { self.v += other.v }
+bind main = fn(): {
+	let a = Box[v: 1]
+	let b = Box[v: 2]
+	let c = a + b
+	c += a
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected read-only RHS add/add_assign to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-118
+func TestArenaDepthAddable(t *testing.T) {
+	badReturn := checkSrc(`
+define Node struct [v: int]
+define AnyBox interface []
+define RefBox struct [r: ref[Node]]
+define Bag struct [items: [AnyBox]]
+bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
+bind leak_via_add = fn(outer_r: ref[Node]) Bag: {
+	let b1 = Bag[items: [AnyBox(RefBox[r: outer_r])]]
+	let inner = Arena.new()
+	let b2 = Bag[items: [AnyBox(RefBox[r: inner.alloc(Node[v: 1])])]]
+	b1 + b2
+}
+bind main = fn(): {}
+`)
+	if !badReturn.HasErrors() || !strings.Contains(badReturn.Format(), "cannot escape") {
+		t.Fatalf("expected inner-arena Bag + outer_r return to fail escape check, got:\n%s", badReturn.Format())
+	}
+
+	badBlock := checkSrc(`
+define Node struct [v: int]
+define AnyBox interface []
+define RefBox struct [r: ref[Node]]
+define Bag struct [items: [AnyBox]]
+bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
+bind main = fn(): {
+	let a1 = Arena.new()
+	let b1 = Bag[items: [AnyBox(RefBox[r: a1.alloc(Node[v: 1])])]]
+	let escaped = {
+		let a2 = Arena.new()
+		let b2 = Bag[items: [AnyBox(RefBox[r: a2.alloc(Node[v: 2])])]]
+		b1 + b2
+	}
+	let _ = escaped
+}
+`)
+	if !badBlock.HasErrors() || !strings.Contains(badBlock.Format(), "cannot escape") {
+		t.Fatalf("expected inner-arena Bag + Bag escaping block to fail escape check, got:\n%s", badBlock.Format())
+	}
+
+	badPlusEq := checkSrc(`
+define Node struct [v: int]
+define AnyBox interface []
+define RefBox struct [r: ref[Node]]
+define Bag struct [items: [AnyBox]]
+bind Bag.add_assign = fn(&self, other: Bag): {}
+bind main = fn(): {
+	let a1 = Arena.new()
+	let outer_bag = Bag[items: [AnyBox(RefBox[r: a1.alloc(Node[v: 1])])]]
+	{
+		let a2 = Arena.new()
+		let inner_bag = Bag[items: [AnyBox(RefBox[r: a2.alloc(Node[v: 2])])]]
+		outer_bag += inner_bag
+	}
+	let _ = outer_bag
+}
+`)
+	if !badPlusEq.HasErrors() || !strings.Contains(badPlusEq.Format(), "cannot escape") {
+		t.Fatalf("expected outer_bag += inner_bag to fail escape check, got:\n%s", badPlusEq.Format())
+	}
+
+	okRep := checkSrc(`
+define Node struct [v: int]
+define AnyBox interface []
+define RefBox struct [r: ref[Node]]
+define Bag struct [items: [AnyBox]]
+bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
+bind main = fn(): {
+	let a = Arena.new()
+	let b1 = Bag[items: [AnyBox(RefBox[r: a.alloc(Node[v: 1])])]]
+	let b2 = Bag[items: [AnyBox(RefBox[r: a.alloc(Node[v: 2])])]]
+	let b3 = b1 + b2
+	let _ = b3
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected same-arena Bag + Bag to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-120
+func TestOwnedSliceNonCopyable(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "let_bind_list_slice",
+			src: `
+define NonCopy struct [s: string]
+bind main = fn(): {
+	let xs = [NonCopy[s: "a".copy()], NonCopy[s: "b".copy()]]
+	let sub = xs[0..1]
+	let _ = sub
+}
+`,
+		},
+		{
+			name: "return_list_slice",
+			src: `
+define NonCopy struct [s: string]
+bind make_sub = fn() [NonCopy]: {
+	let xs = [NonCopy[s: "a".copy()]]
+	xs[0..1]
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "own_param_array_slice",
+			src: `
+define NonCopy struct [s: string]
+bind take_list = fn(xs: own [NonCopy]): {}
+bind main = fn(): {
+	let arr: [2: NonCopy] = [NonCopy[s: "a".copy()], NonCopy[s: "b".copy()]]
+	take_list(arr[0..1])
+}
+`,
+		},
+		{
+			name: "optional_wrap_slice",
+			src: `
+define NonCopy struct [s: string]
+bind main = fn(): {
+	let xs = [NonCopy[s: "a".copy()]]
+	let o?: ?[NonCopy] = xs[0..1]
+	let _ = o?
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), "does not implement `Copyable`") {
+				t.Fatalf("%s: expected non-copyable slice error, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+define NonCopy struct [s: string]
+bind read_all = fn(xs: [NonCopy]) int: xs.len()
+bind main = fn(): {
+	let xs = [NonCopy[s: "a".copy()], NonCopy[s: "b".copy()]]
+	let _ = read_all(xs[0..1])
+	for(x in xs[0..1]): {
+		let _ = x.s.len()
+	}
+	let n = xs[0..1].len()
+	let first_len = xs[0..1][0].s.len()
+	xs[0..1]
+	let _ = n + first_len
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected borrowed views of non-copyable slice to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-111
+func TestBorrowedResourceListIndex(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "let_from_read_param_string_list",
+			src: `
+bind f = fn(xs: [string]) int: {
+	let r = xs[0]
+	r.len()
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "let_from_local_resource_list",
+			src: `
+define Res struct [name: string]
+bind main = fn(): {
+	let xs = [Res[name: "a".copy()]]
+	let r = xs[0]
+	let _ = r
+}
+`,
+		},
+		{
+			name: "return_from_borrowed_list",
+			src: `
+bind first = fn(xs: [string]) string: xs[0]
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "let_from_array",
+			src: `
+bind f = fn(arr: [2: string]) int: {
+	let r = arr[0]
+	r.len()
+}
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), ".copy()") {
+				t.Fatalf("%s: expected error with .copy() hint, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+bind f = fn(xs: [string], ints: [int]) int: {
+	let r = xs[0].copy()
+	let n = ints[0]
+	r.len() + xs[0].len() + n
+}
+bind main = fn(): {
+	let m = #["k": "v"]
+	let v = m["k"]
+	let _ = v
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected .copy(), plain indexing, and map indexing to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-502
+func TestCompoundAssignBorrowExclusivity(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "string_self_plus_eq",
+			src: `
+bind main = fn(): {
+	let s = "hi".copy()
+	s += s
+}
+`,
+		},
+		{
+			name: "add_assign_self",
+			src: `
+define Bag struct [xs: [int]]
+bind Bag.add_assign = fn(&self, other: Bag): {
+	for(x in other.xs): self.xs.push(x)
+}
+bind main = fn(): {
+	let b = Bag[xs: [1, 2]]
+	b += b
+}
+`,
+		},
+		{
+			name: "addable_self_plus_eq",
+			src: `
+define Bag struct [xs: [int]]
+bind Bag.add = fn(self, other: Bag) Bag: Bag[xs: [1]]
+bind main = fn(): {
+	let b = Bag[xs: [1, 2]]
+	b += b
+}
+`,
+		},
+		{
+			name: "plus_eq_consume_rhs",
+			src: `
+bind consume_s = fn(s: own string) string: s
+bind main = fn(): {
+	let s = "hi".copy()
+	s += consume_s(own s)
+}
+`,
+		},
+		{
+			name: "plus_eq_mutate_rhs",
+			src: `
+define Bag struct [xs: [int]]
+bind Bag.add_assign = fn(&self, other: Bag): {}
+bind mutate_b = fn(b: &Bag) Bag: Bag[xs: []]
+bind main = fn(): {
+	let b = Bag[xs: [1]]
+	b += mutate_b(&b)
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected compound assign borrow exclusivity error, got none", tc.name)
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+@derive(Copyable)
+define PlainVec struct [x: int]
+bind PlainVec.add = fn(self, other: PlainVec) PlainVec: PlainVec[x: self.x + other.x]
+bind main = fn(): {
+	let s = "hi".copy()
+	s += s.copy()
+	let n = 5
+	n += n
+	let v = PlainVec[x: 3]
+	v += v
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected .copy() and plain += self to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-112
+func TestRefPlaceMutability(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "bind_ref_field_assign",
+			src: `
+define Node struct [v: int]
+bind main = fn(): {
+	let a = Arena.new()
+	bind r = a.alloc(Node[v: 1])
+	r.v = 2
+}
+`,
+		},
+		{
+			name: "readonly_param_ref_field_assign",
+			src: `
+define Node struct [v: int]
+bind mutate = fn(r: ref[Node]): { r.v = 2 }
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "readonly_param_ref_subfield_mut_method",
+			src: `
+define Node struct [edges: [int]]
+bind push_edge = fn(r: ref[Node]): { r.edges.push(1) }
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "readonly_param_ref_direct_mut_method",
+			src: `
+define Counter struct [n: int]
+bind Counter.inc = fn(&self): { self.n += 1 }
+bind bump = fn(c: ref[Counter]): { c.inc() }
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "closure_captured_ref_field_assign",
+			src: `
+define Node struct [v: int]
+bind main = fn(): {
+	let a = Arena.new()
+	let r = a.alloc(Node[v: 1])
+	let c = cl(): { r.v = 2 }
+	c()
+}
+`,
+		},
+		{
+			name: "mutate_actively_borrowed_ref",
+			src: `
+define Node struct [edges: [int]]
+bind main = fn(): {
+	let a = Arena.new()
+	let r = a.alloc(Node[edges: [1, 2]])
+	for(_ in r.edges): {
+		r.edges.push(3)
+	}
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected error mutating through immutable/borrowed ref[T], got none", tc.name)
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+define Node struct [v: int, edges: [int]]
+bind Node.inc = fn(&self): { self.v += 1 }
+bind mutate_ref = fn(r: &ref[Node]): {
+	r.v = 2
+	r.edges.push(3)
+	r.inc()
+}
+bind main = fn(): {
+	let a = Arena.new()
+	let r = a.alloc(Node[v: 1, edges: []])
+	r.v = 5
+	r.edges.push(7)
+	r.inc()
+	mutate_ref(&r)
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected mutable `let r = a.alloc(...)` and `r: &ref[T]` to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-113
+func TestArenaRecvEscape(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "alloc_inner_ref_into_outer_arena",
+			src: `
+define Node struct [v: int]
+define Holder struct [r: ref[Node]]
+bind main = fn(): {
+	let outer = Arena.new()
+	{
+		let inner = Arena.new()
+		let r = inner.alloc(Node[v: 1])
+		let _ = outer.alloc(Holder[r: r])
+	}
+}
+`,
+			want: "cannot escape",
+		},
+		{
+			name: "alloc_local_ref_into_borrowed_arena_param",
+			src: `
+define Node struct [v: int]
+define Holder struct [r: ref[Node]]
+bind leak = fn(outer_a: &Arena): {
+	let local = Arena.new()
+	let r = local.alloc(Node[v: 1])
+	let _ = outer_a.alloc(Holder[r: r])
+}
+bind main = fn(): {}
+`,
+			want: "cannot escape",
+		},
+		{
+			name: "helper_mut_arena_arg_with_inner_ref",
+			src: `
+define Node struct [v: int]
+bind store_node = fn(a: &Arena, r: ref[Node]): {}
+bind main = fn(): {
+	let outer = Arena.new()
+	{
+		let inner = Arena.new()
+		let r = inner.alloc(Node[v: 1])
+		store_node(&outer, r)
+	}
+}
+`,
+			want: "cannot escape",
+		},
+		{
+			name: "same_depth_arena_reset_after_storing_ref_in_sibling_arena",
+			src: `
+define Node struct [v: int]
+define Holder struct [r: ref[Node]]
+bind main = fn(): {
+	let a1 = Arena.new()
+	let a2 = Arena.new()
+	{
+		let r2 = a2.alloc(Node[v: 1])
+		let _ = a1.alloc(Holder[r: r2])
+	}
+	a2.reset()
+}
+`,
+			want: "cannot call `.reset()`",
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got:\n%s", tc.name, tc.want, rep.Format())
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+define Node struct [v: int]
+define Holder struct [r: ref[Node]]
+bind main = fn(): {
+	let outer = Arena.new()
+	{
+		let outer_r = outer.alloc(Node[v: 1])
+		let inner = Arena.new()
+		let _ = inner.alloc(Holder[r: outer_r])
+	}
+	outer.reset()
+	{
+		let r_same = outer.alloc(Node[v: 2])
+		let _ = outer.alloc(Holder[r: r_same])
+	}
+	outer.reset()
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected outer-ref-in-inner-arena and same-arena alloc + scoped reset to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-116
+func TestBuiltinMethodArenaEscape(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "push_inner_ref_to_outer_list",
+			src: `
+define Node struct [v: int]
+bind main = fn(): {
+	let outer: [ref[Node]] = []
+	{
+		let inner = Arena.new()
+		let r = inner.alloc(Node[v: 1])
+		outer.push(r)
+	}
+}
+`,
+		},
+		{
+			name: "push_inner_ref_through_outer_arena_ref_list",
+			src: `
+define Node struct [v: int]
+bind main = fn(): {
+	let a_out = Arena.new()
+	let seed: [ref[Node]] = []
+	let outer_ref = a_out.alloc(own seed)
+	{
+		let a_in = Arena.new()
+		let r = a_in.alloc(Node[v: 1])
+		outer_ref.push(r)
+	}
+}
+`,
+		},
+		{
+			name: "alias_to_outer_ref_in_inner_scope_push_method",
+			src: `
+define Node struct [v: int]
+define Box struct [items: [ref[Node]]]
+bind main = fn(): {
+	let a_out = Arena.new()
+	let outer_box = a_out.alloc(Box[items: []])
+	{
+		let alias = outer_box
+		let a_in = Arena.new()
+		let r = a_in.alloc(Node[v: 1])
+		alias.items.push(r)
+	}
+}
+`,
+		},
+		{
+			name: "alias_to_outer_ref_in_inner_scope_mut_helper",
+			src: `
+define Node struct [v: int]
+define Box struct [items: [ref[Node]]]
+bind add_item = fn(xs: &[ref[Node]], r: ref[Node]): { xs.push(r) }
+bind main = fn(): {
+	let a_out = Arena.new()
+	let outer_box = a_out.alloc(Box[items: []])
+	{
+		let alias = outer_box
+		let a_in = Arena.new()
+		let r = a_in.alloc(Node[v: 1])
+		add_item(&alias.items, r)
+	}
+}
+`,
+		},
+		{
+			name: "interface_mutating_method_outer_container",
+			src: `
+define Node struct [v: int]
+define Sink interface [
+	add: fn(&self, r: ref[Node]),
+]
+define ListSink struct [items: [ref[Node]]]
+bind ListSink.add = fn(&self, r: ref[Node]): { self.items.push(r) }
+bind main = fn(): {
+	let outer_ifc: Sink = ListSink[items: []]
+	{
+		let inner = Arena.new()
+		let r = inner.alloc(Node[v: 1])
+		outer_ifc.add(r)
+	}
+}
+`,
+		},
+		{
+			name: "insert_inner_ref_to_outer_list",
+			src: `
+define Node struct [v: int]
+bind main = fn(): {
+	let outer: [ref[Node]] = []
+	{
+		let inner = Arena.new()
+		let r = inner.alloc(Node[v: 1])
+		outer.insert(0, r)
+	}
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), "cannot escape") {
+				t.Fatalf("%s: expected arena escape error, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+}
+
+// LOW-115
+func TestSignatureArgAliasMove(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "readonly_method_recv_consume_own_arg",
+			src: `
+define Box struct [s: string]
+bind Box.show = fn(self, other: Box): {}
+bind consume = fn(b: own Box) Box: b
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	b.show(consume(own b))
+}
+`,
+		},
+		{
+			name: "mut_method_recv_consume_own_arg",
+			src: `
+define Box struct [s: string]
+bind Box.show = fn(&self, other: Box): {}
+bind consume = fn(b: own Box) Box: b
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	b.show(consume(own b))
+}
+`,
+		},
+		{
+			name: "foo_mut_ref_then_consume_own",
+			src: `
+define Box struct [s: string]
+bind foo = fn(a: &Box, b: Box): {}
+bind consume = fn(b: own Box) Box: b
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	foo(&b, consume(own b))
+}
+`,
+		},
+		{
+			name: "foo_read_then_consume_own",
+			src: `
+define Box struct [s: string]
+bind foo = fn(a: Box, b: Box): {}
+bind consume = fn(b: own Box) Box: b
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	foo(b, consume(own b))
+}
+`,
+		},
+		{
+			name: "xs_push_xs_remove",
+			src: `
+bind main = fn(): {
+	let xs = ["a".copy(), "b".copy()]
+	xs.push(xs.remove(0) ?? "".copy())
+}
+`,
+		},
+		{
+			name: "foo_mut_ref_then_block_move",
+			src: `
+define Box struct [s: string]
+bind foo = fn(a: &Box, n: int): {}
+bind consume = fn(b: own Box): {}
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	foo(&b, { consume(own b); 1 })
+}
+`,
+		},
+		{
+			name: "readonly_method_recv_mut_arg",
+			src: `
+define Box struct [s: string]
+bind Box.show = fn(self, n: int): {}
+bind mutate = fn(b: &Box) int: 1
+bind main = fn(): {
+	let b = Box[s: "x".copy()]
+	b.show(mutate(&b))
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected borrow/move aliasing error, got none", tc.name)
+			}
+		})
+	}
+
+	okRep := checkSrc(`
+define Box struct [s: string]
+bind Box.show = fn(self, other: Box): {}
+bind foo = fn(a: Box, b: Box): {}
+bind main = fn(): {
+	let ints = [1, 2, 3]
+	ints.push(ints.len())
+	ints.push(ints[0])
+	let xs = ["a".copy(), "b".copy()]
+	xs.push(xs[0].copy())
+	let b = Box[s: "x".copy()]
+	b.show(b)
+	foo(b, b)
+}
+`)
+	if okRep.HasErrors() {
+		t.Fatalf("expected valid aliasing reads / plain copies to pass, got:\n%s", okRep.Format())
+	}
+}
+
+// LOW-114
+func TestNestedClosureArenaBorrow(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "nested_closure_capturing_fn_mut_arena",
+			src: `
+bind outer = fn(a: &Arena) int: {
+	let c1 = cl() int: {
+		let c2 = cl() int: a.bytes_used()
+		c2()
+	}
+	c1()
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "nested_closure_capturing_enclosing_closure_mut_arena",
+			src: `
+bind main = fn(): {
+	let c1 = cl(a: &Arena) int: {
+		let c2 = cl() int: a.bytes_used()
+		c2()
+	}
+	let _ = c1
+}
+`,
+		},
+		{
+			name: "nested_closure_capturing_actively_borrowed_arena",
+			src: `
+bind use_both = fn(a: &Arena, f: cl() int) int: f()
+bind main = fn(): {
+	let a = Arena.new()
+	let _ = use_both(&a, cl() int: {
+		let c2 = cl() int: a.bytes_used()
+		c2()
+	})
+}
+`,
+		},
+		{
+			name: "nested_closure_capturing_pinned_arena",
+			src: `
+bind main = fn(): {
+	let a = Arena.new()
+	let r = a.alloc(1)
+	let c1 = cl() int: {
+		let c2 = cl() int: a.bytes_used()
+		c2()
+	}
+	let _ = c1
+	let _ = r
+}
+`,
+		},
+		{
+			name: "nested_closure_moving_outer_arena_from_enclosing_closure",
+			src: `
+bind main = fn(): {
+	let a = Arena.new()
+	let c1 = cl() int: {
+		let c2 = cl() int: a.bytes_used()
+		c2()
+	}
+	let _ = c1
+}
+`,
+		},
+		{
+			name: "non_capturing_fn_inside_mut_arena_fn_returning_ref",
+			src: `
+define Node struct [v: int]
+bind bad = fn(a: &Arena, n: ref[Node]) fn() ref[Node]:
+	fn() ref[Node]: {
+		let local = Arena.new()
+		local.alloc(Node[v: 1])
+	}
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected nested closure arena/borrow error, got none", tc.name)
+			}
+		})
+	}
+}

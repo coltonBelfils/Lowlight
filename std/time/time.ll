@@ -410,11 +410,8 @@ bind DateTime.now_local = fn() DateTime: {
 }
 
 // Constructs a [`DateTime`] from Unix epoch seconds, in local time when `is_local` is `true` or UTC otherwise.
-bind DateTime.from_unix_secs = fn(secs: int, is_local: bool) DateTime: _build_datetime_from_epoch(
-	secs,
-	0,
-	is_local,
-)
+bind DateTime.from_unix_secs = fn(secs: int, is_local: bool) DateTime:
+	_build_datetime_from_epoch(secs, 0, is_local)
 
 // Constructs a [`DateTime`] from Unix epoch milliseconds, preserving millisecond sub-second precision.
 bind DateTime.from_unix_millis = fn(ms: int, is_local: bool) DateTime: {

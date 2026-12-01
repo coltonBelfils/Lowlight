@@ -738,3 +738,83 @@ path = "../olddep"
 		t.Fatalf("expected removed transitive dep `olddep` not to be resurrected from stale lockfile when lib manifest exists cleanly")
 	}
 }
+
+func TestUnifiedTargetConventions(t *testing.T) {
+	osCases := map[string]string{
+		"darwin":               "darwin",
+		"macOS":                "darwin",
+		"macosx15.0.0":         "darwin",
+		"linux":                "linux",
+		"linux-gnu":            "linux",
+		"windows":              "windows",
+		"mingw32":              "windows",
+		"wasi":                 "wasm",
+		"wasm":                 "wasm",
+		"freebsd14":            "freebsd",
+		"mystery-custom-os":    "",
+	}
+	for in, want := range osCases {
+		if got := manifest.NormalizeOS(in); got != want {
+			t.Errorf("NormalizeOS(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	archCases := map[string]string{
+		"amd64":   "amd64",
+		"x86_64":  "amd64",
+		"x64":     "amd64",
+		"arm64":   "arm64",
+		"aarch64": "arm64",
+		"riscv64": "riscv64",
+		"x86":     "x86",
+		"386":     "x86",
+		"i386":    "x86",
+		"i486":    "x86",
+		"i586":    "x86",
+		"i686":    "x86",
+		"wasm32":  "wasm32",
+		"wasm64":  "wasm64",
+		"mips64":  "",
+	}
+	for in, want := range archCases {
+		if got := manifest.NormalizeArch(in); got != want {
+			t.Errorf("NormalizeArch(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	cases := []struct {
+		spec      string
+		osArch    string
+		cPrefix   string
+		canon     string
+		llvmTri   string
+		hasLayout string
+	}{
+		{"darwin-arm64", "darwin/arm64", "_", "aarch64-apple-darwin", "aarch64-apple-darwin", "e-m:o-i64:64"},
+		{"macos-aarch64", "darwin/arm64", "_", "aarch64-apple-darwin", "aarch64-apple-darwin", "e-m:o-i64:64"},
+		{"arm64-apple-darwin", "darwin/arm64", "_", "aarch64-apple-darwin", "arm64-apple-darwin", "e-m:o-i64:64"},
+		{"linux-amd64", "linux/amd64", "", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "e-m:e-p270:32:32"},
+		{"windows-arm64", "windows/arm64", "", "aarch64-pc-windows-msvc", "aarch64-pc-windows-msvc", "e-m:w-p:64:64"},
+		{"riscv64-unknown-linux-gnu", "linux/riscv64", "", "riscv64-unknown-linux-gnu", "riscv64-unknown-linux-gnu", "e-m:e-p:64:64-i64:64"},
+		{"i686-pc-windows-msvc", "windows/x86", "", "i686-pc-windows-msvc", "i686-pc-windows-msvc", "e-m:x-p:32:32"},
+		{"wasm32-unknown-unknown", "wasm/wasm32", "", "wasm32-unknown-wasi", "wasm32-unknown-unknown", "e-m:e-p:32:32-p10:8:8"},
+	}
+	for _, tc := range cases {
+		ti := manifest.ParseTarget(tc.spec)
+		if got := ti.OSArch(); got != tc.osArch {
+			t.Errorf("ParseTarget(%q).OSArch() = %q, want %q", tc.spec, got, tc.osArch)
+		}
+		if got := ti.CSymbolPrefix(); got != tc.cPrefix {
+			t.Errorf("ParseTarget(%q).CSymbolPrefix() = %q, want %q", tc.spec, got, tc.cPrefix)
+		}
+		if got := ti.CanonicalTriple(); got != tc.canon {
+			t.Errorf("ParseTarget(%q).CanonicalTriple() = %q, want %q", tc.spec, got, tc.canon)
+		}
+		if got := ti.LLVMTriple(); got != tc.llvmTri {
+			t.Errorf("ParseTarget(%q).LLVMTriple() = %q, want %q", tc.spec, got, tc.llvmTri)
+		}
+		if got := ti.LLVMDataLayout(); !strings.Contains(got, tc.hasLayout) {
+			t.Errorf("ParseTarget(%q).LLVMDataLayout() = %q, want substring %q", tc.spec, got, tc.hasLayout)
+		}
+	}
+}

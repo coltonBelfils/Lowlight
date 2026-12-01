@@ -327,7 +327,8 @@ bind File.open_read_write = fn(path: string) FileResult[File]: File.open(path, "
 bind File.is_valid = fn(self) bool: {
 	if(not self._is_open): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): self._fd >= 0
-	else comptime if(comp.TARGET.os == comp.TargetOs.darwin): unsafe (self._handle != null_ptr[u8]())
+	else comptime if(comp.TARGET.os == comp.TargetOs.darwin):
+		unsafe (self._handle != null_ptr[u8]())
 	else: false
 }
 
@@ -404,9 +405,8 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 		}
 		value(pos)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		if(unsafe _fs_fseek(self._handle, offset, whence) != i32(0)): func <- err(
-			os.error_from_errno(os.last_errno(), "failed to seek")
-		)
+		if(unsafe _fs_fseek(self._handle, offset, whence) != i32(0)):
+			func <- err(os.error_from_errno(os.last_errno(), "failed to seek"))
 		self.tell()
 	} else: {
 		let _ = offset
@@ -527,9 +527,8 @@ bind File.write_string = fn(&self, s: string) Result[int]: {
 	if(not self.is_valid()): func <- err(Error.new("file is not open"))
 	if(s.len() == 0): func <- value(0)
 	let written = unsafe self._write_raw(s.c_str(), s.len())
-	if(written < s.len()): err(
-		os.error_from_errno(os.last_errno(), "short write: wrote $written of ${s.len()} bytes")
-	)
+	if(written < s.len()):
+		err(os.error_from_errno(os.last_errno(), "short write: wrote $written of ${s.len()} bytes"))
 	else: value(written)
 }
 
@@ -567,9 +566,8 @@ bind File.write_bytes = fn(&self, data: [u8]) Result[int]: {
 // closed, `max_bytes` isn't positive, or the read fails, with the OS's description.
 bind File.read_bytes = fn(&self, max_bytes: int) ReadResult[[u8]]: {
 	if(not self.is_valid()): func <- err(Error.new("file is not open"))
-	if(max_bytes <= 0): func <- err(
-		Error.new("read_bytes needs a positive byte count, got $max_bytes")
-	)
+	if(max_bytes <= 0):
+		func <- err(Error.new("read_bytes needs a positive byte count, got $max_bytes"))
 	unsafe {
 		let out = List[u8].with_capacity(max_bytes)
 		let n = self._read_raw(out.data, max_bytes)
@@ -604,9 +602,8 @@ bind File.read_all_bytes = fn(&self) Result[[u8]]: {
 			if(n <= 0): for <-
 			out.len += n
 		}
-		if(self._has_err): err(
-			os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes")
-		)
+		if(self._has_err):
+			err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
 		else: value(own out)
 	}
 }
@@ -629,9 +626,8 @@ bind File.read_to_string = fn(&self) Result[string]: {
 			out.push_bytes(raw, n)
 		}
 		free_raw(raw)
-		if(self._has_err): err(
-			os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes")
-		)
+		if(self._has_err):
+			err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
 		else: value(own out)
 	}
 }
@@ -911,9 +907,8 @@ bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 			total_copied += written
 		}
 		free_raw(raw)
-		if(src._has_err): func <- err(
-			os.error_from_errno(os.last_errno(), "failed to read \"$src_path\"")
-		)
+		if(src._has_err):
+			func <- err(os.error_from_errno(os.last_errno(), "failed to read \"$src_path\""))
 	}
 	dst.close():
 		default err(own e): func <- err(e.wrap("failed to finish \"$dst_path\""))

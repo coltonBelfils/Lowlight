@@ -315,17 +315,6 @@ func (e *ExprConstructArray) Type() types.Type {
 	return e.ArrayType
 }
 
-// ExprConstructVector builds a heap-allocated dynamic vector (`[T]`).
-type ExprConstructVector struct {
-	VecType *types.Vector
-	Elems   []Expr
-}
-
-func (*ExprConstructVector) irExpr() {}
-func (e *ExprConstructVector) Type() types.Type {
-	return e.VecType
-}
-
 // ExprConstructTuple builds a stack-allocated tuple (`+[e0, e1, ...]`).
 type ExprConstructTuple struct {
 	TupleType *types.Tuple
@@ -601,18 +590,6 @@ type ExprHash struct {
 func (*ExprHash) irExpr() {}
 func (*ExprHash) Type() types.Type {
 	return types.TypeU64
-}
-
-// ExprVecPush pushes an item onto a dynamic vector.
-type ExprVecPush struct {
-	VecPtr  Expr
-	Item    Expr
-	VecType *types.Vector
-}
-
-func (*ExprVecPush) irExpr() {}
-func (*ExprVecPush) Type() types.Type {
-	return types.TypeVoid
 }
 
 // -----------------------------------------------------------------------------

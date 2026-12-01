@@ -47,11 +47,11 @@ var knownArch = map[string]bool{
 // ParseTarget converts an optional target triple (or empty for host defaults) into canonical TargetInfo.
 func ParseTarget(triple string) TargetInfo {
 	t := strings.TrimSpace(triple)
-	osName := normalizeOS(runtime.GOOS)
+	osName := NormalizeOS(runtime.GOOS)
 	if osName == "" {
 		osName = "unknown"
 	}
-	archName := normalizeArch(runtime.GOARCH)
+	archName := NormalizeArch(runtime.GOARCH)
 	if archName == "" {
 		archName = "unknown"
 	}
@@ -68,14 +68,14 @@ func ParseTarget(triple string) TargetInfo {
 		rawArch = ""
 		for _, part := range parts {
 			if !foundArch {
-				if a := normalizeArch(part); a != "" {
+				if a := NormalizeArch(part); a != "" {
 					archName = a
 					rawArch = part
 					foundArch = true
 				}
 			}
 			if !foundOS {
-				if o := normalizeOS(part); o != "" {
+				if o := NormalizeOS(part); o != "" {
 					osName = o
 					foundOS = true
 				}
@@ -118,6 +118,72 @@ func ParseTarget(triple string) TargetInfo {
 		IsUnix:  isUnixOS(osName),
 		PtrSize: ptrSize,
 		PtrBits: ptrSize * 8,
+	}
+}
+
+// OSArch returns the normalized `<os>/<arch>` pair for the target.
+func (ti TargetInfo) OSArch() string {
+	return ti.OS + "/" + ti.Arch
+}
+
+// CSymbolPrefix returns the leading prefix the target C ABI adds to symbol names (`_` on Darwin).
+func (ti TargetInfo) CSymbolPrefix() string {
+	if ti.OS == "darwin" {
+		return "_"
+	}
+	return ""
+}
+
+// CanonicalTriple returns the canonical target triple derived from the normalized OS and architecture.
+func (ti TargetInfo) CanonicalTriple() string {
+	return canonicalTriple(ti.OS, ti.Arch)
+}
+
+// LLVMTriple returns the target triple to emit in LLVM IR headers, preserving an explicit
+// 3+ component triple and falling back to CanonicalTriple() for shorthand or empty specs.
+func (ti TargetInfo) LLVMTriple() string {
+	if ti.Triple != "" && strings.Count(ti.Triple, "-") >= 2 {
+		return ti.Triple
+	}
+	return ti.CanonicalTriple()
+}
+
+// LLVMDataLayout returns the LLVM target datalayout string for the normalized OS and architecture.
+func (ti TargetInfo) LLVMDataLayout() string {
+	if ti.Arch == "wasm32" {
+		return "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+	}
+	if ti.Arch == "wasm64" {
+		return "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+	}
+	switch ti.OS {
+	case "windows":
+		switch ti.Arch {
+		case "arm64":
+			return "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"
+		case "x86":
+			return "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:32-n8:16:32-a:0:32-S32"
+		default:
+			return "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+		}
+	case "darwin":
+		switch ti.Arch {
+		case "arm64":
+			return "e-m:o-i64:64-i128:128-n32:64-S128"
+		default:
+			return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+		}
+	default:
+		switch ti.Arch {
+		case "arm64":
+			return "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+		case "riscv64":
+			return "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+		case "x86":
+			return "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:32-n8:16:32-S128"
+		default:
+			return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
+		}
 	}
 }
 
@@ -178,7 +244,8 @@ func is32BitArch(normArch, rawArch string) bool {
 	return strings.HasPrefix(p, "armv")
 }
 
-func normalizeOS(s string) string {
+// NormalizeOS maps an OS name or triple component to Lowlight's canonical OS identifier.
+func NormalizeOS(s string) string {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	switch {
 	case strings.HasPrefix(lower, "darwin"), strings.HasPrefix(lower, "macos"), strings.HasPrefix(lower, "macosx"):
@@ -200,7 +267,8 @@ func normalizeOS(s string) string {
 	}
 }
 
-func normalizeArch(s string) string {
+// NormalizeArch maps an architecture name or triple component to Lowlight's canonical arch identifier.
+func NormalizeArch(s string) string {
 	lower := strings.ToLower(strings.TrimSpace(s))
 	switch lower {
 	case "amd64", "x86_64", "x64":
@@ -209,7 +277,7 @@ func normalizeArch(s string) string {
 		return "arm64"
 	case "riscv64":
 		return "riscv64"
-	case "x86", "386", "i386", "i686":
+	case "x86", "386", "i386", "i486", "i586", "i686":
 		return "x86"
 	case "wasm32":
 		return "wasm32"
@@ -240,13 +308,13 @@ func TargetSelectorSpecificity(selector string) int {
 		return 1
 	}
 	if !strings.Contains(sel, "-") {
-		if normalizeArch(sel) != "" {
+		if NormalizeArch(sel) != "" {
 			return 2
 		}
-		if normalizeOS(sel) != "" {
+		if NormalizeOS(sel) != "" {
 			return 3
 		}
-		if osPart, archPart, ok := splitOSArchSelector(sel); ok && (osPart == "unix" || normalizeOS(osPart) != "") && normalizeArch(archPart) != "" {
+		if osPart, archPart, ok := splitOSArchSelector(sel); ok && (osPart == "unix" || NormalizeOS(osPart) != "") && NormalizeArch(archPart) != "" {
 			return 4
 		}
 		return 0
@@ -265,7 +333,7 @@ func splitOSArchSelector(sel string) (string, string, bool) {
 	// Support underscore pairs like `linux_amd64`, `unix_arm64`, `macos_aarch64`, `linux_x86_64`.
 	if idx := strings.IndexByte(sel, '_'); idx > 0 && idx < len(sel)-1 {
 		left, right := sel[:idx], sel[idx+1:]
-		if (left == "unix" || normalizeOS(left) != "") && normalizeArch(right) != "" {
+		if (left == "unix" || NormalizeOS(left) != "") && NormalizeArch(right) != "" {
 			return left, right, true
 		}
 	}
@@ -294,10 +362,10 @@ func (ti TargetInfo) MatchesSelector(selector string) bool {
 	if sel == "unix" {
 		return ti.IsUnix
 	}
-	if normOS := normalizeOS(sel); normOS != "" && ti.OS != "" && ti.OS != "unknown" && normOS == ti.OS {
+	if normOS := NormalizeOS(sel); normOS != "" && ti.OS != "" && ti.OS != "unknown" && normOS == ti.OS {
 		return true
 	}
-	if normArch := normalizeArch(sel); normArch != "" && ti.Arch != "" && ti.Arch != "unknown" && normArch == ti.Arch {
+	if normArch := NormalizeArch(sel); normArch != "" && ti.Arch != "" && ti.Arch != "unknown" && normArch == ti.Arch {
 		return true
 	}
 	if ti.Triple != "" && strings.EqualFold(sel, ti.Triple) {
@@ -308,19 +376,19 @@ func (ti TargetInfo) MatchesSelector(selector string) bool {
 		osMatch := false
 		if left == "unix" {
 			osMatch = ti.IsUnix
-		} else if normOS := normalizeOS(left); normOS != "" && ti.OS != "" && ti.OS != "unknown" {
+		} else if normOS := NormalizeOS(left); normOS != "" && ti.OS != "" && ti.OS != "unknown" {
 			osMatch = normOS == ti.OS
 		}
-		normArch := normalizeArch(right)
+		normArch := NormalizeArch(right)
 		if osMatch && normArch != "" && ti.Arch != "" && ti.Arch != "unknown" && normArch == ti.Arch {
 			return true
 		}
 		// Also support reversed `arch-os` pairs like `amd64-linux`.
-		if normA := normalizeArch(left); normA != "" && ti.Arch != "" && ti.Arch != "unknown" && normA == ti.Arch {
+		if normA := NormalizeArch(left); normA != "" && ti.Arch != "" && ti.Arch != "unknown" && normA == ti.Arch {
 			if right == "unix" && ti.IsUnix {
 				return true
 			}
-			if normO := normalizeOS(right); normO != "" && ti.OS != "" && ti.OS != "unknown" && normO == ti.OS {
+			if normO := NormalizeOS(right); normO != "" && ti.OS != "" && ti.OS != "unknown" && normO == ti.OS {
 				return true
 			}
 		}
@@ -385,7 +453,7 @@ func MatchesTargetSuffix(filename string, target TargetInfo) bool {
 }
 
 func archMatches(tag, targetArch string) bool {
-	if norm := normalizeArch(tag); norm != "" {
+	if norm := NormalizeArch(tag); norm != "" {
 		tag = norm
 	}
 	return tag != "" && tag != "unknown" && tag == targetArch

@@ -279,9 +279,8 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let stream = unsafe _os_popen(cmd.c_str(), "r".c_str())
-		if(unsafe (stream == null_ptr[u8]())): func <- err(
-			error_from_errno(last_errno(), "failed to run `$cmd`")
-		)
+		if(unsafe (stream == null_ptr[u8]())):
+			func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		let out_str = ""
 		let read_failed = false
 		let read_err = 0

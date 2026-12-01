@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"lowlight/internal/ir"
-	"lowlight/internal/manifest"
 	"lowlight/internal/sema"
 	"lowlight/internal/token"
 	"lowlight/internal/types"
@@ -478,17 +477,9 @@ func (g *cEmitter) externAliasBySig(sym string, sig *types.Func) (string, bool) 
 	return alias, ok
 }
 
-// cSymbolPrefix is the prefix the target C ABI adds to symbol names (`_` on macOS/Darwin).
-func cSymbolPrefix(target manifest.TargetInfo) string {
-	if target.OS == "darwin" {
-		return "_"
-	}
-	return ""
-}
-
 func (g *cEmitter) emitForwardPrototypes() {
 	target := targetInfoForProg(g.prog)
-	symPrefix := cSymbolPrefix(target)
+	symPrefix := target.CSymbolPrefix()
 	// A user `extern` is declared under a private name bound to the real symbol with an asm label,
 	// so its Lowlight signature can't conflict with a system header's prototype of the same
 	// function (`write` in <unistd.h> takes `const void*` and `size_t`). Distinct signatures for
@@ -644,13 +635,10 @@ func (g *cEmitter) emitSynthesizedTypeHelpers() {
 		}
 	}
 
-	// 6b. Vector & stack-array methods first (so `Set.to_vec` / `Map.keys` / `Map.values` can call `ll_vec_push` / `ll_vec_reserve`)
+	// 6b. Stack-array methods
 	for _, t := range g.prog.OrderedTypes {
-		switch v := t.(type) {
-		case *types.StackArray:
-			g.emitStackArrayMethods(v)
-		case *types.Vector:
-			g.emitVectorMethods(v)
+		if arr, ok := t.(*types.StackArray); ok {
+			g.emitStackArrayMethods(arr)
 		}
 	}
 }
@@ -1125,13 +1113,6 @@ func (g *cEmitter) emitVTables() {
 			}
 
 			g.line("static inline %s %s(%s) {", CType(im.Ret), wName, strings.Join(pDecls, ", "))
-			if vec, isVec := vt.Concrete.(*types.Vector); isVec {
-				if im.Name == "contains" {
-					g.line("    return ll_vec_contains__%s(*(const %s*)_self, _p0);", vec.Mangled(), cCon)
-					g.line("}")
-					continue
-				}
-			}
 			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
 				if im.Name == "len" {
 					g.line("    (void)_self; return (int64_t)%dLL;", arr.Size)
@@ -1517,8 +1498,6 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 		return g.cmpInlineExpr(v.ValType, g.emitExpr(v.Left), g.emitExpr(v.Right))
 	case *ir.ExprHash:
 		return g.hashInlineExpr(v.ValType, g.emitExpr(v.Val))
-	case *ir.ExprVecPush:
-		return fmt.Sprintf("ll_vec_push__%s(%s, %s)", v.VecType.Mangled(), g.emitExpr(v.VecPtr), g.emitExpr(v.Item))
 	default:
 		return fmt.Sprintf("%v", e)
 	}
@@ -2473,10 +2452,6 @@ func (g *cEmitter) collectCExprConsts(e ir.Expr, out *[]*ir.StaticVal) {
 		for _, el := range v.Elems {
 			g.collectCExprConsts(el, out)
 		}
-	case *ir.ExprConstructVector:
-		for _, el := range v.Elems {
-			g.collectCExprConsts(el, out)
-		}
 	case *ir.ExprConstructTuple:
 		for _, el := range v.Elems {
 			g.collectCExprConsts(el, out)
@@ -2523,9 +2498,6 @@ func (g *cEmitter) collectCExprConsts(e ir.Expr, out *[]*ir.StaticVal) {
 		g.collectCExprConsts(v.Right, out)
 	case *ir.ExprHash:
 		g.collectCExprConsts(v.Val, out)
-	case *ir.ExprVecPush:
-		g.collectCExprConsts(v.VecPtr, out)
-		g.collectCExprConsts(v.Item, out)
 	}
 }
 

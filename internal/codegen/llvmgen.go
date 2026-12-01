@@ -7,23 +7,10 @@ import (
 	"strings"
 
 	"lowlight/internal/ir"
-	"lowlight/internal/manifest"
 	"lowlight/internal/sema"
 	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
-
-func targetInfoForProg(prog *ir.Program) manifest.TargetInfo {
-	if prog != nil {
-		if prog.TargetTriple != "" {
-			return manifest.ParseTarget(prog.TargetTriple)
-		}
-		if prog.Checked != nil && prog.Checked.Target.Triple != "" {
-			return prog.Checked.Target
-		}
-	}
-	return manifest.ParseTarget("")
-}
 
 func llvmGlobalRef(name string) string {
 	for i := 0; i < len(name); i++ {
@@ -287,64 +274,9 @@ func (g *llvmEmitter) emitExternHeadersMetadata() {
 
 func (g *llvmEmitter) emitHeader() {
 	g.line("; Lowlight LLVM IR Module")
-	triple := ""
-	if g.prog != nil {
-		triple = g.prog.TargetTriple
-		if triple == "" && g.prog.Checked != nil {
-			triple = g.prog.Checked.Target.Triple
-		}
-	}
-	if triple == "" {
-		tgt := targetInfoForProg(g.prog)
-		switch tgt.OS {
-		case "darwin":
-			if tgt.Arch == "arm64" {
-				triple = "arm64-apple-macosx15.0.0"
-			} else {
-				triple = "x86_64-apple-macosx15.0.0"
-			}
-		case "windows":
-			if tgt.Arch == "arm64" {
-				triple = "aarch64-pc-windows-msvc"
-			} else {
-				triple = "x86_64-pc-windows-msvc"
-			}
-		case "wasm":
-			if tgt.Arch == "wasm64" {
-				triple = "wasm64-unknown-unknown"
-			} else {
-				triple = "wasm32-unknown-unknown"
-			}
-		default:
-			if tgt.Arch == "arm64" {
-				triple = "aarch64-unknown-linux-gnu"
-			} else {
-				triple = "x86_64-unknown-linux-gnu"
-			}
-		}
-	}
-
-	datalayout := "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-	if strings.HasPrefix(triple, "wasm32") {
-		datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
-	} else if strings.HasPrefix(triple, "wasm64") {
-		datalayout = "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
-	} else if strings.Contains(triple, "windows") || strings.Contains(triple, "mingw") {
-		if strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64") {
-			datalayout = "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"
-		} else {
-			datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-		}
-	} else if strings.HasPrefix(triple, "arm64-apple") || strings.HasPrefix(triple, "aarch64-apple") {
-		datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
-	} else if strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64") {
-		datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
-	} else if strings.Contains(triple, "-apple-") {
-		datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-	}
-
-	g.line("target datalayout = %q", datalayout)
-	g.line("target triple = %q", triple)
+	tgt := targetInfoForProg(g.prog)
+	g.line("target datalayout = %q", tgt.LLVMDataLayout())
+	g.line("target triple = %q", tgt.LLVMTriple())
 	g.line("")
 }
 
@@ -484,7 +416,7 @@ func (g *llvmEmitter) emitTypeDefs() {
 				optCn := CType(optElem)
 				if !emittedOptStructs[optCn] {
 					emittedOptStructs[optCn] = true
-					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(v.Elem))
+					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(optElem.Elem))
 				}
 			}
 		case *types.Tuple:
@@ -501,14 +433,6 @@ func (g *llvmEmitter) emitTypeDefs() {
 		case *types.Vector:
 			cn := CType(v)
 			g.line("%%struct.%s = type { ptr, i64, i64 }", cn)
-			optElem := types.NewOptional(v.Elem)
-			if !optElem.IsBoxed() {
-				optCn := CType(optElem)
-				if !emittedOptStructs[optCn] {
-					emittedOptStructs[optCn] = true
-					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(v.Elem))
-				}
-			}
 		case *types.Interface:
 			g.line("%%struct.%s = type { ptr, ptr, i1 }", v.CName)
 			var vtFields []string
@@ -969,10 +893,6 @@ func (g *llvmEmitter) collectExprStrings(e ir.Expr) {
 		for _, el := range v.Elems {
 			g.collectExprStrings(el)
 		}
-	case *ir.ExprConstructVector:
-		for _, el := range v.Elems {
-			g.collectExprStrings(el)
-		}
 	case *ir.ExprConstructClosure:
 		g.collectExprStrings(v.EnvPtr)
 	case *ir.ExprFnToClosure:
@@ -1015,9 +935,6 @@ func (g *llvmEmitter) collectExprStrings(e ir.Expr) {
 		g.collectExprStrings(v.Right)
 	case *ir.ExprHash:
 		g.collectExprStrings(v.Val)
-	case *ir.ExprVecPush:
-		g.collectExprStrings(v.VecPtr)
-		g.collectExprStrings(v.Item)
 	}
 }
 
@@ -2511,24 +2428,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.TupleType), tupSlot)
 		return r
 
-	case *ir.ExprConstructVector:
-		vecSlot := g.allocaEntry(g.llvmType(v.VecType), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.VecType), vecSlot)
-		if len(v.Elems) > 0 {
-			resFn := "ll_vec_reserve__" + v.VecType.Mangled()
-			g.declareHelper(resFn, "void", "ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, i64 %d)", resFn, vecSlot, len(v.Elems))
-			pushFn := "ll_vec_push_p__" + v.VecType.Mangled()
-			g.declareHelper(pushFn, "void", "ptr, ptr")
-			for _, el := range v.Elems {
-				elAddr := g.emitLValueAddr(el)
-				g.indentLine(1, "call void @%s(ptr %s, ptr %s)", pushFn, vecSlot, elAddr)
-			}
-		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.VecType), vecSlot)
-		return r
-
 	case *ir.ExprConstructClosure:
 		entryFn := g.resolveLLVMFnEntry(v.EntryFn)
 		if entryFn != "" && !g.funcSet[entryFn] {
@@ -2863,14 +2762,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		}
 		addr := g.emitLValueAddr(v.Val)
 		return g.emitValueHashInline(addr, v.ValType)
-
-	case *ir.ExprVecPush:
-		vecAddr := g.emitExpr(v.VecPtr)
-		itemAddr := g.emitLValueAddr(v.Item)
-		fn := "ll_vec_push_p__" + v.VecType.Mangled()
-		g.declareHelper(fn, "void", "ptr, ptr")
-		g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, vecAddr, itemAddr)
-		return "void"
 
 	default:
 		return "0"
@@ -3458,50 +3349,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.isTerminated = true
 			return "void"
 		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_slice_view__") && len(call.Args) >= 3 {
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_slice_view__")
-			wrapper := "ll_vec_slice_view_p__" + mangled
-			vecAddr := g.emitLValueAddr(call.Args[0])
-			loVal := g.emitExpr(call.Args[1])
-			hiVal := g.emitExpr(call.Args[2])
-			checkVal := "1"
-			fileVal := "null"
-			lineVal := "0"
-			if len(call.Args) >= 6 {
-				checkVal = g.emitExpr(call.Args[3])
-				fileVal = g.emitExpr(call.Args[4])
-				lineVal = g.emitExpr(call.Args[5])
-			}
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, i64, i64, i32, ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, i64 %s, i64 %s, i32 %s, ptr %s, i64 %s)",
-				wrapper, resSlot, vecAddr, loVal, hiVal, checkVal, fileVal, lineVal)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_slice_owned__") && len(call.Args) >= 3 {
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_slice_owned__")
-			wrapper := "ll_vec_slice_owned_p__" + mangled
-			vecAddr := g.emitLValueAddr(call.Args[0])
-			loVal := g.emitExpr(call.Args[1])
-			hiVal := g.emitExpr(call.Args[2])
-			checkVal := "1"
-			fileVal := "null"
-			lineVal := "0"
-			if len(call.Args) >= 6 {
-				checkVal = g.emitExpr(call.Args[3])
-				fileVal = g.emitExpr(call.Args[4])
-				lineVal = g.emitExpr(call.Args[5])
-			}
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, i64, i64, i32, ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, i64 %s, i64 %s, i32 %s, ptr %s, i64 %s)",
-				wrapper, resSlot, vecAddr, loVal, hiVal, checkVal, fileVal, lineVal)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
 		if fnRef.Name == "ll_assert" && len(call.Args) >= 4 {
 			condVal := g.emitExpr(call.Args[0])
 			msgAddr := g.emitLValueAddr(call.Args[1])
@@ -3528,99 +3375,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.indentLine(1, "%s = select i1 %s, ptr %s, ptr %s", r, isNull, emptySym, rawPtr)
 			return r
 		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_push__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			itemAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_push__")
-			wrapper := "ll_vec_push_p__" + mangled
-			g.declareHelper(wrapper, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", wrapper, vecAddr, itemAddr)
-			return "void"
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_get__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			idxVal := g.emitExpr(call.Args[1])
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			optTy, _ := call.Typ.(*types.Optional)
-			elemTy := optTy.Elem
-
-			pLen := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 1", pLen, vecAddr)
-			lenVal := g.newReg()
-			g.indentLine(1, "%s = load i64, ptr %s, align 8", lenVal, pLen)
-
-			cond1 := g.newReg()
-			g.indentLine(1, "%s = icmp sge i64 %s, 0", cond1, idxVal)
-			cond2 := g.newReg()
-			g.indentLine(1, "%s = icmp slt i64 %s, %s", cond2, idxVal, lenVal)
-			inBounds := g.newReg()
-			g.indentLine(1, "%s = and i1 %s, %s", inBounds, cond1, cond2)
-
-			lIn := g.newBlockLabel("vec_get.in")
-			lOut := g.newBlockLabel("vec_get.out")
-			lCont := g.newBlockLabel("vec_get.cont")
-			g.indentLine(1, "br i1 %s, label %%%s, label %%%s", inBounds, lIn, lOut)
-			g.isTerminated = true
-
-			// In bounds:
-			g.emitLabel(lIn)
-			if optTy.IsBoxed() {
-				sz := g.typeSize(elemTy)
-				allocReg := g.newReg()
-				g.indentLine(1, "%s = call ptr @ll_alloc(i64 %d)", allocReg, sz)
-				pData := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 0", pData, vecAddr)
-				dataVal := g.newReg()
-				g.indentLine(1, "%s = load ptr, ptr %s, align 8", dataVal, pData)
-				pElem := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s", pElem, g.llvmType(elemTy), dataVal, idxVal)
-				g.emitCopyVal(allocReg, pElem, elemTy)
-				g.indentLine(1, "store ptr %s, ptr %s, align 8", allocReg, resSlot)
-			} else {
-				pHas := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHas, g.llvmType(call.Typ), resSlot)
-				g.indentLine(1, "store i1 true, ptr %s, align 1", pHas)
-
-				pData := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 0", pData, vecAddr)
-				dataVal := g.newReg()
-				g.indentLine(1, "%s = load ptr, ptr %s, align 8", dataVal, pData)
-				pElem := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s", pElem, g.llvmType(elemTy), dataVal, idxVal)
-
-				pDest := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pDest, g.llvmType(call.Typ), resSlot)
-				g.emitCopyVal(pDest, pElem, elemTy)
-			}
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-
-			// Out of bounds:
-			g.emitLabel(lOut)
-			if optTy.IsBoxed() {
-				g.indentLine(1, "store ptr null, ptr %s, align 8", resSlot)
-			} else {
-				g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(call.Typ), resSlot)
-			}
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-
-			// Continuation:
-			g.emitLabel(lCont)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_contains__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			itemAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_contains__")
-			wrapper := "ll_vec_contains_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, vecAddr, itemAddr)
-			return r
-		}
 		if strings.HasPrefix(fnRef.Name, "ll_arr_contains__") && len(call.Args) == 2 {
 			arrAddr := g.emitLValueAddr(call.Args[0])
 			itemAddr := g.emitLValueAddr(call.Args[1])
@@ -3629,17 +3383,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.declareHelper(wrapper, "i1", "ptr, ptr")
 			r := g.newReg()
 			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, arrAddr, itemAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_pop__") && len(call.Args) == 1 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_pop__")
-			wrapper := "ll_vec_pop_p__" + mangled
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", wrapper, resSlot, vecAddr)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
 			return r
 		}
 	}
@@ -3833,12 +3576,6 @@ func (g *llvmEmitter) emitVTables() {
 				g.line("")
 			}
 
-			if vec, isVec := vt.Concrete.(*types.Vector); isVec {
-				if im.Name == "contains" {
-					emitPtrContains("ll_vec_contains_p__"+vec.Mangled(), vec.Elem)
-					continue
-				}
-			}
 			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
 				if im.Name == "len" {
 					g.indentLine(1, "ret i64 %d", arr.Size)

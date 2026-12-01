@@ -739,7 +739,7 @@ Arithmetic semantics, including wrapping and traps, are in [§5.3](#53-arithmeti
 
 ### 3.3 Bool and char
 
-- `bool` holds `true` or `false`. Conditions (`if`, `while`, `for`, `match` guards, `and`, `or`, `not`) must be exactly `bool`; there is no implicit truthiness.
+- `bool` holds `true` or `false`. Conditions (`if`, `while`, `for`, `match:` conditions, `and`, `or`, `not`) must be exactly `bool`; there is no implicit truthiness.
 - `char` holds one Unicode scalar value (U+0000–U+D7FF or U+E000–U+10FFFF) in 32 bits. `int(c)` gives its code point and `char(n)` converts an integer back.
 
 ### 3.4 Strings

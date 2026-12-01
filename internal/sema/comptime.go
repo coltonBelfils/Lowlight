@@ -9641,43 +9641,6 @@ func (s *ctState) valToStringDepth(v *ctVal, span diag.Span, depth int) (string,
 
 func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 	if inf.MethodRecvMode == types.ModeMut {
-		pl, sig := s.evalPlace(inf.MethodRecv)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		rv, sig := pl.get()
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		switch inf.BuiltinName {
-		case "vec.push":
-			av, sig := s.evalCallArg(call.Args[0], types.ModeOwn)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			val, sig := av.getVal(call.Span)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			rv.list.elems = append(rv.list.elems, val)
-			if sig := s.allocMem(ctValMemCost, call.Span); sig.kind != sigNone {
-				return nil, sig
-			}
-			return newCtVoid(), okSig()
-		case "vec.pop":
-			if len(rv.list.elems) == 0 {
-				return newCtNone(inf.Type), okSig()
-			}
-			last := rv.list.elems[len(rv.list.elems)-1]
-			rv.list.elems = rv.list.elems[:len(rv.list.elems)-1]
-			return newCtSome(inf.Type, last), okSig()
-		case "vec.clear":
-			rv.list.elems = rv.list.elems[:0]
-			return newCtVoid(), okSig()
-		case "vec.reserve":
-			_, sig := s.evalExpr(call.Args[0])
-			return newCtVoid(), sig
-		}
 		return nil, abortSig(call.Span, "unsupported mutating builtin method %q", inf.BuiltinName)
 	}
 
@@ -9721,52 +9684,6 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 			return nil, abortSig(call.Span, "compile-time `string.byte_at` index %d out of bounds (len %d)", idx, len(rs))
 		}
 		res = newCtInt(uint64(rs[idx]), types.TypeU8)
-	case "vec.len":
-		res = newCtSignedInt(int64(len(rv.list.elems)), types.TypeInt)
-	case "vec.cap":
-		res = newCtSignedInt(int64(cap(rv.list.elems)), types.TypeInt)
-	case "vec.is_empty":
-		res = newCtBool(len(rv.list.elems) == 0)
-	case "vec.get":
-		iv, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		idx := iv.asInt64()
-		if idx < 0 || idx >= int64(len(rv.list.elems)) {
-			return newCtNone(inf.Type), okSig()
-		}
-		res = newCtSome(inf.Type, rv.list.elems[idx].clone())
-	case "vec.contains":
-		needle, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		if sig := s.chargeBulkSteps(int64(len(rv.list.elems)), call.Span); sig.kind != sigNone {
-			return nil, sig
-		}
-		found := false
-		for _, el := range rv.list.elems {
-			if el.equals(s.a, needle) {
-				found = true
-				break
-			}
-		}
-		res = newCtBool(found)
-	case "vec.join":
-		sep, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		if sig := s.chargeBulkSteps(int64(len(rv.list.elems)), call.Span); sig.kind != sigNone {
-			return nil, sig
-		}
-		parts := make([]string, len(rv.list.elems))
-		for i, el := range rv.list.elems {
-			parts[i] = ctStringStr(el)
-		}
-		joined := strings.Join(parts, ctStringStr(sep))
-		return s.newOwnedCtString(joined, call.Span)
 	case "arr.len":
 		res = newCtSignedInt(int64(len(rv.arr.elems)), types.TypeInt)
 	case "arr.is_empty":
@@ -9887,7 +9804,11 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 			return nil, s1
 		}
 		if dv != nil && dv.kind == ctEnum && dv.variantIdx == inf.TupleFieldIdx {
-			res = newCtSome(inf.Type, dv.payload.clone())
+			if _, isPayOpt := inf.EnumVariant.Payload.(*types.Optional); isPayOpt {
+				res = dv.payload.clone()
+			} else {
+				res = newCtSome(inf.Type, dv.payload.clone())
+			}
 		} else {
 			res = newCtNone(inf.Type)
 		}

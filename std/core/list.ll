@@ -162,9 +162,8 @@ const List[T].must_get = fn(self, idx: int) T: {
 // # Errors
 // Fails, dropping `val`, if `idx` is out of bounds.
 const List[T].set = fn(&self, idx: int, val: own T) Status: {
-	if(idx < 0 or idx >= self.len): func <- err(
-		Error.new("List.set: index $idx out of bounds for length ${self.len}")
-	)
+	if(idx < 0 or idx >= self.len):
+		func <- err(Error.new("List.set: index $idx out of bounds for length ${self.len}"))
 	self._set_at(idx, own val)
 	value
 }
@@ -211,9 +210,8 @@ const List[T]._insert_at = fn(&self, idx: int, item: own T): {
 // # Errors
 // Fails, dropping `item`, if `idx < 0` or `idx > len`.
 const List[T].insert = fn(&self, idx: int, item: own T) Status: {
-	if(idx < 0 or idx > self.len): func <- err(
-		Error.new("List.insert: index $idx out of bounds for length ${self.len}")
-	)
+	if(idx < 0 or idx > self.len):
+		func <- err(Error.new("List.insert: index $idx out of bounds for length ${self.len}"))
 	self._insert_at(idx, own item)
 	value
 }
@@ -471,6 +469,28 @@ const List[T].copy = fn(self) List[T]: {
 		len: self.len,
 		cap: self.len,
 	]
+}
+
+// Returns elements `lo` up to `hi` of the list as a borrowed view that owns nothing.
+// The compiler lowers `xs[lo..hi]` to this when the slice is only borrowed, and to [`List._slice`] otherwise.
+@inline
+@track_caller
+const List[T]._slice_view = fn(self, lo: int, hi: int) List[T]: {
+	if(lo < 0 or hi < lo or hi > self.len): panic("vector slice bounds out of range")
+	let data = if(lo == 0): self.data else: unsafe ptr_add(self.data, lo)
+	List[T][
+		data: data,
+		len: hi - lo,
+		cap: 0,
+	]
+}
+
+// Returns an owned copy of elements `lo` up to `hi` of the list.
+@inline
+@track_caller
+const List[T]._slice = fn(self, lo: int, hi: int) List[T]: {
+	let view = self._slice_view(lo, hi)
+	view.copy()
 }
 
 // Formats the list as a bracketed, comma-separated string (`"[a, b, ...]"`).
@@ -811,4 +831,33 @@ bind test_list_fallible_and_must = fn(): {
 	assert(xs.must_remove(2) == "c", "must_remove")
 	assert(xs.must_swap_remove(0) == "z", "must_swap_remove")
 	assert(xs.join(",") == "d", "must_ forms change the list")
+}
+
+@test("List optional element get, string join, slicing, and contains")
+bind test_list_builtin_retirement_parity = fn(): {
+	let opts: [?int] = [10, none, 30]
+	assert(opts.get(0) == 10, "[?int].get some 0")
+	assert(opts.get(1) == none, "[?int].get none 1")
+	assert(opts.get(2) == 30, "[?int].get some 2")
+	assert(opts.get(-1) == none and opts.get(3) == none, "[?int].get out of bounds")
+
+	let words = ["a", "b", "c"]
+	assert(words.join("-") == "a-b-c", "[string].join runtime")
+	assert((comptime ["x", "y", "z"].join("|")) == "x|y|z", "[string].join comptime")
+
+	let nums = [10, 20, 30, 40]
+	let owned_sl = nums[1..3]
+	assert(owned_sl.cap() >= 2 and owned_sl.to_string() == "[20, 30]", "[int] owned slice")
+	let take_view = fn(view: [int]) string: view.to_string()
+	assert(take_view(nums[1..=3]) == "[20, 30, 40]", "[int] borrowed view slice")
+
+	let arr: [4: int] = [5, 6, 7, 8]
+	let arr_owned = arr[1..3]
+	assert(arr_owned.cap() >= 2 and arr_owned.to_string() == "[6, 7]", "[N: T] owned slice")
+	assert(take_view(arr[0..=1]) == "[5, 6]", "[N: T] borrowed view slice")
+
+	let found = match(30):
+		when in nums: true
+		default: false
+	assert(found, "when in [int]")
 }

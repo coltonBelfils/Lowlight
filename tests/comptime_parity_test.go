@@ -1042,4 +1042,58 @@ bind main = fn(): {
 	}
 }
 
+func TestAsVariantOptional(t *testing.T) {
+	t.Parallel()
+	src := `
+define OptEnum enum [
+	Empty,
+	MaybeInt: ?int,
+	MaybeStr: ?string,
+]
+
+const inspect_int = fn(e: OptEnum) string: {
+	if (e.as_variant(comp.variants_of[OptEnum]()[1]) as p): {
+		if (p as v): "some:$v" else: "some:none"
+	} else: "other"
+}
+
+const inspect_str = fn(e: OptEnum) string: {
+	if (e.as_variant(comp.variants_of[OptEnum]()[2]) as p): {
+		if (p as s): "str:$s" else: "str:none"
+	} else: "other"
+}
+
+const run_checks = fn() string: {
+	let a = inspect_int(OptEnum.Empty)
+	let b = inspect_int(OptEnum.MaybeInt(none))
+	let c = inspect_int(OptEnum.MaybeInt(42))
+	let d = inspect_str(OptEnum.Empty)
+	let e = inspect_str(OptEnum.MaybeStr(none))
+	let f = inspect_str(OptEnum.MaybeStr("hi".copy()))
+
+	let mut_e = OptEnum.MaybeStr(none)
+	if (&mut_e.as_variant(comp.variants_of[OptEnum]()[2]) as &ms): {
+		ms = "filled".copy()
+	}
+	let g = inspect_str(mut_e)
+	"$a|$b|$c|$d|$e|$f|$g"
+}
+
+const CT_OUT = run_checks()
+
+bind main = fn(): {
+	let rt_out = run_checks()
+	assert(CT_OUT == rt_out, "ct=${CT_OUT} != rt=${rt_out}")
+	println(CT_OUT)
+}
+`
+	want := "other|some:none|some:42|other|str:none|str:hi|str:filled\n"
+	for _, release := range []bool{false, true} {
+		got := runInlineStrict(t, "as_variant_optional", src, release)
+		if got != want {
+			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
+		}
+	}
+}
+
 

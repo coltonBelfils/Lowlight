@@ -649,6 +649,9 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 			if fi.IsDrop {
 				a.validateDropSig(fi, fi.DeclSpan)
 			}
+			if fi.Sig.Extern {
+				a.checkCReturn(fi.Sig.Ret, fi.DeclSpan)
+			}
 		}
 	}
 
@@ -844,7 +847,14 @@ func (fc *funcChecker) pinArenaAt(sym *Symbol, depth int) {
 }
 
 func (fc *funcChecker) lowerPinnedArenasTo(targetDepth int) {
+	fc.lowerOtherPinnedArenasTo(nil, targetDepth)
+}
+
+func (fc *funcChecker) lowerOtherPinnedArenasTo(exclude *Symbol, targetDepth int) {
 	for sym, d := range fc.arenaPinnedDepth {
+		if sym == exclude {
+			continue
+		}
 		if d > targetDepth {
 			newD := targetDepth
 			if newD < sym.ScopeDepth {
@@ -1140,10 +1150,10 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		if _, _, isMap := types.MapKV(baseTy); isMap {
 			return
 		}
-		if fc.a.isIndexableType(baseTy) || fc.a.isKeyIndexableType(baseTy) {
+		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			return
 		}
-		if fc.a.infoFor(v).TargetFunc != nil {
+		if vInf := fc.a.infoFor(v); vInf != nil && (vInf.IndexCall != nil || vInf.TargetFunc != nil) {
 			return
 		}
 		d := diag.Diagnostic{
@@ -1176,7 +1186,11 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				uBase := types.UnwrapDistinct(selfSym.Type)
 				_, isPtr := uBase.(*types.Ptr)
 				_, isRef := uBase.(*types.Ref)
-				if !isPtr && !isRef && !typeHasCustomDrop(selfSym.Type) && !typeHasCustomDrop(ty) {
+				if !isPtr && !isRef && !typeHasCustomDrop(selfSym.Type) {
+					if fc.activeBorrows[selfSym] > 0 {
+						fc.a.Rep.Errorf(expr.GetSpan(), "cannot move field of %q while %q is actively borrowed", selfSym.Name, selfSym.Name)
+						return
+					}
 					fc.moves[selfSym] = MoveMoved
 					return
 				}
@@ -1213,11 +1227,16 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				uBase := types.UnwrapDistinct(baseTy)
 				_, isPtr := uBase.(*types.Ptr)
 				_, isRef := uBase.(*types.Ref)
-				if !isPtr && !isRef && baseTy != nil && !typeHasCustomDrop(baseTy) && (isEnumPayload || !typeHasCustomDrop(ty)) {
+				if !isPtr && !isRef && baseTy != nil && !typeHasCustomDrop(baseTy) {
+					_ = isEnumPayload
 					if id, isId := baseExpr.(*ast.IdentExpr); isId {
 						baseSym := fc.lookupVar(id.Name)
 						allowMove := baseSym != nil && baseSym.BindKind == BindOwned && (id.Name == "self" || hasOwnMarker)
 						if allowMove {
+							if fc.activeBorrows[baseSym] > 0 {
+								fc.a.Rep.Errorf(expr.GetSpan(), "cannot move %q while it is actively borrowed", baseSym.Name)
+								return
+							}
 							fc.moves[baseSym] = MoveMoved
 							return
 						}
@@ -1251,6 +1270,19 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				d.Data = map[string]string{"kind": "append_copy"}
 			}
 			fc.a.Rep.Report(d)
+		}
+
+	case *ast.SliceExpr:
+		slTy := ty
+		if slInf := fc.a.infoFor(v); slInf != nil && slInf.Type != nil && slInf.Type != types.TypeInvalid {
+			slTy = slInf.Type
+		}
+		if vec, isVec := slTy.(*types.Vector); isVec && !fc.a.supportsCopy(vec.Elem) {
+			fc.a.Rep.ErrorWithHint(
+				expr.GetSpan(),
+				fmt.Sprintf("cannot create owned slice of %s: element type %s does not implement `Copyable`", vec.String(), vec.Elem.String()),
+				"pass the slice directly to a read-only `[T]` parameter or `for` loop as a zero-copy view, or implement `Copyable` on the element type",
+			)
 		}
 
 	case *ast.UnsafeExpr:
@@ -1343,7 +1375,48 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s %q while it is borrowed (e.g. by an enclosing `for` loop or `if (x?)` unwrap)", action, root.Name)
 		return nil
 	}
+	fc.ensureDataMutForMutablePlace(place)
 	return root
+}
+
+func (fc *funcChecker) requireListMethod(ty types.Type, name string, span diag.Span) {
+	if fc.a.Prog.GenStructList != nil {
+		fc.a.requireCollMethod(ty, name, span)
+	}
+}
+
+func (fc *funcChecker) ensureDataMutForMutablePlace(e ast.Expr) {
+	for e != nil {
+		e = unwrapExprWrappers(e)
+		switch v := e.(type) {
+		case *ast.IndexExpr:
+			if fc.a.infoFor(v).IndexCall == nil {
+				baseTy := fc.a.infoFor(v.Base).Type
+				if rf, isRef := baseTy.(*types.Ref); isRef {
+					baseTy = rf.Elem
+				}
+				if _, isVec := baseTy.(*types.Vector); isVec {
+					fc.requireListMethod(baseTy, "_data_mut", v.Span)
+				} else if st, isSt := baseTy.(*types.Struct); isSt && st.Lang == "list" && len(st.TypeArgs) == 1 {
+					fc.requireListMethod(baseTy, "_data_mut", v.Span)
+				}
+			}
+			e = v.Base
+		case *ast.MemberExpr:
+			e = fc.a.resolvedMemberBase(v)
+		case *ast.CallExpr:
+			callInf := fc.a.infoFor(v)
+			if callInf != nil && (callInf.BuiltinName == "struct.field" || callInf.BuiltinName == "seq.elem" || callInf.BuiltinName == "enum.payload") {
+				if mem, isMem := fc.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
+					e = fc.a.resolvedMemberBase(mem)
+					continue
+				}
+			}
+			return
+		default:
+			return
+		}
+	}
 }
 
 func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMut bool, immutReason string) {
@@ -1369,12 +1442,7 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		if v.QuestDot || fc.a.infoFor(v).IsOptChain || fc.a.infoFor(v).EnumVariant != nil {
 			return nil, false, false, "optional chain or enum constant"
 		}
-		baseTy := fc.a.infoFor(v.Base).Type
-		// `ref[T]` arena pointer allows mutating target struct fields!
-		if _, isRef := baseTy.(*types.Ref); isRef {
-			return nil, true, true, ""
-		}
-		return fc.analyzePlace(v.Base)
+		return fc.analyzePlace(fc.a.resolvedMemberBase(v))
 
 	case *ast.IndexExpr:
 		if fc.a.infoFor(v).IndexCall != nil {
@@ -1403,10 +1471,6 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 			}
 			if mem, isMem := fc.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				mBase := fc.a.resolvedMemberBase(mem)
-				baseTy := fc.a.infoFor(mBase).Type
-				if _, isRef := baseTy.(*types.Ref); isRef {
-					return nil, true, true, ""
-				}
 				return fc.analyzePlace(mBase)
 			}
 		}
@@ -1520,7 +1584,7 @@ func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
 	case *ast.FuncLit:
 		return fc.a.infoFor(v).YieldArenaDepth
 	case *ast.BinaryExpr:
-		if v.Op == token.QuestQuest {
+		if v.Op == token.QuestQuest || (v.Op == token.Plus && typeMayHoldArenaRef(fc.a.infoFor(v).Type)) {
 			d1 := fc.arenaDepthOfExpr(v.Left)
 			d2 := fc.arenaDepthOfExpr(v.Right)
 			if d1 > d2 {
@@ -1716,7 +1780,11 @@ func (fc *funcChecker) checkVoidOrDiscardedBody(e ast.Expr) types.Type {
 	case *ast.MatchExpr:
 		return fc.checkMatchExpr(b, types.TypeVoid, false)
 	default:
-		return fc.checkExpr(e, false)
+		ty := fc.checkExpr(e, false)
+		if sl, isSl := unwrapExprWrappers(e).(*ast.SliceExpr); isSl && ty != types.TypeInvalid {
+			fc.markViewIfApplicable(sl, ty)
+		}
+		return ty
 	}
 }
 
@@ -2549,12 +2617,33 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 	}
 
 	// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
+	lockLHS := rootSym != nil && targetTy != nil && targetTy != types.TypeInvalid && !targetTy.IsPlain()
+	if lockLHS {
+		fc.activeBorrows[rootSym]++
+	}
 	valTy := fc.checkExprExpect(s.Value, targetTy, true)
+	if lockLHS {
+		fc.activeBorrows[rootSym]--
+	}
 	if rootSym != nil && fc.moves[rootSym] != MoveAlive {
 		fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
 	}
 	if s.Op == token.PlusEq && targetTy != types.TypeInvalid && valTy != types.TypeInvalid && targetTy.Equals(valTy) {
 		if lp := types.UnderlyingPrimitive(targetTy); lp == nil || !lp.IsNumeric() {
+			if rootSym != nil && !valTy.IsPlain() && fc.rootSymbolOfExpr(s.Value) == rootSym {
+				if fc.a.supportsCopy(targetTy) {
+					fc.a.Rep.ErrorWithHint(
+						s.Value.GetSpan(),
+						fmt.Sprintf("cannot use %q on the right-hand side of `+=` while it is also mutably borrowed on the left-hand side", rootSym.Name),
+						fmt.Sprintf("write `+= %s.copy()` to append a copy", rootSym.Name),
+					)
+				} else {
+					fc.a.Rep.Errorf(
+						s.Value.GetSpan(),
+						"cannot use %q on the right-hand side of `+=` while it is also mutably borrowed on the left-hand side", rootSym.Name,
+					)
+				}
+			}
 			// `a += b` calls `add_assign` (`AddAssignable`), or else assigns `a.add(b)` (`Addable`).
 			if fi := fc.a.operatorMethod(targetTy, "add_assign", s.Span); fi != nil {
 				fc.checkUnalignedPackedFieldAddr(s.Target, "call `+=` operator on")
@@ -2567,6 +2656,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			} else if !fc.a.typeParamHasBound(targetTy, fc.a.Prog.IfaceAddAssignable) && !fc.a.typeParamHasBound(targetTy, fc.a.Prog.IfaceAddable) {
 				fc.a.Rep.Errorf(s.Span, "operator `+=` is not defined on %s (implement `AddAssignable` or `Addable`)", targetTy.String())
 			}
+			checkTargetArenaEscape(s.Value)
 			return types.TypeVoid
 		}
 	}
@@ -3225,6 +3315,13 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 				callerName = fc.curFn.Name
 			}
 			fc.a.Rep.Errorf(v.Span, "cannot access test symbol %q from non-test context %q", sym.Name, callerName)
+		}
+		if sym.ExternFn != nil && fc.unsafeDepth == 0 {
+			fc.a.Rep.ErrorWithHint(
+				v.Span,
+				fmt.Sprintf("cannot use `extern` C function %q as a function value outside `unsafe`", sym.Name),
+				"wrap the reference in `unsafe` (as an `extern fn` value), or call it directly inside `unsafe`",
+			)
 		}
 		if sym.ComptimeOnly && !fc.inComptimeOnlyContext() && fc.allowComptimeChain == 0 {
 			fc.a.Rep.ErrorWithHint(
@@ -4103,6 +4200,13 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 						}
 						fc.a.Rep.Errorf(m.Span, "cannot access test symbol %q from non-test context %q", sym.Name, callerName)
 					}
+					if sym.ExternFn != nil && fc.unsafeDepth == 0 {
+						fc.a.Rep.ErrorWithHint(
+							m.Span,
+							fmt.Sprintf("cannot use `extern` C function %q as a function value outside `unsafe`", sym.Name),
+							"wrap the reference in `unsafe` (as an `extern fn` value), or call it directly inside `unsafe`",
+						)
+					}
 					if sym.ComptimeOnly && !fc.inComptimeOnlyContext() {
 						fc.a.Rep.ErrorWithHint(
 							m.Span,
@@ -4373,6 +4477,9 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 
 	switch v := types.CollView(baseTy).(type) {
 	case *types.Vector:
+		if sl, isSl := unwrapExprWrappers(idx.Base).(*ast.SliceExpr); isSl {
+			fc.markViewIfApplicable(sl, baseTy)
+		}
 		kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
 		fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "list index")
 		inf.Type = v.Elem
@@ -4584,10 +4691,18 @@ func (fc *funcChecker) checkSliceExpr(sl *ast.SliceExpr) types.Type {
 			return types.TypeString
 		}
 	case *types.Vector:
+		fc.requireListMethod(v, "_slice_view", sl.Span)
+		if fc.a.supportsCopy(v.Elem) {
+			fc.requireListMethod(v, "_slice", sl.Span)
+		}
 		inf.Type = v
 		return v
 	case *types.StackArray:
 		vt := &types.Vector{Elem: v.Elem}
+		fc.requireListMethod(vt, "_slice_view", sl.Span)
+		if fc.a.supportsCopy(v.Elem) {
+			fc.requireListMethod(vt, "_slice", sl.Span)
+		}
 		inf.Type = vt
 		return vt
 	}
@@ -4716,6 +4831,8 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 		fc.consumeValue(el, elemTy, false)
 	}
 	res := &types.Vector{Elem: elemTy}
+	fc.requireListMethod(res, "reserve", v.Span)
+	fc.requireListMethod(res, "push", v.Span)
 	inf.Type = res
 	return res
 }
@@ -5341,7 +5458,7 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 	if fl.Extern {
 		fc.a.checkCSignature(sig, fl.Span)
 	}
-	if ret != nil && ret != types.TypeInvalid && types.ContainsArenaRef(ret) && !fc.hasMutArenaParam && !prevHasArena {
+	if ret != nil && ret != types.TypeInvalid && types.ContainsArenaRef(ret) && !fc.hasMutArenaParam && (!fl.Closure || !prevHasArena) {
 		if fc.a.infoFor(fl.Body).Type != types.TypeNever && fc.arenaDepthOfExpr(fl.Body) == 0 {
 			fc.a.Rep.Errorf(fl.Body.GetSpan(), "lambda cannot return %s containing `ref[T]` unless it takes an `&Arena` parameter", ret.String())
 		}
@@ -5363,18 +5480,24 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 			maxCapArenaDepth = c.OuterSym.ArenaDepth
 		}
 		if !c.Type.IsPlain() {
-			if c.OuterSym.BindKind != BindOwned {
+			if c.OuterSym.BindKind == BindMutBorrow {
+				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture mutable borrow `%s` (closures cannot hold borrowed references)", c.Name)
+			} else if c.OuterSym.BindKind != BindOwned {
 				fc.a.Rep.ErrorWithHint(
 					fl.Span,
 					fmt.Sprintf("lambda cannot capture borrowed Resource parameter %q", c.Name),
 					fmt.Sprintf("bind an explicit copy first (`bind %s_copy = %s.copy()`) and capture that", c.Name, c.Name),
 				)
+			} else if fc.activeBorrows[c.OuterSym] > 0 {
+				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture and move %q while it is actively borrowed", c.Name)
 			} else if fc.isArenaPinned(c.OuterSym) {
 				fc.a.Rep.ErrorWithHint(
 					fl.Span,
 					fmt.Sprintf("lambda cannot capture and move `Arena` %q while `ref[T]` allocations from this scope may still be live", c.Name),
 					"wrap the phase that allocates `ref[T]` in a `{ ... }` block before moving the arena",
 				)
+			} else if fc.funcDepth > 0 && c.OuterSym.DeclFuncDepth < fc.funcDepth {
+				fc.a.Rep.Errorf(fl.Span, "nested closure cannot capture and move Resource %q from an enclosing closure", c.Name)
 			} else {
 				fc.moves[c.OuterSym] = MoveMoved
 				c.Moved = true
@@ -6126,6 +6249,8 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 		lockedCol = fc.rootSymbolOfExpr(h.condOrIter)
 		if (h.var1Mut || h.var2Mut) && colTy != types.TypeInvalid {
 			_ = fc.checkMutablePlace(h.condOrIter, "mutably iterate over")
+		} else if colTy != types.TypeInvalid {
+			fc.markViewIfApplicable(h.condOrIter, colTy)
 		}
 		sym1, sym2 = fc.resolveIterVars(h, colTy, id)
 		colAd := fc.arenaDepthOfExpr(h.condOrIter)
@@ -6507,6 +6632,9 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		fc.consumeValue(fe.Body, expectedItemTy, false)
 	}
 	if targetColTy != nil {
+		if _, isVec := types.CollView(targetColTy).(*types.Vector); isVec {
+			fc.requireListMethod(targetColTy, "push", fe.Span)
+		}
 		for _, bt := range tgt.breakColTypes {
 			fc.verifyAssignable(bt, targetColTy, fe, fe.Span, "`for` break value")
 		}
@@ -7124,6 +7252,9 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 	}
 
 	if targetColTy != nil && collectFixedTy == nil {
+		if _, isVec := types.CollView(targetColTy).(*types.Vector); isVec {
+			fc.requireListMethod(targetColTy, "push", fe.Span)
+		}
 		for _, bt := range tgt.breakColTypes {
 			fc.verifyAssignable(bt, targetColTy, fe, fe.Span, "`comptime for` break value")
 		}
@@ -8712,6 +8843,7 @@ func (fc *funcChecker) resolveContainsPattern(p *ast.ContainsPattern, contTy, sc
 			fc.a.Rep.Errorf(p.Span, "cannot use `when in` with `%s` because element type `%s` does not support equality", c.String(), c.Elem.String())
 			return nil, false
 		}
+		fc.requireListMethod(contTy, "contains", p.Span)
 		info.Kind = ContainsBuiltinVec
 		info.ElemType = c.Elem
 

@@ -412,7 +412,8 @@ const string.unquote = fn(self) ?string: {
 				if(u1 < 0): func <- none
 				i += 4
 				if(u1 >= 0xD800 and u1 <= 0xDBFF): {
-					if(i + 6 > n or inner.byte_at(i) != u8(92) or inner.byte_at(i + 1) != u8(117)): func <- none
+					if(i + 6 > n or inner.byte_at(i) != u8(92) or inner.byte_at(i + 1) != u8(117)):
+						func <- none
 					let u2 = _strfmt_parse_hex4(inner, i + 2)
 					if(u2 < 0xDC00 or u2 > 0xDFFF): func <- none
 					i += 6

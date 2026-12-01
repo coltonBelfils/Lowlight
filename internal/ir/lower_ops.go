@@ -495,7 +495,7 @@ func (fl *funcLowerer) emitPushToCol(colSlot *Local, itemVal Expr, elemTy types.
 	colAddr := &ExprAddrOf{Place: NewLocalExpr(colSlot), Typ: &types.Ptr{Elem: colSlot.Type}}
 	switch ct := types.CollView(colSlot.Type).(type) {
 	case *types.Vector:
-		fl.emit(&InstrExpr{Expr: &ExprVecPush{VecPtr: &ExprAddrOf{Place: NewLocalExpr(colSlot), Typ: &types.Ptr{Elem: ct}}, Item: EnsureExpr(itemVal, ct.Elem), VecType: ct}})
+		fl.emit(&InstrExpr{Expr: fl.callMethod(colSlot.Type, "push", colAddr, EnsureExpr(itemVal, ct.Elem))})
 	case *types.Set:
 		fl.emit(&InstrExpr{Expr: fl.callMethod(colSlot.Type, "insert", colAddr, EnsureExpr(itemVal, ct.Elem))})
 	case *types.Map:
@@ -1287,11 +1287,7 @@ func (fl *funcLowerer) lowerContainsPattern(p *ast.ContainsPattern, cinfo *sema.
 	case sema.ContainsBuiltinVec:
 		vecTy := cinfo.ContainerType.(*types.Vector)
 		recvVal := fl.lowerExprRead(p.Container)
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_contains__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, vecTy), EnsureExpr(needleArg, vecTy.Elem)},
-			Typ:    types.TypeBool,
-		}
+		return fl.callMethod(vecTy, "contains", EnsureExpr(recvVal, vecTy), EnsureExpr(needleArg, vecTy.Elem))
 
 	case sema.ContainsBuiltinArr:
 		arrTy := cinfo.ContainerType.(*types.StackArray)
@@ -1402,6 +1398,9 @@ func (fl *funcLowerer) lowerIdentExpr(v *ast.IdentExpr, inf *sema.ExprInfo) Expr
 		}
 	}
 	// Static top-level function referenced as a first-class closure value (`let op = static_add`)!
+	if sym.ExternFn != nil {
+		return &ExprConstructClosure{EntryFn: fl.registerThunk.cCallback(sym.ExternFn.Name, sym.ExternFn.Sig), FuncType: sym.ExternFn.Sig}
+	}
 	if sym.FuncInst != nil {
 		fnTy := sym.FuncInst.Sig
 		if fnTy.Extern {
@@ -1790,6 +1789,9 @@ func (fl *funcLowerer) lowerMemberExpr(m *ast.MemberExpr, inf *sema.ExprInfo, fo
 	}
 	// 2. Module-qualified top-level constant or static function (`mod.PI` or `mod.fn`)
 	if inf.Sym != nil {
+		if inf.Sym.ExternFn != nil {
+			return &ExprConstructClosure{EntryFn: fl.registerThunk.cCallback(inf.Sym.ExternFn.Name, inf.Sym.ExternFn.Sig), FuncType: inf.Sym.ExternFn.Sig}
+		}
 		if inf.Sym.FuncInst != nil {
 			fnTy := inf.Sym.FuncInst.Sig
 			if fnTy.Extern {
@@ -2283,8 +2285,6 @@ func (fl *funcLowerer) inclusiveSliceHi(hiExpr Expr) Expr {
 
 func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Expr {
 	baseTy := fl.info(sl.Base).Type
-	file, line := formatSpanLoc(sl)
-	check := 1
 
 	var loVal Expr
 	if sl.Low != nil {
@@ -2343,22 +2343,15 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		} else {
 			hiVal = &ExprField{Base: EnsureExpr(baseRef, v), FieldName: "len", Typ: types.TypeInt}
 		}
-		fnName := "ll_vec_slice_owned__" + v.Mangled()
+		method := "_slice"
 		if inf.BorrowAsView {
-			fnName = "ll_vec_slice_view__" + v.Mangled()
+			method = "_slice_view"
 		}
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: fnName},
-			Args: []Expr{
-				EnsureExpr(baseRef, v),
-				EnsureExpr(loVal, types.TypeInt),
-				EnsureExpr(hiVal, types.TypeInt),
-				NewLitInt(uint64(check), false, types.TypeInt),
-				&ExprLitCString{Val: file},
-				NewLitInt(uint64(line), false, types.TypeInt),
-			},
-			Typ: inf.Type,
-		}
+		return fl.callMethodAt(sl, v, method,
+			EnsureExpr(baseRef, v),
+			EnsureExpr(loVal, types.TypeInt),
+			EnsureExpr(hiVal, types.TypeInt),
+		)
 
 	case *types.StackArray:
 		vecTy := inf.Type.(*types.Vector)
@@ -2383,22 +2376,15 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		}
 		dataField := &ExprField{Base: arrExpr, FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}}
 		viewExpr := &ExprSliceView{VecType: vecTy, DataPtr: dataField, Len: NewLitInt(uint64(v.Size), false, types.TypeInt)}
-		fnName := "ll_vec_slice_owned__" + vecTy.Mangled()
+		method := "_slice"
 		if inf.BorrowAsView {
-			fnName = "ll_vec_slice_view__" + vecTy.Mangled()
+			method = "_slice_view"
 		}
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: fnName},
-			Args: []Expr{
-				viewExpr,
-				EnsureExpr(loVal, types.TypeInt),
-				EnsureExpr(hiVal, types.TypeInt),
-				NewLitInt(uint64(check), false, types.TypeInt),
-				&ExprLitCString{Val: file},
-				NewLitInt(uint64(line), false, types.TypeInt),
-			},
-			Typ: inf.Type,
-		}
+		return fl.callMethodAt(sl, vecTy, method,
+			viewExpr,
+			EnsureExpr(loVal, types.TypeInt),
+			EnsureExpr(hiVal, types.TypeInt),
+		)
 	}
 	return nil
 }
@@ -2531,18 +2517,11 @@ func (fl *funcLowerer) lowerVecOrArrayLit(v *ast.VecLit, inf *sema.ExprInfo) Exp
 	// Locals are zeroed once per call, so a literal evaluated again in a loop must start from an
 	// empty list rather than the one it built (and gave away) last time.
 	fl.assignLocal(slot, &ExprLitZero{Typ: vecTy})
-	fl.emit(&InstrExpr{Expr: &ExprCall{
-		Callee: &ExprFuncRef{Name: "ll_vec_reserve__" + vecTy.Mangled()},
-		Args:   []Expr{&ExprAddrOf{Place: NewLocalExpr(slot), Typ: &types.Ptr{Elem: vecTy}}, NewLitInt(uint64(len(v.Elems)), false, types.TypeInt)},
-		Typ:    types.TypeVoid,
-	}})
+	vecAddr := &ExprAddrOf{Place: NewLocalExpr(slot), Typ: &types.Ptr{Elem: vecTy}}
+	fl.emit(&InstrExpr{Expr: fl.callMethod(vecTy, "reserve", vecAddr, NewLitInt(uint64(len(v.Elems)), false, types.TypeInt))})
 	for _, el := range v.Elems {
 		elVal := fl.lowerExprOwned(el, vecTy.Elem)
-		fl.emit(&InstrExpr{Expr: &ExprVecPush{
-			VecPtr:  &ExprAddrOf{Place: NewLocalExpr(slot), Typ: &types.Ptr{Elem: vecTy}},
-			Item:    EnsureExpr(elVal, vecTy.Elem),
-			VecType: vecTy,
-		}})
+		fl.emit(&InstrExpr{Expr: fl.callMethod(vecTy, "push", vecAddr, EnsureExpr(elVal, vecTy.Elem))})
 	}
 	return NewLocalExpr(slot)
 }

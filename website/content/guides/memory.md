@@ -27,14 +27,14 @@ define Node struct [
 	edges: [ref[Node]],
 ]
 
-bind link = fn(from: ref[Node], to: ref[Node]): from.edges.push(to)
+bind link = fn(from: &ref[Node], to: ref[Node]): from.edges.push(to)
 
 bind main = fn(): {
 	let arena = Arena.new()
 	let a = arena.alloc(Node[name: "a", edges: []])
 	let b = arena.alloc(Node[name: "b", edges: []])
-	link(a, b)
-	link(b, a)              // a cycle: fine in an arena
+	link(&a, b)
+	link(&b, a)              // a cycle: fine in an arena
 	for(n in a.edges): println("${a.name} -> ${n.name}")
 	for(n in b.edges): println("${b.name} -> ${n.name}")
 }

@@ -97,3 +97,180 @@ bind main = fn(): println(A.len() + B.len() + C.len())
 		t.Fatalf("unexpected output %q", out)
 	}
 }
+
+func TestVectorUsesStdCoreListE2E(t *testing.T) {
+	t.Parallel()
+	src := `
+define Box struct [ id: int ]
+
+const CT_JOIN = ["alpha", "beta", "gamma"].join("-")
+
+bind has_item = fn(c: Containable[int], x: int) bool: c.contains(x)
+bind view_str = fn(xs: [int]) string: xs.to_string()
+
+bind main = fn(): {
+	// [?T].get(i) with both primitive and boxed-optional elements
+	let opt_ints: [?int] = [10, none, 30]
+	let g0? = opt_ints.get(0)
+	let g1? = opt_ints.get(1)
+	let g2? = opt_ints.get(2)
+	let g9? = opt_ints.get(9)
+	println("${g0? ?? -1}:${g1? ?? -1}:${g2? ?? -1}:${g9? ?? -1}")
+
+	let opt_boxes: [?Box] = [Box[id: 7], none]
+	let b0? = opt_boxes.get(0)
+	let b1? = opt_boxes.get(1)
+	println("${b0?.id ?? -1}:${b1?.id ?? -1}")
+
+	// [string].join at comptime and runtime
+	let rt_parts = ["one", "two" + "!"]
+	println("$CT_JOIN|${rt_parts.join(",")}")
+
+	// Owned and borrowed slicing on [T] and [N: T]
+	let xs = [1, 2, 3, 4]
+	let xs_owned = xs[1..3]
+	println("${xs_owned.cap() >= 2}:${xs_owned.to_string()}:${view_str(xs[2..=3])}")
+
+	let arr: [4: int] = [5, 6, 7, 8]
+	let arr_owned = arr[0..2]
+	println("${arr_owned.cap() >= 2}:${arr_owned.to_string()}:${view_str(arr[1..=2])}")
+
+	// when x in xs and Containable[T] boxing of [T]
+	let in_hit = match(3):
+		when in xs: true
+		default: false
+	println("$in_hit:${has_item(xs, 4)}:${has_item(xs, 99)}")
+
+	// CoW mutation on static/borrowed [T] views
+	let cow = comptime [10, 20, 30]
+	cow[1] = 99
+	let nested = comptime [[1, 2], [3, 4]]
+	nested[0][1] = 88
+	println("${cow.to_string()}|${nested.to_string()}")
+}
+`
+	want := "10:-1:30:-1\n7:-1\nalpha-beta-gamma|one,two!\ntrue:[2, 3]:[3, 4]\ntrue:[5, 6]:[6, 7]\ntrue:true:false\n[10, 99, 30]|[[1, 88], [3, 4]]"
+	for _, release := range []bool{false, true} {
+		out := runInlineStrict(t, "vec_std_core_list", src, release)
+		if got := strings.TrimSpace(out); got != want {
+			t.Fatalf("release=%v: unexpected output:\n%s\nwant:\n%s", release, got, want)
+		}
+	}
+}
+
+func TestOwnSelfFieldMove(t *testing.T) {
+	t.Parallel()
+	src := `
+define Handle struct [
+	fd: int,
+	drops: ptr[int],
+]
+
+bind Handle.drop = fn(&self): {
+	if(self.fd == 0): panic("dropped zeroed Handle (fd == 0)")
+	unsafe { *self.drops += 1 }
+	self.fd = 0
+}
+
+define Wrapper struct [
+	h: Handle,
+	label: string,
+]
+
+bind Wrapper.into_handle = fn(own self) Handle: self.h
+
+define Inner struct [
+	h: Handle,
+	note: string,
+]
+
+define Outer struct [
+	inner: Inner,
+	extra: string,
+	h2: Handle,
+]
+
+bind Outer.into_inner = fn(own self) Inner: self.inner
+
+bind take_generic_field[T, F] = fn(v: own T) F: {
+	own v.field(comp.fields_of[T]()[0])
+}
+
+bind main = fn(): {
+	let drops = 0
+	{
+		let w = Wrapper[h: Handle[fd: 11, drops: unsafe addr_of(drops)], label: "wrap" + "!"]
+		let moved_h = w.into_handle()
+		assert(moved_h.fd == 11)
+		assert(drops == 0)
+	}
+	assert(drops == 1, "expected 1 drop after direct self.h move, got $drops")
+
+	drops = 0
+	{
+		let o = Outer[
+			inner: Inner[h: Handle[fd: 22, drops: unsafe addr_of(drops)], note: "in" + "!"],
+			extra: "out" + "!",
+			h2: Handle[fd: 33, drops: unsafe addr_of(drops)],
+		]
+		let inner = o.into_inner()
+		// Sibling h2 on Outer must have been dropped when o was partially moved; inner.h stays alive.
+		assert(inner.h.fd == 22)
+		assert(drops == 1, "expected sibling h2 to drop once, got $drops")
+	}
+	assert(drops == 2, "expected both handles to drop once total, got $drops")
+
+	drops = 0
+	{
+		let w2 = Wrapper[h: Handle[fd: 44, drops: unsafe addr_of(drops)], label: "gen" + "!"]
+		let h_gen = take_generic_field[Wrapper, Handle](own w2)
+		assert(h_gen.fd == 44)
+		assert(drops == 0)
+	}
+	assert(drops == 1, "expected 1 drop after generic field move, got $drops")
+
+	println("own_self_field_move_ok")
+}
+`
+	for _, release := range []bool{false, true} {
+		out := runInlineStrict(t, "own_self_field_move", src, release)
+		if got := strings.TrimSpace(out); got != "own_self_field_move_ok" {
+			t.Fatalf("release=%v: got %q, want own_self_field_move_ok", release, got)
+		}
+	}
+}
+
+func TestBorrowedInterfaceCopyLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+define Greeter interface [
+	greet: fn(self) string,
+]
+
+@derive(Copyable)
+define Person struct [
+	name: string,
+]
+
+bind Person.greet = fn(self) string: "hello " + self.name
+
+bind clone_greeter = fn(g: Greeter) Greeter: g.copy()
+
+bind main = fn(): {
+	let copied: Greeter = {
+		let p = Person[name: "world" + "!"]
+		let g: Greeter = p
+		clone_greeter(g)
+	}
+	println(copied.greet())
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "borrowed_iface_copy", src, release, backend)
+			if got := strings.TrimSpace(out); got != "hello world!" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "hello world!")
+			}
+		}
+	}
+}

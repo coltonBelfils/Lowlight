@@ -11,15 +11,10 @@ define GraphNode struct [
 	edges: [ref[GraphNode]],
 ]
 
-bind GraphNode.alloc = fn(arena: &Arena, id: int, label: string) ref[GraphNode]: arena.alloc(
-	GraphNode[
-		id: id,
-		label: label.copy(),
-		edges: [],
-	]
-)
+bind GraphNode.alloc = fn(arena: &Arena, id: int, label: string) ref[GraphNode]:
+	arena.alloc(GraphNode[id: id, label: label.copy(), edges: []])
 
-bind connect = fn(from: ref[GraphNode], to: ref[GraphNode]): from.edges.push(to)
+bind connect = fn(from: &ref[GraphNode], to: ref[GraphNode]): from.edges.push(to)
 
 // Breadth-first reachability over a cyclic `ref[GraphNode]` graph!
 bind bfs_order = fn(start: ref[GraphNode]) [string]: {
@@ -54,11 +49,11 @@ bind main = fn(): {
 		let c = GraphNode.alloc(&arena, 3, "Gamma")
 		let d = GraphNode.alloc(&arena, 4, "Delta")
 
-		connect(a, b)
-		connect(b, a) // Direct cycle!
-		connect(b, c)
-		connect(c, a) // Back-edge cycle!
-		connect(c, d)
+		connect(&a, b)
+		connect(&b, a) // Direct cycle!
+		connect(&b, c)
+		connect(&c, a) // Back-edge cycle!
+		connect(&c, d)
 
 		let visited_names = bfs_order(a)
 		phase1_bytes = arena.bytes_used()
@@ -74,8 +69,8 @@ bind main = fn(): {
 
 	let n1 = GraphNode.alloc(&arena, 10, "Start")
 	let n2 = GraphNode.alloc(&arena, 20, "Finish")
-	connect(n1, n2)
-	connect(n2, n1)
+	connect(&n1, n2)
+	connect(&n2, n1)
 
 	let phase2_str = bfs_order(n1).join(" -> ")
 	assert(phase2_str == "Start -> Finish")

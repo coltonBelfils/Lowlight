@@ -486,11 +486,6 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			for _, el := range v.Elems {
 				walkExpr(el)
 			}
-		case *ir.ExprConstructVector:
-			markType(v.VecType)
-			for _, el := range v.Elems {
-				walkExpr(el)
-			}
 		case *ir.ExprConstructTuple:
 			markType(v.TupleType)
 			for _, el := range v.Elems {
@@ -590,10 +585,6 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 		case *ir.ExprHash:
 			markType(v.ValType)
 			walkExpr(v.Val)
-		case *ir.ExprVecPush:
-			markType(v.VecType)
-			walkExpr(v.VecPtr)
-			walkExpr(v.Item)
 		}
 	}
 

@@ -52,10 +52,8 @@ bind _str_contains_sub = fn(haystack: string, needle: string) bool: {
 @test_only
 @track_caller
 bind format_diff = fn(actual_str: string, expected_str: string) string:
-	if(_str_has_newline(actual_str) or _str_has_newline(expected_str)): _format_multiline_diff(
-		actual_str,
-		expected_str,
-	)
+	if(_str_has_newline(actual_str) or _str_has_newline(expected_str)):
+		_format_multiline_diff(actual_str, expected_str)
 	else: _format_single_line_diff(actual_str, expected_str)
 
 @test_only
@@ -167,7 +165,8 @@ bind _format_multiline_diff = fn(actual_str: string, expected_str: string) strin
 
 @test_only
 bind _check_approx_eq = fn(actual: float, expected: float, eps: float) ?string: {
-	if(not (eps == eps) or eps < 0.0): func <- "tolerance must be non-negative and not NaN (got " + eps.to_string() + ")"
+	if(not (eps == eps) or eps < 0.0):
+		func <- "tolerance must be non-negative and not NaN (got " + eps.to_string() + ")"
 	if(not (actual == actual) or not (expected == expected)): func <- "expected approximately " + expected.to_string() + " (+/- " + eps.to_string() + "), got " + actual.to_string() + " (NaN is never approximately equal)"
 	if(actual == expected): func <- none
 	let diff = if(actual > expected): actual - expected else: expected - actual
@@ -273,10 +272,8 @@ bind _panic_batch_if_failed = fn(total: int, failures: [string], msg: string):
 
 @test_only
 bind _check_eq[T: Equatable + Printable] = fn(actual: T, expected: T) ?string:
-	if(actual != expected): "values are not equal\n" + format_diff(
-		actual.to_string(),
-		expected.to_string(),
-	)
+	if(actual != expected):
+		"values are not equal\n" + format_diff(actual.to_string(), expected.to_string())
 	else: none
 
 @test_only
@@ -313,38 +310,25 @@ bind _check_le[T: Comparable + Printable] = fn(actual: T, expected: T) ?string:
 
 @test_only
 bind _check_contains = fn(actual: string, substring: string) ?string:
-	if(not actual.contains(substring)): _format_str_match_err(
-		"contain substring",
-		actual,
-		"  substring",
-		substring,
-	)
+	if(not actual.contains(substring)):
+		_format_str_match_err("contain substring", actual, "  substring", substring)
 	else: none
 
 @test_only
 bind _check_starts_with = fn(actual: string, prefix: string) ?string:
-	if(not actual.starts_with(prefix)): _format_str_match_err(
-		"start with prefix",
-		actual,
-		"     prefix",
-		prefix,
-	)
+	if(not actual.starts_with(prefix)):
+		_format_str_match_err("start with prefix", actual, "     prefix", prefix)
 	else: none
 
 @test_only
 bind _check_ends_with = fn(actual: string, suffix: string) ?string:
-	if(not actual.ends_with(suffix)): _format_str_match_err(
-		"end with suffix",
-		actual,
-		"     suffix",
-		suffix,
-	)
+	if(not actual.ends_with(suffix)):
+		_format_str_match_err("end with suffix", actual, "     suffix", suffix)
 	else: none
 
 @test_only
-bind _format_result_not_ok_detail = fn(err: Error) string: "expected a value, but the Result holds a failure\n" + _format_error_block(
-	err.to_string()
-)
+bind _format_result_not_ok_detail = fn(err: Error) string:
+	"expected a value, but the Result holds a failure\n" + _format_error_block(err.to_string())
 
 // Asserts that `actual` is within `eps` of `expected` (`|actual - expected| <= eps`).
 //
@@ -352,11 +336,8 @@ bind _format_result_not_ok_detail = fn(err: Error) string: "expected a value, bu
 // Panics if `eps` is negative or `NaN`, either value is `NaN`, or `|actual - expected| > eps`.
 @test_only
 @track_caller
-bind assert_approx_eq = fn(actual: float, expected: float, eps: float): if(_check_approx_eq(
-	actual,
-	expected,
-	eps,
-) as detail): panic("assertion failed: " + detail)
+bind assert_approx_eq = fn(actual: float, expected: float, eps: float):
+	if(_check_approx_eq(actual, expected, eps) as detail): panic("assertion failed: " + detail)
 
 // Asserts that `actual` is within `eps` of `expected`, prefixing failures with `msg`.
 //
@@ -390,12 +371,8 @@ bind assert_eq[T: Equatable + Printable] = fn(actual: T, expected: T): if(_check
 bind assert_eq_msg[T: Equatable + Printable] = fn(actual: T, expected: T, msg: string): if(_check_eq(
 	actual,
 	expected,
-) as detail): panic(
-	"assertion failed: " + msg + "\n" + format_diff(
-		actual.to_string(),
-		expected.to_string(),
-	)
-)
+) as detail):
+	panic("assertion failed: " + msg + "\n" + format_diff(actual.to_string(), expected.to_string()))
 
 // Asserts that `actual` does not equal `unexpected` (`actual != unexpected`).
 //
@@ -403,10 +380,8 @@ bind assert_eq_msg[T: Equatable + Printable] = fn(actual: T, expected: T, msg: s
 // Panics if `actual == unexpected`.
 @test_only
 @track_caller
-bind assert_ne[T: Equatable + Printable] = fn(actual: T, unexpected: T): if(_check_ne(
-	actual,
-	unexpected,
-) as detail): panic("assertion failed: " + detail)
+bind assert_ne[T: Equatable + Printable] = fn(actual: T, unexpected: T):
+	if(_check_ne(actual, unexpected) as detail): panic("assertion failed: " + detail)
 
 // Asserts that `actual` does not equal `unexpected`, prefixing failures with `msg`.
 //
@@ -431,9 +406,8 @@ bind assert_ne_msg[T: Equatable + Printable] = fn(actual: T, unexpected: T, msg:
 // Panics if `cond` is `false`.
 @test_only
 @track_caller
-bind assert_true = fn(cond: bool): if(not cond): panic(
-	"assertion failed: expected true, but condition evaluated to false"
-)
+bind assert_true = fn(cond: bool):
+	if(not cond): panic("assertion failed: expected true, but condition evaluated to false")
 
 // Asserts that `cond` is `true`, failing with custom context `msg`.
 //
@@ -441,9 +415,8 @@ bind assert_true = fn(cond: bool): if(not cond): panic(
 // Panics with `msg` if `cond` is `false`.
 @test_only
 @track_caller
-bind assert_true_msg = fn(cond: bool, msg: string): if(not cond): panic(
-	"assertion failed: " + msg + " (expected true, but got false)"
-)
+bind assert_true_msg = fn(cond: bool, msg: string):
+	if(not cond): panic("assertion failed: " + msg + " (expected true, but got false)")
 
 // Asserts that `cond` evaluates to `false`.
 //
@@ -451,9 +424,8 @@ bind assert_true_msg = fn(cond: bool, msg: string): if(not cond): panic(
 // Panics if `cond` is `true`.
 @test_only
 @track_caller
-bind assert_false = fn(cond: bool): if(cond): panic(
-	"assertion failed: expected false, but condition evaluated to true"
-)
+bind assert_false = fn(cond: bool):
+	if(cond): panic("assertion failed: expected false, but condition evaluated to true")
 
 // Asserts that `cond` is `false`, failing with custom context `msg`.
 //
@@ -461,9 +433,8 @@ bind assert_false = fn(cond: bool): if(cond): panic(
 // Panics with `msg` if `cond` is `true`.
 @test_only
 @track_caller
-bind assert_false_msg = fn(cond: bool, msg: string): if(cond): panic(
-	"assertion failed: " + msg + " (expected false, but got true)"
-)
+bind assert_false_msg = fn(cond: bool, msg: string):
+	if(cond): panic("assertion failed: " + msg + " (expected false, but got true)")
 
 @test_only
 @track_caller
@@ -482,12 +453,8 @@ bind _panic_cmp[T: Printable] = fn(actual: T, expected: T, op: string, msg: stri
 // Panics if `actual <= expected`.
 @test_only
 @track_caller
-bind assert_gt[T: Comparable + Printable] = fn(actual: T, expected: T): if(actual <= expected): _panic_cmp(
-	actual,
-	expected,
-	">",
-	"",
-)
+bind assert_gt[T: Comparable + Printable] = fn(actual: T, expected: T):
+	if(actual <= expected): _panic_cmp(actual, expected, ">", "")
 
 // Asserts that `actual` is strictly greater than `expected`, prefixing failures with `msg`.
 //
@@ -495,12 +462,8 @@ bind assert_gt[T: Comparable + Printable] = fn(actual: T, expected: T): if(actua
 // Panics with `msg` if `actual <= expected`.
 @test_only
 @track_caller
-bind assert_gt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string): if(actual <= expected): _panic_cmp(
-	actual,
-	expected,
-	">",
-	msg,
-)
+bind assert_gt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
+	if(actual <= expected): _panic_cmp(actual, expected, ">", msg)
 
 // Asserts that `actual` is strictly less than `expected` (`actual < expected`).
 //
@@ -508,12 +471,8 @@ bind assert_gt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 // Panics if `actual >= expected`.
 @test_only
 @track_caller
-bind assert_lt[T: Comparable + Printable] = fn(actual: T, expected: T): if(actual >= expected): _panic_cmp(
-	actual,
-	expected,
-	"<",
-	"",
-)
+bind assert_lt[T: Comparable + Printable] = fn(actual: T, expected: T):
+	if(actual >= expected): _panic_cmp(actual, expected, "<", "")
 
 // Asserts that `actual` is strictly less than `expected`, prefixing failures with `msg`.
 //
@@ -521,12 +480,8 @@ bind assert_lt[T: Comparable + Printable] = fn(actual: T, expected: T): if(actua
 // Panics with `msg` if `actual >= expected`.
 @test_only
 @track_caller
-bind assert_lt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string): if(actual >= expected): _panic_cmp(
-	actual,
-	expected,
-	"<",
-	msg,
-)
+bind assert_lt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
+	if(actual >= expected): _panic_cmp(actual, expected, "<", msg)
 
 // Asserts that `actual` is greater than or equal to `expected` (`actual >= expected`).
 //
@@ -534,12 +489,8 @@ bind assert_lt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 // Panics if `actual < expected`.
 @test_only
 @track_caller
-bind assert_ge[T: Comparable + Printable] = fn(actual: T, expected: T): if(actual < expected): _panic_cmp(
-	actual,
-	expected,
-	">=",
-	"",
-)
+bind assert_ge[T: Comparable + Printable] = fn(actual: T, expected: T):
+	if(actual < expected): _panic_cmp(actual, expected, ">=", "")
 
 // Asserts that `actual` is greater than or equal to `expected`, prefixing failures with `msg`.
 //
@@ -547,12 +498,8 @@ bind assert_ge[T: Comparable + Printable] = fn(actual: T, expected: T): if(actua
 // Panics with `msg` if `actual < expected`.
 @test_only
 @track_caller
-bind assert_ge_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string): if(actual < expected): _panic_cmp(
-	actual,
-	expected,
-	">=",
-	msg,
-)
+bind assert_ge_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
+	if(actual < expected): _panic_cmp(actual, expected, ">=", msg)
 
 // Asserts that `actual` is less than or equal to `expected` (`actual <= expected`).
 //
@@ -560,12 +507,8 @@ bind assert_ge_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 // Panics if `actual > expected`.
 @test_only
 @track_caller
-bind assert_le[T: Comparable + Printable] = fn(actual: T, expected: T): if(actual > expected): _panic_cmp(
-	actual,
-	expected,
-	"<=",
-	"",
-)
+bind assert_le[T: Comparable + Printable] = fn(actual: T, expected: T):
+	if(actual > expected): _panic_cmp(actual, expected, "<=", "")
 
 // Asserts that `actual` is less than or equal to `expected`, prefixing failures with `msg`.
 //
@@ -573,12 +516,8 @@ bind assert_le[T: Comparable + Printable] = fn(actual: T, expected: T): if(actua
 // Panics with `msg` if `actual > expected`.
 @test_only
 @track_caller
-bind assert_le_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string): if(actual > expected): _panic_cmp(
-	actual,
-	expected,
-	"<=",
-	msg,
-)
+bind assert_le_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
+	if(actual > expected): _panic_cmp(actual, expected, "<=", msg)
 
 // Asserts that `actual` contains `substring`.
 //
@@ -710,9 +649,8 @@ bind assert_is_ok_msg[T] = fn(res!: Result[T], msg: string):
 // Panics if `res` holds a value.
 @test_only
 @track_caller
-bind assert_is_err[T] = fn(res!: Result[T]): if(res!.is_ok()): panic(
-	"assertion failed: expected a failure, but the Result holds a value"
-)
+bind assert_is_err[T] = fn(res!: Result[T]):
+	if(res!.is_ok()): panic("assertion failed: expected a failure, but the Result holds a value")
 
 // Asserts that [`Result`] `res` holds a failure, failing with context `msg`.
 //
@@ -720,9 +658,8 @@ bind assert_is_err[T] = fn(res!: Result[T]): if(res!.is_ok()): panic(
 // Panics with `msg` if `res` holds a value.
 @test_only
 @track_caller
-bind assert_is_err_msg[T] = fn(res!: Result[T], msg: string): if(res!.is_ok()): panic(
-	"assertion failed: " + msg + " (expected a failure, but the Result holds a value)"
-)
+bind assert_is_err_msg[T] = fn(res!: Result[T], msg: string): if(res!.is_ok()):
+	panic("assertion failed: " + msg + " (expected a failure, but the Result holds a value)")
 
 @test_only
 @track_caller
@@ -1003,9 +940,8 @@ bind assert_status_ok_msg = fn(res!: Status, msg: string):
 // Panics if `res` holds a success value.
 @test_only
 @track_caller
-bind assert_status_err = fn(res!: Status): if(res!.is_ok()): panic(
-	"assertion failed: expected a failure, but the Status holds value"
-)
+bind assert_status_err = fn(res!: Status):
+	if(res!.is_ok()): panic("assertion failed: expected a failure, but the Status holds value")
 
 // Asserts that [`Status`] `res` holds a failure, failing with context `msg`.
 //
@@ -1013,9 +949,8 @@ bind assert_status_err = fn(res!: Status): if(res!.is_ok()): panic(
 // Panics with `msg` if `res` holds a success value.
 @test_only
 @track_caller
-bind assert_status_err_msg = fn(res!: Status, msg: string): if(res!.is_ok()): panic(
-	"assertion failed: " + msg + " (expected a failure, but the Status holds value)"
-)
+bind assert_status_err_msg = fn(res!: Status, msg: string): if(res!.is_ok()):
+	panic("assertion failed: " + msg + " (expected a failure, but the Status holds value)")
 
 // Asserts that [`Status`] `res` holds a failure and its formatted error contains `substring`.
 @test_only
@@ -1031,9 +966,8 @@ bind assert_status_err_contains = fn(res!: Status, substring: string):
 bind assert_status_err_contains_msg = fn(res!: Status, substring: string, msg: string):
 	match(res!):
 		when err(e): assert_contains_msg(e.to_string(), substring, msg)
-		default value: panic(
-			"assertion failed: " + msg + " (expected a failure, but the Status holds value)"
-		)
+		default value:
+			panic("assertion failed: " + msg + " (expected a failure, but the Status holds value)")
 
 // Asserts that an optional value is present (`val? != none`).
 //
@@ -1041,9 +975,8 @@ bind assert_status_err_contains_msg = fn(res!: Status, substring: string, msg: s
 // Panics if `val?` is `none`.
 @test_only
 @track_caller
-bind assert_some[T] = fn(val?: ?T): if(not (val? != none)): panic(
-	"assertion failed: expected optional to have a value (?T), but got none"
-)
+bind assert_some[T] = fn(val?: ?T): if(not (val? != none)):
+	panic("assertion failed: expected optional to have a value (?T), but got none")
 
 // Asserts that an optional value is absent (`val? == none`).
 //
@@ -1051,9 +984,8 @@ bind assert_some[T] = fn(val?: ?T): if(not (val? != none)): panic(
 // Panics if `val?` holds a value.
 @test_only
 @track_caller
-bind assert_none[T] = fn(val?: ?T): if(val? != none): panic(
-	"assertion failed: expected optional to be none, but got a value"
-)
+bind assert_none[T] = fn(val?: ?T):
+	if(val? != none): panic("assertion failed: expected optional to be none, but got a value")
 
 // -----------------------------------------------------------------------------
 // Batch Assertions (`[+[expected, actual]]` and `[T]`)
@@ -1068,12 +1000,8 @@ bind assert_none[T] = fn(val?: ?T): if(val? != none): panic(
 @track_caller
 bind _assert_all_eq_impl[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_eq(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_eq(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1085,39 +1013,29 @@ bind assert_all_eq[T: Equatable + Printable] = fn(cases: [+[T, T]]): _assert_all
 // Evaluates all `(expected, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_eq_impl(
-	cases,
-	msg,
-)
+bind assert_all_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_eq_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_eq_named_impl[T: Equatable + Printable] = fn(cases: [+[string, T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, item in cases): if(_check_eq(item.2, item.1) as detail): _append_batch_failure(
-		&failures,
-		i,
-		item.0,
-		detail,
-	)
+	for(i, item in cases):
+		if(_check_eq(item.2, item.1) as detail): _append_batch_failure(&failures, i, item.0, detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
 // Evaluates all `(label, expected, actual)` cases, reporting case labels on every mismatch.
 @test_only
 @track_caller
-bind assert_all_eq_named[T: Equatable + Printable] = fn(cases: [+[string, T, T]]): _assert_all_eq_named_impl(
-	cases,
-	"",
-)
+bind assert_all_eq_named[T: Equatable + Printable] = fn(cases: [+[string, T, T]]):
+	_assert_all_eq_named_impl(cases, "")
 
 // Evaluates all `(label, expected, actual)` cases, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_eq_named_msg[T: Equatable + Printable] = fn(cases: [+[string, T, T]], msg: string): _assert_all_eq_named_impl(
-	cases,
-	msg,
-)
+bind assert_all_eq_named_msg[T: Equatable + Printable] = fn(cases: [+[string, T, T]], msg: string):
+	_assert_all_eq_named_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1137,20 +1055,14 @@ bind _assert_all_eq_by_impl[T: Printable] = fn(cases: [+[T, T]], eq_fn: cl(T, T)
 // Evaluates all `(expected, actual)` pairs using custom comparator `eq_fn(actual, expected)`.
 @test_only
 @track_caller
-bind assert_all_eq_by[T: Printable] = fn(cases: [+[T, T]], eq_fn: cl(T, T) bool): _assert_all_eq_by_impl(
-	cases,
-	eq_fn,
-	"",
-)
+bind assert_all_eq_by[T: Printable] = fn(cases: [+[T, T]], eq_fn: cl(T, T) bool):
+	_assert_all_eq_by_impl(cases, eq_fn, "")
 
 // Evaluates all `(expected, actual)` pairs using `eq_fn(actual, expected)`, prefixing failures with `msg`.
 @test_only
 @track_caller
-bind assert_all_eq_by_msg[T: Printable] = fn(cases: [+[T, T]], eq_fn: cl(T, T) bool, msg: string): _assert_all_eq_by_impl(
-	cases,
-	eq_fn,
-	msg,
-)
+bind assert_all_eq_by_msg[T: Printable] = fn(cases: [+[T, T]], eq_fn: cl(T, T) bool, msg: string):
+	_assert_all_eq_by_impl(cases, eq_fn, msg)
 
 @test_only
 @track_caller
@@ -1162,7 +1074,8 @@ bind _assert_any_eq_impl[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: s
 			.1
 			.to_string()
 	)
-	let prefix = if(msg.len() > 0): "assertion failed: " + msg + " (no (expected, actual) pair matched)"
+	let prefix = if(msg.len() > 0):
+		"assertion failed: " + msg + " (no (expected, actual) pair matched)"
 	else: "assertion failed: no (expected, actual) pair matched"
 	if(lines.len() == 0): panic(prefix + " (empty case list)")
 	panic(prefix + "\n\n" + lines.join("\n"))
@@ -1176,21 +1089,15 @@ bind assert_any_eq[T: Equatable + Printable] = fn(cases: [+[T, T]]): _assert_any
 // Asserts that at least one `(expected, actual)` pair in `cases` is equal, prefixing failures with `msg`.
 @test_only
 @track_caller
-bind assert_any_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_any_eq_impl(
-	cases,
-	msg,
-)
+bind assert_any_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_any_eq_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_ne_impl[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_ne(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_ne(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1202,10 +1109,8 @@ bind assert_all_ne[T: Equatable + Printable] = fn(cases: [+[T, T]]): _assert_all
 // Evaluates all `(unexpected, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ne_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_ne_impl(
-	cases,
-	msg,
-)
+bind assert_all_ne_msg[T: Equatable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_ne_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1216,43 +1121,29 @@ bind _assert_all_approx_eq_impl = fn(cases: [+[float, float]], eps: float, msg: 
 		else: panic("assertion failed: " + detail)
 	}
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_approx_eq(pair.1, pair.0, eps) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases): if(_check_approx_eq(pair.1, pair.0, eps) as detail):
+		_append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
 // Evaluates all `(expected, actual)` float pairs in `cases` within tolerance `eps`.
 @test_only
 @track_caller
-bind assert_all_approx_eq = fn(cases: [+[float, float]], eps: float): _assert_all_approx_eq_impl(
-	cases,
-	eps,
-	"",
-)
+bind assert_all_approx_eq = fn(cases: [+[float, float]], eps: float):
+	_assert_all_approx_eq_impl(cases, eps, "")
 
 // Evaluates all `(expected, actual)` float pairs within `eps`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_approx_eq_msg = fn(cases: [+[float, float]], eps: float, msg: string): _assert_all_approx_eq_impl(
-	cases,
-	eps,
-	msg,
-)
+bind assert_all_approx_eq_msg = fn(cases: [+[float, float]], eps: float, msg: string):
+	_assert_all_approx_eq_impl(cases, eps, msg)
 
 @test_only
 @track_caller
 bind _assert_all_true_impl = fn(cases: [bool], msg: string): {
 	let failures: [string] = []
-	for(i, cond in cases): if(not cond): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		"expected true, but condition evaluated to false",
-	)
+	for(i, cond in cases): if(not cond):
+		_append_batch_failure(&failures, i, "", "expected true, but condition evaluated to false")
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1270,12 +1161,8 @@ bind assert_all_true_msg = fn(cases: [bool], msg: string): _assert_all_true_impl
 @track_caller
 bind _assert_all_false_impl = fn(cases: [bool], msg: string): {
 	let failures: [string] = []
-	for(i, cond in cases): if(cond): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		"expected false, but condition evaluated to true",
-	)
+	for(i, cond in cases): if(cond):
+		_append_batch_failure(&failures, i, "", "expected false, but condition evaluated to true")
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1305,31 +1192,21 @@ bind _assert_all_with_impl[T: Printable] = fn(cases: [T], check: cl(T) bool, msg
 // Evaluates `check(val)` for every item in `cases`, reporting every failing index and value.
 @test_only
 @track_caller
-bind assert_all_with[T: Printable] = fn(cases: [T], check: cl(T) bool): _assert_all_with_impl(
-	cases,
-	check,
-	"",
-)
+bind assert_all_with[T: Printable] = fn(cases: [T], check: cl(T) bool):
+	_assert_all_with_impl(cases, check, "")
 
 // Evaluates `check(val)` for every item in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_with_msg[T: Printable] = fn(cases: [T], check: cl(T) bool, msg: string): _assert_all_with_impl(
-	cases,
-	check,
-	msg,
-)
+bind assert_all_with_msg[T: Printable] = fn(cases: [T], check: cl(T) bool, msg: string):
+	_assert_all_with_impl(cases, check, msg)
 
 @test_only
 @track_caller
 bind _assert_all_gt_impl[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_gt(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_gt(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1341,21 +1218,15 @@ bind assert_all_gt[T: Comparable + Printable] = fn(cases: [+[T, T]]): _assert_al
 // Evaluates all `(threshold, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_gt_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_gt_impl(
-	cases,
-	msg,
-)
+bind assert_all_gt_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_gt_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_lt_impl[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_lt(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_lt(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1367,21 +1238,15 @@ bind assert_all_lt[T: Comparable + Printable] = fn(cases: [+[T, T]]): _assert_al
 // Evaluates all `(threshold, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_lt_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_lt_impl(
-	cases,
-	msg,
-)
+bind assert_all_lt_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_lt_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_ge_impl[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_ge(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_ge(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1393,21 +1258,15 @@ bind assert_all_ge[T: Comparable + Printable] = fn(cases: [+[T, T]]): _assert_al
 // Evaluates all `(threshold, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ge_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_ge_impl(
-	cases,
-	msg,
-)
+bind assert_all_ge_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_ge_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_le_impl[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_le(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases):
+		if(_check_le(pair.1, pair.0) as detail): _append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1419,21 +1278,15 @@ bind assert_all_le[T: Comparable + Printable] = fn(cases: [+[T, T]]): _assert_al
 // Evaluates all `(threshold, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_le_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string): _assert_all_le_impl(
-	cases,
-	msg,
-)
+bind assert_all_le_msg[T: Comparable + Printable] = fn(cases: [+[T, T]], msg: string):
+	_assert_all_le_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_contains_impl = fn(cases: [+[string, string]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_contains(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases): if(_check_contains(pair.1, pair.0) as detail):
+		_append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1445,21 +1298,15 @@ bind assert_all_contains = fn(cases: [+[string, string]]): _assert_all_contains_
 // Evaluates all `(expected_substring, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_contains_msg = fn(cases: [+[string, string]], msg: string): _assert_all_contains_impl(
-	cases,
-	msg,
-)
+bind assert_all_contains_msg = fn(cases: [+[string, string]], msg: string):
+	_assert_all_contains_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_starts_with_impl = fn(cases: [+[string, string]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_starts_with(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases): if(_check_starts_with(pair.1, pair.0) as detail):
+		_append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1471,21 +1318,15 @@ bind assert_all_starts_with = fn(cases: [+[string, string]]): _assert_all_starts
 // Evaluates all `(expected_prefix, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_starts_with_msg = fn(cases: [+[string, string]], msg: string): _assert_all_starts_with_impl(
-	cases,
-	msg,
-)
+bind assert_all_starts_with_msg = fn(cases: [+[string, string]], msg: string):
+	_assert_all_starts_with_impl(cases, msg)
 
 @test_only
 @track_caller
 bind _assert_all_ends_with_impl = fn(cases: [+[string, string]], msg: string): {
 	let failures: [string] = []
-	for(i, pair in cases): if(_check_ends_with(pair.1, pair.0) as detail): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		detail,
-	)
+	for(i, pair in cases): if(_check_ends_with(pair.1, pair.0) as detail):
+		_append_batch_failure(&failures, i, "", detail)
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1497,10 +1338,8 @@ bind assert_all_ends_with = fn(cases: [+[string, string]]): _assert_all_ends_wit
 // Evaluates all `(expected_suffix, actual)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ends_with_msg = fn(cases: [+[string, string]], msg: string): _assert_all_ends_with_impl(
-	cases,
-	msg,
-)
+bind assert_all_ends_with_msg = fn(cases: [+[string, string]], msg: string):
+	_assert_all_ends_with_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1527,12 +1366,8 @@ bind assert_all_is_ok_msg[T] = fn(cases: [Result[T]], msg: string): _assert_all_
 @track_caller
 bind _assert_all_is_err_impl[T] = fn(cases: [Result[T]], msg: string): {
 	let failures: [string] = []
-	for(i, res! in cases): if(res!.is_ok()): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		"expected a failure, but the Result holds a value",
-	)
+	for(i, res! in cases): if(res!.is_ok()):
+		_append_batch_failure(&failures, i, "", "expected a failure, but the Result holds a value")
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
@@ -1544,10 +1379,8 @@ bind assert_all_is_err[T] = fn(cases: [Result[T]]): _assert_all_is_err_impl(case
 // Evaluates all [`Result`] values in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_is_err_msg[T] = fn(cases: [Result[T]], msg: string): _assert_all_is_err_impl(
-	cases,
-	msg,
-)
+bind assert_all_is_err_msg[T] = fn(cases: [Result[T]], msg: string):
+	_assert_all_is_err_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1555,12 +1388,8 @@ bind _assert_all_ok_eq_impl[T: Equatable + Printable] = fn(cases: [+[T, Result[T
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_eq(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_eq(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1568,18 +1397,14 @@ bind _assert_all_ok_eq_impl[T: Equatable + Printable] = fn(cases: [+[T, Result[T
 // Evaluates all `(expected, actual_result)` pairs in `cases`, asserting `Ok(val)` equals `expected`.
 @test_only
 @track_caller
-bind assert_all_ok_eq[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_eq_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_eq[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_eq_impl(cases, "")
 
 // Evaluates all `(expected, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_eq_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_eq_msg[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_eq_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1590,28 +1415,18 @@ bind _assert_all_ok_eq_named_impl[T: Equatable + Printable] = fn(
 	let failures: [string] = []
 	for(i, item in cases):
 		match(item.2):
-			when value(val): if(_check_eq(val, item.1) as detail): _append_batch_failure(
-				&failures,
-				i,
-				item.0,
-				detail,
-			)
-			default err(e): _append_batch_failure(
-				&failures,
-				i,
-				item.0,
-				_format_result_not_ok_detail(e),
-			)
+			when value(val): if(_check_eq(val, item.1) as detail):
+				_append_batch_failure(&failures, i, item.0, detail)
+			default err(e):
+				_append_batch_failure(&failures, i, item.0, _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 
 // Evaluates all `(label, expected, actual_result)` cases, reporting case labels on every failure.
 @test_only
 @track_caller
-bind assert_all_ok_eq_named[T: Equatable + Printable] = fn(cases: [+[string, T, Result[T]]]): _assert_all_ok_eq_named_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_eq_named[T: Equatable + Printable] = fn(cases: [+[string, T, Result[T]]]):
+	_assert_all_ok_eq_named_impl(cases, "")
 
 // Evaluates all `(label, expected, actual_result)` cases, prefixing any batch failure with `msg`.
 @test_only
@@ -1627,12 +1442,8 @@ bind _assert_all_ok_ne_impl[T: Equatable + Printable] = fn(cases: [+[T, Result[T
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_ne(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_ne(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1640,18 +1451,14 @@ bind _assert_all_ok_ne_impl[T: Equatable + Printable] = fn(cases: [+[T, Result[T
 // Evaluates all `(unexpected, actual_result)` pairs in `cases`, asserting `Ok(val)` does not equal `unexpected`.
 @test_only
 @track_caller
-bind assert_all_ok_ne[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_ne_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_ne[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_ne_impl(cases, "")
 
 // Evaluates all `(unexpected, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_ne_msg[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_ne_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_ne_msg[T: Equatable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_ne_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1664,12 +1471,8 @@ bind _assert_all_ok_approx_eq_impl = fn(cases: [+[float, Result[float]]], eps: f
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_approx_eq(val, pair.0, eps) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_approx_eq(val, pair.0, eps) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1677,20 +1480,14 @@ bind _assert_all_ok_approx_eq_impl = fn(cases: [+[float, Result[float]]], eps: f
 // Evaluates all `(expected, actual_result)` float pairs in `cases` within `eps`.
 @test_only
 @track_caller
-bind assert_all_ok_approx_eq = fn(cases: [+[float, Result[float]]], eps: float): _assert_all_ok_approx_eq_impl(
-	cases,
-	eps,
-	"",
-)
+bind assert_all_ok_approx_eq = fn(cases: [+[float, Result[float]]], eps: float):
+	_assert_all_ok_approx_eq_impl(cases, eps, "")
 
 // Evaluates all `(expected, actual_result)` float pairs within `eps`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_approx_eq_msg = fn(cases: [+[float, Result[float]]], eps: float, msg: string): _assert_all_ok_approx_eq_impl(
-	cases,
-	eps,
-	msg,
-)
+bind assert_all_ok_approx_eq_msg = fn(cases: [+[float, Result[float]]], eps: float, msg: string):
+	_assert_all_ok_approx_eq_impl(cases, eps, msg)
 
 @test_only
 @track_caller
@@ -1716,10 +1513,8 @@ bind assert_all_ok_true = fn(cases: [Result[bool]]): _assert_all_ok_true_impl(ca
 // Evaluates all `Result[bool]` values in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_true_msg = fn(cases: [Result[bool]], msg: string): _assert_all_ok_true_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_true_msg = fn(cases: [Result[bool]], msg: string):
+	_assert_all_ok_true_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1745,10 +1540,8 @@ bind assert_all_ok_false = fn(cases: [Result[bool]]): _assert_all_ok_false_impl(
 // Evaluates all `Result[bool]` values in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_false_msg = fn(cases: [Result[bool]], msg: string): _assert_all_ok_false_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_false_msg = fn(cases: [Result[bool]], msg: string):
+	_assert_all_ok_false_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1756,12 +1549,8 @@ bind _assert_all_ok_gt_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_gt(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_gt(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1769,18 +1558,14 @@ bind _assert_all_ok_gt_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, asserting `Ok(val) > threshold`.
 @test_only
 @track_caller
-bind assert_all_ok_gt[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_gt_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_gt[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_gt_impl(cases, "")
 
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_gt_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_gt_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_gt_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_gt_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1788,12 +1573,8 @@ bind _assert_all_ok_lt_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_lt(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_lt(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1801,18 +1582,14 @@ bind _assert_all_ok_lt_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, asserting `Ok(val) < threshold`.
 @test_only
 @track_caller
-bind assert_all_ok_lt[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_lt_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_lt[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_lt_impl(cases, "")
 
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_lt_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_lt_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_lt_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_lt_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1820,12 +1597,8 @@ bind _assert_all_ok_ge_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_ge(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_ge(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1833,18 +1606,14 @@ bind _assert_all_ok_ge_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, asserting `Ok(val) >= threshold`.
 @test_only
 @track_caller
-bind assert_all_ok_ge[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_ge_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_ge[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_ge_impl(cases, "")
 
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_ge_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_ge_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_ge_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_ge_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1852,12 +1621,8 @@ bind _assert_all_ok_le_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_le(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_le(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1865,18 +1630,14 @@ bind _assert_all_ok_le_impl[T: Comparable + Printable] = fn(cases: [+[T, Result[
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, asserting `Ok(val) <= threshold`.
 @test_only
 @track_caller
-bind assert_all_ok_le[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]): _assert_all_ok_le_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_le[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]]):
+	_assert_all_ok_le_impl(cases, "")
 
 // Evaluates all `(threshold, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_le_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string): _assert_all_ok_le_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_le_msg[T: Comparable + Printable] = fn(cases: [+[T, Result[T]]], msg: string):
+	_assert_all_ok_le_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1884,12 +1645,8 @@ bind _assert_all_ok_contains_impl = fn(cases: [+[string, Result[string]]], msg: 
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_contains(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_contains(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1897,18 +1654,14 @@ bind _assert_all_ok_contains_impl = fn(cases: [+[string, Result[string]]], msg: 
 // Evaluates all `(expected_substring, actual_result)` pairs in `cases`, asserting `Ok(val).contains(expected_substring)`.
 @test_only
 @track_caller
-bind assert_all_ok_contains = fn(cases: [+[string, Result[string]]]): _assert_all_ok_contains_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_contains = fn(cases: [+[string, Result[string]]]):
+	_assert_all_ok_contains_impl(cases, "")
 
 // Evaluates all `(expected_substring, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_contains_msg = fn(cases: [+[string, Result[string]]], msg: string): _assert_all_ok_contains_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_contains_msg = fn(cases: [+[string, Result[string]]], msg: string):
+	_assert_all_ok_contains_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1916,12 +1669,8 @@ bind _assert_all_ok_starts_with_impl = fn(cases: [+[string, Result[string]]], ms
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_starts_with(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_starts_with(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1929,18 +1678,14 @@ bind _assert_all_ok_starts_with_impl = fn(cases: [+[string, Result[string]]], ms
 // Evaluates all `(expected_prefix, actual_result)` pairs in `cases`, asserting `Ok(val).starts_with(expected_prefix)`.
 @test_only
 @track_caller
-bind assert_all_ok_starts_with = fn(cases: [+[string, Result[string]]]): _assert_all_ok_starts_with_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_starts_with = fn(cases: [+[string, Result[string]]]):
+	_assert_all_ok_starts_with_impl(cases, "")
 
 // Evaluates all `(expected_prefix, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_starts_with_msg = fn(cases: [+[string, Result[string]]], msg: string): _assert_all_ok_starts_with_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_starts_with_msg = fn(cases: [+[string, Result[string]]], msg: string):
+	_assert_all_ok_starts_with_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1948,12 +1693,8 @@ bind _assert_all_ok_ends_with_impl = fn(cases: [+[string, Result[string]]], msg:
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when value(val): if(_check_ends_with(val, pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when value(val): if(_check_ends_with(val, pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default err(e): _append_batch_failure(&failures, i, "", _format_result_not_ok_detail(e))
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
@@ -1961,18 +1702,14 @@ bind _assert_all_ok_ends_with_impl = fn(cases: [+[string, Result[string]]], msg:
 // Evaluates all `(expected_suffix, actual_result)` pairs in `cases`, asserting `Ok(val).ends_with(expected_suffix)`.
 @test_only
 @track_caller
-bind assert_all_ok_ends_with = fn(cases: [+[string, Result[string]]]): _assert_all_ok_ends_with_impl(
-	cases,
-	"",
-)
+bind assert_all_ok_ends_with = fn(cases: [+[string, Result[string]]]):
+	_assert_all_ok_ends_with_impl(cases, "")
 
 // Evaluates all `(expected_suffix, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_ends_with_msg = fn(cases: [+[string, Result[string]]], msg: string): _assert_all_ok_ends_with_impl(
-	cases,
-	msg,
-)
+bind assert_all_ok_ends_with_msg = fn(cases: [+[string, Result[string]]], msg: string):
+	_assert_all_ok_ends_with_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -1996,20 +1733,14 @@ bind _assert_all_ok_with_impl[T: Printable] = fn(cases: [Result[T]], check: cl(T
 // Evaluates `check(val)` for every [`Result`] in `cases`, reporting every `Err` or predicate failure.
 @test_only
 @track_caller
-bind assert_all_ok_with[T: Printable] = fn(cases: [Result[T]], check: cl(T) bool): _assert_all_ok_with_impl(
-	cases,
-	check,
-	"",
-)
+bind assert_all_ok_with[T: Printable] = fn(cases: [Result[T]], check: cl(T) bool):
+	_assert_all_ok_with_impl(cases, check, "")
 
 // Evaluates `check(val)` for every [`Result`] in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_ok_with_msg[T: Printable] = fn(cases: [Result[T]], check: cl(T) bool, msg: string): _assert_all_ok_with_impl(
-	cases,
-	check,
-	msg,
-)
+bind assert_all_ok_with_msg[T: Printable] = fn(cases: [Result[T]], check: cl(T) bool, msg: string):
+	_assert_all_ok_with_impl(cases, check, msg)
 
 @test_only
 @track_caller
@@ -2017,12 +1748,8 @@ bind _assert_all_err_contains_impl[T] = fn(cases: [+[string, Result[T]]], msg: s
 	let failures: [string] = []
 	for(i, pair in cases):
 		match(pair.1):
-			when err(e): if(_check_contains(e.to_string(), pair.0) as detail): _append_batch_failure(
-				&failures,
-				i,
-				"",
-				detail,
-			)
+			when err(e): if(_check_contains(e.to_string(), pair.0) as detail):
+				_append_batch_failure(&failures, i, "", detail)
 			default value(_): _append_batch_failure(
 				&failures,
 				i,
@@ -2035,18 +1762,14 @@ bind _assert_all_err_contains_impl[T] = fn(cases: [+[string, Result[T]]], msg: s
 // Evaluates all `(expected_substring, actual_result)` pairs in `cases`, asserting `Err` contains `expected_substring`.
 @test_only
 @track_caller
-bind assert_all_err_contains[T] = fn(cases: [+[string, Result[T]]]): _assert_all_err_contains_impl(
-	cases,
-	"",
-)
+bind assert_all_err_contains[T] = fn(cases: [+[string, Result[T]]]):
+	_assert_all_err_contains_impl(cases, "")
 
 // Evaluates all `(expected_substring, actual_result)` pairs in `cases`, prefixing any batch failure with `msg`.
 @test_only
 @track_caller
-bind assert_all_err_contains_msg[T] = fn(cases: [+[string, Result[T]]], msg: string): _assert_all_err_contains_impl(
-	cases,
-	msg,
-)
+bind assert_all_err_contains_msg[T] = fn(cases: [+[string, Result[T]]], msg: string):
+	_assert_all_err_contains_impl(cases, msg)
 
 @test_only
 @track_caller
@@ -2075,12 +1798,8 @@ bind assert_all_some_msg[T] = fn(cases: [?T], msg: string): _assert_all_some_imp
 @track_caller
 bind _assert_all_none_impl[T] = fn(cases: [?T], msg: string): {
 	let failures: [string] = []
-	for(i, val? in cases): if(val? != none): _append_batch_failure(
-		&failures,
-		i,
-		"",
-		"expected optional to be none, but got a value",
-	)
+	for(i, val? in cases): if(val? != none):
+		_append_batch_failure(&failures, i, "", "expected optional to be none, but got a value")
 	_panic_batch_if_failed(cases.len(), failures, msg)
 }
 

@@ -175,7 +175,8 @@ bind main = fn(): {
     let total_scaled = {
         let n10 = arena.alloc(Expr.Num(10))
         let n20 = arena.alloc(Expr.Num(20))
-        let neg5 = arena.alloc(Expr.Neg(arena.alloc(Expr.Num(5))))
+        let n5 = arena.alloc(Expr.Num(5))
+        let neg5 = arena.alloc(Expr.Neg(n5))
         let sum_ab = arena.alloc(Expr.Add(ExprAdd[left: n10, right: n20]))
         let root = arena.alloc(Expr.Add(ExprAdd[left: sum_ab, right: neg5]))
         assert(eval(root) == 25)

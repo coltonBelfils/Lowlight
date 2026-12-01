@@ -10,18 +10,15 @@ define Tracker struct [
 	events: [string],
 ]
 
-bind Tracker.new = fn(label: string) Tracker: Tracker[
-	label: label.copy(),
-	events: ["created:$label"],
-]
+bind Tracker.new = fn(label: string) Tracker:
+	Tracker[label: label.copy(), events: ["created:$label"]]
 
 bind Tracker.record = fn(&self, event: string): self.events.push(event.copy())
 
 bind Tracker.summary = fn(self) string: "${self.label}(${self.events.join(", ")})"
 
-bind Tracker.drop = fn(&self): println(
-	"  [drop] closing Tracker '${self.label}' with ${self.events.len()} event(s)"
-)
+bind Tracker.drop = fn(&self):
+	println("  [drop] closing Tracker '${self.label}' with ${self.events.len()} event(s)")
 
 // Recursive binary search tree: `?BstNode` is automatically heap-boxed and
 // deterministically freed without manual pointers or reference cycles!
@@ -32,12 +29,8 @@ define BstNode struct [
 	right?: ?BstNode,
 ]
 
-bind BstNode.leaf = fn(key: int, tag: string) BstNode: BstNode[
-	key: key,
-	tag: tag.copy(),
-	left?: none,
-	right?: none,
-]
+bind BstNode.leaf = fn(key: int, tag: string) BstNode:
+	BstNode[key: key, tag: tag.copy(), left?: none, right?: none]
 
 bind BstNode.insert = fn(&self, key: int, tag: string) void:
 	if(key < self.key):

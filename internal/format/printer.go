@@ -128,17 +128,39 @@ func (p *printer) isIntrinsicallySingleLine(e ast.Expr) bool {
 	return !strings.ContainsRune(sub.buf.String(), '\n')
 }
 
-// printInlineColonExpr writes a single-line body right after `:` on the header line.
-// If it overflows LineWidth, the expression wraps itself (e.g. call arguments), exactly
-// as it would after `let x =` or `<-`, instead of being pushed onto its own line.
+// printInlineColonExpr writes an intrinsically single-line body after `:`, choosing the
+// first layout that works:
+//  1. on the header line, when it fits there;
+//  2. alone on the next line, indented one level, when its flat form fits there;
+//  3. on the header line, with the expression wrapping itself (e.g. call arguments), exactly
+//     as it would after `let x =` or `<-`, when it is too long even for its own line.
+//
+// Fit is judged on the flat rendering (source line breaks ignored), and layout 2 prints that
+// flat form, so a body wrapped by layout 3 on an earlier pass is unwrapped again once it fits,
+// and every pass makes the same choice.
 func (p *printer) printInlineColonExpr(body ast.Expr) {
-	p.write(" ")
 	if single, ok := p.trySingleLine(func(sub *printer) {
 		sub.printExpr(body)
-	}); ok && p.fitsLineWidth(single) {
+	}); ok && p.fitsLineWidth(" "+single) {
+		p.write(" ")
 		p.write(single)
 		return
 	}
+	if p.opts.LineWidth > 0 {
+		flat := p.cloneTrial(p.indent+1, false)
+		flat.opts.LineWidth = 0
+		flat.ignoreSourceBreaks = true
+		flat.printExpr(body)
+		flatText := flat.buf.String()
+		nextLineLen := p.opts.VisualLen(p.opts.IndentString(p.indent+1) + flatText)
+		if !strings.ContainsRune(flatText, '\n') && !p.fitsLineWidth(" "+flatText) && nextLineLen <= p.opts.LineWidth {
+			p.newline()
+			p.writeIndentLevel(p.indent + 1)
+			p.write(flatText)
+			return
+		}
+	}
+	p.write(" ")
 	p.printExpr(body)
 }
 
@@ -1373,8 +1395,8 @@ func (p *printer) printColonBodyGuarded(headerStartOff int, rawBody ast.Expr, al
 		return
 	}
 
-	// Single expression or single statement body: stays on the header line whenever it is
-	// intrinsically single-line, even if it exceeds LineWidth (it then wraps internally).
+	// Single expression or single statement body that is intrinsically single-line: header
+	// line, else its own line, else header line wrapping internally (see printInlineColonExpr).
 	if !p.hasCommentsInRange(body.GetSpan().Start.Offset, body.GetSpan().End.Offset) &&
 		!preferNextLineExpr(body) && p.isIntrinsicallySingleLine(body) {
 		p.printInlineColonExpr(body)
@@ -1437,7 +1459,11 @@ func (p *printer) printBlockExpr(blk *ast.BlockExpr) {
 		if blank {
 			p.newline()
 		}
-		p.writeIndent()
+		// Declarations (and their attributes) write their own leading indent, since they are
+		// shared with top-level printing; indenting here too would double the first line.
+		if _, isDecl := st.(*ast.DeclStmt); !isDecl {
+			p.writeIndent()
+		}
 		p.printStmt(st)
 		p.emitInlineCommentOnLine(st.GetSpan().End.Line)
 		p.newline()

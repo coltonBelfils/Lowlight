@@ -224,18 +224,25 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 				"declare ptr @calloc(i32, i32)",
 				"declare ptr @memmove(ptr, ptr, i32)",
 				"declare i32 @snprintf(ptr, i32, ptr, ...)",
-				"@ll_vec_reserve__vec_u8",
+				"@ll_drop__vec_u8",
 			},
-			llvmForbidden: []string{"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64", "@ll_vec_remove__vec_u8", "@ll_vec_swap_remove__vec_u8"},
+			llvmForbidden: []string{
+				"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64",
+				"@ll_vec_reserve__vec_u8", "@ll_vec_push__vec_u8", "@ll_vec_pop__vec_u8",
+				"@ll_vec_get__vec_u8", "@ll_vec_clear__vec_u8", "@ll_vec_contains__vec_u8",
+				"@ll_vec_remove__vec_u8", "@ll_vec_swap_remove__vec_u8",
+			},
 			cWant:         []string{"#if !defined(_WIN32) && !defined(__wasm__)"},
 		},
 	}
 
 	for _, tc := range cases {
+		vecU8 := &types.Vector{Elem: types.TypeU8}
 		prog := &ir.Program{
 			TargetTriple: tc.triple,
 			Checked:      &sema.CheckedProgram{},
-			Vectors:      []*types.Vector{{Elem: types.TypeU8}},
+			Vectors:      []*types.Vector{vecU8},
+			OrderedTypes: []types.Type{vecU8},
 		}
 		ll := codegen.EmitLLVM(prog)
 		for _, want := range tc.llvmWant {
@@ -328,5 +335,131 @@ func TestNaNNotEqualLLVM(t *testing.T) {
 	ll := codegen.EmitLLVM(prog)
 	if !strings.Contains(ll, "fcmp une double") {
 		t.Fatalf("expected float != to emit fcmp une double, got:\n%s", ll)
+	}
+}
+
+func TestUnifiedTargetAliasParity(t *testing.T) {
+	opendirExt := &sema.ExternFunc{
+		Name: "opendir",
+		Sig: &types.Func{
+			Params: []types.FuncParam{{Name: "path", Mode: types.ModeRead, Type: &types.Ptr{Elem: types.TypeU8}}},
+			Ret:    &types.Ptr{Elem: types.TypeU8},
+			Extern: true,
+		},
+	}
+
+	aliasPairs := []struct {
+		alias     string
+		canonical string
+		llvmWant  []string
+		cWant     string
+	}{
+		{
+			alias:     "macos-arm64",
+			canonical: "aarch64-apple-darwin",
+			llvmWant: []string{
+				`target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"`,
+				`target triple = "aarch64-apple-darwin"`,
+				`@__stdoutp = external global ptr`,
+				`"svc #0x80\0Ab.cc 1f\0Aneg x0, x0\0A1:"`,
+			},
+			cWant: `__asm__("_opendir")`,
+		},
+		{
+			alias:     "linux-amd64",
+			canonical: "x86_64-unknown-linux-gnu",
+			llvmWant: []string{
+				`target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"`,
+				`target triple = "x86_64-unknown-linux-gnu"`,
+				`@stdout = external global ptr`,
+				`"syscall"`,
+			},
+			cWant: `__asm__("opendir")`,
+		},
+		{
+			alias:     "windows-arm64",
+			canonical: "aarch64-pc-windows-msvc",
+			llvmWant: []string{
+				`target datalayout = "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"`,
+				`target triple = "aarch64-pc-windows-msvc"`,
+				`declare ptr @__acrt_iob_func(i32)`,
+			},
+			cWant: `__asm__("opendir")`,
+		},
+	}
+
+	for _, tc := range aliasPairs {
+		t.Run(tc.alias, func(t *testing.T) {
+			progAlias := &ir.Program{
+				Checked:      &sema.CheckedProgram{},
+				ExternFuncs:  []*sema.ExternFunc{opendirExt},
+				TargetTriple: tc.alias,
+			}
+			progCanon := &ir.Program{
+				Checked:      &sema.CheckedProgram{},
+				ExternFuncs:  []*sema.ExternFunc{opendirExt},
+				TargetTriple: tc.canonical,
+			}
+			llAlias := codegen.EmitLLVM(progAlias)
+			llCanon := codegen.EmitLLVM(progCanon)
+			if llAlias != llCanon {
+				t.Fatalf("EmitLLVM(%q) differed from EmitLLVM(%q)", tc.alias, tc.canonical)
+			}
+			cAlias := codegen.EmitC(progAlias)
+			cCanon := codegen.EmitC(progCanon)
+			if cAlias != cCanon {
+				t.Fatalf("EmitC(%q) differed from EmitC(%q)", tc.alias, tc.canonical)
+			}
+			for _, w := range tc.llvmWant {
+				if !strings.Contains(llAlias, w) {
+					t.Fatalf("[%s] EmitLLVM missing %q", tc.alias, w)
+				}
+			}
+			if !strings.Contains(cAlias, tc.cWant) {
+				t.Fatalf("[%s] EmitC missing %q", tc.alias, tc.cWant)
+			}
+		})
+	}
+
+	extraTriples := []struct {
+		triple   string
+		llvmWant []string
+	}{
+		{
+			triple: "riscv64-unknown-linux-gnu",
+			llvmWant: []string{
+				`target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"`,
+				`target triple = "riscv64-unknown-linux-gnu"`,
+			},
+		},
+		{
+			triple: "i686-pc-windows-msvc",
+			llvmWant: []string{
+				`target datalayout = "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:32-n8:16:32-a:0:32-S32"`,
+				`target triple = "i686-pc-windows-msvc"`,
+			},
+		},
+	}
+	_, clangErr := exec.LookPath("clang")
+	for _, tc := range extraTriples {
+		t.Run(tc.triple, func(t *testing.T) {
+			ll := codegen.EmitLLVM(&ir.Program{
+				Checked:      &sema.CheckedProgram{},
+				TargetTriple: tc.triple,
+			})
+			for _, w := range tc.llvmWant {
+				if !strings.Contains(ll, w) {
+					t.Fatalf("[%s] EmitLLVM missing %q", tc.triple, w)
+				}
+			}
+			if clangErr == nil {
+				llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
+				cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+				cmd.Stdin = strings.NewReader(llMain)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("[%s] clang rejected LLVM IR: %v\n%s", tc.triple, err, string(out))
+				}
+			}
+		})
 	}
 }

@@ -194,7 +194,7 @@ bind pick_mutated = fn(idx: int) string: {
 import "./tbl" as tbl
 
 bind main = fn(): {
-	let w = tbl.WORDS[2]
+	let w = tbl.WORDS[2].copy()
 	let m = tbl.pick_mutated(1)
 	assert(w == "east" and m == "one*", "split pkg static baking")
 	println("split_ok")

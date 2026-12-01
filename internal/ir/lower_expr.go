@@ -124,10 +124,11 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 					if selfLoc, ok := fl.symLocals[selfSym]; ok {
 						if st, isSt := types.UnwrapDistinct(selfLoc.Type).(*types.Struct); isSt {
 							if sf, fIdx := st.FieldByName(mName); sf != nil {
+								fl.tc.visit(sf.Type)
 								fieldLval := &ExprField{Base: NewLocalExpr(selfLoc), FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: selfLoc.IsMutPtr}
 								mvTmp := fl.allocSlot("_ll_fmove", sf.Type)
 								fl.assignLocal(mvTmp, fieldLval)
-								fl.emit(&InstrAssign{Dst: fieldLval, Expr: &ExprLitZero{Typ: sf.Type}})
+								fl.finishFieldOrElemMove(selfLoc, selfLoc.Type, fIdx, fieldLval, sf.Type)
 								return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
 							}
 						}
@@ -239,6 +240,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 						}
 						var elemLval Expr
 						var elemTy types.Type
+						skipIdx := -1
 						switch callInf.BuiltinName {
 						case "struct.field":
 							if st, isSt := baseTy.(*types.Struct); isSt {
@@ -249,6 +251,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 								}
 								if sf != nil {
 									elemTy = sf.Type
+									skipIdx = fIdx
 									elemLval = &ExprField{Base: basePlaceExpr, FieldName: sf.CName, FieldIdx: fIdx, Typ: elemTy, IsPtr: isPtrPlace}
 								}
 							}
@@ -257,12 +260,14 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 								fIdx := callInf.TupleFieldIdx
 								if fIdx >= 0 && fIdx < len(tup.Elems) {
 									elemTy = tup.Elems[fIdx]
+									skipIdx = fIdx
 									elemLval = &ExprField{Base: basePlaceExpr, FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: elemTy, IsPtr: isPtrPlace}
 								}
 							} else if arr, isArr := baseTy.(*types.StackArray); isArr {
 								fIdx := callInf.TupleFieldIdx
 								if fIdx >= 0 && int64(fIdx) < arr.Size {
 									elemTy = arr.Elem
+									skipIdx = fIdx
 									elemLval = &ExprIndex{
 										Base:  &ExprField{Base: basePlaceExpr, FieldName: "data", Typ: &types.Ptr{Elem: elemTy}, IsPtr: isPtrPlace},
 										Index: NewLitInt(uint64(fIdx), false, types.TypeInt),
@@ -272,9 +277,10 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 							}
 						}
 						if elemLval != nil && elemTy != nil {
+							fl.tc.visit(elemTy)
 							mvTmp := fl.allocSlot("_ll_fmove", elemTy)
 							fl.assignLocal(mvTmp, elemLval)
-							fl.emit(&InstrAssign{Dst: elemLval, Expr: &ExprLitZero{Typ: elemTy}})
+							fl.finishFieldOrElemMove(baseLoc, rawBaseType, skipIdx, elemLval, elemTy)
 							return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
 						}
 					}
@@ -285,6 +291,49 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 
 	raw := fl.lowerRawExpr(e, targetTy, true)
 	return fl.applyOwnedCoercions(e, inf, raw, targetTy)
+}
+
+func (fl *funcLowerer) finishFieldOrElemMove(baseLoc *Local, rawBaseType types.Type, skipIdx int, elemLval Expr, elemTy types.Type) {
+	if baseLoc != nil && !baseLoc.IsMutPtr {
+		dropSibling := func(valExpr Expr, ty types.Type) {
+			if ty == nil || ty.IsPlain() {
+				return
+			}
+			fl.tc.visit(ty)
+			dropTmp := fl.allocSlot("_ll_fdrop", ty)
+			fl.assignLocal(dropTmp, valExpr)
+			fl.emit(&InstrDrop{Var: dropTmp, VarName: dropTmp.CName, Type: ty})
+		}
+		switch v := types.UnwrapDistinct(rawBaseType).(type) {
+		case *types.Struct:
+			for j := len(v.Fields) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					sf := v.Fields[j]
+					dropSibling(&ExprField{Base: NewLocalExpr(baseLoc), FieldName: sf.CName, FieldIdx: j, Typ: sf.Type}, sf.Type)
+				}
+			}
+		case *types.Tuple:
+			for j := len(v.Elems) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					elTy := v.Elems[j]
+					dropSibling(&ExprField{Base: NewLocalExpr(baseLoc), FieldName: fmt.Sprintf("_%d", j), FieldIdx: j, Typ: elTy}, elTy)
+				}
+			}
+		case *types.StackArray:
+			for j := int(v.Size) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					dropSibling(&ExprIndex{
+						Base:  &ExprField{Base: NewLocalExpr(baseLoc), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}},
+						Index: NewLitInt(uint64(j), false, types.TypeInt),
+						Typ:   v.Elem,
+					}, v.Elem)
+				}
+			}
+		}
+		fl.emit(&InstrZero{Var: baseLoc, VarName: baseLoc.CName, Type: baseLoc.Type, MovedFlag: baseLoc.MovedFlag})
+		return
+	}
+	fl.emit(&InstrAssign{Dst: elemLval, Expr: &ExprLitZero{Typ: elemTy}})
 }
 
 func (fl *funcLowerer) lowerStackArrayAddr(e ast.Expr, arrTy *types.StackArray) Expr {
@@ -579,12 +628,7 @@ func (fl *funcLowerer) ensureVecCoWPtr(colTy types.Type, colPtr Expr) Expr {
 		ptrTy := &types.Ptr{Elem: colTy}
 		vSlot := fl.allocSlot("_ll_vcow", ptrTy)
 		fl.assignLocal(vSlot, EnsureExpr(colPtr, ptrTy))
-		lenExpr := &ExprField{Base: NewLocalExpr(vSlot), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
-		fl.emit(&InstrExpr{Expr: &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_reserve__" + vecTy.Mangled()},
-			Args:   []Expr{&ExprCast{Val: NewLocalExpr(vSlot), From: ptrTy, To: &types.Ptr{Elem: vecTy}}, lenExpr},
-			Typ:    types.TypeVoid,
-		}})
+		fl.emit(&InstrExpr{Expr: fl.callMethod(colTy, "_data_mut", NewLocalExpr(vSlot))})
 		return NewLocalExpr(vSlot)
 	}
 	return colPtr

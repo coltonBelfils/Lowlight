@@ -41,7 +41,8 @@ bind Rect.scale = fn(&self, factor: float): {
 }
 
 // Zero-allocation read-only fat-pointer borrow!
-bind describe_shape = fn(s: Shape) string: "${s.name()}: area=${math.round(s.area() * 100.0) / 100.0}"
+bind describe_shape = fn(s: Shape) string:
+	"${s.name()}: area=${math.round(s.area() * 100.0) / 100.0}"
 
 bind main = fn(): {
 	let c = Circle[label: "unit-disc", radius: 1.0]
