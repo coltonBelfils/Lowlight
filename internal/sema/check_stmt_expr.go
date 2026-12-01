@@ -9311,6 +9311,11 @@ func (fc *funcChecker) checkContextualFailurePattern(p *ast.VariantPattern, mem 
 		fc.a.Rep.Errorf(p.Span, "result %s has no failure variant %q", en.String(), mem.Member)
 		return false, false, false
 	}
+	samePkg := fc.a.SamePackageDir(fc.mod, en.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(en))
+	if !samePkg && !IsExported(v.Name) {
+		fc.a.Rep.Errorf(p.Span, "cannot match unexported failure variant %q of %s outside its package", v.Name, en.String())
+		return false, false, false
+	}
 	fc.a.infoFor(mem).EnumType = en
 	fc.a.infoFor(mem).EnumVariant = v
 	fc.a.infoFor(mem).Type = en
@@ -9449,6 +9454,18 @@ func (fc *funcChecker) checkBareResultMember(e ast.Expr, en *types.Enum) (types.
 		if !ok {
 			return nil, false
 		}
+		samePkg := fc.a.SamePackageDir(fc.mod, en.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(en))
+		if !samePkg && !IsExported(vr.Name) {
+			if fc.lookupVar(id.Name) != nil {
+				return nil, false
+			}
+			fc.a.Rep.Errorf(v.Span, "cannot access unexported result member `%s.%s` outside its package", en.Name, vr.Name)
+			for _, a := range v.Args {
+				_ = fc.checkExpr(a, true)
+			}
+			inf.Type = types.TypeInvalid
+			return types.TypeInvalid, true
+		}
 		if fc.lookupVar(id.Name) != nil {
 			fc.a.Rep.ErrorWithHint(v.Span,
 				fmt.Sprintf("`%s(...)` is ambiguous: it names both a member of %s and a function or variable in scope", id.Name, en.String()),
@@ -9502,6 +9519,12 @@ func (fc *funcChecker) checkBareResultMember(e ast.Expr, en *types.Enum) (types.
 		vr, ok := en.VariantByName(v.Name)
 		if !ok || vr.Kind != types.VariantUnit || fc.lookupVar(v.Name) != nil {
 			return nil, false
+		}
+		samePkg := fc.a.SamePackageDir(fc.mod, en.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(en))
+		if !samePkg && !IsExported(vr.Name) {
+			fc.a.Rep.Errorf(v.Span, "cannot access unexported result member `%s.%s` outside its package", en.Name, vr.Name)
+			inf.Type = types.TypeInvalid
+			return types.TypeInvalid, true
 		}
 		inf.EnumType = en
 		inf.EnumVariant = vr
