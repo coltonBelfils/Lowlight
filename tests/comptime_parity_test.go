@@ -1052,14 +1052,14 @@ define OptEnum enum [
 ]
 
 const inspect_int = fn(e: OptEnum) string: {
-	if (e.as_variant(comp.variants_of[OptEnum]()[1]) as p): {
-		if (p as v): "some:$v" else: "some:none"
+	if (e.as_variant(comp.variants_of[OptEnum]()[1]) as p?): {
+		if (p? as v): "some:$v" else: "some:none"
 	} else: "other"
 }
 
 const inspect_str = fn(e: OptEnum) string: {
-	if (e.as_variant(comp.variants_of[OptEnum]()[2]) as p): {
-		if (p as s): "str:$s" else: "str:none"
+	if (e.as_variant(comp.variants_of[OptEnum]()[2]) as p?): {
+		if (p? as s): "str:$s" else: "str:none"
 	} else: "other"
 }
 
@@ -1072,8 +1072,8 @@ const run_checks = fn() string: {
 	let f = inspect_str(OptEnum.MaybeStr("hi".copy()))
 
 	let mut_e = OptEnum.MaybeStr(none)
-	if (&mut_e.as_variant(comp.variants_of[OptEnum]()[2]) as &ms): {
-		ms = "filled".copy()
+	if (&mut_e.as_variant(comp.variants_of[OptEnum]()[2]) as &ms?): {
+		ms? = "filled".copy()
 	}
 	let g = inspect_str(mut_e)
 	"$a|$b|$c|$d|$e|$f|$g"

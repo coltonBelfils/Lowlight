@@ -91,7 +91,7 @@ bind f = fn(b: Box) ?int: b.as_variant(comp.variants_of[Box]()[1])
 	prog, rep := checkSrc(`
 define Box enum [Empty, Maybe: ?int]
 bind inspect = fn(b: Box) int: {
-	if (b.as_variant(comp.variants_of[Box]()[1]) as p): p ?? -1
+	if (b.as_variant(comp.variants_of[Box]()[1]) as p?): p? ?? -1
 	else: -999
 }
 `)
