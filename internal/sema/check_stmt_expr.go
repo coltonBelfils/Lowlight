@@ -7900,7 +7900,9 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					}
 					if pHasMut {
 						inf.MatchMutScrut = true
-						_ = fc.checkMutablePlace(me.Scrutinees[i], "mutably destructure")
+						if !isRefScrut[i] {
+							_ = fc.checkMutablePlace(me.Scrutinees[i], "mutably destructure")
+						}
 					}
 					if pHasOwnRes {
 						if isRefScrut[i] {

@@ -2110,11 +2110,11 @@ bind main = fn(): {
 `,
 		},
 		{
-			name: "mut_destructure_readonly_ref_enum",
+			name: "mut_destructure_readonly_enum",
 			src: `
 define Box enum [Val: int, Empty]
-bind bad = fn(r: ref[Box]): {
-	match(r):
+bind bad = fn(b: Box): {
+	match(b):
 		when Val(&x): { x += 1 }
 		default: {}
 }
