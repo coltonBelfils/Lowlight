@@ -454,9 +454,19 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 	}
 
 	raw := fl.lowerRawExpr(e, nil, false)
+	isFreshRes := inf.Type != nil && !inf.Type.IsPlain() && fl.isFreshResourceRValue(e, inf)
+
+	if inf.WrapOptional && inf.ToClosure == nil {
+		optTy := types.NewOptional(inf.Type)
+		fl.tc.visit(optTy)
+		if optTy.IsBoxed() {
+			// Register boxed `?Struct` temp for statement-end cleanup without double-registering `raw`.
+			return NewLocalExpr(fl.allocStmtTemp(optTy, fl.wrapInOptionalExpr(raw, optTy)))
+		}
+	}
 
 	// If `e` produced a fresh owned Resource rvalue, bind it into `stmtTemps` for automatic cleanup!
-	if inf.Type != nil && !inf.Type.IsPlain() && fl.isFreshResourceRValue(e, inf) {
+	if isFreshRes {
 		raw = NewLocalExpr(fl.allocStmtTemp(inf.Type, raw))
 	}
 

@@ -629,3 +629,34 @@ bind main = fn(): {
 		}
 	}
 }
+
+// LOW-525
+func TestBoxedOptionalTempLeak(t *testing.T) {
+	src := `
+define Node struct [
+	val: int,
+	next?: ?Node,
+]
+
+bind read_opt = fn(n?: ?Node) int:
+	if(n?): n.val else: 0
+
+bind main = fn(): {
+	let sum = 0
+	let local = Node[val: 7, next?: none]
+	for(i in 0..20): {
+		sum += read_opt(Node[val: 42, next?: none])
+		sum += read_opt(local)
+	}
+	println(sum)
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "boxed_optional_temp_leak", src, release, backend)
+			if got := strings.TrimSpace(out); got != "980" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "980")
+			}
+		}
+	}
+}
