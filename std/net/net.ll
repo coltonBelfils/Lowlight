@@ -6,6 +6,7 @@
 // the peer closing the connection) are separate members of each result.
 
 import "std/os"
+import "std/time"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern socket as _net_socket: fn(domain: i32, stype: i32, proto: i32) i32
@@ -211,6 +212,80 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
 			if(n < 0 and os.last_errno() == 4): next <-
 			if(n <= 0): func <- -1
+			sent += n
+		}
+		0
+	} else: -1
+}
+
+// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd` within
+// `timeout_ms` milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on
+// timeout, or `-1` on failure.
+bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: int) int: {
+	if(fd < 0): func <- -1
+	if(length <= 0): func <- 0
+	if(unsafe is_null(buf)): func <- -1
+	if(timeout_ms < 0): func <- raw_send_all(fd, buf, length)
+	let deadline_ms = (time.now_nanos() / 1000000) + timeout_ms
+	let etimedout = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 60 else: 110
+	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44 else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
+		let sent = 0
+		for(sent < length): {
+			let now_ms = time.now_nanos() / 1000000
+			let rem = deadline_ms - now_ms
+			if(rem <= 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			let pr = _net_poll_event(fd, 4, rem)
+			if(pr == 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			if(pr < 0): func <- -1
+			let n = unsafe syscall(
+				sys_sendto,
+				fd,
+				int(ptr_addr(ptr_add(buf, sent))),
+				length - sent,
+				16448,
+				0,
+				0,
+			)
+			if(n < 0): {
+				let e = -n
+				if(e == 4 or e == 11): next <-
+				os.set_last_errno(e)
+				func <- -1
+			}
+			if(n == 0): func <- -1
+			sent += n
+		}
+		0
+	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		let flags = (if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)) + i32(128)
+		let sent = 0
+		for(sent < length): {
+			let now_ms = time.now_nanos() / 1000000
+			let rem = deadline_ms - now_ms
+			if(rem <= 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			let pr = _net_poll_event(fd, 4, rem)
+			if(pr == 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			if(pr < 0): func <- -1
+			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
+			if(n < 0): {
+				let e = os.last_errno()
+				if(e == 4 or e == 35): next <-
+				func <- -1
+			}
+			if(n == 0): func <- -1
 			sent += n
 		}
 		0

@@ -1855,14 +1855,14 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 			default err(own e): {
 				if(e.has_code("malformed")): {
 					let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-					let _ = unsafe net.raw_send_all(conn_fd, bad.c_str(), bad.len())
+					let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
 				}
 				while <-
 			}
 		let req = Request.parse(raw_req):
 			default err(own e): {
 				let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-				let _ = unsafe net.raw_send_all(conn_fd, bad.c_str(), bad.len())
+				let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
 				while <-
 			}
 		req.remote_addr = remote.copy()
@@ -1875,7 +1875,7 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 		let close = client_closes or reader.buf.trim().is_empty()
 		if(close): resp.set_header("Connection", "close")
 		let wire = resp.format()
-		let sent = unsafe net.raw_send_all(conn_fd, wire.c_str(), wire.len())
+		let sent = unsafe net.raw_send_all_timeout(conn_fd, wire.c_str(), wire.len(), self.write_timeout_ms)
 		served = true
 		if(close or sent != 0): while <-
 	}
@@ -2536,4 +2536,30 @@ bind test_http_phase8_validation_and_const = fn(): {
 	const HDR_EQ = header_name_eq("Content-Type", "content-type")
 	const REDIR = is_redirect(302)
 	assert(DEF_HTTPS == 443 and ENCODED == "a%20b" and DECODED == "a b!" and HDR_EQ and REDIR, "L12 const pure http helpers")
+}
+
+@test("http Server enforces write_timeout_ms on stalled client")
+bind test_http_server_write_timeout = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	srv.write_timeout_ms = 50
+	let port = srv.listen() ?? -1
+	if(port <= 0): func <-     // no loopback networking available here
+	let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+		default: func <-
+	let req_sent = conn.send("GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? 0
+	assert(req_sent > 0, "request sent")
+
+	// Do not read from `conn` so the 8 MiB response fills the loopback socket buffers and triggers write_timeout_ms.
+	let t0 = time.now_nanos()
+	let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): {
+		let _ = req.method.len()
+		let kb = ""
+		for(_ in 0..16): kb.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		let body = ""
+		for(_ in 0..8192): body.push(kb)
+		rw.write(body)
+	}, 2000) ?? false
+	let elapsed_ms = (time.now_nanos() - t0) / 1000000
+	assert(served, "serve_one completed after write timeout")
+	assert(elapsed_ms < 2500, "Server.write_timeout_ms bounded stalled response write (${elapsed_ms}ms)")
 }
