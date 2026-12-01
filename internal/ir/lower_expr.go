@@ -460,8 +460,19 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 		optTy := types.NewOptional(inf.Type)
 		fl.tc.visit(optTy)
 		if optTy.IsBoxed() {
-			// Register boxed `?Struct` temp for statement-end cleanup without double-registering `raw`.
-			return NewLocalExpr(fl.allocStmtTemp(optTy, fl.wrapInOptionalExpr(raw, optTy)))
+			if isFreshRes {
+				// Ownership of fresh rvalue moves into the heap box; register the boxed `?Struct` temp for statement-end cleanup.
+				return NewLocalExpr(fl.allocStmtTemp(optTy, fl.wrapInOptionalExpr(raw, optTy)))
+			}
+			// Borrowed read-only view of a boxed `?Struct`: pass pointer to existing lvalue (or non-owning staged slot)
+			// instead of heap-allocating and shallow-bitcopying Resource fields.
+			valExpr := raw
+			if !fl.isAddressable(e) || fl.involvesPackedStruct(e) || !isIRMemoryLValue(raw) {
+				tmp := fl.allocSlot("_ll_optview", inf.Type)
+				fl.assignLocal(tmp, raw)
+				valExpr = NewLocalExpr(tmp)
+			}
+			return &ExprWrapOptional{OptType: optTy, Value: valExpr, Borrowed: true}
 		}
 	}
 
@@ -480,6 +491,21 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 		return fl.wrapInOptionalExpr(raw, optTy)
 	}
 	return raw
+}
+
+// isIRMemoryLValue reports whether e is a lowered C11/LLVM memory place whose address can be taken directly.
+func isIRMemoryLValue(e Expr) bool {
+	switch v := e.(type) {
+	case *ExprLocal, *ExprGlobal, *ExprDeref:
+		return true
+	case *ExprField:
+		if v.IsPtr {
+			return true
+		}
+		return isIRMemoryLValue(v.Base)
+	default:
+		return false
+	}
 }
 
 // isFreshResourceRValue reports whether evaluating `e` in read-only mode produces a newly owned

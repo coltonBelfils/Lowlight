@@ -1423,6 +1423,9 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 	case *ir.ExprWrapOptional:
 		valCode := g.emitExpr(v.Value)
 		if v.OptType.IsBoxed() {
+			if v.Borrowed {
+				return fmt.Sprintf("(&(%s))", valCode)
+			}
 			st := v.OptType.Elem.(*types.Struct)
 			return fmt.Sprintf("%s(%s)", ir.BoxOptFnName(st), valCode)
 		}

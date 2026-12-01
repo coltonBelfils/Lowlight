@@ -355,8 +355,9 @@ func (e *ExprConstructClosure) Type() types.Type {
 
 // ExprWrapOptional wraps a concrete value `T` into an optional `?T`.
 type ExprWrapOptional struct {
-	OptType *types.Optional
-	Value   Expr
+	OptType  *types.Optional
+	Value    Expr
+	Borrowed bool // true for read-only view of an existing/staged value as boxed `?Struct` (no heap alloc, no shallow copy)
 }
 
 func (*ExprWrapOptional) irExpr() {}

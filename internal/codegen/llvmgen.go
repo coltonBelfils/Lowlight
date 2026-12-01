@@ -2526,6 +2526,9 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 
 	case *ir.ExprWrapOptional:
 		if v.OptType.IsBoxed() {
+			if v.Borrowed {
+				return g.emitLValueAddr(v.Value)
+			}
 			st := v.OptType.Elem.(*types.Struct)
 			sz := g.typeSize(st)
 			stAl := g.typeAlign(st)

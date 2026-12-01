@@ -660,3 +660,43 @@ bind main = fn(): {
 		}
 	}
 }
+
+// LOW-526
+func TestBoxedOptionalResource(t *testing.T) {
+	src := `
+define ResNode struct [
+	label: string,
+	next?: ?ResNode,
+]
+
+bind inspect = fn(x?: ?ResNode) string:
+	if(x?): x.label.copy() else: "none"
+
+bind main = fn(): {
+	let n = ResNode[label: "hello".copy(), next?: none]
+	let a = inspect(n)
+	let b = inspect(n)
+	assert(a == "hello" and b == "hello" and n.label == "hello", "borrowed boxed ?ResNode intact")
+
+	let acc = ""
+	for(i in 0..10): {
+		acc = inspect(ResNode[label: "temp_${i}", next?: none])
+	}
+	assert(acc == "temp_9", "fresh boxed ?ResNode rvalues freed cleanly")
+
+	let child = ResNode[label: "b".copy(), next?: none]
+	let parent = ResNode[label: "a".copy(), next?: own child]
+	let p_lbl = inspect(parent)
+	let c_lbl = inspect(parent.next?)
+	println("${p_lbl}->${c_lbl}:${n.label}:${acc}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "boxed_optional_resource", src, release, backend)
+			if got := strings.TrimSpace(out); got != "a->b:hello:temp_9" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "a->b:hello:temp_9")
+			}
+		}
+	}
+}
