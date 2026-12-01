@@ -1190,21 +1190,50 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				return
 			}
 		}
-		// Allow `self.field` move ONLY when `self` is an `own self` receiver without Ptr/Ref or custom Drop!
+		// Allow `self.field` / `own x.field` / rvalue `.field` moves when base has no Ptr/Ref or custom Drop!
 		baseExpr := unwrapExprWrappers(v.Base)
-		if id, ok := baseExpr.(*ast.IdentExpr); ok && id.Name == "self" {
-			selfSym := fc.lookupVar("self")
-			if selfSym != nil && selfSym.BindKind == BindOwned && !fc.a.infoFor(v).IsOptChain {
-				uBase := types.UnwrapDistinct(selfSym.Type)
-				_, isPtr := uBase.(*types.Ptr)
-				_, isRef := uBase.(*types.Ref)
-				if !isPtr && !isRef && !typeHasCustomDrop(selfSym.Type) {
-					if fc.activeBorrows[selfSym] > 0 {
-						fc.a.Rep.Errorf(expr.GetSpan(), "cannot move field of %q while %q is actively borrowed", selfSym.Name, selfSym.Name)
+		if !fc.a.infoFor(v).IsOptChain {
+			if id, ok := baseExpr.(*ast.IdentExpr); ok {
+				baseSym := fc.lookupVar(id.Name)
+				if baseSym != nil && baseSym.BindKind == BindOwned && (id.Name == "self" || hasOwnMarker) {
+					uBase := types.UnwrapDistinct(baseSym.Type)
+					_, isPtr := uBase.(*types.Ptr)
+					_, isRef := uBase.(*types.Ref)
+					if !isPtr && !isRef && !typeHasCustomDrop(baseSym.Type) {
+						if fc.moves[baseSym] != MoveAlive {
+							fc.a.Rep.Errorf(expr.GetSpan(), "cannot move field of %q after %q has already been moved", baseSym.Name, baseSym.Name)
+							return
+						}
+						if fc.activeBorrows[baseSym] > 0 {
+							fc.a.Rep.Errorf(expr.GetSpan(), "cannot move field of %q while %q is actively borrowed", baseSym.Name, baseSym.Name)
+							return
+						}
+						if fc.isArenaPinned(baseSym) {
+							fc.a.Rep.Errorf(expr.GetSpan(), "cannot move field of `Arena` %q while `ref[T]` allocations may still be live", baseSym.Name)
+							return
+						}
+						fc.moves[baseSym] = MoveMoved
 						return
 					}
-					fc.moves[selfSym] = MoveMoved
-					return
+				}
+			} else {
+				var baseTy types.Type
+				if bInf := fc.a.infoFor(baseExpr); bInf != nil && bInf.Type != nil {
+					baseTy = bInf.Type
+				} else if bInf := fc.a.infoFor(v.Base); bInf != nil {
+					baseTy = bInf.Type
+				}
+				if baseTy != nil {
+					uBase := types.UnwrapDistinct(baseTy)
+					_, isPtr := uBase.(*types.Ptr)
+					_, isRef := uBase.(*types.Ref)
+					_, isLval, _, _ := fc.analyzePlace(baseExpr)
+					if !isPtr && !isRef && !typeHasCustomDrop(baseTy) && !isLval {
+						if !baseTy.IsPlain() {
+							fc.consumeValue(baseExpr, baseTy, false)
+						}
+						return
+					}
 				}
 			}
 		}

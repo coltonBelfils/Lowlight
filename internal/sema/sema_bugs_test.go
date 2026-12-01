@@ -2157,3 +2157,72 @@ bind main = fn(): {
 		})
 	}
 }
+
+func TestConsumeSelfField(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "use_other_field_after_own_self_field_move",
+			src: `
+define Pair struct [a: string, b: string]
+bind Pair.take_a = fn(own self) string: {
+	let out = self.a
+	let _ = self.b.len()
+	out
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "move_field_out_of_custom_drop_own_self",
+			src: `
+define Res struct [s: string]
+bind Res.drop = fn(&self): {}
+bind Res.take_s = fn(own self) string: self.s
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "move_field_out_of_readonly_self",
+			src: `
+define Pair struct [a: string, b: string]
+bind Pair.bad = fn(self) string: self.a
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "move_field_out_of_mut_self",
+			src: `
+define Pair struct [a: string, b: string]
+bind Pair.bad = fn(&self) string: self.a
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected self field move error, got none", tc.name)
+			}
+		})
+	}
+
+	goodSrc := `
+define Pair struct [a: string, b: string]
+bind make_pair = fn() Pair: Pair[a: "x".copy(), b: "y".copy()]
+bind Pair.take_a = fn(own self) string: self.a
+bind main = fn(): {
+	let p = Pair[a: "hello".copy(), b: "world".copy()]
+	let s1 = p.take_a()
+	let s2 = make_pair().a
+	let _ = s1.len() + s2.len()
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected valid own-self and rvalue field moves to succeed, got:\n%s", rep.Format())
+	}
+}
