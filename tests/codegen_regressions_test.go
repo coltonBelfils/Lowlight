@@ -721,3 +721,30 @@ bind main = fn(): {
 		}
 	}
 }
+
+// LOW-530
+func TestExternLibcCollision(t *testing.T) {
+	src := `
+extern strlen: fn(s: ptr[u8]) i32
+extern exit: fn(code: i32)
+extern close: fn(fd: i32) i32
+extern close as close64: fn(fd: int) int
+
+bind main = fn(): {
+	let msg = "hello"
+	let n = unsafe strlen(msg.c_str())
+	let c = unsafe close(i32(-1))
+	let c64 = unsafe close64(-1)
+	if(false): unsafe exit(i32(1))
+	println("${int(n)}:${c == i32(-1)}:${c64 == -1}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "extern_libc_collision", src, release, backend)
+			if got := strings.TrimSpace(out); got != "5:true:true" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "5:true:true")
+			}
+		}
+	}
+}

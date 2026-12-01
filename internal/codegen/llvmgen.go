@@ -1003,7 +1003,7 @@ func parseLLVMDeclareSig(decl string) string {
 }
 
 func (g *llvmEmitter) declareBuiltin(name, decl string) {
-	if g.declaredFns[name] {
+	if g.declaredFns[name] || g.funcSet[name] {
 		return
 	}
 	g.line("%s", decl)
@@ -3451,25 +3451,41 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 	callSig := retTyStr + "(" + strings.Join(argTys, ", ") + ")"
 
 	calleeSymbol := ""
+	variadicSigParams := ""
 	if fnRef, ok := call.Callee.(*ir.ExprFuncRef); ok {
 		calleeSymbol = llvmGlobalRef(fnRef.Name)
 		if !g.funcSet[fnRef.Name] && !g.declaredFns[fnRef.Name] {
 			g.declareHelper(fnRef.Name, retTyStr, strings.Join(argTys, ", "))
 		} else if declSig, isExtDecl := g.declaredSigs[fnRef.Name]; isExtDecl && declSig != "" && declSig != callSig {
-			bc := g.newReg()
-			g.indentLine(1, "%s = bitcast ptr %s to ptr", bc, calleeSymbol)
-			calleeSymbol = bc
+			if strings.HasSuffix(declSig, ", ...)") {
+				if open := strings.IndexByte(declSig, '('); open > 0 && declSig[:open] == retTyStr {
+					variadicSigParams = declSig[open:]
+				}
+			}
+			if variadicSigParams == "" {
+				bc := g.newReg()
+				g.indentLine(1, "%s = bitcast ptr %s to ptr", bc, calleeSymbol)
+				calleeSymbol = bc
+			}
 		}
 	} else {
 		calleeSymbol = g.emitExpr(call.Callee)
 	}
 
 	if retTyStr == "void" {
-		g.indentLine(1, "call void %s(%s)", calleeSymbol, strings.Join(typedArgs, ", "))
+		if variadicSigParams != "" {
+			g.indentLine(1, "call void %s %s(%s)", variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
+		} else {
+			g.indentLine(1, "call void %s(%s)", calleeSymbol, strings.Join(typedArgs, ", "))
+		}
 		return "void"
 	}
 	r := g.newReg()
-	g.indentLine(1, "%s = call %s %s(%s)", r, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
+	if variadicSigParams != "" {
+		g.indentLine(1, "%s = call %s %s %s(%s)", r, retTyStr, variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
+	} else {
+		g.indentLine(1, "%s = call %s %s(%s)", r, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
+	}
 	return r
 }
 

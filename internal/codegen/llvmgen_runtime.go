@@ -220,7 +220,7 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 	if len(g.prog.ExternFuncs) > 0 {
 		g.line("; User Declared Extern Functions")
 		for _, ef := range g.prog.ExternFuncs {
-			if strings.HasPrefix(ef.Name, "ll_rt_") {
+			if strings.HasPrefix(ef.Name, "ll_rt_") || g.declaredFns[ef.Name] || g.funcSet[ef.Name] {
 				continue
 			}
 			var paramTypes []string
