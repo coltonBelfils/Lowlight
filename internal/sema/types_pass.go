@@ -4911,18 +4911,12 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 		for pi, rp := range req.Params {
 			fp := fi.Sig.Params[pi+1]
-			expected := rp.Type
-			if _, isSelf := expected.(*types.SelfPlaceholder); isSelf {
-				expected = concrete
-			}
+			expected := a.substituteSelf(rp.Type, concrete)
 			if fp.Mode != rp.Mode || !fp.Type.Equals(expected) {
 				return false
 			}
 		}
-		expectedRet := req.Ret
-		if _, isSelf := expectedRet.(*types.SelfPlaceholder); isSelf {
-			expectedRet = concrete
-		}
+		expectedRet := a.substituteSelf(req.Ret, concrete)
 		retTy := a.ensureFuncRetResolved(fi, a.Prog.TypeSpans[concrete])
 		if !retTy.Equals(expectedRet) {
 			return false
@@ -4941,6 +4935,145 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 	}
 	return true
+}
+
+func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	switch v := t.(type) {
+	case *types.SelfPlaceholder:
+		return concrete
+	case *types.Optional:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return types.NewOptional(sub)
+		}
+		return t
+	case *types.Vector:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return &types.Vector{Elem: sub}
+		}
+		return t
+	case *types.StackArray:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return &types.StackArray{Size: v.Size, Elem: sub}
+		}
+		return t
+	case *types.Set:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return &types.Set{Elem: sub}
+		}
+		return t
+	case *types.Map:
+		sk := a.substituteSelf(v.Key, concrete)
+		sv := a.substituteSelf(v.Value, concrete)
+		if sk != v.Key || sv != v.Value {
+			return &types.Map{Key: sk, Value: sv}
+		}
+		return t
+	case *types.Ptr:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return &types.Ptr{Elem: sub}
+		}
+		return t
+	case *types.Ref:
+		sub := a.substituteSelf(v.Elem, concrete)
+		if sub != v.Elem {
+			return &types.Ref{Elem: sub}
+		}
+		return t
+	case *types.Tuple:
+		changed := false
+		elems := make([]types.Type, len(v.Elems))
+		for i, el := range v.Elems {
+			elems[i] = a.substituteSelf(el, concrete)
+			if elems[i] != el {
+				changed = true
+			}
+		}
+		if changed {
+			return &types.Tuple{Elems: elems}
+		}
+		return t
+	case *types.Func:
+		changed := false
+		params := make([]types.FuncParam, len(v.Params))
+		for i, p := range v.Params {
+			sub := a.substituteSelf(p.Type, concrete)
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub}
+			if sub != p.Type {
+				changed = true
+			}
+		}
+		ret := a.substituteSelf(v.Ret, concrete)
+		if ret != v.Ret {
+			changed = true
+		}
+		if changed {
+			return &types.Func{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern}
+		}
+		return t
+	case *types.Struct:
+		if len(v.TypeArgs) == 0 {
+			return t
+		}
+		changed := false
+		newArgs := make([]types.Type, len(v.TypeArgs))
+		for i, ta := range v.TypeArgs {
+			sub := a.substituteSelf(ta, concrete)
+			newArgs[i] = sub
+			if sub != ta {
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		if v.Lang == "set" && len(newArgs) == 1 {
+			return a.setType(newArgs[0], diag.Span{})
+		}
+		if v.Lang == "map" && len(newArgs) == 2 {
+			return a.mapType(newArgs[0], newArgs[1], diag.Span{})
+		}
+		for _, gst := range a.Prog.AllGenericStructs() {
+			if gst.Decl.Name == v.Name && (v.PkgDir == "" || (gst.Mod != nil && gst.Mod.Dir == v.PkgDir)) {
+				if inst := a.instantiateStruct(gst, newArgs, diag.Span{}); inst != nil {
+					return inst
+				}
+			}
+		}
+		return t
+	case *types.Enum:
+		if len(v.TypeArgs) == 0 {
+			return t
+		}
+		changed := false
+		newArgs := make([]types.Type, len(v.TypeArgs))
+		for i, ta := range v.TypeArgs {
+			sub := a.substituteSelf(ta, concrete)
+			newArgs[i] = sub
+			if sub != ta {
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		for _, m := range a.Prog.Modules {
+			if genEn := m.GenericEnums[v.Name]; genEn != nil && (v.PkgDir == "" || m.Dir == v.PkgDir) {
+				if inst := a.instantiateEnum(genEn, newArgs, diag.Span{}); inst != nil {
+					return inst
+				}
+			}
+		}
+		return t
+	}
+	return t
 }
 
 // RegisterVTable ensures a VTableImpl is recorded (including for `Printable`!).

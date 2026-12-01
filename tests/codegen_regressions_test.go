@@ -585,3 +585,47 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestImplementsNestedSelf(t *testing.T) {
+	t.Parallel()
+	src := `
+define Chainable interface [
+	step: fn(self) ?Self,
+	any_match: fn(self, candidates: [Self], pred: fn(Self) bool) bool,
+]
+
+@derive(Copyable)
+define Counter struct [
+	n: int,
+]
+
+bind Counter.step = fn(self) ?Counter:
+	if(self.n > 0): Counter[n: self.n - 1] else: none
+
+bind Counter.any_match = fn(self, candidates: [Counter], pred: fn(Counter) bool) bool: {
+	for(c in candidates): {
+		if(pred(c)): func <- true
+	}
+	false
+}
+
+bind run_chain[T: Chainable] = fn(x: T, xs: [T], p: fn(T) bool) bool:
+	if(x.step() as next_x): next_x.any_match(xs, p) else: false
+
+bind main = fn(): {
+	let c = Counter[n: 3]
+	let xs = [Counter[n: 1], Counter[n: 2]]
+	let ok = run_chain[Counter](c, xs, fn(item: Counter) bool: item.n == 2)
+	let empty_ok = run_chain[Counter](Counter[n: 0], xs, fn(item: Counter) bool: true)
+	println("${ok}:${empty_ok}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "implements_nested_self", src, release, backend)
+			if got := strings.TrimSpace(out); got != "true:false" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "true:false")
+			}
+		}
+	}
+}

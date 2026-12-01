@@ -2376,3 +2376,53 @@ bind main = fn(): {}
 		})
 	}
 }
+
+func TestImplementsNestedSelf(t *testing.T) {
+	goodSrc := `
+define Nextable interface [
+	next: fn(self) ?Self,
+	same_in: fn(self, others: [Self]) bool,
+]
+
+@derive(Copyable)
+define Step struct [
+	val: int,
+]
+
+bind Step.next = fn(self) ?Step:
+	if(self.val > 0): Step[val: self.val - 1] else: none
+
+bind Step.same_in = fn(self, others: [Step]) bool:
+	others.len() > 0
+
+bind advance[T: Nextable] = fn(x: T) ?T: x.next()
+
+bind main = fn(): {
+	let s = Step[val: 2]
+	let n? = advance[Step](s)
+	let _ = n? ?? Step[val: 0]
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected nested Self interface implementation to pass, got:\n%s", rep.Format())
+	}
+
+	badSrc := `
+define Nextable interface [
+	next: fn(self) ?Self,
+]
+
+define Wrong struct [val: int]
+bind Wrong.next = fn(self) ?int: self.val
+
+bind advance[T: Nextable] = fn(x: T) ?T: x.next()
+
+bind main = fn(): {
+	let w = Wrong[val: 1]
+	let _ = advance[Wrong](w)
+}
+`
+	if rep := checkSrc(badSrc); !rep.HasErrors() {
+		t.Fatalf("expected mismatched nested Self return type (?int vs ?Wrong) to fail, got none")
+	}
+}
