@@ -675,6 +675,7 @@ type Analyzer struct {
 	orderedTopVars       []*TopVarInit
 	deferredIfaceChecks   []deferredIfaceCheck
 	monoDepth             int
+	localTypeScopes       []map[string]types.Type
 	comptimeEvalActive    map[*Symbol]bool
 	comptimeEvalStack     []*Symbol
 	checkedComptimeFuncs  map[*FuncInstance]bool

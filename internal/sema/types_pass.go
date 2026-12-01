@@ -396,6 +396,13 @@ func (a *Analyzer) lookupTypeInModule(mod *Module, moduleAlias, name string) typ
 	if p := types.LookupPrimitive(name); p != nil {
 		return p
 	}
+	for i := len(a.localTypeScopes) - 1; i >= 0; i-- {
+		if m := a.localTypeScopes[i]; m != nil {
+			if t, ok := m[name]; ok {
+				return t
+			}
+		}
+	}
 	if t, ok := mod.Types[name]; ok {
 		return t
 	}

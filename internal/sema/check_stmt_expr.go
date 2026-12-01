@@ -534,7 +534,12 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 	}
 	prevBM := a.curBM
 	a.curBM = fi.BodyMaps
-	defer func() { a.curBM = prevBM }()
+	prevLocalTypeScopes := a.localTypeScopes
+	a.localTypeScopes = nil
+	defer func() {
+		a.curBM = prevBM
+		a.localTypeScopes = prevLocalTypeScopes
+	}()
 	deriveTarget := fi.DeriveTarget
 	if deriveTarget == nil && fi.IsDerived {
 		deriveTarget = fi.RecvType
@@ -785,6 +790,7 @@ func (fc *funcChecker) pushScope() {
 		depth: depth,
 		vars:  make(map[string]*Symbol),
 	})
+	fc.a.localTypeScopes = append(fc.a.localTypeScopes, nil)
 }
 
 func (fc *funcChecker) recordPendingOptChainErr(e ast.Expr, emit func()) {
@@ -827,6 +833,9 @@ func (fc *funcChecker) popScope() {
 	}
 	if len(fc.scopes) > 0 {
 		fc.scopes = fc.scopes[:len(fc.scopes)-1]
+	}
+	if len(fc.a.localTypeScopes) > 0 {
+		fc.a.localTypeScopes = fc.a.localTypeScopes[:len(fc.a.localTypeScopes)-1]
 	}
 	cur := fc.curDepth()
 	for sym, d := range fc.arenaPinnedDepth {
@@ -2090,6 +2099,23 @@ func (fc *funcChecker) checkMustUseDiscard(expr ast.Expr, t types.Type) {
 	}
 }
 
+func (fc *funcChecker) declareLocalType(name string, ty types.Type, span diag.Span) bool {
+	if len(fc.a.localTypeScopes) == 0 {
+		fc.a.localTypeScopes = append(fc.a.localTypeScopes, nil)
+	}
+	idx := len(fc.a.localTypeScopes) - 1
+	if fc.a.localTypeScopes[idx] != nil {
+		if _, dup := fc.a.localTypeScopes[idx][name]; dup {
+			fc.a.Rep.Errorf(span, "duplicate local type %q in the same block", name)
+			return false
+		}
+	} else {
+		fc.a.localTypeScopes[idx] = make(map[string]types.Type)
+	}
+	fc.a.localTypeScopes[idx][name] = ty
+	return true
+}
+
 func (fc *funcChecker) checkLocalTypeDecl(d ast.Decl) {
 	switch td := d.(type) {
 	case *ast.StructDecl:
@@ -2102,7 +2128,9 @@ func (fc *funcChecker) checkLocalTypeDecl(d ast.Decl) {
 			CName:  fmt.Sprintf("ll_ls_%s_%d", td.Name, fc.a.allocTargetID()),
 			Packed: td.Packed,
 		}
-		fc.mod.Types[td.Name] = st
+		if !fc.declareLocalType(td.Name, st, td.Span) {
+			return
+		}
 		fc.a.Prog.StructDecls[st] = td
 		fc.a.Prog.StructMods[st] = fc.mod
 		fc.a.Prog.Structs = append(fc.a.Prog.Structs, st)
@@ -2127,7 +2155,9 @@ func (fc *funcChecker) checkLocalTypeDecl(d ast.Decl) {
 			IsResult:   td.IsResult,
 			Underlying: types.TypeInt,
 		}
-		fc.mod.Types[td.Name] = en
+		if !fc.declareLocalType(td.Name, en, td.Span) {
+			return
+		}
 		fc.a.Prog.EnumDecls[en] = td
 		fc.a.Prog.EnumMods[en] = fc.mod
 		fc.a.Prog.TypeSpans[en] = td.Span
@@ -2152,7 +2182,9 @@ func (fc *funcChecker) checkLocalTypeDecl(d ast.Decl) {
 			CName: fmt.Sprintf("ll_ld_%s_%d", td.Name, fc.a.allocTargetID()),
 			Base:  base,
 		}
-		fc.mod.Types[td.Name] = dt
+		if !fc.declareLocalType(td.Name, dt, td.Span) {
+			return
+		}
 		fc.a.Prog.Distincts = append(fc.a.Prog.Distincts, dt)
 	}
 }

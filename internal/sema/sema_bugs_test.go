@@ -1827,3 +1827,86 @@ bind main = fn(): {
 		t.Fatalf("expected ?? unwind guard to optional assignment to pass sema, got:\n%s", rep.Format())
 	}
 }
+
+func TestLocalDefineScoping(t *testing.T) {
+	goodSrc := `
+bind helper_a = fn() int: {
+	define Local struct [x: int]
+	let v = Local[x: 11]
+	v.x
+}
+
+bind helper_b = fn() string: {
+	{
+		define Local struct [label: string]
+		let v = Local[label: "first".copy()]
+		let _ = v.label.len()
+	}
+	{
+		define Local enum [Alpha, Beta: int]
+		let v = Local.Beta(7)
+		match(v):
+			when Alpha: "a".copy()
+			default Beta(n): "b".copy()
+	}
+}
+
+bind main = fn(): {
+	let _ = helper_a()
+	let _ = helper_b()
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected sibling/distinct function local defines to succeed, got:\n%s", rep.Format())
+	}
+
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "leak_outside_block",
+			src: `
+bind main = fn(): {
+	{
+		define Inner struct [x: int]
+		let _ = Inner[x: 1]
+	}
+	let _ = Inner[x: 2]
+}
+`,
+		},
+		{
+			name: "leak_across_functions",
+			src: `
+bind first = fn(): {
+	define Secret struct [x: int]
+	let _ = Secret[x: 1]
+}
+bind second = fn(): {
+	let _ = Secret[x: 2]
+}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "duplicate_in_same_block",
+			src: `
+bind main = fn(): {
+	define Dup struct [x: int]
+	define Dup struct [y: int]
+	let _ = Dup[x: 1]
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected local define scoping error, got none", tc.name)
+			}
+		})
+	}
+}
