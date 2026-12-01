@@ -2997,6 +2997,10 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 		return r
 
 	case token.Percent:
+		if isFloat {
+			g.indentLine(1, "%s = frem %s %s, %s", r, tyStr, lVal, rVal)
+			return r
+		}
 		fileVal := "null"
 		if file != "" {
 			fileVal = g.internString(file).symbol

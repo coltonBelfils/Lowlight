@@ -442,3 +442,33 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestFloatModuloLLVM(t *testing.T) {
+	t.Parallel()
+	src := `
+bind main = fn(): {
+	let a = 7.5 % 2.0
+	let b = -7.5 % 2.0
+	let c = 5.25
+	c %= 2.0
+	let d = f32(7.5) % f32(2.0)
+	let e = f32(-7.5)
+	e %= f32(2.0)
+	println("${a}:${b}:${c}:${d}:${e}")
+}
+`
+	var expected string
+	for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
+		for _, release := range []bool{false, true} {
+			out := strings.TrimSpace(runInlineStrictBackend(t, "float_modulo", src, release, backend))
+			if expected == "" {
+				expected = out
+				if expected != "1.5:-1.5:1.25:1.5:-1.5" {
+					t.Fatalf("backend=%s release=%v: unexpected output %q", backend, release, out)
+				}
+			} else if out != expected {
+				t.Fatalf("parity mismatch backend=%s release=%v: got %q, want %q", backend, release, out, expected)
+			}
+		}
+	}
+}
