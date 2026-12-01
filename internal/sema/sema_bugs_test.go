@@ -1910,3 +1910,95 @@ bind main = fn(): {
 		})
 	}
 }
+
+func TestMatchDuplicate(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "duplicate_float_literal",
+			src: `
+bind check = fn(f: float) int:
+	match(f):
+		when 1.5: 1
+		when 1.5: 2
+		default: 0
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "duplicate_neg_float_literal",
+			src: `
+bind check = fn(f: float) int:
+	match(f):
+		when -2.5: 1
+		when -2.5: 2
+		default: 0
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "duplicate_wildcard_arms",
+			src: `
+bind check = fn(x: int) int:
+	match(x):
+		when _: 1
+		default _: 2
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "duplicate_multi_arg_literal_arm",
+			src: `
+bind check = fn(x: int, b: bool) int:
+	match(x, b):
+		when 1, true: 10
+		when 1, true: 20
+		default: 0
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "duplicate_multi_arg_variant_arm",
+			src: `
+define Opt enum [Some: int, None]
+bind check = fn(o: Opt, b: bool) int:
+	match(o, b):
+		when Some(x), true: x
+		when Some(y), true: y
+		default: 0
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() {
+				t.Fatalf("%s: expected duplicate match arm error, got none", tc.name)
+			}
+		})
+	}
+
+	goodSrc := `
+define Opt enum [Some: int, None]
+bind f = fn(o: Opt, b: bool, x: float) int: {
+	let r1 = match(o, b):
+		when Some(v), true: v
+		when Some(v), false: v + 1
+		when None, _: 0
+		default: -1
+	let r2 = match(x):
+		when 1.5: 1
+		when -1.5: 2
+		default _: 3
+	r1 + r2
+}
+bind main = fn(): {}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected distinct match arms to succeed, got:\n%s", rep.Format())
+	}
+}

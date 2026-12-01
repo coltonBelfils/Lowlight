@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -7777,6 +7778,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
 
 	coveredVariants1 := make(map[string]bool)
+	coveredMulti := make(map[string]bool)
 	hasCatchAllElse := false
 
 	preMoves := fc.cloneMoves()
@@ -7869,6 +7871,14 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 								activeRoots = append(activeRoots, r)
 							}
 						}
+					}
+				}
+				if numScrut > 1 {
+					if mkey, ok := fc.matchTuplePatternKey(c.Patterns, enumScrut, scrutTys); ok {
+						if coveredMulti[mkey] {
+							fc.a.Rep.Errorf(c.Span, "duplicate pattern in multi-argument `match`")
+						}
+						coveredMulti[mkey] = true
 					}
 				}
 			}
@@ -8181,6 +8191,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 
 	arms := fc.matchArms(me)
 	coveredVariants1 := make(map[string]bool)
+	coveredMulti := make(map[string]bool)
 	hasCatchAllElse := false
 	armVars := make([]map[string]*Symbol, len(arms))
 
@@ -8225,6 +8236,14 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 							"cannot mutably destructure (`&`) a `comptime match` scrutinee",
 							"bind the payload immutably (`when Variant(v):`) instead of `&v`",
 						)
+					}
+				}
+				if numScrut > 1 {
+					if mkey, ok := fc.matchTuplePatternKey(c.Patterns, enumScrut, scrutTys); ok {
+						if coveredMulti[mkey] {
+							fc.a.Rep.Errorf(c.Span, "duplicate pattern in multi-argument `match`")
+						}
+						coveredMulti[mkey] = true
 					}
 				}
 			}
@@ -8670,10 +8689,127 @@ func (fc *funcChecker) checkBarePayloadEnumPattern(p *ast.MethodPattern, enumScr
 	return hasBind, hasMut, hasOwnRes
 }
 
+func (fc *funcChecker) matchExprPatternKey(e ast.Expr, enumScrut *types.Enum, scrutTy types.Type) (covKey, multiKey, dupMsg string) {
+	if enumScrut != nil {
+		if inf := fc.a.infoFor(e); inf != nil && inf.EnumVariant != nil {
+			vname := inf.EnumVariant.Name
+			return vname, "var:" + vname, fmt.Sprintf("duplicate enum variant `%s.%s` in `match`", enumScrut.Name, vname)
+		}
+		return "", "", ""
+	}
+	if scrutTy != nil && scrutTy.Equals(types.TypeBool) {
+		if bl, ok := e.(*ast.BoolLit); ok {
+			bkey := "false"
+			if bl.Val {
+				bkey = "true"
+			}
+			return bkey, "bool:" + bkey, fmt.Sprintf("duplicate boolean pattern `%s` in `match`", bkey)
+		}
+		return "", "", ""
+	}
+	switch v := e.(type) {
+	case *ast.StringLit:
+		k := "str:" + v.Val
+		return k, k, fmt.Sprintf("duplicate string pattern %q in `match`", v.Val)
+	case *ast.IntLit:
+		k := fmt.Sprintf("int:%d", v.Val)
+		return k, k, fmt.Sprintf("duplicate integer pattern `%d` in `match`", v.Val)
+	case *ast.FloatLit:
+		bits := math.Float64bits(v.Val)
+		if v.Val == 0 {
+			bits = 0
+		}
+		k := fmt.Sprintf("float:%016x", bits)
+		return k, k, fmt.Sprintf("duplicate float pattern `%s` in `match`", v.Raw)
+	case *ast.UnaryExpr:
+		switch v.Op {
+		case token.Plus:
+			if il, ok := v.Operand.(*ast.IntLit); ok {
+				k := fmt.Sprintf("int:%d", il.Val)
+				return k, k, fmt.Sprintf("duplicate integer pattern `%d` in `match`", il.Val)
+			}
+			if fl, ok := v.Operand.(*ast.FloatLit); ok {
+				bits := math.Float64bits(fl.Val)
+				if fl.Val == 0 {
+					bits = 0
+				}
+				k := fmt.Sprintf("float:%016x", bits)
+				return k, k, fmt.Sprintf("duplicate float pattern `%s` in `match`", fl.Raw)
+			}
+		case token.Minus:
+			if il, ok := v.Operand.(*ast.IntLit); ok {
+				k := fmt.Sprintf("int:-%d", il.Val)
+				return k, k, fmt.Sprintf("duplicate integer pattern `-%d` in `match`", il.Val)
+			}
+			if fl, ok := v.Operand.(*ast.FloatLit); ok {
+				fv := -fl.Val
+				bits := math.Float64bits(fv)
+				if fv == 0 {
+					bits = 0
+				}
+				k := fmt.Sprintf("float:%016x", bits)
+				return k, k, fmt.Sprintf("duplicate float pattern `-%s` in `match`", fl.Raw)
+			}
+		}
+	case *ast.CharLit:
+		k := fmt.Sprintf("char:%d", v.Val)
+		return k, k, fmt.Sprintf("duplicate character pattern '%c' in `match`", v.Val)
+	case *ast.NoneLit:
+		return "none", "none", "duplicate `none` pattern in `match`"
+	}
+	return "", "", ""
+}
+
+func (fc *funcChecker) matchTuplePatternKey(pats []ast.Pattern, enumScrut []*types.Enum, scrutTys []types.Type) (string, bool) {
+	parts := make([]string, len(pats))
+	for i, pat := range pats {
+		switch p := pat.(type) {
+		case *ast.WildcardPattern:
+			parts[i] = "*"
+		case *ast.ExprPattern:
+			var es *types.Enum
+			var st types.Type
+			if i < len(enumScrut) {
+				es = enumScrut[i]
+			}
+			if i < len(scrutTys) {
+				st = scrutTys[i]
+			}
+			_, mkey, _ := fc.matchExprPatternKey(p.Expr, es, st)
+			if mkey == "" {
+				return "", false
+			}
+			parts[i] = mkey
+		case *ast.VariantPattern:
+			if inf := fc.a.infoFor(p.Target); inf != nil && inf.EnumVariant != nil {
+				parts[i] = "var:" + inf.EnumVariant.Name
+			} else {
+				return "", false
+			}
+		case *ast.MethodPattern:
+			if fc.a.curBM != nil {
+				if vp := fc.a.curBM.BareVariantPatterns[p]; vp != nil {
+					if inf := fc.a.infoFor(vp.Target); inf != nil && inf.EnumVariant != nil {
+						parts[i] = "var:" + inf.EnumVariant.Name
+						continue
+					}
+				}
+			}
+			return "", false
+		default:
+			return "", false
+		}
+	}
+	return strings.Join(parts, "\x00"), true
+}
+
 func (fc *funcChecker) checkMatchPattern(pat ast.Pattern, scrutTy types.Type, enumScrut *types.Enum, scrutArenaDepth int, covered map[string]bool) (hasBind, hasMut, hasOwnRes bool) {
 	switch p := pat.(type) {
 	case *ast.WildcardPattern:
 		if covered != nil {
+			if covered["*"] {
+				fc.a.Rep.Errorf(p.Span, "duplicate wildcard pattern `_` in `match`")
+			}
 			covered["*"] = true
 		}
 		return false, false, false
@@ -8712,70 +8848,12 @@ func (fc *funcChecker) checkMatchPattern(pat ast.Pattern, scrutTy types.Type, en
 		if _, isNone := p.Expr.(*ast.NoneLit); !isNone && fc.a.infoFor(p.Expr).EnumVariant == nil && !fc.a.supportsEq(scrutTy) {
 			fc.a.Rep.Errorf(p.Span, "cannot match value pattern of type `%s` because it does not support `==`", scrutTy.String())
 		}
-		if enumScrut != nil {
-			if inf := fc.a.infoFor(p.Expr); inf.EnumVariant != nil {
-				vname := inf.EnumVariant.Name
-				if covered != nil {
-					if covered[vname] {
-						fc.a.Rep.Errorf(p.Span, "duplicate enum variant `%s.%s` in `match`", enumScrut.Name, vname)
-					}
-					covered[vname] = true
-				}
-			}
-		} else if scrutTy.Equals(types.TypeBool) {
-			if bl, ok := p.Expr.(*ast.BoolLit); ok {
-				bkey := "false"
-				if bl.Val {
-					bkey = "true"
-				}
-				if covered != nil {
-					if covered[bkey] {
-						fc.a.Rep.Errorf(p.Span, "duplicate boolean pattern `%s` in `match`", bkey)
-					}
-					covered[bkey] = true
-				}
-			}
-		} else if sl, ok := p.Expr.(*ast.StringLit); ok {
-			key := "str:" + sl.Val
+		if covKey, _, dupMsg := fc.matchExprPatternKey(p.Expr, enumScrut, scrutTy); covKey != "" {
 			if covered != nil {
-				if covered[key] {
-					fc.a.Rep.Errorf(p.Span, "duplicate string pattern %q in `match`", sl.Val)
+				if covered[covKey] {
+					fc.a.Rep.Errorf(p.Span, "%s", dupMsg)
 				}
-				covered[key] = true
-			}
-		} else if il, ok := p.Expr.(*ast.IntLit); ok {
-			key := fmt.Sprintf("int:%d", il.Val)
-			if covered != nil {
-				if covered[key] {
-					fc.a.Rep.Errorf(p.Span, "duplicate integer pattern `%d` in `match`", il.Val)
-				}
-				covered[key] = true
-			}
-		} else if u, ok := p.Expr.(*ast.UnaryExpr); ok && u.Op == token.Minus {
-			if il, ok := u.Operand.(*ast.IntLit); ok {
-				key := fmt.Sprintf("int:-%d", il.Val)
-				if covered != nil {
-					if covered[key] {
-						fc.a.Rep.Errorf(p.Span, "duplicate integer pattern `-%d` in `match`", il.Val)
-					}
-					covered[key] = true
-				}
-			}
-		} else if cl, ok := p.Expr.(*ast.CharLit); ok {
-			key := fmt.Sprintf("char:%d", cl.Val)
-			if covered != nil {
-				if covered[key] {
-					fc.a.Rep.Errorf(p.Span, "duplicate character pattern '%c' in `match`", cl.Val)
-				}
-				covered[key] = true
-			}
-		} else if _, ok := p.Expr.(*ast.NoneLit); ok {
-			key := "none"
-			if covered != nil {
-				if covered[key] {
-					fc.a.Rep.Errorf(p.Span, "duplicate `none` pattern in `match`")
-				}
-				covered[key] = true
+				covered[covKey] = true
 			}
 		}
 		return false, false, false
