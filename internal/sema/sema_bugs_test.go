@@ -2343,3 +2343,36 @@ bind main = fn(): {
 		t.Fatalf("expected non-Self generic interface as value type to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestInterfaceOrderDistinct(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "distinct_wrapping_uses_self_interface",
+			src: `
+define MyClone interface [dup: fn(self) Self]
+define BadDist MyClone
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "enum_payload_using_self_interface",
+			src: `
+define MyEq interface [eq_val: fn(self, other: Self) bool]
+define BadEnum enum [Item: MyEq, Empty]
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), "Self") {
+				t.Fatalf("%s: expected UsesSelf error when resolving distinct/enum, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+}

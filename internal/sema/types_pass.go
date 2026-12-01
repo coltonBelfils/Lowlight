@@ -993,12 +993,12 @@ func (a *Analyzer) runTypeAndSymbolRegistration() {
 		return
 	}
 
-	// Pass 1C: Resolve Distinct base types, Enum variants, Interface signatures, and non-generic Struct fields.
-	for _, mod := range a.Prog.Modules {
-		a.resolveDistinctsAndEnums(mod)
-	}
+	// Pass 1C: Resolve Interface signatures before Distinct/Enum (so UsesSelf is known), then non-generic Struct fields.
 	for _, mod := range a.Prog.Modules {
 		a.resolveInterfaces(mod)
+	}
+	for _, mod := range a.Prog.Modules {
+		a.resolveDistinctsAndEnums(mod)
 	}
 	for _, mod := range a.Prog.Modules {
 		a.resolveStructFields(mod)
