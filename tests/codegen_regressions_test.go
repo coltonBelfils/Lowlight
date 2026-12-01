@@ -544,3 +544,44 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestOptionalChainCallableField(t *testing.T) {
+	t.Parallel()
+	src := `
+define Handler struct [
+	name: string,
+	on_click: cl(int) int,
+	opt_cb?: ?fn(int) int,
+]
+
+bind run_handler = fn(h?: ?Handler, tup?: ?+[fn(int) int, string]) string: {
+	let a = h?.on_click(7) ?? -1
+	let b = h?.opt_cb?(7) ?? -2
+	let c = tup?.0(7) ?? -3
+	"${a}:${b}:${c}"
+}
+
+bind main = fn(): {
+	let bias = 10
+	let h?: ?Handler = Handler[
+		name: "btn".copy(),
+		on_click: cl(ev: int) int: ev + bias,
+		opt_cb?: fn(ev: int) int: ev * 2,
+	]
+	let t?: ?+[fn(int) int, string] = +[fn(ev: int) int: ev + 100, "tag".copy()]
+	let empty_h?: ?Handler = none
+	let empty_t?: ?+[fn(int) int, string] = none
+	let some_out = run_handler(h?, t?)
+	let none_out = run_handler(empty_h?, empty_t?)
+	println("${some_out}|${none_out}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "opt_chain_callable_field", src, release, backend)
+			if got := strings.TrimSpace(out); got != "17:14:107|-1:-2:-3" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "17:14:107|-1:-2:-3")
+			}
+		}
+	}
+}

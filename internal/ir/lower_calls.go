@@ -241,27 +241,23 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 	}
 }
 
-func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
-	calleeExpr := fl.resolvedCallee(call)
-	calleeTy := fl.info(calleeExpr).Type.(*types.Func)
-	fl.tc.visit(calleeTy)
-	calleeVal := fl.lowerExprRead(calleeExpr)
+func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func, args []ast.Expr) Expr {
 	if calleeTy.Extern {
 		// An `extern fn` value is a C function pointer: just the arguments.
-		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: fl.lowerCallArgs(calleeTy.Params, call.Args), Typ: calleeTy.Ret}
+		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: fl.lowerCallArgs(calleeTy.Params, args), Typ: calleeTy.Ret}
 	}
 	if !calleeTy.Closure {
 		// An `fn` value is the entry function itself; it gets no environment.
 		cArgs := []Expr{&ExprLitZero{Typ: &types.Ptr{Elem: types.TypeVoid}}}
-		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, call.Args)...)
+		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, args)...)
 		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: cArgs, Typ: calleeTy.Ret}
 	}
 	fnTmp := fl.allocSlot("_ll_clos", calleeTy)
 	fl.assignLocal(fnTmp, calleeVal)
 
-	cArgs := make([]Expr, 0, 1+len(call.Args))
+	cArgs := make([]Expr, 0, 1+len(args))
 	cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "env", Typ: &types.Ptr{Elem: types.TypeVoid}})
-	for _, a := range fl.lowerCallArgs(calleeTy.Params, call.Args) {
+	for _, a := range fl.lowerCallArgs(calleeTy.Params, args) {
 		cArgs = append(cArgs, a)
 	}
 	return &ExprCall{
@@ -269,6 +265,59 @@ func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprI
 		Args:   cArgs,
 		Typ:    calleeTy.Ret,
 	}
+}
+
+func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
+	calleeExpr := fl.resolvedCallee(call)
+	calleeTy := fl.info(calleeExpr).Type.(*types.Func)
+	fl.tc.visit(calleeTy)
+
+	if inf.IsOptChain {
+		if mem, isMem := calleeExpr.(*ast.MemberExpr); isMem {
+			var resSlot *Local
+			var resOpt *types.Optional
+			if !calleeTy.Ret.Equals(types.TypeVoid) {
+				resOpt = inf.Type.(*types.Optional)
+				fl.tc.visit(resOpt)
+				resSlot = fl.allocSlot("_ll_cres", resOpt)
+				fl.assignLocal(resSlot, optNoneExpr(resOpt))
+			}
+			emitInvoke := func(fnVal Expr) {
+				callExpr := fl.buildClosureCallExpr(fnVal, calleeTy, call.Args)
+				if resSlot != nil {
+					if _, retAlreadyOpt := calleeTy.Ret.(*types.Optional); retAlreadyOpt {
+						fl.assignLocal(resSlot, callExpr)
+					} else {
+						fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
+					}
+				} else {
+					fl.emit(&InstrExpr{Expr: callExpr})
+				}
+			}
+			root, steps := fl.collectMemberChain(mem)
+			rootPtr, rootTy := fl.lowerChainRootPtr(root)
+			fl.emitMemberChainStep(steps, 0, rootPtr, rootTy, nil, func(fieldExpr Expr, innerTy types.Type) {
+				if optF, isOptF := innerTy.(*types.Optional); isOptF {
+					fl.tc.visit(optF)
+					optTmp := fl.allocSlot("_ll_ocf", optF)
+					fl.assignLocal(optTmp, fieldExpr)
+					fl.pushInstrBuf()
+					emitInvoke(optUnwrapValExpr(optTmp, optF))
+					thenBuf := fl.popInstrBuf()
+					fl.emit(&InstrIf{Cond: optHasValueExpr(optTmp, optF), Then: thenBuf})
+					return
+				}
+				emitInvoke(fieldExpr)
+			})
+			if resSlot != nil {
+				return NewLocalExpr(resSlot)
+			}
+			return &ExprLitZero{Typ: types.TypeVoid}
+		}
+	}
+
+	calleeVal := fl.lowerExprRead(calleeExpr)
+	return fl.buildClosureCallExpr(calleeVal, calleeTy, call.Args)
 }
 
 func (fl *funcLowerer) lowerExternCCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {

@@ -2252,3 +2252,30 @@ bind main = fn(): {
 		t.Fatalf("expected fn/cl field call without double-checking mem.Base to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestOptionalChainCallableField(t *testing.T) {
+	src := `
+define Handler struct [
+	on_click: cl(int) int,
+	notify: fn(int),
+	opt_cb?: ?cl(int) int,
+]
+
+bind main = fn(): {
+	let h?: ?Handler = Handler[
+		on_click: cl(x: int) int: x * 2,
+		notify: fn(x: int): {},
+		opt_cb?: cl(x: int) int: x + 1,
+	]
+	let r1? = h?.on_click(5)
+	h?.notify(3)
+	let r2? = h?.opt_cb?(4)
+	let t?: ?+[fn(int) int, int] = +[fn(x: int) int: x + 10, 1]
+	let r3? = t?.0(5)
+	let _ = (r1? ?? 0) + (r2? ?? 0) + (r3? ?? 0)
+}
+`
+	if rep := checkSrc(src); rep.HasErrors() {
+		t.Fatalf("expected optional-chained fn/cl field calls to pass sema, got:\n%s", rep.Format())
+	}
+}

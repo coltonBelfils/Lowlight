@@ -708,59 +708,6 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	inf := fc.a.infoFor(call)
 	mBase := fc.a.resolvedMemberBase(mem)
 
-	if !inMatchPattern {
-		// Check if `mBase` is a struct (or `ref[Struct]`) that has a function-typed or indexable field named `mem.Member`!
-		innerStructTy := recvTy
-		if rf, isRf := innerStructTy.(*types.Ref); isRf {
-			innerStructTy = rf.Elem
-		}
-		if st, isSt := innerStructTy.(*types.Struct); isSt {
-			if sf, _ := st.FieldByName(mem.Member); sf != nil {
-				if !IsExported(mem.Member) && !fc.a.SamePackageDir(fc.mod, st.PkgDir, "") && !fc.a.SamePackage(fc.mod, fc.a.typeModule(st)) {
-					fc.a.Rep.Errorf(mem.Span, "cannot access unexported field %q of struct %s outside its package", sf.Name, st.String())
-					inf.Type = types.TypeInvalid
-					return types.TypeInvalid
-				}
-				if fnTy, isFn := sf.Type.(*types.Func); isFn {
-					fc.a.infoFor(mem).Type = fnTy
-					return fc.checkClosureValueCallWithType(call, mem, fnTy)
-				}
-				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(sf.Type, call.Span) {
-					inf.ResolvedCallee = &ast.IndexExpr{
-						Base:  mem,
-						Index: idxExprArg,
-						Span:  diag.Span{Start: mem.Span.Start, End: idxSpan.End},
-					}
-					return fc.checkClosureValueCall(call)
-				}
-			}
-		}
-		var tup *types.Tuple
-		if t, isTup := innerStructTy.(*types.Tuple); isTup {
-			tup = t
-		} else if d, isDist := innerStructTy.(*types.Distinct); isDist {
-			if dtTup, isTup := d.Base.(*types.Tuple); isTup {
-				tup = dtTup
-			}
-		}
-		if tup != nil {
-			if idx, ok := IsCanonicalTupleIndex(mem.Member); ok && idx >= 0 && idx < len(tup.Elems) {
-				if fnTy, isFn := tup.Elems[idx].(*types.Func); isFn {
-					fc.a.infoFor(mem).Type = fnTy
-					return fc.checkClosureValueCallWithType(call, mem, fnTy)
-				}
-				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(tup.Elems[idx], call.Span) {
-					inf.ResolvedCallee = &ast.IndexExpr{
-						Base:  mem,
-						Index: idxExprArg,
-						Span:  diag.Span{Start: mem.Span.Start, End: idxSpan.End},
-					}
-					return fc.checkClosureValueCall(call)
-				}
-			}
-		}
-	}
-
 	// Handle Optional Method Chaining (`user?.full_name()`, `acc.nick?.len()`, `s?.trim().len()`, `ages["Alice"]?.to_string()`)!
 	isOptChain := false
 	actualRecvTy := recvTy
@@ -805,6 +752,84 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	if rf, isRf := actualRecvTy.(*types.Ref); isRf {
 		isArenaRef = true
 		actualRecvTy = rf.Elem
+	}
+
+	if !inMatchPattern {
+		// Check if `mBase` (after optional / arena-ref unwrapping) is a struct or tuple with a function-typed or indexable field named `mem.Member`!
+		finishCallableField := func(fnTy *types.Func) types.Type {
+			memInf := fc.a.infoFor(mem)
+			memInf.Type = fnTy
+			if isOptChain {
+				memInf.IsOptChain = true
+				inf.IsOptChain = true
+			}
+			ret := fc.checkClosureValueCallWithType(call, mem, fnTy)
+			if isOptChain {
+				fc.clearPendingOptChainErr(mBase)
+				if ret != types.TypeInvalid && ret != types.TypeVoid {
+					ret = types.NewOptional(ret)
+					inf.Type = ret
+				}
+			}
+			return ret
+		}
+		if st, isSt := types.UnwrapDistinct(actualRecvTy).(*types.Struct); isSt {
+			sf, _ := st.FieldByName(mem.Member)
+			if sf == nil && mem.MemberHasOpt {
+				plainName := mem.Member + "?"
+				if sf2, _ := st.FieldByName(plainName); sf2 != nil {
+					sf = sf2
+					fc.a.infoFor(mem).ResolvedField = plainName
+				}
+			}
+			if sf != nil {
+				if !IsExported(sf.Name) && !fc.a.SamePackageDir(fc.mod, st.PkgDir, "") && !fc.a.SamePackage(fc.mod, fc.a.typeModule(st)) {
+					fc.a.Rep.Errorf(mem.Span, "cannot access unexported field %q of struct %s outside its package", sf.Name, st.String())
+					inf.Type = types.TypeInvalid
+					return types.TypeInvalid
+				}
+				fieldTy := sf.Type
+				if optF, isOptF := fieldTy.(*types.Optional); isOptF && mem.MemberHasOpt {
+					isOptChain = true
+					fieldTy = optF.Elem
+				}
+				if fnTy, isFn := fieldTy.(*types.Func); isFn {
+					return finishCallableField(fnTy)
+				}
+				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(sf.Type, call.Span) {
+					inf.ResolvedCallee = &ast.IndexExpr{
+						Base:  mem,
+						Index: idxExprArg,
+						Span:  diag.Span{Start: mem.Span.Start, End: idxSpan.End},
+					}
+					return fc.checkClosureValueCall(call)
+				}
+			}
+		}
+		var tup *types.Tuple
+		if t, isTup := actualRecvTy.(*types.Tuple); isTup {
+			tup = t
+		} else if d, isDist := actualRecvTy.(*types.Distinct); isDist {
+			if dtTup, isTup := d.Base.(*types.Tuple); isTup {
+				tup = dtTup
+			}
+		}
+		if tup != nil {
+			if idx, ok := IsCanonicalTupleIndex(mem.Member); ok && idx >= 0 && idx < len(tup.Elems) {
+				fc.a.infoFor(mem).TupleFieldIdx = idx
+				if fnTy, isFn := tup.Elems[idx].(*types.Func); isFn {
+					return finishCallableField(fnTy)
+				}
+				if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx && fc.isBracketIndexableType(tup.Elems[idx], call.Span) {
+					inf.ResolvedCallee = &ast.IndexExpr{
+						Base:  mem,
+						Index: idxExprArg,
+						Span:  diag.Span{Start: mem.Span.Start, End: idxSpan.End},
+					}
+					return fc.checkClosureValueCall(call)
+				}
+			}
+		}
 	}
 
 	// 3a. Interface dynamic dispatch (`shape.area()`, `shape.scale(2.0)`)
