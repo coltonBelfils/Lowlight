@@ -2436,6 +2436,10 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			if ifcInst == nil {
 				return types.TypeInvalid
 			}
+			if ifcInst.UsesSelf && !allowSelfIface {
+				a.Rep.Errorf(v.Span, "interface %s uses `Self` and can only be used as a generic constraint (`[T: %s]`), not as a runtime value type", ifcInst.Name, ifcInst.Name)
+				return types.TypeInvalid
+			}
 			return ifcInst
 		}
 
@@ -4302,6 +4306,8 @@ func typeUsesSelfVisited(t types.Type, seen map[types.Type]bool) bool {
 		}
 	case *types.Distinct:
 		return typeUsesSelfVisited(v.Base, seen)
+	case *types.Interface:
+		return v.UsesSelf
 	}
 	return false
 }

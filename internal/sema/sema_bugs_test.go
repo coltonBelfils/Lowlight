@@ -2279,3 +2279,67 @@ bind main = fn(): {
 		t.Fatalf("expected optional-chained fn/cl field calls to pass sema, got:\n%s", rep.Format())
 	}
 }
+
+func TestInterfaceNestedSelf(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "opt_self_as_value_type",
+			src: `
+define Nextable interface [next: fn(self) ?Self]
+bind bad = fn(n: Nextable): {}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "list_self_as_value_type",
+			src: `
+define Chain interface [children: fn(self) [Self]]
+bind bad = fn(c: Chain): {}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "fn_self_as_value_type",
+			src: `
+define Pred interface [check: fn(self, f: fn(Self) bool) bool]
+bind bad = fn(p: Pred): {}
+bind main = fn(): {}
+`,
+		},
+		{
+			name: "generic_interface_nested_self_as_value_type",
+			src: `
+define Combiner[T] interface [combine: fn(self, x: T) ?Self]
+bind bad = fn(c: Combiner[int]): {}
+bind main = fn(): {}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), "Self") {
+				t.Fatalf("%s: expected UsesSelf error mentioning Self, got:\n%s", tc.name, rep.Format())
+			}
+		})
+	}
+
+	goodSrc := `
+define Getter[T] interface [get: fn(self) T]
+define Node struct [val: int]
+bind Node.get = fn(self) int: self.val
+
+bind main = fn(): {
+	let n = Node[val: 1]
+	let g: Getter[int] = n
+	let _ = g.get()
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected non-Self generic interface as value type to succeed, got:\n%s", rep.Format())
+	}
+}
