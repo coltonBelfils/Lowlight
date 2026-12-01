@@ -739,7 +739,13 @@ func (fl *funcLowerer) lowerVarStmt(s *ast.VarStmt) {
 
 	if s.FallbackUnwind != nil {
 		// `let a = opt_expr ?? <unwind>` / `let a = res_expr ?? <unwind>`
-		fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", loc)
+		if elemTy := guardElemType(fl.info(s.Value).Type); elemTy != nil && !elemTy.Equals(loc.Type) {
+			unwrappedTmp := fl.allocSlot("_ll_coalesce_val", elemTy)
+			fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", unwrappedTmp)
+			fl.assignLocal(loc, fl.coerceUnpackedElem(NewLocalExpr(unwrappedTmp), elemTy, loc.Type))
+		} else {
+			fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", loc)
+		}
 		if !sym.Type.IsPlain() {
 			cur := fl.scopes[len(fl.scopes)-1]
 			cur.ownedLocals = append(cur.ownedLocals, loc)
@@ -962,9 +968,11 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 	targetTy := fl.info(s.Target).Type
 
 	if s.FallbackUnwind != nil {
-		unwrappedTmp := fl.allocSlot("_ll_asgn_val", guardElemType(fl.info(s.Value).Type))
+		elemTy := guardElemType(fl.info(s.Value).Type)
+		unwrappedTmp := fl.allocSlot("_ll_asgn_val", elemTy)
 		fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_asgn_opt", unwrappedTmp)
-		fl.assignToTargetLValue(s.Target, targetTy, NewLocalExpr(unwrappedTmp))
+		rhsExpr := fl.coerceUnpackedElem(NewLocalExpr(unwrappedTmp), elemTy, targetTy)
+		fl.assignToTargetLValue(s.Target, targetTy, rhsExpr)
 		return
 	}
 

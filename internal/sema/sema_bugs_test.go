@@ -1806,3 +1806,24 @@ bind main = fn(): {
 		t.Fatalf("expected generic for loop to succeed, got:\n%s", rep.Format())
 	}
 }
+
+func TestAssignOrGuardToOptional(t *testing.T) {
+	src := `
+bind parse_opt = fn(flag: bool) ?int:
+	if(flag): 42 else: none
+
+bind f = fn(flag: bool) int: {
+	let p?: ?int = none
+	p? = parse_opt(flag) ?? func <- -1
+	let q?: ?int = parse_opt(flag) ?? func <- -2
+	(p? ?? 0) + (q? ?? 0)
+}
+
+bind main = fn(): {
+	let _ = f(true)
+}
+`
+	if rep := checkSrc(src); rep.HasErrors() {
+		t.Fatalf("expected ?? unwind guard to optional assignment to pass sema, got:\n%s", rep.Format())
+	}
+}

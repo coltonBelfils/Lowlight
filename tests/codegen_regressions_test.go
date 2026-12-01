@@ -274,3 +274,34 @@ bind main = fn(): {
 		}
 	}
 }
+
+func TestAssignOrGuardToOptional(t *testing.T) {
+	t.Parallel()
+	src := `
+bind parse_int_opt = fn(ok: bool, v: int) ?int:
+	if(ok): v else: none
+
+bind assign_case = fn(ok: bool, v: int) int: {
+	let p?: ?int = none
+	p? = parse_int_opt(ok, v) ?? func <- -1
+	p? ?? -99
+}
+
+bind decl_case = fn(ok: bool, v: int) int: {
+	let q?: ?int = parse_int_opt(ok, v) ?? func <- -2
+	q? ?? -99
+}
+
+bind main = fn(): {
+	println("${assign_case(true, 17)}:${assign_case(false, 17)}:${decl_case(true, 23)}:${decl_case(false, 23)}")
+}
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		for _, release := range []bool{false, true} {
+			out := runInlineStrictBackend(t, "assign_or_guard_opt", src, release, backend)
+			if got := strings.TrimSpace(out); got != "17:-1:23:-2" {
+				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "17:-1:23:-2")
+			}
+		}
+	}
+}
