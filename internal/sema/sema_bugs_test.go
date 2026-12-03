@@ -2760,6 +2760,10 @@ func TestCyclicDistinctRejected(t *testing.T) {
 		{"mutual", "define A B\ndefine B A", `"A" contains itself by value (infinite size): A -> B -> A`},
 		{"optional", "define A ?A", `"A" contains itself by value (infinite size): A -> A`},
 		{"array_tuple", "define A [3: B]\ndefine B +[int, A]", `"A" contains itself by value (infinite size): A -> B -> A`},
+		// LOW-266: a define type may not contain itself even through indirection.
+		{"list", "define Tree [Tree]", `recursive type "Tree" refers to itself (Tree -> Tree)`},
+		{"ptr", "define P ptr[P]", `recursive type "P" refers to itself (P -> P)`},
+		{"ptr_list_mutual", "define G ptr[H]\ndefine H [G]", `recursive type "G" refers to itself (G -> H -> G)`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2776,7 +2780,7 @@ func TestCyclicDistinctRejected(t *testing.T) {
 			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
 				t.Fatalf("expected error containing %q, got:\n%s", tc.want, rep.Format())
 			}
-			if n := strings.Count(rep.Format(), "contains itself by value"); n != 1 {
+			if n := strings.Count(rep.Format(), "recursive type"); n != 1 {
 				t.Fatalf("expected exactly one cycle error, got %d:\n%s", n, rep.Format())
 			}
 		})
@@ -2784,6 +2788,11 @@ func TestCyclicDistinctRejected(t *testing.T) {
 	ok := checkSrc("define Meters int\ndefine Pair +[Meters, ?Meters]\n\nbind main = fn(): {\n\tlet m = Meters(3)\n\tprintln(\"${int(m)}\")\n}\n")
 	if ok.HasErrors() {
 		t.Fatalf("non-cyclic distincts should check cleanly, got:\n%s", ok.Format())
+	}
+	// Recursion through a struct that also holds data is the supported shape.
+	ok = checkSrc("define Tree struct [value: int, kids: [Tree]]\ndefine Forest [Tree]\n\nbind main = fn(): {\n\tlet f = Forest([Tree[value: 1, kids: []]])\n\tprintln(\"ok\")\n}\n")
+	if ok.HasErrors() {
+		t.Fatalf("struct-wrapped recursion should check cleanly, got:\n%s", ok.Format())
 	}
 }
 

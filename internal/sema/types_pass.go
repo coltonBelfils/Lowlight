@@ -1760,11 +1760,14 @@ func (a *Analyzer) resolveDistinctsAndEnums(mod *Module) {
 	a.rejectCyclicDistincts(mod)
 }
 
-// rejectCyclicDistincts reports `define` types whose base contains themselves by value
-// (`define A A`, `define A B` + `define B A`, `define A ?A`, `define A [3: A]`) and cuts the
-// cycle by setting the base to TypeInvalid, so later passes that walk Distinct.Base (IsPlain,
-// UnderlyingPrimitive, hashability, equality support, ...) cannot recurse forever. Heap
-// indirection (lists, sets, maps, pointers, refs) and structs end the walk.
+// rejectCyclicDistincts reports `define` types that refer to themselves and cuts the cycle by
+// setting the base to TypeInvalid, so later passes that walk Distinct.Base (IsPlain,
+// UnderlyingPrimitive, hashability, copy/eq support, codegen, ...) cannot recurse forever.
+//
+// By-value cycles (`define A A`, `define A B` + `define B A`, `define A ?A`, `define A [3: A]`)
+// would have infinite size. Cycles through lists, sets, maps, or pointers (`define Tree [Tree]`)
+// are finite but carry no data, so they are rejected too (author decision, LOW-266); a
+// recursive structure wraps itself in a struct or enum, which ends the walk here.
 func (a *Analyzer) rejectCyclicDistincts(mod *Module) {
 	for _, d := range mod.ActiveDecls() {
 		td, ok := d.(*ast.DistinctTypeDecl)
@@ -1775,45 +1778,72 @@ func (a *Analyzer) rejectCyclicDistincts(mod *Module) {
 		if !ok || dt.Base == nil || dt.Base == types.TypeInvalid {
 			continue
 		}
-		if path := distinctByValueCycle(dt, dt.Base, map[types.Type]bool{}, nil); path != nil {
-			names := []string{dt.Name}
-			for _, p := range path {
-				names = append(names, p.Name)
-			}
-			a.Rep.Errorf(td.Span, "recursive type %q contains itself by value (infinite size): %s", dt.Name, strings.Join(names, " -> "))
-			dt.Base = types.TypeInvalid
+		path, indirect := distinctSelfReference(dt, dt.Base, map[types.Type]bool{}, nil, false)
+		if path == nil {
+			continue
 		}
+		names := []string{dt.Name}
+		for _, p := range path {
+			names = append(names, p.Name)
+		}
+		chain := strings.Join(names, " -> ")
+		if indirect {
+			a.Rep.ErrorWithHint(td.Span,
+				fmt.Sprintf("recursive type %q refers to itself (%s); a `define` type cannot contain itself, even through a list, set, map, or pointer", dt.Name, chain),
+				fmt.Sprintf("wrap the recursion in a struct that also holds data, e.g. `define %s struct [value: int, children: [%s]]`", dt.Name, dt.Name))
+		} else {
+			a.Rep.Errorf(td.Span, "recursive type %q contains itself by value (infinite size): %s", dt.Name, chain)
+		}
+		dt.Base = types.TypeInvalid
 	}
 }
 
-// distinctByValueCycle reports the chain of distinct types leading from t back to target
-// through by-value containment, or nil if there is none.
-func distinctByValueCycle(target *types.Distinct, t types.Type, seen map[types.Type]bool, path []*types.Distinct) []*types.Distinct {
+// distinctSelfReference reports the chain of distinct types leading from t back to target,
+// and whether that chain passes through heap indirection, or nil if t never reaches target.
+// User structs and enums end the walk.
+func distinctSelfReference(target *types.Distinct, t types.Type, seen map[types.Type]bool, path []*types.Distinct, indirect bool) ([]*types.Distinct, bool) {
 	if t == nil || seen[t] {
-		return nil
+		return nil, false
 	}
+	seen[t] = true
+	var next []types.Type
+	nextIndirect := indirect
 	switch tt := t.(type) {
 	case *types.Distinct:
 		if tt == target {
-			return append(path, tt)
+			return append(path, tt), indirect
 		}
-		seen[t] = true
-		return distinctByValueCycle(target, tt.Base, seen, append(path, tt))
+		return distinctSelfReference(target, tt.Base, seen, append(path, tt), indirect)
 	case *types.Optional:
-		seen[t] = true
-		return distinctByValueCycle(target, tt.Elem, seen, path)
+		next = []types.Type{tt.Elem}
 	case *types.StackArray:
-		seen[t] = true
-		return distinctByValueCycle(target, tt.Elem, seen, path)
+		next = []types.Type{tt.Elem}
 	case *types.Tuple:
-		seen[t] = true
-		for _, e := range tt.Elems {
-			if p := distinctByValueCycle(target, e, seen, path); p != nil {
-				return p
-			}
+		next = tt.Elems
+	case *types.Vector:
+		next, nextIndirect = []types.Type{tt.Elem}, true
+	case *types.Set:
+		next, nextIndirect = []types.Type{tt.Elem}, true
+	case *types.Map:
+		next, nextIndirect = []types.Type{tt.Key, tt.Value}, true
+	case *types.Ptr:
+		next, nextIndirect = []types.Type{tt.Elem}, true
+	case *types.Ref:
+		next, nextIndirect = []types.Type{tt.Elem}, true
+	case *types.Struct:
+		switch tt.Lang {
+		case "list", "set", "map":
+			next, nextIndirect = tt.TypeArgs, true
+		case "array":
+			next = tt.TypeArgs
 		}
 	}
-	return nil
+	for _, e := range next {
+		if p, ind := distinctSelfReference(target, e, seen, path, nextIndirect); p != nil {
+			return p, ind
+		}
+	}
+	return nil, false
 }
 
 func (a *Analyzer) resolveInterfaces(mod *Module) {
