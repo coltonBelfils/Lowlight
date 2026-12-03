@@ -91,7 +91,15 @@ func (fl *funcLowerer) lowerWhileExpr(we *ast.WhileExpr, needValue bool) Expr {
 		}
 	}
 
+	// A void loop's `else` must not run after `while <-`; value loops already use hasValSlot.
+	var brokeFlag *Local
+	if we.Else != nil && (resSlot == nil || hasValSlot == nil) {
+		brokeFlag = fl.allocSlot("_ll_while_broke", types.TypeBool)
+		fl.emit(&InstrAssign{Dst: NewLocalExpr(brokeFlag), Expr: NewLitBool(false)})
+		fl.pendingLoopBreakFlag, fl.pendingLoopBreakTarget = brokeFlag, inf.TargetID
+	}
 	fl.lowerLoopDriver(we.Kind, we.CondOrIter, we.RangeEnd, we.Inclusive, sym1, sym2, loc1, loc2, inf.TargetID, exitLbl, contLbl, resSlot, hasValSlot, loopElemTy, isWhileNoElse, bodyRunner)
+	fl.pendingLoopBreakFlag = nil
 
 	if we.Else != nil {
 		if resSlot != nil && hasValSlot != nil {
@@ -114,8 +122,11 @@ func (fl *funcLowerer) lowerWhileExpr(we *ast.WhileExpr, needValue bool) Expr {
 			elseBranch := fl.popInstrBuf()
 			fl.emit(NewInstrIf(&ExprUnary{Op: token.KwNot, Operand: NewLocalExpr(hasValSlot), Typ: types.TypeBool}, elseBranch, nil))
 		} else {
+			fl.pushInstrBuf()
 			fl.lowerVoidExpr(we.Else)
 			fl.flushStmtTemps()
+			elseInstrs := fl.popInstrBuf()
+			fl.emit(NewInstrIf(&ExprUnary{Op: token.KwNot, Operand: NewLocalExpr(brokeFlag), Typ: types.TypeBool}, elseInstrs, nil))
 		}
 	}
 
@@ -283,8 +294,17 @@ func (fl *funcLowerer) lowerForExpr(fe *ast.ForExpr, needValue bool) Expr {
 		}
 	}
 
+	// `else` runs only when the loop finishes without `for <-`; the driver uses one exit
+	// label for both, so record breaks in a flag.
+	var brokeFlag *Local
+	if fe.Else != nil {
+		brokeFlag = fl.allocSlot("_ll_for_broke", types.TypeBool)
+		fl.emit(&InstrAssign{Dst: NewLocalExpr(brokeFlag), Expr: NewLitBool(false)})
+		fl.pendingLoopBreakFlag, fl.pendingLoopBreakTarget = brokeFlag, inf.TargetID
+	}
 	fl.lowerLoopDriver(fe.Kind, fe.CondOrIter, fe.RangeEnd, fe.Inclusive, sym1, sym2, loc1, loc2, inf.TargetID, exitLbl, contLbl, colSlot, nil, elemTy, false, bodyRunner)
-	fl.lowerForElse(fe, needValue, colSlot)
+	fl.pendingLoopBreakFlag = nil
+	fl.lowerForElseGuarded(fe, needValue, colSlot, brokeFlag)
 
 	if colSlot != nil {
 		return NewLocalExpr(colSlot)
@@ -456,6 +476,22 @@ func (fl *funcLowerer) lowerFixedCollectComptimeFor(inf *sema.ExprInfo, uf *sema
 	fl.emit(&InstrLabel{Name: exitLbl})
 }
 
+// lowerForElseGuarded lowers a runtime loop's `else`, skipping it when `brokeFlag` (set by
+// `for <-`) is true. Comptime-unrolled loops place `else` before their exit label instead.
+func (fl *funcLowerer) lowerForElseGuarded(fe *ast.ForExpr, needValue bool, colSlot *Local, brokeFlag *Local) {
+	if fe.Else == nil {
+		return
+	}
+	if brokeFlag == nil {
+		fl.lowerForElse(fe, needValue, colSlot)
+		return
+	}
+	fl.pushInstrBuf()
+	fl.lowerForElse(fe, needValue, colSlot)
+	elseInstrs := fl.popInstrBuf()
+	fl.emit(NewInstrIf(&ExprUnary{Op: token.KwNot, Operand: NewLocalExpr(brokeFlag), Typ: types.TypeBool}, elseInstrs, nil))
+}
+
 func (fl *funcLowerer) lowerForElse(fe *ast.ForExpr, needValue bool, colSlot *Local) {
 	if fe.Else == nil {
 		return
@@ -464,9 +500,17 @@ func (fl *funcLowerer) lowerForElse(fe *ast.ForExpr, needValue bool, colSlot *Lo
 		var isEmptyCond Expr
 		switch types.CollView(colSlot.Type).(type) {
 		case *types.Vector, *types.Set, *types.Map:
+			// Set/Map fields are emitted under their C names (`ll_len`); use the
+			// declared field's CName rather than the Lowlight name.
+			lenName := "len"
+			if st, ok := colSlot.Type.(*types.Struct); ok {
+				if f, _ := st.FieldByName("len"); f != nil && f.CName != "" {
+					lenName = f.CName
+				}
+			}
 			isEmptyCond = &ExprBinary{
 				Op:    token.Eq,
-				Left:  &ExprField{Base: NewLocalExpr(colSlot), FieldName: "len", Typ: types.TypeInt},
+				Left:  &ExprField{Base: NewLocalExpr(colSlot), FieldName: lenName, Typ: types.TypeInt},
 				Right: NewLitInt(0, false, types.TypeInt),
 				Typ:   types.TypeBool,
 			}
@@ -536,6 +580,9 @@ func (fl *funcLowerer) lowerLoopDriver(
 
 	emitBodyIteration := func(stepInit []Instr, stepAdv []Instr, whileCond any) {
 		forScope := fl.pushScope(targetID, exitLbl, contLbl, resSlot, hasValSlot, false)
+		if fl.pendingLoopBreakFlag != nil && fl.pendingLoopBreakTarget == targetID {
+			forScope.breakFlag, fl.pendingLoopBreakFlag = fl.pendingLoopBreakFlag, nil
+		}
 		forScope.isCollecting = resSlot != nil && hasValSlot == nil
 		forScope.loopElemTy = loopElemTy
 		forScope.isForNoElse = isForNoElse
@@ -621,6 +668,9 @@ func (fl *funcLowerer) lowerLoopDriver(
 	switch kind {
 	case ast.ForCond:
 		forScope := fl.pushScope(targetID, exitLbl, contLbl, resSlot, hasValSlot, false)
+		if fl.pendingLoopBreakFlag != nil && fl.pendingLoopBreakTarget == targetID {
+			forScope.breakFlag, fl.pendingLoopBreakFlag = fl.pendingLoopBreakFlag, nil
+		}
 		forScope.isCollecting = resSlot != nil && hasValSlot == nil
 		forScope.loopElemTy = loopElemTy
 		forScope.isForNoElse = isForNoElse
@@ -1170,6 +1220,24 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 								Right: NewLitInt64(vr.Value),
 								Typ:   types.TypeBool,
 							}
+						} else if optScrut, isOpt := si.scrutTy.(*types.Optional); isOpt && !isOptionalType(fl.info(p.Expr).Type) {
+							// A `T` value pattern on a `?T` subject (`match(o?): when 3:`) matches
+							// when the optional holds a value equal to it (SPECIFICATION.md §6.5).
+							hasVal := fl.allocSlot("_ll_mopt", types.TypeBool)
+							fl.assignLocal(hasVal, optHasValueExpr(si.scrutValExpr, optScrut))
+							fl.pushInstrBuf()
+							// lowerExprRead applies sema's implicit `T -> ?T` wrap; compare the `T` inside.
+							pExpr := fl.lowerExprRead(p.Expr)
+							if w, ok := pExpr.(*ExprWrapOptional); ok {
+								pExpr = w.Value
+							} else if isOptionalType(pExpr.Type()) {
+								pExpr = optUnwrapValExpr(pExpr, optScrut)
+							}
+							fl.assignLocal(hasVal, fl.buildEqualityExpr(optScrut.Elem, optUnwrapValExpr(si.scrutValExpr, optScrut), pExpr, false))
+							fl.flushStmtTemps()
+							eqInstrs := fl.popInstrBuf()
+							fl.emit(NewInstrIf(NewLocalExpr(hasVal), eqInstrs, nil))
+							slotCond = NewLocalExpr(hasVal)
 						} else {
 							pExpr := fl.lowerExprRead(p.Expr)
 							if fl.info(p.Expr).WrapOptional {
@@ -1179,7 +1247,20 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 							slotCond = fl.buildEqualityExpr(si.scrutTy, si.scrutValExpr, pExpr, false)
 						}
 					case *ast.ContainsPattern:
-						slotCond = fl.lowerContainsPattern(p, fl.bm.ContainsPatterns[p], si.scrutValExpr)
+						cinfo := fl.bm.ContainsPatterns[p]
+						if optScrut, isOpt := si.scrutTy.(*types.Optional); isOpt && cinfo != nil && cinfo.UnwrapOptional {
+							// `?T` subject, container of `T`: matches only when there is a value.
+							hasVal := fl.allocSlot("_ll_mopt", types.TypeBool)
+							fl.assignLocal(hasVal, optHasValueExpr(si.scrutValExpr, optScrut))
+							fl.pushInstrBuf()
+							fl.assignLocal(hasVal, fl.lowerContainsPattern(p, cinfo, optUnwrapValExpr(si.scrutValExpr, optScrut)))
+							fl.flushStmtTemps()
+							inInstrs := fl.popInstrBuf()
+							fl.emit(NewInstrIf(NewLocalExpr(hasVal), inInstrs, nil))
+							slotCond = NewLocalExpr(hasVal)
+						} else {
+							slotCond = fl.lowerContainsPattern(p, cinfo, si.scrutValExpr)
+						}
 					case *ast.MethodPattern:
 						if vp := fl.bm.BareVariantPatterns[p]; vp != nil {
 							slotCond = variantTagCond(vp)
@@ -2901,4 +2982,9 @@ func (fl *funcLowerer) lowerResultFallback(b *ast.BinaryExpr, en *types.Enum, re
 
 	fl.emit(NewInstrIf(resultIsValueExpr(NewLocalExpr(resultSlot), en), thenBuf, elseBuf))
 	return NewLocalExpr(resSlot)
+}
+
+func isOptionalType(t types.Type) bool {
+	_, ok := t.(*types.Optional)
+	return ok
 }

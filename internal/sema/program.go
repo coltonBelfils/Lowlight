@@ -382,13 +382,16 @@ const (
 
 // ContainsInfo stores semantic resolution results for `*ast.ContainsPattern`.
 type ContainsInfo struct {
-	Kind          ContainsKind
-	ContainerType types.Type
-	ElemType      types.Type
-	WrapOptional  bool
-	TargetFunc    *FuncInstance
-	InterfaceMeth *types.InterfaceMethod
-	BoxInterface  *types.Interface
+	Kind           ContainsKind
+	ContainerType  types.Type
+	ElemType       types.Type
+	WrapOptional   bool
+	// UnwrapOptional: the subject is `?T` and the container holds `T`; the pattern matches
+	// when the subject has a value the container contains (SPECIFICATION.md §6.5).
+	UnwrapOptional bool
+	TargetFunc     *FuncInstance
+	InterfaceMeth  *types.InterfaceMethod
+	BoxInterface   *types.Interface
 }
 
 // MethodPatternInfo stores semantic resolution results for `*ast.MethodPattern`.

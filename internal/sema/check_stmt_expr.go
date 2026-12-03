@@ -3089,6 +3089,9 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 			fc.a.Rep.Errorf(u.Span, "cannot use bare `for <-` inside %s-collecting `comptime for` (provide a full %s value)", tgt.collectFixedTarget.String(), tgt.collectFixedTarget.String())
 		} else if tgt.kind == cfFunc && tgt.isInferredFunc {
 			tgt.hasVoidUnwind = true
+		} else if isBreakCollect {
+			// Bare `for <-` in a collecting loop stops it and keeps what has been collected
+			// so far (SPECIFICATION.md §6.4).
 		} else if !isCont && exp != nil && !exp.Equals(types.TypeVoid) {
 			fc.a.Rep.Errorf(u.Span, "unwind `%s` requires a value of type %s", u.TargetName(), exp.String())
 		}
@@ -8943,7 +8946,12 @@ func (fc *funcChecker) checkMatchPattern(pat ast.Pattern, scrutTy types.Type, en
 			case *ast.ArrayLit:
 				expect = &types.StackArray{Size: 1, Elem: scrutTy}
 			case *ast.SetLit:
-				expect = fc.a.setType(scrutTy, p.Span)
+				// Sets cannot hold `?T`; an optional subject tests its value against `#[T]`.
+				elemTy := scrutTy
+				if opt, isOpt := scrutTy.(*types.Optional); isOpt {
+					elemTy = opt.Elem
+				}
+				expect = fc.a.setType(elemTy, p.Span)
 			}
 		}
 		contTy := fc.checkExprExpect(p.Container, expect, true)
@@ -9174,6 +9182,8 @@ func (fc *funcChecker) resolveContainsPattern(p *ast.ContainsPattern, contTy, sc
 
 	if opt, isOpt := info.ElemType.(*types.Optional); isOpt && scrutTy.Equals(opt.Elem) {
 		info.WrapOptional = true
+	} else if sOpt, isOpt := scrutTy.(*types.Optional); isOpt && sOpt.Elem.Equals(info.ElemType) {
+		info.UnwrapOptional = true
 	} else if !scrutTy.Equals(info.ElemType) {
 		fc.a.Rep.Errorf(p.Span, "type mismatch in `when in` pattern: container holds `%s`, cannot test value of type `%s`", info.ElemType.String(), scrutTy.String())
 		return nil, false

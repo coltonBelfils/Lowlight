@@ -176,3 +176,62 @@ bind GetOnly.get = fn(self, i: int) ?int: self.xs.get(i)
 		})
 	}
 }
+
+// LOW-50: read-only indexing into user types (Indexable / KeyIndexable with Resource
+// elements, directly and through the interfaces) must free the fresh `.get()` /
+// `.must_get()` results.
+func TestCustomIndexableResourceReadsDontLeak(t *testing.T) {
+	t.Parallel()
+	src := `
+define Seq struct [
+    xs: [string],
+]
+
+bind Seq.len = fn(self) int: self.xs.len()
+bind Seq.get = fn(self, i: int) ?string: self.xs.get(i)
+bind Seq.must_get = fn(self, i: int) string: self.xs.must_get(i)
+
+define Names struct [
+    m: #[string: string],
+]
+
+bind Names.len = fn(self) int: self.m.len()
+bind Names.has = fn(self, k: string) bool: self.m.has(k)
+bind Names.get = fn(self, k: string) ?string: self.m.get(k)
+bind Names.must_get = fn(self, k: string) string: self.m.must_get(k)
+
+bind via_iface = fn(c: Indexable[string]) int: c[0].len() + (c.get(1) ?? "").len()
+bind via_key_iface = fn(c: KeyIndexable[string, string]) int: c["a"].len() + (c.get("b") ?? "").len()
+
+bind takes = fn(s: string) int: s.len()
+
+bind main = fn(): {
+    let seq = Seq[xs: ["hello", "world"]]
+    let n1 = seq[0].len()
+    let n2 = (seq.get(1) ?? "").len()
+    println(seq[1])
+    let names = Names[m: #["a": "alpha", "b": "beta"]]
+    let n3 = names["a"].len()
+    let n4 = (names.get("b") ?? "").len()
+    println(names["b"])
+    let n5 = via_iface(seq)
+    let n6 = via_key_iface(names)
+    if(seq.get(0) as s): println(s)
+    let _ = seq[0]
+    let _ = names["a"]
+    let first = seq[0]
+    let up = first.to_upper()
+    let total = takes(seq[1]) + takes(names["b"])
+    let pick = match(seq[0]):
+        when "hello": 1
+        default: 0
+    println("${up} ${total} ${pick}")
+    println("${n1} ${n2} ${n3} ${n4} ${n5} ${n6}")
+}
+`
+	out := runInlineStrict(t, "custom_indexable_no_leak", src, false)
+	want := "world\nbeta\nhello\nHELLO 9 1\n5 5 5 4 10 9\n"
+	if out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"lowlight/internal/diag"
 	"lowlight/internal/sema"
@@ -2746,5 +2747,63 @@ bind main = fn(): {
 	}
 	if lineA == lineB {
 		t.Fatalf("expected distinct @derive lines for TagA (%d) and TagB (%d), got:\n%s", lineA, lineB, rep.Format())
+	}
+}
+
+// LOW-43: distinct types that contain themselves by value are rejected instead of sending
+// later passes into unbounded recursion.
+func TestCyclicDistinctRejected(t *testing.T) {
+	cases := []struct {
+		name, decls, want string
+	}{
+		{"self", "define A A", `"A" contains itself by value (infinite size): A -> A`},
+		{"mutual", "define A B\ndefine B A", `"A" contains itself by value (infinite size): A -> B -> A`},
+		{"optional", "define A ?A", `"A" contains itself by value (infinite size): A -> A`},
+		{"array_tuple", "define A [3: B]\ndefine B +[int, A]", `"A" contains itself by value (infinite size): A -> B -> A`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan *diag.Reporter, 1)
+			go func() {
+				done <- checkSrc(tc.decls + "\n\nbind main = fn(): {\n\tprintln(\"x\")\n}\n")
+			}()
+			var rep *diag.Reporter
+			select {
+			case rep = <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("check did not finish (cycle not cut)")
+			}
+			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("expected error containing %q, got:\n%s", tc.want, rep.Format())
+			}
+			if n := strings.Count(rep.Format(), "contains itself by value"); n != 1 {
+				t.Fatalf("expected exactly one cycle error, got %d:\n%s", n, rep.Format())
+			}
+		})
+	}
+	ok := checkSrc("define Meters int\ndefine Pair +[Meters, ?Meters]\n\nbind main = fn(): {\n\tlet m = Meters(3)\n\tprintln(\"${int(m)}\")\n}\n")
+	if ok.HasErrors() {
+		t.Fatalf("non-cyclic distincts should check cleanly, got:\n%s", ok.Format())
+	}
+}
+
+// LOW-36: bare `for <-` is allowed in a collecting loop (it keeps what was collected); it is
+// still rejected in struct/tuple/array-collecting `comptime for`.
+func TestCollectingForBreakBareAllowed(t *testing.T) {
+	ok := checkSrc(`
+bind main = fn(): {
+	let xs = for(n in 0..10) [int]: {
+		if(n == 3): for <-
+		n
+	}
+	let s = for(n in 0..10) #[int]: {
+		if(n == 3): for <-
+		n
+	} else: #[0]
+	println("${xs.len()} ${s.len()}")
+}
+`)
+	if ok.HasErrors() {
+		t.Fatalf("bare for <- in a collecting loop should check cleanly, got:\n%s", ok.Format())
 	}
 }

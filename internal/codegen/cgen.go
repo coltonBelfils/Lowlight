@@ -2201,6 +2201,12 @@ func canCopyVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool) bo
 	if prog.Checked.LookupConcreteMethod(t, "copy") != nil {
 		return true
 	}
+	// Recursive types (`define Tree [Tree]`) reach themselves again through heap
+	// indirection; assume copyable on revisit so the answer depends on the other parts.
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
 	switch v := t.(type) {
 	case *types.Primitive:
 		return v.Kind == types.PrimString

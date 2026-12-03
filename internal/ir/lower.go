@@ -261,6 +261,10 @@ type mirScope struct {
 	isForNoElse        bool
 	isFunc             bool
 	ownedLocals        []*Local
+
+	// breakFlag, when set, is assigned true by any break (`for <-` / `while <-` / labeled)
+	// that leaves this loop, so a following `else` can tell a break from normal completion.
+	breakFlag *Local
 }
 
 func lambdaHasComptimeOnly(li *sema.LambdaInfo) bool {
@@ -284,6 +288,11 @@ type funcLowerer struct {
 	tc            *typeCollector
 	release       bool
 	registerThunk *thunkRegistry
+
+	// pendingLoopBreakFlag is handed to the loop scope lowerLoopDriver pushes for target
+	// pendingLoopBreakTarget (keyed so loops lowered inside the header can't take it).
+	pendingLoopBreakFlag   *Local
+	pendingLoopBreakTarget int
 
 	locals        []*Local
 	symLocals     map[*sema.Symbol]*Local
@@ -1671,6 +1680,9 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 
 	// Break / block / if / match / label exit: drop all scopes down to `targetIdx` inclusive,
 	// because `tgt.breakLabel` sits immediately AFTER `tgt` has exited!
+	if tgt.breakFlag != nil {
+		fl.emit(&InstrAssign{Dst: NewLocalExpr(tgt.breakFlag), Expr: NewLitBool(true)})
+	}
 	fl.emitDropsDownTo(targetIdx)
 	fl.usedLabels[tgt.breakLabel] = true
 	fl.emit(&InstrGoto{Label: tgt.breakLabel})

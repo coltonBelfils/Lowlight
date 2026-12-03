@@ -1757,6 +1757,63 @@ func (a *Analyzer) resolveDistinctsAndEnums(mod *Module) {
 			}
 		}
 	}
+	a.rejectCyclicDistincts(mod)
+}
+
+// rejectCyclicDistincts reports `define` types whose base contains themselves by value
+// (`define A A`, `define A B` + `define B A`, `define A ?A`, `define A [3: A]`) and cuts the
+// cycle by setting the base to TypeInvalid, so later passes that walk Distinct.Base (IsPlain,
+// UnderlyingPrimitive, hashability, equality support, ...) cannot recurse forever. Heap
+// indirection (lists, sets, maps, pointers, refs) and structs end the walk.
+func (a *Analyzer) rejectCyclicDistincts(mod *Module) {
+	for _, d := range mod.ActiveDecls() {
+		td, ok := d.(*ast.DistinctTypeDecl)
+		if !ok {
+			continue
+		}
+		dt, ok := mod.Types[td.Name].(*types.Distinct)
+		if !ok || dt.Base == nil || dt.Base == types.TypeInvalid {
+			continue
+		}
+		if path := distinctByValueCycle(dt, dt.Base, map[types.Type]bool{}, nil); path != nil {
+			names := []string{dt.Name}
+			for _, p := range path {
+				names = append(names, p.Name)
+			}
+			a.Rep.Errorf(td.Span, "recursive type %q contains itself by value (infinite size): %s", dt.Name, strings.Join(names, " -> "))
+			dt.Base = types.TypeInvalid
+		}
+	}
+}
+
+// distinctByValueCycle reports the chain of distinct types leading from t back to target
+// through by-value containment, or nil if there is none.
+func distinctByValueCycle(target *types.Distinct, t types.Type, seen map[types.Type]bool, path []*types.Distinct) []*types.Distinct {
+	if t == nil || seen[t] {
+		return nil
+	}
+	switch tt := t.(type) {
+	case *types.Distinct:
+		if tt == target {
+			return append(path, tt)
+		}
+		seen[t] = true
+		return distinctByValueCycle(target, tt.Base, seen, append(path, tt))
+	case *types.Optional:
+		seen[t] = true
+		return distinctByValueCycle(target, tt.Elem, seen, path)
+	case *types.StackArray:
+		seen[t] = true
+		return distinctByValueCycle(target, tt.Elem, seen, path)
+	case *types.Tuple:
+		seen[t] = true
+		for _, e := range tt.Elems {
+			if p := distinctByValueCycle(target, e, seen, path); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
 }
 
 func (a *Analyzer) resolveInterfaces(mod *Module) {
