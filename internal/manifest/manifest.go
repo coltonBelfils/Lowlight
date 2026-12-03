@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"lowlight/internal/stdembed"
 )
 
 const (
@@ -673,24 +675,48 @@ func DiscoverProject(startPath string) (*ProjectContext, error) {
 	return ctx, nil
 }
 
-// FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
-// (`SPECIFICATION.md §12.1`).
-func FindStdDir(explicitRoot, startDir string) string {
-	isStdDir := func(dir string) bool {
-		if dir == "" {
-			return false
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core", "core.ll")); err == nil && !st.IsDir() {
-			return true
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core", "interfaces.ll")); err == nil && !st.IsDir() {
-			return true
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core.ll")); err == nil && !st.IsDir() {
-			return true
-		}
+// IsStdDir reports whether dir looks like a Lowlight `std/` tree (it has std/core).
+func IsStdDir(dir string) bool {
+	if dir == "" {
 		return false
 	}
+	if st, err := os.Stat(filepath.Join(dir, "core", "core.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "core", "interfaces.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "core.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	return false
+}
+
+// FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
+// (`SPECIFICATION.md §12.1`). A std/ on disk always wins (LOWLIGHT_STD, LOWLIGHT_ROOT, the
+// explicit root, then searching up from startDir, the working directory and the executable),
+// so editing std in a checkout is never shadowed; only when none exists does it fall back to
+// the std embedded in this binary, extracted under DefaultCacheRoot().
+func FindStdDir(explicitRoot, startDir string) string {
+	local := FindLocalStdDir(explicitRoot, startDir)
+	if IsStdDir(local) {
+		return local
+	}
+	if dir, err := EmbeddedStdDir(); err == nil {
+		return dir
+	}
+	return local
+}
+
+// EmbeddedStdDir extracts (once per std version) and returns the std embedded in this binary.
+func EmbeddedStdDir() (string, error) {
+	return stdembed.Dir(DefaultCacheRoot())
+}
+
+// FindLocalStdDir is FindStdDir without the embedded fallback: the std/ found on disk, or
+// `<explicitRoot>/std` (which may not exist) when there is none.
+func FindLocalStdDir(explicitRoot, startDir string) string {
+	isStdDir := IsStdDir
 	searchUp := func(from string) string {
 		dir := from
 		for dir != "" {

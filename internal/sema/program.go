@@ -874,10 +874,7 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 
 	stdDir := opts.StdDir
 	if stdDir == "" {
-		stdDir = manifest.FindStdDir(opts.ProjectRoot, entryDir)
-		if stdDir == "" || !dirExists(stdDir) {
-			stdDir = findStdDir(projectRoot, entryDir)
-		}
+		stdDir = resolveStdDir(opts.ProjectRoot, projectRoot, entryDir)
 	}
 	if absStd, err := filepath.Abs(stdDir); err == nil {
 		stdDir = absStd
@@ -1123,6 +1120,27 @@ func findProjectRoot(startDir string) string {
 		}
 	}
 	return startDir
+}
+
+// resolveStdDir picks the std/ to compile against when none was given: a std/ on disk first
+// (manifest lookup, then the project root), and only then the std embedded in the binary.
+// The IDE cache re-runs it to detect a changed std, so it must stay deterministic.
+func resolveStdDir(explicitRoot, projectRoot, entryDir string) string {
+	stdDir := manifest.FindLocalStdDir(explicitRoot, entryDir)
+	if manifest.IsStdDir(stdDir) {
+		return stdDir
+	}
+	alt := findStdDir(projectRoot, entryDir)
+	if manifest.IsStdDir(alt) {
+		return alt
+	}
+	if emb, err := manifest.EmbeddedStdDir(); err == nil {
+		return emb
+	}
+	if stdDir == "" || !dirExists(stdDir) {
+		return alt
+	}
+	return stdDir
 }
 
 func findStdDir(projectRoot, startDir string) string {

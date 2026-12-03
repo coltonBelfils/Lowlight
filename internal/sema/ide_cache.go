@@ -434,7 +434,7 @@ func ideEntryValid(ent *ideProgEntry, overlays map[string]string) bool {
 		return false
 	}
 	if ent.key.stdDirOpt == "" {
-		if findStdDir(curRoot, startDir) != ent.resolvedStdDir {
+		if normCleanAbs(resolveStdDir(ent.key.projectRoot, curRoot, startDir)) != ent.resolvedStdDir {
 			return false
 		}
 	}
