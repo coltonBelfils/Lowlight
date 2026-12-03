@@ -41,6 +41,9 @@ func runCLI(args []string) int {
 		fmt.Printf("lowlight %s (v1.0 specification, %s)\n", driver.Version, backendDesc)
 		return 0
 
+	case "env":
+		return runEnv(rest, os.Stdout, os.Stderr)
+
 	case "check":
 		opts, _, err := parseCommonFlags(rest, false, false, true)
 		if err != nil {
@@ -653,6 +656,7 @@ Tooling:
   lowlight fmt       [-w] [--check] [--indent tabs|spaces] [--tab-width N] [--line-width N] [<path...>]
   lowlight doc       [-o <dir>] [--format html|md] [--check-links] [<path...>]
   lowlight lsp       [--stdio] [--log <file>]
+  lowlight env       [--json] [<path>]   show the toolchain and which std/ a build of <path> uses
   lowlight version
   lowlight help
 

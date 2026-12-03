@@ -36,31 +36,46 @@ func load() {
 		return
 	}
 	srcFS = sub
-	err = fs.WalkDir(srcFS, ".", func(p string, d fs.DirEntry, err error) error {
+	treeHash, files, initErr = hashTree(srcFS)
+}
+
+// hashTree is the content hash both of the embedded tree and of a std/ on disk: SHA-256 over
+// the sorted .ll paths (slash-separated, relative to the std root) and their contents.
+func hashTree(fsys fs.FS) (string, []string, error) {
+	var paths []string
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(p, ".ll") {
-			files = append(files, p)
+		if d.IsDir() && p != "." && strings.HasPrefix(d.Name(), ".") {
+			return fs.SkipDir
+		}
+		if !d.IsDir() && strings.HasSuffix(p, ".ll") && !strings.HasPrefix(d.Name(), ".") {
+			paths = append(paths, p)
 		}
 		return nil
 	})
 	if err != nil {
-		initErr = err
-		return
+		return "", nil, err
 	}
-	sort.Strings(files)
+	sort.Strings(paths)
 	h := sha256.New()
-	for _, p := range files {
-		data, err := fs.ReadFile(srcFS, p)
+	for _, p := range paths {
+		data, err := fs.ReadFile(fsys, p)
 		if err != nil {
-			initErr = err
-			return
+			return "", nil, err
 		}
 		fmt.Fprintf(h, "%s\x00%d\x00", p, len(data))
 		h.Write(data)
 	}
-	treeHash = hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), paths, nil
+}
+
+// HashDir hashes a std/ directory on disk the same way as Hash, so a checkout can be
+// compared with the embedded std.
+func HashDir(dir string) (string, error) {
+	h, _, err := hashTree(os.DirFS(dir))
+	return h, err
 }
 
 // Hash returns the SHA-256 of the embedded std tree (paths and contents of its .ll files).

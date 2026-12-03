@@ -1126,21 +1126,46 @@ func findProjectRoot(startDir string) string {
 // (manifest lookup, then the project root), and only then the std embedded in the binary.
 // The IDE cache re-runs it to detect a changed std, so it must stay deterministic.
 func resolveStdDir(explicitRoot, projectRoot, entryDir string) string {
-	stdDir := manifest.FindLocalStdDir(explicitRoot, entryDir)
-	if manifest.IsStdDir(stdDir) {
-		return stdDir
+	dir, _ := resolveStdDirSource(explicitRoot, projectRoot, entryDir)
+	return dir
+}
+
+func resolveStdDirSource(explicitRoot, projectRoot, entryDir string) (string, manifest.StdSource) {
+	stdDir, src := manifest.FindLocalStdDirSource(explicitRoot, entryDir)
+	if src != manifest.StdNotFound {
+		return stdDir, src
 	}
-	alt := findStdDir(projectRoot, entryDir)
-	if manifest.IsStdDir(alt) {
-		return alt
+	if alt := findStdDir(projectRoot, entryDir); manifest.IsStdDir(alt) {
+		return alt, manifest.StdFromRoot
 	}
 	if emb, err := manifest.EmbeddedStdDir(); err == nil {
-		return emb
+		return emb, manifest.StdFromEmbedded
 	}
-	if stdDir == "" || !dirExists(stdDir) {
-		return alt
+	return stdDir, manifest.StdNotFound
+}
+
+// ResolveStd reports the std/ directory `lowlight check` would use for entryPath (a file or
+// directory) with no explicit std or project root, and how it was found. For `lowlight env`.
+func ResolveStd(entryPath string) (string, manifest.StdSource) {
+	absEntry, err := filepath.Abs(entryPath)
+	if err != nil {
+		absEntry = entryPath
 	}
-	return stdDir
+	entryDir := absEntry
+	if st, err := os.Stat(absEntry); err != nil || !st.IsDir() {
+		entryDir = filepath.Dir(absEntry)
+	}
+	projectRoot := ""
+	if ctx, err := manifest.DiscoverProject(absEntry); err == nil && ctx != nil && ctx.RootDir() != "" {
+		projectRoot = ctx.RootDir()
+	} else {
+		projectRoot = findProjectRoot(entryDir)
+	}
+	dir, src := resolveStdDirSource("", projectRoot, entryDir)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return dir, src
 }
 
 func findStdDir(projectRoot, startDir string) string {

@@ -692,20 +692,40 @@ func IsStdDir(dir string) bool {
 	return false
 }
 
+// StdSource says how a std/ directory was found.
+type StdSource string
+
+const (
+	StdFromEnvStd   StdSource = "LOWLIGHT_STD"
+	StdFromEnvRoot  StdSource = "LOWLIGHT_ROOT"
+	StdFromRoot     StdSource = "project root"
+	StdFromSearch   StdSource = "search up from the source"
+	StdFromCwd      StdSource = "search up from the working directory"
+	StdFromExe      StdSource = "search up from the lowlight executable"
+	StdFromEmbedded StdSource = "embedded in the lowlight binary"
+	StdNotFound     StdSource = "not found"
+)
+
 // FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
 // (`SPECIFICATION.md §12.1`). A std/ on disk always wins (LOWLIGHT_STD, LOWLIGHT_ROOT, the
 // explicit root, then searching up from startDir, the working directory and the executable),
 // so editing std in a checkout is never shadowed; only when none exists does it fall back to
 // the std embedded in this binary, extracted under DefaultCacheRoot().
 func FindStdDir(explicitRoot, startDir string) string {
-	local := FindLocalStdDir(explicitRoot, startDir)
-	if IsStdDir(local) {
-		return local
+	dir, _ := FindStdDirSource(explicitRoot, startDir)
+	return dir
+}
+
+// FindStdDirSource is FindStdDir that also reports how the directory was found.
+func FindStdDirSource(explicitRoot, startDir string) (string, StdSource) {
+	local, src := FindLocalStdDirSource(explicitRoot, startDir)
+	if src != StdNotFound {
+		return local, src
 	}
 	if dir, err := EmbeddedStdDir(); err == nil {
-		return dir
+		return dir, StdFromEmbedded
 	}
-	return local
+	return local, StdNotFound
 }
 
 // EmbeddedStdDir extracts (once per std version) and returns the std embedded in this binary.
@@ -716,12 +736,18 @@ func EmbeddedStdDir() (string, error) {
 // FindLocalStdDir is FindStdDir without the embedded fallback: the std/ found on disk, or
 // `<explicitRoot>/std` (which may not exist) when there is none.
 func FindLocalStdDir(explicitRoot, startDir string) string {
-	isStdDir := IsStdDir
+	dir, _ := FindLocalStdDirSource(explicitRoot, startDir)
+	return dir
+}
+
+// FindLocalStdDirSource is FindLocalStdDir that also reports how the directory was found
+// (StdNotFound with `<explicitRoot>/std` when there is none on disk).
+func FindLocalStdDirSource(explicitRoot, startDir string) (string, StdSource) {
 	searchUp := func(from string) string {
 		dir := from
 		for dir != "" {
 			cand := filepath.Join(dir, "std")
-			if isStdDir(cand) {
+			if IsStdDir(cand) {
 				return cand
 			}
 			parent := filepath.Dir(dir)
@@ -732,36 +758,36 @@ func FindLocalStdDir(explicitRoot, startDir string) string {
 		}
 		return ""
 	}
-	if env := os.Getenv("LOWLIGHT_STD"); isStdDir(env) {
-		return env
+	if env := os.Getenv("LOWLIGHT_STD"); IsStdDir(env) {
+		return env, StdFromEnvStd
 	}
 	if env := os.Getenv("LOWLIGHT_ROOT"); env != "" {
-		if cand := filepath.Join(env, "std"); isStdDir(cand) {
-			return cand
+		if cand := filepath.Join(env, "std"); IsStdDir(cand) {
+			return cand, StdFromEnvRoot
 		}
 	}
 	if explicitRoot != "" {
-		if cand := filepath.Join(explicitRoot, "std"); isStdDir(cand) {
-			return cand
+		if cand := filepath.Join(explicitRoot, "std"); IsStdDir(cand) {
+			return cand, StdFromRoot
 		}
-		if isStdDir(explicitRoot) {
-			return explicitRoot
+		if IsStdDir(explicitRoot) {
+			return explicitRoot, StdFromRoot
 		}
 	}
 	if r := searchUp(startDir); r != "" {
-		return r
+		return r, StdFromSearch
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		if r := searchUp(cwd); r != "" {
-			return r
+			return r, StdFromCwd
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		if r := searchUp(filepath.Dir(exe)); r != "" {
-			return r
+			return r, StdFromExe
 		}
 	}
-	return filepath.Join(explicitRoot, "std")
+	return filepath.Join(explicitRoot, "std"), StdNotFound
 }
 
 func getString(tbl TOMLTable, key string) string {
