@@ -172,6 +172,19 @@ func (fc *funcChecker) checkConstBinaryMethod(ty types.Type, isEq bool, span dia
 
 func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) types.Type {
 	retTy := fc.checkCallExprInner(call, expected)
+	// Arguments are evaluated in order, so one after an argument that never completes is
+	// never evaluated (LOW-69).
+	for i := 0; i+1 < len(call.Args); i++ {
+		if fc.alwaysDiverges(call.Args[i]) {
+			fc.a.Rep.Report(diag.Diagnostic{
+				Severity: diag.Warning,
+				Span:     call.Args[i+1].GetSpan(),
+				Message:  "unreachable code",
+				Hint:     "this argument is never evaluated: an earlier argument always exits (`<-`, `panic`, `exit`)",
+			})
+			break
+		}
+	}
 	inf := fc.a.infoFor(call)
 	if retTy != nil && retTy != types.TypeInvalid {
 		if typeMayHoldArenaRef(retTy) || inf.CallKind == CallClosureValue || inf.CallKind == CallInterfaceMethod {

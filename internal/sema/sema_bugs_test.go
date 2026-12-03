@@ -1,6 +1,7 @@
 package sema_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2895,5 +2896,145 @@ bind main = fn(): {
 `)
 	if ok.HasErrors() {
 		t.Fatalf("valid unwinds should check cleanly, got:\n%s", ok.Format())
+	}
+}
+
+// LOW-52: moves along paths that leave a match/block/while through `<-` count after it, and
+// such an exit keeps the code after the construct reachable.
+func TestMatchLiveBranchMoves(t *testing.T) {
+	const take = "bind take = fn(s: own string) int: s.len()\n"
+	bad := map[string]string{
+		"match": `bind f = fn(k: int) int: {
+	let s = "a" + "b"
+	let n = match(k):
+		when 1: match <- take(own s)
+		default: 0
+	println(s)
+	n
+}`,
+		"block": `bind f = fn(c: bool) int: {
+	let s = "a" + "b"
+	let n = {
+		if(c): <- take(own s)
+		0
+	}
+	println(s)
+	n
+}`,
+		"labeled": `bind f = fn(c: bool) int: {
+	let s = "a" + "b"
+	let n = outer: {
+		if(c): outer <- take(own s)
+		0
+	}
+	println(s)
+	n
+}`,
+		"while": `bind f = fn(c: bool) int: {
+	let s = "a" + "b"
+	let i = 0
+	let n = while(i < 3) int: {
+		i += 1
+		if(c): while <- take(own s)
+	} else: 0
+	println(s)
+	n
+}`,
+	}
+	for name, body := range bad {
+		t.Run(name, func(t *testing.T) {
+			rep := checkSrc(take + body + "\nbind main = fn(): println(\"${f(true)}\")\n")
+			if !strings.Contains(rep.Format(), `use of variable "s" which may have been moved`) {
+				t.Fatalf("expected a use-after-move error, got:\n%s", rep.Format())
+			}
+		})
+	}
+
+	ok := checkSrc(take + `
+bind reassigned = fn(k: int) int: {
+	let s = "a" + "b"
+	let n = match(k):
+		when 1: match <- take(own s)
+		default: 0
+	s = "c" + "d"
+	println(s)
+	n
+}
+bind unused = fn(c: bool) int: {
+	let s = "a" + "b"
+	let n = {
+		if(c): <- take(own s)
+		0
+	}
+	n
+}
+bind all_exit = fn(k: int): {
+	match(k):
+		when 1: match <-
+		default: match <-
+	println("after")
+}
+bind bare_then_panic = fn(c: bool): {
+	{
+		if(c): <-
+		panic("boom")
+	}
+	println("after")
+}
+bind main = fn(): {
+	println("${reassigned(1)} ${unused(true)}")
+	all_exit(1)
+	bare_then_panic(true)
+}
+`)
+	if ok.HasErrors() || strings.Contains(ok.Format(), "unreachable") {
+		t.Fatalf("valid exits should check cleanly with no unreachable warning, got:\n%s", ok.Format())
+	}
+}
+
+// LOW-69: statements after a let/assignment whose value always diverges, and call arguments
+// after an argument that always diverges, are reported unreachable; conditional exits are not.
+func TestUnreachableCodeWarning(t *testing.T) {
+	unreachableLines := func(src string) []int {
+		t.Helper()
+		rep := checkSrc(src)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors:\n%s", rep.Format())
+		}
+		var lines []int
+		for _, d := range rep.Diagnostics() {
+			if d.Severity == diag.Warning && strings.Contains(d.Message, "unreachable code") {
+				lines = append(lines, d.Span.Start.Line)
+			}
+		}
+		return lines
+	}
+	got := unreachableLines(`bind add = fn(a: int, b: int) int: a + b
+bind arg = fn() int: add(panic("x"), 2)
+bind let_never = fn(): {
+	let v = panic("x")
+	println("after")
+}
+bind let_block = fn() int: {
+	let v = { func <- 3 }
+	println("after")
+	4
+}
+bind stmt_exit = fn(): {
+	func <-
+	println("after")
+}
+bind conditional = fn(c: bool): {
+	if(c): {
+		func <-
+	}
+	let v = add(1, 2)
+	println("reachable $v")
+}
+bind main = fn(): println("${arg()}")
+`)
+	want := []int{2, 5, 9, 14}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("unreachable warnings on lines %v, want %v", got, want)
 	}
 }

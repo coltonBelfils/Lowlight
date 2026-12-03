@@ -1916,6 +1916,15 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	diverged := false
+	defer func() {
+		tailNever := false
+		if b.Tail != nil && fc.a.curBM != nil {
+			if ti := fc.a.curBM.ExprInfos[b.Tail]; ti != nil && ti.Type == types.TypeNever {
+				tailNever = true
+			}
+		}
+		fc.mergeExitMoves(tgt, !diverged && !tailNever)
+	}()
 	warnedUnreachable := false
 	for _, st := range b.Stmts {
 		if diverged && !warnedUnreachable {
@@ -1949,7 +1958,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 		if !needValue {
 			tailTy = fc.checkVoidOrDiscardedBody(b.Tail)
 			fc.checkMustUseDiscard(b.Tail, tailTy)
-			if (diverged || tailTy == types.TypeNever) && !tgt.hitValueExit {
+			if (diverged || tailTy == types.TypeNever) && !tgt.exits() {
 				inf.Type = types.TypeNever
 				return types.TypeNever
 			}
@@ -2022,7 +2031,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 
 	// No tail expression in `{ ... }`!
 	if !needValue {
-		if diverged && !tgt.hitValueExit {
+		if diverged && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
@@ -2091,9 +2100,17 @@ func unifyYieldTypes(ts []types.Type) types.Type {
 func (fc *funcChecker) checkStmt(st ast.Stmt) types.Type {
 	switch s := st.(type) {
 	case *ast.VarStmt:
-		return fc.checkVarStmt(s)
+		t := fc.checkVarStmt(s)
+		if fc.alwaysDiverges(s.Value) {
+			return types.TypeNever
+		}
+		return t
 	case *ast.AssignStmt:
-		return fc.checkAssignStmt(s)
+		t := fc.checkAssignStmt(s)
+		if fc.alwaysDiverges(s.Value) {
+			return types.TypeNever
+		}
+		return t
 	case *ast.UnwindStmt:
 		return fc.checkUnwindStmt(s)
 	case *ast.DeclStmt:
@@ -2103,7 +2120,7 @@ func (fc *funcChecker) checkStmt(st ast.Stmt) types.Type {
 	case *ast.ExprStmt:
 		t := fc.checkVoidOrDiscardedBody(s.Expr)
 		fc.checkMustUseDiscard(s.Expr, t)
-		if t == types.TypeNever {
+		if t == types.TypeNever || fc.alwaysDiverges(s.Expr) {
 			return types.TypeNever
 		}
 		return types.TypeVoid
@@ -3258,6 +3275,66 @@ func (fc *funcChecker) resolveUnwindTarget(u *ast.UnwindStmt) *cfTarget {
 
 	fc.a.Rep.Errorf(u.Span, "no enclosing %s target found in current function for unwind", unwindDesc(u))
 	return nil
+}
+
+// alwaysDiverges reports whether evaluating e (already checked) can never complete: it is
+// typed `never`, or a part of it that is always evaluated is (a call argument, either operand
+// of a strict operator, the left operand of `and` / `or` / `??`). Used to mark the statements
+// after it unreachable (LOW-69).
+func (fc *funcChecker) alwaysDiverges(e ast.Expr) bool {
+	if e == nil || fc.a.curBM == nil {
+		return false
+	}
+	if inf := fc.a.curBM.ExprInfos[e]; inf != nil && inf.Type == types.TypeNever {
+		return true
+	}
+	switch v := e.(type) {
+	case *ast.CallExpr:
+		if fc.alwaysDiverges(v.Callee) {
+			return true
+		}
+		for _, a := range v.Args {
+			if fc.alwaysDiverges(a) {
+				return true
+			}
+		}
+	case *ast.BinaryExpr:
+		if fc.alwaysDiverges(v.Left) {
+			return true
+		}
+		switch v.Op {
+		case token.KwAnd, token.KwOr, token.QuestQuest:
+			return false
+		}
+		return fc.alwaysDiverges(v.Right)
+	case *ast.UnaryExpr:
+		return fc.alwaysDiverges(v.Operand)
+	case *ast.MemberExpr:
+		return fc.alwaysDiverges(v.Base)
+	case *ast.IndexExpr:
+		return fc.alwaysDiverges(v.Base) || fc.alwaysDiverges(v.Index)
+	}
+	return false
+}
+
+// exits reports whether any unwind (bare or with a value, not `next <-`) leaves this target:
+// then the code after the construct is reachable even if every path through it diverges.
+func (t *cfTarget) exits() bool {
+	return t.hitValueExit || len(t.exitMoves) > 0
+}
+
+// mergeExitMoves folds the move states of unwinds that leave this target into the state after
+// it. fallsThrough says whether the construct can also complete normally; if not, the exits are
+// the only way out.
+func (fc *funcChecker) mergeExitMoves(t *cfTarget, fallsThrough bool) {
+	if len(t.exitMoves) == 0 {
+		return
+	}
+	maps := append([]map[*Symbol]MoveState(nil), t.exitMoves...)
+	if fallsThrough {
+		maps = append(maps, fc.moves)
+	}
+	fc.moves = mergeMoveMaps(maps...)
 }
 
 // carriesValue reports whether a bare unwind leaving this target must be checked against the
@@ -6079,7 +6156,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 
 	if !needValue {
-		if thenTy == types.TypeNever && elseTy == types.TypeNever && !tgt.hitValueExit {
+		if thenTy == types.TypeNever && elseTy == types.TypeNever && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
@@ -6130,7 +6207,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 			fc.verifyAssignable(elseTy, resTy, ie.Else, ie.Else.GetSpan(), "`if` else-branch")
 		}
 	}
-	if thenTy == types.TypeNever && elseTy == types.TypeNever && !tgt.hitValueExit {
+	if thenTy == types.TypeNever && elseTy == types.TypeNever && !tgt.exits() {
 		inf.Type = types.TypeNever
 		return types.TypeNever
 	}
@@ -6292,7 +6369,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 
 	if !wantValue {
-		if chosenTy == types.TypeNever && !tgt.hitValueExit {
+		if chosenTy == types.TypeNever && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
@@ -6333,7 +6410,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 		fc.verifyAssignable(chosenTy, resTy, chosenExpr, chosenExpr.GetSpan(), "`comptime if` branch")
 		fc.consumeValue(chosenExpr, resTy, false)
 	}
-	if chosenTy == types.TypeNever && !tgt.hitValueExit {
+	if chosenTy == types.TypeNever && !tgt.exits() {
 		inf.Type = types.TypeNever
 		return types.TypeNever
 	}
@@ -7591,6 +7668,7 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
 	tgt.needValue = needValue
 	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
+	defer func() { fc.mergeExitMoves(tgt, true) }()
 
 	preLoopMoves := fc.cloneMoves()
 	loopScopeDepth := fc.curDepth() + 1
@@ -8103,12 +8181,18 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 
 	fc.checkMatchExhaustiveness(me, numScrut, hasCatchAllElse, coveredVariants1, scrutTys, enumScrut)
 
+	// Arms that leave through `match <- [val]` are typed `never` but continue after the
+	// match: their moves count, and the match is reachable afterwards (LOW-52).
+	liveBranchMoves = append(liveBranchMoves, tgt.exitMoves...)
+	if len(tgt.exitMoves) > 0 {
+		allDiverge = false
+	}
 	if len(liveBranchMoves) > 0 {
 		fc.moves = mergeMoveMaps(liveBranchMoves...)
 	}
 
 	if !wantValue {
-		if allDiverge && !tgt.hitValueExit {
+		if allDiverge && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
@@ -8156,14 +8240,14 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 		}
 	}
 	if !needValue {
-		if allDiverge && !tgt.hitValueExit {
+		if allDiverge && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
 		inf.Type = types.TypeVoid
 		return types.TypeVoid
 	}
-	if allDiverge && !tgt.hitValueExit {
+	if allDiverge && !tgt.exits() {
 		inf.Type = types.TypeNever
 		return types.TypeNever
 	}
@@ -8454,7 +8538,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	fc.popScope()
 
 	if !wantValue {
-		if aty == types.TypeNever && !tgt.hitValueExit {
+		if aty == types.TypeNever && !tgt.exits() {
 			inf.Type = types.TypeNever
 			return types.TypeNever
 		}
@@ -8495,7 +8579,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 		fc.verifyAssignable(aty, resTy, chosenArm.Body, chosenArm.Body.GetSpan(), "`comptime match` arm")
 		fc.consumeValue(chosenArm.Body, resTy, false)
 	}
-	if aty == types.TypeNever && !tgt.hitValueExit {
+	if aty == types.TypeNever && !tgt.exits() {
 		inf.Type = types.TypeNever
 		return types.TypeNever
 	}

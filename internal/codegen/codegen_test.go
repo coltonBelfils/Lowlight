@@ -70,6 +70,39 @@ func TestLLVMRuntimeSignatureConsistency(t *testing.T) {
 	}
 }
 
+// LOW-160: the LLVM bounds check is one unsigned compare marked unlikely, with the failure
+// path in a shared cold noreturn function instead of inline (or outlined per caller).
+func TestLLVMBoundsCheckShape(t *testing.T) {
+	ll := codegen.EmitLLVM(&ir.Program{Checked: &sema.CheckedProgram{}})
+	start := strings.Index(ll, "define internal i64 @ll_check_bounds(")
+	if start < 0 {
+		t.Fatal("ll_check_bounds not emitted")
+	}
+	end := strings.Index(ll[start:], "\n}\n")
+	fast := ll[start : start+end]
+	for _, want := range []string{
+		") alwaysinline {",
+		"icmp uge i64 %idx, %len",
+		"call i1 @llvm.expect.i1(i1 %oob, i1 false)",
+		"call void @ll_bounds_fail(",
+	} {
+		if !strings.Contains(fast, want) {
+			t.Fatalf("ll_check_bounds fast path missing %q:\n%s", want, fast)
+		}
+	}
+	for _, forbidden := range []string{"icmp slt", "@fprintf", "@longjmp"} {
+		if strings.Contains(fast, forbidden) {
+			t.Fatalf("ll_check_bounds fast path still contains %q:\n%s", forbidden, fast)
+		}
+	}
+	if !strings.Contains(ll, "define internal void @ll_bounds_fail(i64 %idx, i64 %len, ptr %file, i64 %line) cold noinline noreturn nounwind {") {
+		t.Fatal("expected a cold noinline noreturn ll_bounds_fail")
+	}
+	if strings.Count(ll, "declare i1 @llvm.expect.i1(i1, i1)") != 1 {
+		t.Fatal("expected exactly one llvm.expect.i1 declaration")
+	}
+}
+
 func TestCrossTargetCodegenEmission(t *testing.T) {
 	opendirExt := &sema.ExternFunc{
 		Name: "opendir$INODE64",

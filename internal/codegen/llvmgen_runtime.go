@@ -417,6 +417,7 @@ entry:
 	g.funcSet["ll_exit"] = true
 	g.funcSet["ll_panic_cstr"] = true
 	g.funcSet["ll_check_bounds"] = true
+	g.funcSet["ll_bounds_fail"] = true
 	g.funcSet["ll_hash_mix64"] = true
 	g.funcSet["ll_hash_combine"] = true
 
@@ -560,13 +561,24 @@ fatal:
     unreachable
 }
 
-define internal i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) {
+declare i1 @llvm.expect.i1(i1, i1)
+
+; Bounds check fast path: one unsigned compare (a negative idx wraps to a huge value, so
+; idx <u len also rejects idx < 0), marked unlikely to fail, with the failure out of line.
+define internal i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) alwaysinline {
 entry:
-    %%c1 = icmp slt i64 %%idx, 0
-    %%c2 = icmp sge i64 %%idx, %%len
-    %%oob = or i1 %%c1, %%c2
-    br i1 %%oob, label %%fail, label %%ok
+    %%oob = icmp uge i64 %%idx, %%len
+    %%oob.e = call i1 @llvm.expect.i1(i1 %%oob, i1 false)
+    br i1 %%oob.e, label %%fail, label %%ok
 fail:
+    call void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
+    unreachable
+ok:
+    ret i64 %%idx
+}
+
+define internal void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) cold noinline noreturn nounwind {
+entry:
     %%f_null = icmp eq ptr %%file, null
     %%f = select i1 %%f_null, ptr %s, ptr %%file
     %%jmp = load ptr, ptr @ll_test_current_jmp, align 8
@@ -583,8 +595,6 @@ fatal:
     call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
     call void @exit(i32 1)
     unreachable
-ok:
-    ret i64 %%idx
 }
 
 define internal i64 @ll_hash_mix64(i64 %%x) {

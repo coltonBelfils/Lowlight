@@ -1671,6 +1671,13 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 
 				// Drop any prior iteration value held in `tgt.resultVar` before overwriting!
 				fl.storeLoopRunningResult(tgt, NewLocalExpr(valTmp), needsWrap)
+			} else if uinf.IsContinue && tgt.isCollecting && !tgt.isFixedCollect && tgt.loopElemTy != nil {
+				// `next <- v` in a runtime collecting `for`: collect v, then continue (LOW-269).
+				elemTy := tgt.loopElemTy
+				valTmp := fl.allocSlot("_ll_nextval", elemTy)
+				fl.assignLocal(valTmp, fl.lowerExprOwned(u.Value, elemTy))
+				fl.flushStmtTemps()
+				fl.emitPushToCol(tgt.resultVar, NewLocalExpr(valTmp), elemTy)
 			} else if !uinf.IsContinue && tgt.isCollecting && !tgt.isFixedCollect {
 				destTy := tgt.resultVar.Type
 				valExpr := fl.lowerExprOwned(u.Value, destTy)
