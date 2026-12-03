@@ -218,6 +218,42 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 	} else: -1
 }
 
+// Darwin body of raw_send_all_timeout: sends until `deadline_ms` (milliseconds on the
+// time.now_nanos clock). Expects `fd` to be non-blocking.
+bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline_ms: int) int: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		let etimedout = 60
+		let flags = (if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)) + i32(128)
+		let sent = 0
+		for(sent < length): {
+			let now_ms = time.now_nanos() / 1000000
+			let rem = deadline_ms - now_ms
+			if(rem <= 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			let pr = _net_poll_event(fd, 4, rem)
+			if(pr == 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			if(pr < 0): func <- -1
+			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
+			if(n < 0): {
+				let e = os.last_errno()
+				if(e == 4 or e == 35): next <-
+				func <- -1
+			}
+			if(n == 0): func <- -1
+			sent += n
+		}
+		0
+	} else: {
+		let _ = fd + length + deadline_ms + int(unsafe ptr_addr(buf))
+		-1
+	}
+}
+
 // Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd` within
 // `timeout_ms` milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on
 // timeout, or `-1` on failure.
@@ -264,31 +300,21 @@ bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: i
 		}
 		0
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		let flags = (if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)) + i32(128)
-		let sent = 0
-		for(sent < length): {
-			let now_ms = time.now_nanos() / 1000000
-			let rem = deadline_ms - now_ms
-			if(rem <= 0): {
-				os.set_last_errno(etimedout)
-				func <- -2
-			}
-			let pr = _net_poll_event(fd, 4, rem)
-			if(pr == 0): {
-				os.set_last_errno(etimedout)
-				func <- -2
-			}
-			if(pr < 0): func <- -1
-			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
-			if(n < 0): {
-				let e = os.last_errno()
-				if(e == 4 or e == 35): next <-
-				func <- -1
-			}
-			if(n == 0): func <- -1
-			sent += n
+		// Darwin's send() ignores MSG_DONTWAIT, so a large write to a peer that has stopped
+		// reading blocks past the deadline once poll reports any buffer space. Make the socket
+		// non-blocking for the duration of the call and restore its flags afterwards.
+		let fl = _net_get_flags(fd)
+		if(fl < 0): func <- -1
+		let o_nonblock = 4
+		let was_nonblocking = (fl & o_nonblock) != 0
+		if(not was_nonblocking and _net_set_flags(fd, fl | o_nonblock) < 0): func <- -1
+		let rc = _darwin_send_all_deadline(fd, buf, length, deadline_ms)
+		if(not was_nonblocking): {
+			let saved_errno = os.last_errno()
+			let _ = _net_set_flags(fd, fl)
+			os.set_last_errno(saved_errno)
 		}
-		0
+		rc
 	} else: -1
 }
 

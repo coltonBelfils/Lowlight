@@ -47,8 +47,10 @@ func TestLLVMRuntimeSignatureConsistency(t *testing.T) {
 
 	for _, want := range []string{
 		"define internal i64 @ll_syscall6(i64 %n, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6)",
-		"define internal void @ll_tls_set_timeout(i64 %fd, i64 %timeout_ms)",
-		"call void @ll_tls_set_timeout(i64 %fd64, i64 %timeout_ms)",
+		"define internal i32 @ll_tls_poll(i32 %fd, i16 %events, i64 %timeout_ms)",
+		"call i32 @ll_tls_poll(i32 %fd32, i16 1, i64 %timeout_ms)",
+		"define internal void @ll_tls_set_nosigpipe(i32 %fd)",
+		"call void @ll_tls_set_nosigpipe(i32 %fd32)",
 		"call i64 @ll_test_monotonic_nanos()",
 	} {
 		if !strings.Contains(ll, want) {
@@ -211,7 +213,7 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 			llvmWant: []string{
 				`target triple = "x86_64-pc-windows-msvc"`,
 				"declare ptr @__acrt_iob_func(i32)",
-				"define internal void @ll_tls_set_timeout(",
+				"define internal void @ll_tls_set_nosigpipe(",
 			},
 			llvmForbidden: []string{"@dlopen(", "@clock_gettime(", "@setsockopt("},
 			cWant:         []string{"#if !defined(_WIN32) && !defined(__wasm__)"},

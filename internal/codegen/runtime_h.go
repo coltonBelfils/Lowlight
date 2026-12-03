@@ -224,22 +224,31 @@ LL_RT_FN _Noreturn void ll_exit(int64_t code) {
 
 #if defined(__clang__) || defined(__GNUC__)
 #define LL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define LL_COLD __attribute__((cold, noinline))
 #else
 #define LL_UNLIKELY(x) (x)
+#define LL_COLD
 #endif
 
+/* Out-of-line, cold failure path for ll_check_bounds so the inlined fast path is a
+   single compare-and-branch. */
+LL_RT_FN LL_COLD _Noreturn void ll_bounds_fail(int64_t idx, int64_t len, const char* file, int64_t line) {
+    if (ll_test_current_jmp != NULL) {
+        snprintf(ll_test_last_panic, sizeof(ll_test_last_panic),
+                 "%s:%lld: index %lld out of bounds for length %lld",
+                 file ? file : "<unknown>", (long long)line, (long long)idx, (long long)len);
+        longjmp(*ll_test_current_jmp, 1);
+    }
+    fflush(stdout);
+    fprintf(stderr, "lowlight panic at %s:%lld: index %lld out of bounds for length %lld\n",
+            file ? file : "<unknown>", (long long)line, (long long)idx, (long long)len);
+    exit(1);
+}
+
+/* One unsigned compare covers both idx < 0 and idx >= len (len is never negative). */
 LL_RT_FN int64_t ll_check_bounds(int64_t idx, int64_t len, const char* file, int64_t line) {
-    if (LL_UNLIKELY(idx < 0 || idx >= len)) {
-        if (ll_test_current_jmp != NULL) {
-            snprintf(ll_test_last_panic, sizeof(ll_test_last_panic),
-                     "%s:%lld: index %lld out of bounds for length %lld",
-                     file ? file : "<unknown>", (long long)line, (long long)idx, (long long)len);
-            longjmp(*ll_test_current_jmp, 1);
-        }
-        fflush(stdout);
-        fprintf(stderr, "lowlight panic at %s:%lld: index %lld out of bounds for length %lld\n",
-                file ? file : "<unknown>", (long long)line, (long long)idx, (long long)len);
-        exit(1);
+    if (LL_UNLIKELY((uint64_t)idx >= (uint64_t)len)) {
+        ll_bounds_fail(idx, len, file, line);
     }
     return idx;
 }

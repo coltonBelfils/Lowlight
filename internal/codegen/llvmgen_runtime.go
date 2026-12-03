@@ -1337,7 +1337,7 @@ entry:
 func (g *llvmEmitter) emitTLSRuntime() {
 	tgt := targetInfoForProg(g.prog)
 	fns := []string{
-		"ll_tls_set_timeout",
+		"ll_tls_set_nosigpipe", "ll_tls_poll", "ll_tls_errno",
 		"ll_tls_init", "ll_tls_available", "ll_tls_client_handshake",
 		"ll_tls_send_all", "ll_tls_recv", "ll_tls_close",
 		"ll_tls_server_ctx_new", "ll_tls_server_ctx_free", "ll_tls_server_handshake",
@@ -1346,7 +1346,9 @@ func (g *llvmEmitter) emitTLSRuntime() {
 		g.funcSet[fn] = true
 	}
 	if !tgt.IsUnix {
-		g.raw(`define internal void @ll_tls_set_timeout(i64 %fd, i64 %timeout_ms) { ret void }
+		g.raw(`define internal void @ll_tls_set_nosigpipe(i32 %fd) { ret void }
+define internal i32 @ll_tls_poll(i32 %fd, i16 %events, i64 %timeout_ms) { ret i32 -1 }
+define internal i32 @ll_tls_errno() { ret i32 0 }
 define internal void @ll_tls_init() { ret void }
 define internal i64 @ll_tls_available() { ret i64 0 }
 define internal ptr @ll_tls_client_handshake(i64 %fd, ptr %hostname) { ret ptr null }
@@ -1360,14 +1362,19 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 		return
 	}
 
-	solSocket := 1
-	soSndTimeo := 21
-	soRcvTimeo := 20
+	// SO_NOSIGPIPE exists only on Darwin/BSD (C11 guards it with #ifdef); elsewhere the
+	// helper is a no-op, matching ll_tls_set_nosigpipe in runtime_h.go.
+	nosigpipeBody := "    ret void"
+	errnoFn := "__errno_location"
 	if tgt.OS == "darwin" {
-		solSocket = 65535 // 0xffff
-		soSndTimeo = 4101 // 0x1005
-		soRcvTimeo = 4102 // 0x1006
+		nosigpipeBody = `    %opt = alloca i32, align 4
+    store i32 1, ptr %opt, align 4
+    call i32 @setsockopt(i32 %fd, i32 65535, i32 4130, ptr %opt, i32 4)
+    ret void`
+		errnoFn = "__error"
 	}
+	g.declareBuiltin("poll", "declare i32 @poll(ptr, i32, i32)")
+	g.declareBuiltin(errnoFn, fmt.Sprintf("declare ptr @%s()", errnoFn))
 
 	sLib1 := g.internString("/opt/homebrew/opt/openssl@3/lib/libssl.dylib").symbol
 	sLib2 := g.internString("/opt/homebrew/opt/openssl/lib/libssl.dylib").symbol
@@ -1387,7 +1394,7 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	symCtxSetVerify := g.internString("SSL_CTX_set_verify").symbol
 	symSslSet1Host := g.internString("SSL_set1_host").symbol
 	symSslGetVerifyRes := g.internString("SSL_get_verify_result").symbol
-	symCtxCert := g.internString("SSL_CTX_use_certificate_file").symbol
+	symCtxCert := g.internString("SSL_CTX_use_certificate_chain_file").symbol
 	symCtxKey := g.internString("SSL_CTX_use_PrivateKey_file").symbol
 	symSslNew := g.internString("SSL_new").symbol
 	symSslFree := g.internString("SSL_free").symbol
@@ -1398,6 +1405,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	symSslRead := g.internString("SSL_read").symbol
 	symSslWrite := g.internString("SSL_write").symbol
 	symSslShutdown := g.internString("SSL_shutdown").symbol
+	symSslGetError := g.internString("SSL_get_error").symbol
+	symSslPending := g.internString("SSL_pending").symbol
 
 	switch g.unitMode {
 	case UnitPackage:
@@ -1412,7 +1421,7 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_set_verify = external global ptr, align 8
 @ll_fn_SSL_set1_host = external global ptr, align 8
 @ll_fn_SSL_get_verify_result = external global ptr, align 8
-@ll_fn_SSL_CTX_use_certificate_file = external global ptr, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = external global ptr, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = external global ptr, align 8
 @ll_fn_SSL_new = external global ptr, align 8
 @ll_fn_SSL_free = external global ptr, align 8
@@ -1423,6 +1432,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = external global ptr, align 8
 @ll_fn_SSL_write = external global ptr, align 8
 @ll_fn_SSL_shutdown = external global ptr, align 8
+@ll_fn_SSL_get_error = external global ptr, align 8
+@ll_fn_SSL_pending = external global ptr, align 8
 `)
 	case UnitLinkMain:
 		g.raw(`@ll_tls_init_done = global i32 0, align 4
@@ -1436,7 +1447,7 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_set_verify = global ptr null, align 8
 @ll_fn_SSL_set1_host = global ptr null, align 8
 @ll_fn_SSL_get_verify_result = global ptr null, align 8
-@ll_fn_SSL_CTX_use_certificate_file = global ptr null, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = global ptr null, align 8
 @ll_fn_SSL_new = global ptr null, align 8
 @ll_fn_SSL_free = global ptr null, align 8
@@ -1447,6 +1458,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = global ptr null, align 8
 @ll_fn_SSL_write = global ptr null, align 8
 @ll_fn_SSL_shutdown = global ptr null, align 8
+@ll_fn_SSL_get_error = global ptr null, align 8
+@ll_fn_SSL_pending = global ptr null, align 8
 `)
 	default:
 		g.raw(`@ll_tls_init_done = internal global i32 0, align 4
@@ -1460,7 +1473,7 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_set_verify = internal global ptr null, align 8
 @ll_fn_SSL_set1_host = internal global ptr null, align 8
 @ll_fn_SSL_get_verify_result = internal global ptr null, align 8
-@ll_fn_SSL_CTX_use_certificate_file = internal global ptr null, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = internal global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = internal global ptr null, align 8
 @ll_fn_SSL_new = internal global ptr null, align 8
 @ll_fn_SSL_free = internal global ptr null, align 8
@@ -1471,32 +1484,37 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = internal global ptr null, align 8
 @ll_fn_SSL_write = internal global ptr null, align 8
 @ll_fn_SSL_shutdown = internal global ptr null, align 8
+@ll_fn_SSL_get_error = internal global ptr null, align 8
+@ll_fn_SSL_pending = internal global ptr null, align 8
 `)
 	}
-	g.line(`define internal void @ll_tls_set_timeout(i64 %%fd, i64 %%timeout_ms) {
+	g.raw(fmt.Sprintf(`define internal void @ll_tls_set_nosigpipe(i32 %%fd) {
 entry:
-    %%c1 = icmp slt i64 %%fd, 0
-    %%c2 = icmp sle i64 %%timeout_ms, 0
-    %%skip = or i1 %%c1, %%c2
-    br i1 %%skip, label %%done, label %%apply
-apply:
-    %%tv = alloca { i64, i64 }, align 8
-    %%sec = sdiv i64 %%timeout_ms, 1000
-    %%rem = srem i64 %%timeout_ms, 1000
-    %%usec = mul i64 %%rem, 1000
-    %%p_sec = getelementptr inbounds { i64, i64 }, ptr %%tv, i32 0, i32 0
-    %%p_usec = getelementptr inbounds { i64, i64 }, ptr %%tv, i32 0, i32 1
-    store i64 %%sec, ptr %%p_sec, align 8
-    store i64 %%usec, ptr %%p_usec, align 8
-    %%fd32 = trunc i64 %%fd to i32
-    call i32 @setsockopt(i32 %%fd32, i32 %d, i32 %d, ptr %%tv, i32 16)
-    call i32 @setsockopt(i32 %%fd32, i32 %d, i32 %d, ptr %%tv, i32 16)
-    br label %%done
-done:
-    ret void
+%s
 }
 
-define internal void @ll_tls_init() {
+define internal i32 @ll_tls_poll(i32 %%fd, i16 %%events, i64 %%timeout_ms) {
+entry:
+    %%pfd = alloca { i32, i16, i16 }, align 4
+    %%p_fd = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 0
+    %%p_ev = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 1
+    %%p_rev = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 2
+    store i32 %%fd, ptr %%p_fd, align 4
+    store i16 %%events, ptr %%p_ev, align 4
+    store i16 0, ptr %%p_rev, align 2
+    %%t32 = trunc i64 %%timeout_ms to i32
+    %%rc = call i32 @poll(ptr %%pfd, i32 1, i32 %%t32)
+    ret i32 %%rc
+}
+
+define internal i32 @ll_tls_errno() {
+entry:
+    %%p = call ptr @%s()
+    %%e = load i32, ptr %%p, align 4
+    ret i32 %%e
+}
+`, nosigpipeBody, errnoFn))
+	g.line(`define internal void @ll_tls_init() {
 entry:
     %%done = load i32, ptr @ll_tls_init_done, align 4
     %%already = icmp ne i32 %%done, 0
@@ -1569,6 +1587,8 @@ load_syms:
     %%f_rd = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_wr = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_sh = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_ge = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_pd = call ptr @dlsym(ptr %%lib, ptr %s)
     %%has_cm = icmp ne ptr %%f_cm, null
     %%has_cn = icmp ne ptr %%f_cn, null
     %%has_cf = icmp ne ptr %%f_cf, null
@@ -1581,6 +1601,8 @@ load_syms:
     %%has_csv = icmp ne ptr %%f_csv, null
     %%has_s1h = icmp ne ptr %%f_s1h, null
     %%has_gvr = icmp ne ptr %%f_gvr, null
+    %%has_ge = icmp ne ptr %%f_ge, null
+    %%has_pd = icmp ne ptr %%f_pd, null
     %%a1 = and i1 %%has_cm, %%has_cn
     %%a2 = and i1 %%has_cf, %%has_sn
     %%a3 = and i1 %%has_sf, %%has_sfd
@@ -1591,7 +1613,9 @@ load_syms:
     %%a8 = and i1 %%a7, %%has_wr
     %%a9 = and i1 %%has_csv, %%has_s1h
     %%a10 = and i1 %%a8, %%a9
-    %%all_ok = and i1 %%a10, %%has_gvr
+    %%a11 = and i1 %%a10, %%has_gvr
+    %%a12 = and i1 %%has_ge, %%has_pd
+    %%all_ok = and i1 %%a11, %%a12
     br i1 %%all_ok, label %%mark_avail, label %%fail_close
 fail_close:
     call i32 @dlclose(ptr %%lib)
@@ -1606,7 +1630,7 @@ mark_avail:
     store ptr %%f_csv, ptr @ll_fn_SSL_CTX_set_verify, align 8
     store ptr %%f_s1h, ptr @ll_fn_SSL_set1_host, align 8
     store ptr %%f_gvr, ptr @ll_fn_SSL_get_verify_result, align 8
-    store ptr %%f_cc, ptr @ll_fn_SSL_CTX_use_certificate_file, align 8
+    store ptr %%f_cc, ptr @ll_fn_SSL_CTX_use_certificate_chain_file, align 8
     store ptr %%f_ck, ptr @ll_fn_SSL_CTX_use_PrivateKey_file, align 8
     store ptr %%f_sn, ptr @ll_fn_SSL_new, align 8
     store ptr %%f_sf, ptr @ll_fn_SSL_free, align 8
@@ -1617,6 +1641,8 @@ mark_avail:
     store ptr %%f_rd, ptr @ll_fn_SSL_read, align 8
     store ptr %%f_wr, ptr @ll_fn_SSL_write, align 8
     store ptr %%f_sh, ptr @ll_fn_SSL_shutdown, align 8
+    store ptr %%f_ge, ptr @ll_fn_SSL_get_error, align 8
+    store ptr %%f_pd, ptr @ll_fn_SSL_pending, align 8
     %%has_init = icmp ne ptr %%f_init, null
     br i1 %%has_init, label %%call_init, label %%set_flag
 call_init:
@@ -1646,6 +1672,8 @@ entry:
 ret_null:
     ret ptr null
 create_ctx:
+    %%fd_ns = trunc i64 %%fd to i32
+    call void @ll_tls_set_nosigpipe(i32 %%fd_ns)
     %%fn_cm = load ptr, ptr @ll_fn_TLS_client_method, align 8
     %%meth = call ptr %%fn_cm()
     %%m_null = icmp eq ptr %%meth, null
@@ -1732,17 +1760,23 @@ alloc_sess:
 
 define internal i64 @ll_tls_send_all(ptr %%raw_sess, ptr %%buf, i64 %%len) {
 entry:
+    %%sent = alloca i64, align 8
     %%is_null = icmp eq ptr %%raw_sess, null
     br i1 %%is_null, label %%ret_err, label %%chk_ssl
 ret_err:
     ret i64 -1
 chk_ssl:
     %%p_ssl = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 0
+    %%p_fd = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 2
     %%ssl = load ptr, ptr %%p_ssl, align 8
+    %%fd32 = load i32, ptr %%p_fd, align 8
     %%ssl_null = icmp eq ptr %%ssl, null
-    br i1 %%ssl_null, label %%ret_err, label %%chk_len
+    br i1 %%ssl_null, label %%ret_err, label %%chk_neg
+chk_neg:
+    %%neg = icmp slt i64 %%len, 0
+    br i1 %%neg, label %%ret_err, label %%chk_len
 chk_len:
-    %%empty = icmp sle i64 %%len, 0
+    %%empty = icmp eq i64 %%len, 0
     br i1 %%empty, label %%ret_ok, label %%chk_buf
 ret_ok:
     ret i64 0
@@ -1750,9 +1784,9 @@ chk_buf:
     %%b_null = icmp eq ptr %%buf, null
     br i1 %%b_null, label %%ret_err, label %%loop_init
 loop_init:
-    %%sent = alloca i64, align 8
     store i64 0, ptr %%sent, align 8
     %%fn_wr = load ptr, ptr @ll_fn_SSL_write, align 8
+    %%fn_ge = load ptr, ptr @ll_fn_SSL_get_error, align 8
     br label %%loop_cond
 loop_cond:
     %%s = load i64, ptr %%sent, align 8
@@ -1766,7 +1800,17 @@ loop_body:
     %%ptr_cur = getelementptr inbounds i8, ptr %%buf, i64 %%s
     %%n32 = call i32 %%fn_wr(ptr %%ssl, ptr %%ptr_cur, i32 %%chunk32)
     %%ok = icmp sgt i32 %%n32, 0
-    br i1 %%ok, label %%advance, label %%ret_err
+    br i1 %%ok, label %%advance, label %%chk_err
+chk_err:
+    %%err = call i32 %%fn_ge(ptr %%ssl, i32 %%n32)
+    %%w_rd = icmp eq i32 %%err, 2
+    %%w_wr = icmp eq i32 %%err, 3
+    %%retry = or i1 %%w_rd, %%w_wr
+    br i1 %%retry, label %%wait, label %%ret_err
+wait:
+    %%ev = select i1 %%w_rd, i16 1, i16 4
+    call i32 @ll_tls_poll(i32 %%fd32, i16 %%ev, i64 5000)
+    br label %%loop_cond
 advance:
     %%n64 = sext i32 %%n32 to i64
     %%ns = add i64 %%s, %%n64
@@ -1784,35 +1828,70 @@ entry:
     br i1 %%bad, label %%ret_err, label %%load_sess
 ret_err:
     ret i64 -1
+ret_tmo:
+    ret i64 -2
+ret_eof:
+    ret i64 0
 load_sess:
     %%p_ssl = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 0
     %%p_fd = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 2
     %%ssl = load ptr, ptr %%p_ssl, align 8
     %%fd32 = load i32, ptr %%p_fd, align 8
-    %%ssl_null = icmp eq ptr %%ssl, null
-    br i1 %%ssl_null, label %%ret_err, label %%chk_tmo
-chk_tmo:
-    %%has_tmo = icmp sgt i64 %%timeout_ms, 0
-    br i1 %%has_tmo, label %%set_tmo, label %%do_read
-set_tmo:
-    %%fd64 = sext i32 %%fd32 to i64
-    call void @ll_tls_set_timeout(i64 %%fd64, i64 %%timeout_ms)
-    br label %%do_read
-do_read:
+    %%fn_rd = load ptr, ptr @ll_fn_SSL_read, align 8
+    %%fn_ge = load ptr, ptr @ll_fn_SSL_get_error, align 8
     %%gt_max = icmp sgt i64 %%max_len, 1073741824
     %%lim64 = select i1 %%gt_max, i64 1073741824, i64 %%max_len
     %%lim32 = trunc i64 %%lim64 to i32
-    %%fn_rd = load ptr, ptr @ll_fn_SSL_read, align 8
+    %%has_tmo = icmp sge i64 %%timeout_ms, 0
+    %%ssl_null = icmp eq ptr %%ssl, null
+    br i1 %%ssl_null, label %%ret_err, label %%chk_tmo
+chk_tmo:
+    br i1 %%has_tmo, label %%chk_pend, label %%do_read
+chk_pend:
+    %%fn_pd = load ptr, ptr @ll_fn_SSL_pending, align 8
+    %%pend = call i32 %%fn_pd(ptr %%ssl)
+    %%no_pend = icmp eq i32 %%pend, 0
+    br i1 %%no_pend, label %%wait0, label %%do_read
+wait0:
+    %%w0 = call i32 @ll_tls_poll(i32 %%fd32, i16 1, i64 %%timeout_ms)
+    %%w0_to = icmp eq i32 %%w0, 0
+    br i1 %%w0_to, label %%ret_tmo, label %%w0_chk
+w0_chk:
+    %%w0_neg = icmp slt i32 %%w0, 0
+    br i1 %%w0_neg, label %%ret_err, label %%do_read
+do_read:
     %%n32 = call i32 %%fn_rd(ptr %%ssl, ptr %%buf, i32 %%lim32)
     %%pos = icmp sgt i32 %%n32, 0
-    br i1 %%pos, label %%ret_n, label %%chk_eof
+    br i1 %%pos, label %%ret_n, label %%chk_err
 ret_n:
     %%n64 = sext i32 %%n32 to i64
     ret i64 %%n64
-chk_eof:
-    %%is_zero = icmp eq i32 %%n32, 0
-    %%res = select i1 %%is_zero, i64 0, i64 -1
-    ret i64 %%res
+chk_err:
+    %%err = call i32 %%fn_ge(ptr %%ssl, i32 %%n32)
+    %%is_zr = icmp eq i32 %%err, 6
+    %%is_sys = icmp eq i32 %%err, 5
+    %%n_zero = icmp eq i32 %%n32, 0
+    %%sys_eof = and i1 %%is_sys, %%n_zero
+    %%eof = or i1 %%is_zr, %%sys_eof
+    br i1 %%eof, label %%ret_eof, label %%chk_want
+chk_want:
+    %%is_wr = icmp eq i32 %%err, 2
+    br i1 %%is_wr, label %%want_read, label %%chk_intr
+want_read:
+    br i1 %%has_tmo, label %%wait1, label %%do_read
+wait1:
+    %%w1 = call i32 @ll_tls_poll(i32 %%fd32, i16 1, i64 %%timeout_ms)
+    %%w1_to = icmp eq i32 %%w1, 0
+    br i1 %%w1_to, label %%ret_tmo, label %%w1_chk
+w1_chk:
+    %%w1_neg = icmp slt i32 %%w1, 0
+    br i1 %%w1_neg, label %%ret_err, label %%do_read
+chk_intr:
+    br i1 %%is_sys, label %%chk_errno, label %%ret_err
+chk_errno:
+    %%en = call i32 @ll_tls_errno()
+    %%intr = icmp eq i32 %%en, 4
+    br i1 %%intr, label %%do_read, label %%ret_err
 }
 
 define internal void @ll_tls_close(ptr %%raw_sess) {
@@ -1867,7 +1946,7 @@ ret_null:
     ret ptr null
 chk_fns:
     %%fn_sm = load ptr, ptr @ll_fn_TLS_server_method, align 8
-    %%fn_cc = load ptr, ptr @ll_fn_SSL_CTX_use_certificate_file, align 8
+    %%fn_cc = load ptr, ptr @ll_fn_SSL_CTX_use_certificate_chain_file, align 8
     %%fn_ck = load ptr, ptr @ll_fn_SSL_CTX_use_PrivateKey_file, align 8
     %%h1 = icmp eq ptr %%fn_sm, null
     %%h2 = icmp eq ptr %%fn_cc, null
@@ -1885,7 +1964,7 @@ new_ctx:
     %%ctx_null = icmp eq ptr %%ctx, null
     br i1 %%ctx_null, label %%ret_null, label %%load_cert
 load_cert:
-    %%rc1 = call i32 %%fn_cc(ptr %%ctx, ptr %%cert_pem, i32 1)
+    %%rc1 = call i32 %%fn_cc(ptr %%ctx, ptr %%cert_pem)
     %%ok1 = icmp eq i32 %%rc1, 1
     br i1 %%ok1, label %%load_key, label %%err_ctx
 load_key:
@@ -1937,6 +2016,7 @@ new_ssl:
     br i1 %%ssl_null, label %%ret_null, label %%do_acc
 do_acc:
     %%fd32 = trunc i64 %%client_fd to i32
+    call void @ll_tls_set_nosigpipe(i32 %%fd32)
     %%fn_sfd = load ptr, ptr @ll_fn_SSL_set_fd, align 8
     call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
     %%rc = call i32 %%fn_acc(ptr %%ssl)
@@ -1956,12 +2036,11 @@ alloc_sess:
     store i32 %%fd32, ptr %%p_fd, align 8
     ret ptr %%sess
 }
-`, solSocket, soRcvTimeo, solSocket, soSndTimeo,
-		sLib1, sLib2, sLib3, sLib4, sLib5, sLib6,
+`, sLib1, sLib2, sLib3, sLib4, sLib5, sLib6,
 		symInitSsl, symTlsClient, symSsl23Client, symTlsServer, symSsl23Server,
 		symCtxNew, symCtxFree, symCtxDefVerify, symCtxSetVerify, symSslSet1Host, symSslGetVerifyRes, symCtxCert, symCtxKey,
 		symSslNew, symSslFree, symSslSetFd, symSslCtrl, symSslConnect,
-		symSslAccept, symSslRead, symSslWrite, symSslShutdown)
+		symSslAccept, symSslRead, symSslWrite, symSslShutdown, symSslGetError, symSslPending)
 }
 
 func (g *llvmEmitter) emitTestHarnessRuntime() {
