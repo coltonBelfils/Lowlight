@@ -23,6 +23,10 @@ func (fl *funcLowerer) lookupMethod(recvTy types.Type, name string) *sema.FuncIn
 }
 
 func (fl *funcLowerer) lowerWhileExpr(we *ast.WhileExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(we)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
 	contLbl := fmt.Sprintf("_ll_cont_%d", inf.TargetID)
@@ -137,6 +141,10 @@ func (fl *funcLowerer) lowerWhileExpr(we *ast.WhileExpr, needValue bool) Expr {
 }
 
 func (fl *funcLowerer) lowerForExpr(fe *ast.ForExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(fe)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
 	contLbl := fmt.Sprintf("_ll_cont_%d", inf.TargetID)
@@ -281,6 +289,11 @@ func (fl *funcLowerer) lowerForExpr(fe *ast.ForExpr, needValue bool) Expr {
 		fl.locals = append(fl.locals, loc2)
 		fl.symLocals[sym2] = loc2
 	}
+
+	// The collection being built belongs to no scope until the loop yields it: an unwind
+	// that leaves the enclosing scope (`func <-` from the body) must free it.
+	releaseCol := fl.holdLocal(colSlot)
+	defer releaseCol()
 
 	bodyRunner := func(loopScope *mirScope) {
 		bodyTy := fl.info(fe.Body).Type
@@ -953,9 +966,8 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 	// Temporaries of the enclosing expression (the left operand of `a == match(...)`) must
 	// outlive this match: its own statement boundaries free only what it creates. An arm that
 	// unwinds frees them on its way out.
-	outerTemps := fl.stmtTemps
-	fl.stmtTemps = nil
-	defer func() { fl.stmtTemps = append(outerTemps, fl.stmtTemps...) }()
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
 
 	if fl.bm != nil {
 		if armIdx, ok := fl.bm.ComptimeMatchArm[me]; ok {
@@ -969,9 +981,6 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 				fl.pushInstrBuf()
 				fl.pushScope(0, "", "", nil, nil, false)
 				aTy := fl.info(chosen.Body).Type
-				if aTy == types.TypeNever && len(outerTemps) > 0 {
-					fl.stmtTemps = append([]*Local(nil), outerTemps...)
-				}
 				if !needValue || resSlot == nil {
 					fl.lowerVoidExpr(chosen.Body)
 					fl.flushStmtTemps()
@@ -1127,9 +1136,6 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 			}
 		}
 		aTy := fl.info(arm.Body).Type
-		if aTy == types.TypeNever && len(outerTemps) > 0 {
-			fl.stmtTemps = append([]*Local(nil), outerTemps...)
-		}
 		if !needValue || resSlot == nil {
 			fl.lowerVoidExpr(arm.Body)
 			fl.flushStmtTemps()
@@ -1554,19 +1560,15 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 		res := fl.allocSlot("_ll_and", types.TypeBool)
 		lhs := fl.lowerExprRead(b.Left)
 		fl.assignLocal(res, lhs)
-		outerTemps := fl.stmtTemps
-		fl.stmtTemps = nil
+		_, restoreOuterTemps := fl.holdOuterTemps()
 		fl.pushInstrBuf()
-		if fl.info(b.Right).Type == types.TypeNever && len(outerTemps) > 0 {
-			fl.stmtTemps = append([]*Local(nil), outerTemps...)
-		}
 		rhs := fl.lowerExprRead(b.Right)
 		if fl.info(b.Right).Type != types.TypeNever {
 			fl.assignLocal(res, rhs)
 		}
 		fl.flushStmtTemps()
 		thenBuf := fl.popInstrBuf()
-		fl.stmtTemps = outerTemps
+		restoreOuterTemps()
 		fl.emit(NewInstrIf(NewLocalExpr(res), thenBuf, nil))
 		return NewLocalExpr(res)
 	}
@@ -1574,19 +1576,15 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 		res := fl.allocSlot("_ll_or", types.TypeBool)
 		lhs := fl.lowerExprRead(b.Left)
 		fl.assignLocal(res, lhs)
-		outerTemps := fl.stmtTemps
-		fl.stmtTemps = nil
+		_, restoreOuterTemps := fl.holdOuterTemps()
 		fl.pushInstrBuf()
-		if fl.info(b.Right).Type == types.TypeNever && len(outerTemps) > 0 {
-			fl.stmtTemps = append([]*Local(nil), outerTemps...)
-		}
 		rhs := fl.lowerExprRead(b.Right)
 		if fl.info(b.Right).Type != types.TypeNever {
 			fl.assignLocal(res, rhs)
 		}
 		fl.flushStmtTemps()
 		elseBuf := fl.popInstrBuf()
-		fl.stmtTemps = outerTemps
+		restoreOuterTemps()
 		fl.emit(NewInstrIf(&ExprUnary{Op: token.KwNot, Operand: NewLocalExpr(res), Typ: types.TypeBool}, elseBuf, nil))
 		return NewLocalExpr(res)
 	}
@@ -1605,8 +1603,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 		fl.tc.visit(optTy)
 		resSlot := fl.allocSlot("_ll_qq", inf.Type)
 
-		outerTemps := fl.stmtTemps
-		fl.stmtTemps = nil
+		_, restoreOuterTemps := fl.holdOuterTemps()
 		leftVal := fl.lowerExprOwned(b.Left, optTy)
 		optSlot := fl.allocSlot("_ll_qq_opt", optTy)
 		fl.assignLocal(optSlot, leftVal)
@@ -1625,9 +1622,6 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 		fl.pushInstrBuf()
 		rTy := fl.info(b.Right).Type
 		if rTy == types.TypeNever {
-			if len(outerTemps) > 0 {
-				fl.stmtTemps = append([]*Local(nil), outerTemps...)
-			}
 			fl.lowerVoidExpr(b.Right)
 			fl.flushStmtTemps()
 		} else {
@@ -1636,7 +1630,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 			fl.flushStmtTemps()
 		}
 		elseBuf := fl.popInstrBuf()
-		fl.stmtTemps = outerTemps
+		restoreOuterTemps()
 
 		fl.emit(NewInstrIf(optHasValueExpr(NewLocalExpr(optSlot), optTy), thenBuf, elseBuf))
 		_ = forOwned
@@ -2951,8 +2945,7 @@ func (fl *funcLowerer) lowerResultFallback(b *ast.BinaryExpr, en *types.Enum, re
 	fl.tc.visit(en)
 	resSlot := fl.allocSlot("_ll_qq", resTy)
 
-	outerTemps := fl.stmtTemps
-	fl.stmtTemps = nil
+	_, restoreOuterTemps := fl.holdOuterTemps()
 	leftVal := fl.lowerExprOwned(b.Left, en)
 	resultSlot := fl.allocSlot("_ll_qq_res", en)
 	fl.assignLocal(resultSlot, leftVal)
@@ -2968,9 +2961,6 @@ func (fl *funcLowerer) lowerResultFallback(b *ast.BinaryExpr, en *types.Enum, re
 	fl.pushInstrBuf()
 	fl.emit(&InstrDrop{Var: resultSlot, VarName: resultSlot.CName, Type: en, MovedFlag: resultSlot.MovedFlag})
 	if fl.info(b.Right).Type == types.TypeNever {
-		if len(outerTemps) > 0 {
-			fl.stmtTemps = append([]*Local(nil), outerTemps...)
-		}
 		fl.lowerVoidExpr(b.Right)
 		fl.flushStmtTemps()
 	} else {
@@ -2978,7 +2968,7 @@ func (fl *funcLowerer) lowerResultFallback(b *ast.BinaryExpr, en *types.Enum, re
 		fl.flushStmtTemps()
 	}
 	elseBuf := fl.popInstrBuf()
-	fl.stmtTemps = outerTemps
+	restoreOuterTemps()
 
 	fl.emit(NewInstrIf(resultIsValueExpr(NewLocalExpr(resultSlot), en), thenBuf, elseBuf))
 	return NewLocalExpr(resSlot)

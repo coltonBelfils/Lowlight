@@ -210,6 +210,12 @@ func TestWorkspaceBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Include a `@deprecated` call to produce 1 compiler warning.
+	// The workspace lives in a temp dir with no std/ above it: point at the repo's std.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOWLIGHT_ROOT", repoRoot)
 	appSrc := "@deprecated(\"use compute2\")\nbind compute = fn() int: 7\nbind main = fn(): {\n\tlet _ = compute()\n\tprintln(\"done\")\n}\n"
 	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte(appSrc), 0o644); err != nil {
 		t.Fatal(err)

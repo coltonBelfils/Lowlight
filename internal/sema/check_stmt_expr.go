@@ -48,6 +48,8 @@ type cfTarget struct {
 	breakColTypes      []types.Type       // collected collection types from `for <- col_val` when `collectColType` was initially inferred
 	yieldExprs         []inferredYield
 	hitValueExit       bool
+	needValue          bool        // block/if/match/while: the construct's value is used
+	bareExits          []*ast.UnwindStmt // bare unwinds that left this construct without a value
 	exitMoves          []map[*Symbol]MoveState
 	continueMoves      []map[*Symbol]MoveState
 }
@@ -1877,7 +1879,7 @@ func (fc *funcChecker) checkComptimeExpr(ce *ast.ComptimeExpr, expected types.Ty
 	return ty
 }
 
-func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	allowVoid := fc.inferVoidOrValue
 	fc.inferVoidOrValue = false
 	id := fc.a.allocTargetID()
@@ -1910,6 +1912,8 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	diverged := false
 	warnedUnreachable := false
@@ -3094,8 +3098,16 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 			// so far (SPECIFICATION.md §6.4).
 		} else if !isCont && exp != nil && !exp.Equals(types.TypeVoid) {
 			fc.a.Rep.Errorf(u.Span, "unwind `%s` requires a value of type %s", u.TargetName(), exp.String())
+		} else if !isCont && exp == nil && tgt.carriesValue() {
+			// Whether the construct produces a value is known only once all of it is checked.
+			tgt.bareExits = append(tgt.bareExits, u)
 		}
 	} else {
+		if !isCont && !tgt.needValue && (tgt.kind == cfBlock || tgt.kind == cfIf || tgt.kind == cfMatch) {
+			fc.a.Rep.ErrorWithHint(u.Span,
+				fmt.Sprintf("`%s value` carries a value, but the %s it leaves is used as a statement, so the value would be discarded", u.TargetName(), cfKindDesc(tgt.kind)),
+				fmt.Sprintf("use a bare `%s`, or use the %s as a value", u.TargetName(), cfKindDesc(tgt.kind)))
+		}
 		var valTy types.Type
 		if exp != nil && !exp.Equals(types.TypeVoid) {
 			valTy = fc.checkExprExpect(u.Value, exp, true)
@@ -3246,6 +3258,55 @@ func (fc *funcChecker) resolveUnwindTarget(u *ast.UnwindStmt) *cfTarget {
 
 	fc.a.Rep.Errorf(u.Span, "no enclosing %s target found in current function for unwind", unwindDesc(u))
 	return nil
+}
+
+// carriesValue reports whether a bare unwind leaving this target must be checked against the
+// construct's final type. Collecting loops and `while`/`for` without `else` give bare exits a
+// meaning (keep what was collected / yield none); functions and `next <-` are checked elsewhere.
+func (t *cfTarget) carriesValue() bool {
+	switch t.kind {
+	case cfBlock, cfIf, cfMatch:
+		return t.needValue
+	case cfWhile:
+		return t.needValue && !t.isForNoElse
+	}
+	return false
+}
+
+// finishUnwindTarget runs once a block/if/match/while is fully checked: a bare unwind out of a
+// construct that produces a value has no value to give it (SPECIFICATION.md §6.7 rule 3).
+func (fc *funcChecker) finishUnwindTarget(t *cfTarget, ty types.Type) {
+	if len(t.bareExits) == 0 || ty == nil || ty == types.TypeInvalid || ty == types.TypeNever || ty.Equals(types.TypeVoid) {
+		return
+	}
+	for _, u := range t.bareExits {
+		fc.a.Rep.ErrorWithHint(u.Span,
+			fmt.Sprintf("bare `%s` leaves %s that produces a value of type %s", u.TargetName(), withArticle(cfKindDesc(t.kind)), ty.String()),
+			fmt.Sprintf("give the exit a value: `%s value`", u.TargetName()))
+	}
+}
+
+func withArticle(desc string) string {
+	if strings.HasPrefix(desc, "`if`") {
+		return "an " + desc
+	}
+	return "a " + desc
+}
+
+func cfKindDesc(k cfKind) string {
+	switch k {
+	case cfBlock:
+		return "block"
+	case cfIf:
+		return "`if`"
+	case cfMatch:
+		return "`match`"
+	case cfWhile:
+		return "`while` loop"
+	case cfFor:
+		return "`for` loop"
+	}
+	return "function"
 }
 
 func unwindDesc(u *ast.UnwindStmt) string {
@@ -5653,7 +5714,7 @@ func (fc *funcChecker) recordLambdaCapture(sym *Symbol, span diag.Span) {
 // Control Flow: `if`, `for`, `match`
 // -----------------------------------------------------------------------------
 
-func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	if ie.IsComptime {
 		return fc.checkComptimeIfExpr(ie, expected, needValue)
 	}
@@ -5852,6 +5913,8 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	preMoves := fc.cloneMoves()
 
@@ -6079,7 +6142,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	return resTy
 }
 
-func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(ie)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -6171,6 +6234,8 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	if !takeThen && ie.Else == nil {
 		if fc.a.curBM != nil {
@@ -7444,7 +7509,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 	return targetColTy
 }
 
-func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(we)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -7524,6 +7589,8 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	preLoopMoves := fc.cloneMoves()
 	loopScopeDepth := fc.curDepth() + 1
@@ -7758,7 +7825,7 @@ func isSearchStmtBody(e ast.Expr) bool {
 	}
 }
 
-func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	if me.IsComptime {
 		return fc.checkComptimeMatchExpr(me, expected, needValue)
 	}
@@ -7844,6 +7911,8 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	coveredVariants1 := make(map[string]bool)
 	coveredMulti := make(map[string]bool)
@@ -8187,7 +8256,7 @@ func (fc *funcChecker) checkMatchExhaustiveness(me *ast.MatchExpr, numScrut int,
 	}
 }
 
-func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) types.Type {
+func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(me)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -8348,6 +8417,8 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	}
 	fc.cfStack = append(fc.cfStack, tgt)
 	defer func() { fc.cfStack = fc.cfStack[:len(fc.cfStack)-1] }()
+	tgt.needValue = needValue
+	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	chosenArm := arms[matchedIdx]
 	fc.pushScope()

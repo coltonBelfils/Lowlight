@@ -707,6 +707,12 @@ func TestWorkspaceEntryDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The workspace lives in a temp dir with no std/ above it: point at the repo's std.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOWLIGHT_ROOT", repoRoot)
 	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte("bind main = fn(): println(\"hello cmd\")\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

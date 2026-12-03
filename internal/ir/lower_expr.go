@@ -342,6 +342,7 @@ func (fl *funcLowerer) lowerStackArrayAddr(e ast.Expr, arrTy *types.StackArray) 
 	}
 	tmp := fl.allocSlot("_ll_arrview", arrTy)
 	fl.assignLocal(tmp, fl.lowerRawExpr(e, arrTy, false))
+	fl.dropViewTempIfFresh(tmp, e)
 	return &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: arrTy}}
 }
 
@@ -431,6 +432,7 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 			rawArr := fl.lowerRawExpr(e, arrSt, false)
 			arrTmp := fl.allocSlot("_ll_arrview", arrSt)
 			fl.assignLocal(arrTmp, rawArr)
+			fl.dropViewTempIfFresh(arrTmp, e)
 			tmpExpr := NewLocalExpr(arrTmp)
 			return &ExprSliceView{
 				VecType: vecTy,
@@ -444,6 +446,7 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 			raw := fl.lowerRawExpr(e, inf.Type, false)
 			tmp := fl.allocSlot("_ll_ifcb", ifc)
 			fl.assignLocal(tmp, raw)
+			fl.dropViewTempIfFresh(tmp, e)
 			return &ExprBoxInterface{
 				IfcType:      ifc,
 				ConcreteType: ifc,
@@ -510,6 +513,18 @@ func isIRMemoryLValue(e Expr) bool {
 
 // isFreshResourceRValue reports whether evaluating `e` in read-only mode produces a newly owned
 // Resource value that is NOT already owned by an existing variable/place.
+// dropViewTempIfFresh registers a borrowed-view staging slot for statement-end cleanup when
+// its source is a fresh resource rvalue (a call result, a literal): nothing else owns it. A
+// slot copied from an existing place is a non-owning bit copy and must not be dropped.
+func (fl *funcLowerer) dropViewTempIfFresh(tmp *Local, e ast.Expr) {
+	if tmp.Type.IsPlain() {
+		return
+	}
+	if inf := fl.info(e); inf != nil && fl.isFreshResourceRValue(e, inf) {
+		fl.stmtTemps = append(fl.stmtTemps, tmp)
+	}
+}
+
 func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) bool {
 	if fl.bm != nil && fl.bm.ComptimeVals[e] != nil {
 		return false
@@ -1132,6 +1147,10 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 // -----------------------------------------------------------------------------
 
 func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(b)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
 
@@ -1184,6 +1203,10 @@ func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
 }
 
 func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(ie)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
 

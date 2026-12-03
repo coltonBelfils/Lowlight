@@ -265,6 +265,11 @@ type mirScope struct {
 	// breakFlag, when set, is assigned true by any break (`for <-` / `while <-` / labeled)
 	// that leaves this loop, so a following `else` can tell a break from normal completion.
 	breakFlag *Local
+
+	// heldTemps are statement temporaries of an enclosing expression that stay live while a
+	// nested match/`??`/`and`/`or` operand is lowered (see holdOuterTemps). An unwind that
+	// leaves this scope drops them; the normal path frees them at the statement's end.
+	heldTemps []*Local
 }
 
 func lambdaHasComptimeOnly(li *sema.LambdaInfo) bool {
@@ -574,6 +579,45 @@ func (fl *funcLowerer) assignLocal(loc *Local, expr Expr) {
 	}
 }
 
+// holdOuterTemps takes the current statement temporaries out of fl.stmtTemps while a nested
+// operand (a match arm, a `??` fallback, the right side of `and`/`or`) is lowered: that
+// operand's own statements must not free them, since the enclosing expression still reads
+// them afterwards. They are parked on the innermost scope so an unwind out of the operand
+// (at any depth) frees them. The returned func restores them to fl.stmtTemps, followed by
+// whatever the operand left there.
+func (fl *funcLowerer) holdOuterTemps() (outer []*Local, restore func()) {
+	outer = fl.stmtTemps
+	fl.stmtTemps = nil
+	if len(outer) == 0 || len(fl.scopes) == 0 {
+		return outer, func() { fl.stmtTemps = append(outer, fl.stmtTemps...) }
+	}
+	sc := fl.scopes[len(fl.scopes)-1]
+	n := len(sc.heldTemps)
+	sc.heldTemps = append(sc.heldTemps, outer...)
+	return outer, func() {
+		sc.heldTemps = sc.heldTemps[:n]
+		fl.stmtTemps = append(outer, fl.stmtTemps...)
+	}
+}
+
+// holdLocal parks a non-plain local on the innermost scope's heldTemps until the returned
+// func runs, so unwinds that leave that scope drop it.
+func (fl *funcLowerer) holdLocal(loc *Local) (release func()) {
+	if loc == nil || loc.Type.IsPlain() || len(fl.scopes) == 0 {
+		return func() {}
+	}
+	sc := fl.scopes[len(fl.scopes)-1]
+	sc.heldTemps = append(sc.heldTemps, loc)
+	return func() {
+		for i := len(sc.heldTemps) - 1; i >= 0; i-- {
+			if sc.heldTemps[i] == loc {
+				sc.heldTemps = append(sc.heldTemps[:i], sc.heldTemps[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
 func (fl *funcLowerer) flushStmtTemps() {
 	if len(fl.stmtTemps) == 0 {
 		return
@@ -612,6 +656,10 @@ func (fl *funcLowerer) popScopeEmitDrops() {
 func (fl *funcLowerer) emitDropsDownTo(stopIdx int) {
 	for s := len(fl.scopes) - 1; s >= stopIdx; s-- {
 		sc := fl.scopes[s]
+		for i := len(sc.heldTemps) - 1; i >= 0; i-- {
+			t := sc.heldTemps[i]
+			fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
+		}
 		for i := len(sc.ownedLocals) - 1; i >= 0; i-- {
 			loc := sc.ownedLocals[i]
 			fl.emit(&InstrDrop{Var: loc, VarName: loc.CName, Type: loc.Type, MovedFlag: loc.MovedFlag})

@@ -2816,3 +2816,84 @@ bind main = fn(): {
 		t.Fatalf("bare for <- in a collecting loop should check cleanly, got:\n%s", ok.Format())
 	}
 }
+
+// LOW-267: a missing std/ is one clear error, not a cascade of "no method len" errors.
+func TestMissingStdDirReported(t *testing.T) {
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "main.ll")
+	src := "bind main = fn(): {\n\tlet xs = [1]\n\tprintln(\"${xs.len()}\")\n}\n"
+	if err := os.WriteFile(entry, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep := diag.NewReporter()
+	_ = sema.CheckWithOptions(sema.CheckOptions{EntryPath: entry, ProjectRoot: dir, StdDir: filepath.Join(dir, "std")}, rep)
+	out := rep.Format()
+	if !strings.Contains(out, "cannot find the Lowlight standard library") {
+		t.Fatalf("expected missing-std error, got:\n%s", out)
+	}
+	if strings.Contains(out, "has no method") || strings.Count(out, "error:") != 1 {
+		t.Fatalf("expected exactly the one missing-std error, got:\n%s", out)
+	}
+}
+
+// LOW-51: bare unwinds may not leave value-producing constructs, and `<- val` may not leave a
+// block/if/match whose value is discarded.
+func TestUnwindTargetCompatibility(t *testing.T) {
+	bad := []struct{ name, src, want string }{
+		{"bare_block", "bind f = fn(c: bool) int: {\n\tlet x = {\n\t\tif(c): <-\n\t\t5\n\t}\n\tx\n}\n", "bare `<-` leaves a block that produces a value of type int"},
+		{"bare_if", "bind f = fn(c: bool) int: {\n\tlet x = if(c): {\n\t\tif <-\n\t} else: 3\n\tx\n}\n", "bare `if <-` leaves an `if` that produces a value of type int"},
+		{"bare_match", "bind f = fn(c: int) int: {\n\tlet x = match(c):\n\t\twhen 1: match <-\n\t\tdefault: 4\n\tx\n}\n", "bare `match <-` leaves a `match` that produces a value of type int"},
+		{"bare_while_else", "bind f = fn() int: {\n\tlet i = 0\n\tlet x = while(i < 3): {\n\t\ti += 1\n\t\tif(i == 2): while <-\n\t\tif(i == 1): while <- 4\n\t} else: 1\n\tx\n}\n", "bare `while <-` leaves a `while` loop that produces a value of type int"},
+		{"value_stmt_block", "bind f = fn(c: bool): {\n\t{\n\t\tif(c): <- 5\n\t\tprintln(\"x\")\n\t}\n\tprintln(\"y\")\n}\n", "`<- value` carries a value, but the block it leaves is used as a statement"},
+		{"value_stmt_if", "bind f = fn(c: bool): {\n\tif(c): {\n\t\tif <- 5\n\t}\n\tprintln(\"y\")\n}\n", "`if <- value` carries a value, but the `if` it leaves is used as a statement"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src + "\nbind main = fn(): {\n\tprintln(\"m\")\n}\n")
+			if !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("expected %q, got:\n%s", tc.want, rep.Format())
+			}
+		})
+	}
+	ok := checkSrc(`
+bind loopy = fn(k: int) ?int: {
+	let i = 0
+	let y? = while(i < 5): {
+		i += 1
+		if(i == k): while <-
+		if(i == 4): while <- 40
+	}
+	y?
+}
+bind pick = fn(c: bool, d: bool) ?int: {
+	let x? = if(c): {
+		if(d): if <-
+		7
+	}
+	x?
+}
+bind val = fn(c: bool) int: {
+	let x = {
+		if(c): <- 1
+		2
+	}
+	x
+}
+bind stmt = fn(c: bool): {
+	{
+		if(c): <-
+		println("x")
+	}
+	println("y")
+}
+bind main = fn(): {
+	let a? = loopy(2)
+	let b? = pick(true, false)
+	println("${val(true)}")
+	stmt(false)
+}
+`)
+	if ok.HasErrors() {
+		t.Fatalf("valid unwinds should check cleanly, got:\n%s", ok.Format())
+	}
+}

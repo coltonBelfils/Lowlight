@@ -974,6 +974,15 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 	entryIsCore := dirExists(coreDir) && filepath.Clean(entryDir) == filepath.Clean(coreDir)
 	entryIsDerive := dirExists(deriveDir) && filepath.Clean(entryDir) == filepath.Clean(deriveDir)
 
+	// Without std/core nothing works and the errors that follow (e.g. "type [int] has no
+	// method len") hide the real cause, so stop with one clear diagnostic.
+	if !dirExists(coreDir) {
+		rep.ErrorWithHint(diag.Span{},
+			fmt.Sprintf("cannot find the Lowlight standard library: no std/core in %s", stdDir),
+			"run from inside the Lowlight toolchain checkout, or set LOWLIGHT_ROOT to the directory containing std/ (or LOWLIGHT_STD to std/ itself)")
+		return prog, a
+	}
+
 	// Load implicit `std/core` directory package first (unless entry IS `std/core`).
 	if dirExists(coreDir) && !entryIsCore {
 		a.corePkg = a.loadPackageDir(coreDir, "std/core", "core", true, true, false, false, diag.Span{})
