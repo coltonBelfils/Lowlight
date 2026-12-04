@@ -287,3 +287,54 @@ bind test_strconv_predicates = fn(): {
 	assert("77".is_oct(), "77 is_oct")
 	assert(not "88".is_oct(), "88 is not is_oct")
 }
+
+@test("strconv returns none or empty strings, never panics, on hostile input")
+bind test_strconv_hostile_input_never_panics = fn(): {
+	let bad = ""
+	bad.push_byte(u8(255))
+	for(s in [
+		"",
+		"-",
+		"+",
+		"0x",
+		"-0x",
+		"0b2",
+		"99999999999999999999",
+		"-9223372036854775809",
+		"1e400",
+		"nan",
+		"-inf",
+		"1e-400",
+		".",
+		"e5",
+		"1e",
+		"1e+",
+		bad,
+		"  ",
+		"1_000",
+	]): {
+		let _? = s.to_int()
+		let _2? = s.to_float()
+		let _3? = s.to_bool()
+		let _4 = s.is_numeric() or s.is_int()
+		for(r in [-1, 0, 1, 2, 16, 36, 37, 1000]): {
+			let _5? = s.to_int_radix(r)
+		}
+	}
+	for(v in [0, -1, 9223372036854775807, -9223372036854775807 - 1]):
+		for(r in [-1, 0, 1, 2, 16, 36, 37]): {
+			let _ = v.to_radix(r) + v.to_radix_upper(r) + v.to_hex(true) + v.to_bin() + v.to_oct()
+		}
+	for(f in [0.0, 1.0 / 0.0, 0.0 / 0.0, 1e308, -1e-308]):
+		for(p in [-5, -1, 0, 1, 17, 400]): {
+			let _ = float_to_str(f, p) + float_to_exp(f, p)
+		}
+	assert(
+		"99999999999999999999".to_int() == none and "-9223372036854775809".to_int() == none,
+		"out of range ints are none",
+	)
+	assert("-9223372036854775808".to_int() == -9223372036854775807 - 1, "int minimum parses")
+	assert("ff".to_int_radix(37) == none and "1".to_int_radix(1) == none, "bad radix is none")
+	assert((-9223372036854775807 - 1).to_radix(16) == "-8000000000000000", "int minimum formats")
+	assert(5.to_radix(37).is_empty() and 5.to_radix(1).is_empty(), "bad radix formats as empty")
+}

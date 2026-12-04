@@ -1549,3 +1549,91 @@ bind test_time_phase8_negative_year = fn(): {
 	assert(bc.to_layout().contains("'44"), "M23 negative year to_layout")
 	assert(not bc.to_rfc822().contains("-4"), "M23 negative year rfc822")
 }
+
+@test("time parsing and construction return none or wrap, never panic, on hostile input")
+bind test_time_hostile_input_never_panics = fn(): {
+	let bad = ""
+	bad.push_byte(u8(255))
+	let strs = [
+		"",
+		" ",
+		"2024",
+		"2024-",
+		"2024-01-0",
+		"2024-01-01T",
+		"2024-01-01T1",
+		"2024-01-01T12",
+		"2024-01-01T12:",
+		"2024-01-01T12:3",
+		"2024-01-01T12:34:",
+		"2024-01-01T12:34:5",
+		"2024-01-01T12:34:56.",
+		"2024-01-01T12:34:56+",
+		"2024-01-01T12:34:56+0",
+		"2024-01-01T12:34:56+01:",
+		"2024-01-01T12:34:56+01:0",
+		"2024-01-01T12:34:56+011",
+		"2024-01-01T12:34:56Zx",
+		"2024-02-30",
+		"0000-00-00",
+		"9999-12-31T23:59:59.999999999999999999999-23:59",
+		"2024-01-01T24:00",
+		"2024-01-01T23:60",
+		"2024-01-01T23:59:60",
+		"-024-01-01",
+		"+024-01-01",
+		"2024-1-01",
+		"2024-01-01x",
+		"2024-01-01T12:34:56,",
+		"$bad$bad$bad$bad$bad$bad$bad$bad$bad$bad",
+		"2024-01-01T$bad",
+		"2024-01-01T12:34:56+$bad",
+	]
+	for(s in strs): {
+		let got? = s.to_datetime()
+		let valid = s.starts_with("9999-")
+		assert((got? != none) == valid, "to_datetime accepts only well-formed input")
+	}
+	for(v in [
+		0,
+		1,
+		-1,
+		9223372036854775807,
+		-9223372036854775807 - 1,
+		253402300799,
+		-62135596800,
+		100000000000000,
+	]): {
+		let a = DateTime.from_unix_secs(v, false)
+		let b = DateTime.from_unix_millis(v, false)
+		let c = DateTime.from_unix_nanos(v, false)
+		let _ = a.format_go(RFC3339_NANO).len() + b.format("%Y-%m-%d %H:%M:%S %a %b %j %z").len() + c
+			.to_rfc1123z()
+			.len() + a.to_kitchen().len()
+		let d = Duration.from_nanos(v)
+		let _2 = d.to_string()
+		let _3 = Duration.from_micros(v).to_string()
+		let _4? = a.diff(c)
+		let _5 = a.diff_saturating(c)
+		let _6 = a.add_duration(d).to_string()
+		let _7 = a.sub_duration(d).to_string()
+	}
+	for(f in [0.0, -0.0, 1e300, -1e300, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 9.3e18, -9.3e18]): {
+		let _ = Duration.from_secs(f).to_string()
+		let _2 = Duration.from_millis(f).to_string()
+	}
+	for(p in ["", "%", "%%", "%Q", "%-", "2006-01-02", "Z07:00", ".000000000000", ".999", "_2"]): {
+		let a = DateTime.from_unix_secs(0, false)
+		let _ = a.format(p) + a.format_go(p)
+	}
+	for(m in [-100, 0, 13, 99999]): {
+		let _ = month_abbr(m) + month_full(m) + weekday_abbr(m) + weekday_full(m) + format_tz_offset(
+			m * 1000000000000,
+			true,
+		)
+	}
+	for(m in [-9223372036854775807 - 1, 9223372036854775807]): {
+		let _ = format_tz_offset(m, true) + format_tz_offset(m, false)
+	}
+	let _ = days_in_month(2024, 0) + days_in_month(2024, 13)
+}

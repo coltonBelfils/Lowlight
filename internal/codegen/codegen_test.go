@@ -523,3 +523,50 @@ func TestPrimitiveToStringLLVM(t *testing.T) {
 		}
 	}
 }
+
+// TestCrossTargetTriple checks that the LLVM backend's header and runtime follow Program.TargetTriple
+// rather than the host: the same program emitted for Linux, Darwin and Windows must give three
+// different modules, each with its own triple, datalayout and stdio declarations, on any host.
+func TestCrossTargetTriple(t *testing.T) {
+	targets := []struct {
+		triple    string
+		want      []string
+		forbidden []string
+	}{
+		{
+			triple:    "x86_64-unknown-linux-gnu",
+			want:      []string{`target triple = "x86_64-unknown-linux-gnu"`, `target datalayout = "e-m:e-`, "@stdout = external global ptr"},
+			forbidden: []string{"@__stdoutp", "@__acrt_iob_func", `target datalayout = "e-m:o-`, `target datalayout = "e-m:w-`},
+		},
+		{
+			triple:    "arm64-apple-darwin",
+			want:      []string{`target triple = "arm64-apple-darwin"`, `target datalayout = "e-m:o-`, "@__stdoutp = external global ptr"},
+			forbidden: []string{"@stdout = external global ptr", "@__acrt_iob_func", `target datalayout = "e-m:e-`},
+		},
+		{
+			triple:    "x86_64-pc-windows-msvc",
+			want:      []string{`target triple = "x86_64-pc-windows-msvc"`, `target datalayout = "e-m:w-`, "declare ptr @__acrt_iob_func(i32)"},
+			forbidden: []string{"@stdout = external global ptr", "@__stdoutp", `target datalayout = "e-m:e-`, `target datalayout = "e-m:o-`},
+		},
+	}
+	outputs := map[string]string{}
+	for _, tc := range targets {
+		ll := codegen.EmitLLVM(&ir.Program{Checked: &sema.CheckedProgram{}, TargetTriple: tc.triple})
+		for _, w := range tc.want {
+			if !strings.Contains(ll, w) {
+				t.Errorf("[%s] EmitLLVM missing %q", tc.triple, w)
+			}
+		}
+		for _, f := range tc.forbidden {
+			if strings.Contains(ll, f) {
+				t.Errorf("[%s] EmitLLVM unexpectedly contained %q", tc.triple, f)
+			}
+		}
+		for other, prev := range outputs {
+			if prev == ll {
+				t.Errorf("EmitLLVM gave identical output for %s and %s", other, tc.triple)
+			}
+		}
+		outputs[tc.triple] = ll
+	}
+}

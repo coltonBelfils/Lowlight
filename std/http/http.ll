@@ -1248,7 +1248,7 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 	}
 	if(head_end > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
 	let lines = self.buf[..head_end].split("\n")
-	let start_line = lines[0].trim()
+	let start_line = (lines.get(0) ?? "").trim()
 	let fields = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
 	let body_start = head_end + sep_len
 
@@ -2562,4 +2562,259 @@ bind test_http_server_write_timeout = fn(): {
 	let elapsed_ms = (time.now_nanos() - t0) / 1000000
 	assert(served, "serve_one completed after write timeout")
 	assert(elapsed_ms < 2500, "Server.write_timeout_ms bounded stalled response write (${elapsed_ms}ms)")
+}
+
+@test("http parsers return errors, never panic, on malformed input")
+bind test_http_malformed_input_never_panics = fn(): {
+	let bad = ""
+	bad.push_byte(u8(255))
+	bad.push_byte(u8(254))
+	let urls = [
+		"",
+		"#",
+		"://",
+		"http://",
+		"http://[",
+		"http://[]",
+		"http://[::1",
+		"http://@",
+		"http://:",
+		"http://h:",
+		"http://h:99999",
+		"http://h:-1",
+		"http://h:abc",
+		"http://[::1]x",
+		"http://[::1]:",
+		"http://[::1]:0",
+		"?",
+		"?&&=&=x",
+		"%",
+		"%%",
+		"%4",
+		"%zz",
+		"%ff%fe",
+		"http://a@b@c/",
+		"http://u:p:q@h/",
+		"http://h?",
+		"http://h#",
+		"HTTP://H",
+		"http://$bad/${bad}?$bad=$bad#$bad",
+		"http://[$bad]:1",
+		"/%c3",
+		"http:///",
+		"http://?",
+		"http://#",
+		"a://b://c",
+	]
+	for(u in urls): {
+		let _ = parse_url(u).is_err()
+		let _2 = url_decode(u)
+		let _3 = url_path_decode(u)
+		let _4 = url_encode(u)
+	}
+	let reqs = [
+		"",
+		"\r\n\r\n",
+		"\n\n",
+		" \r\n\r\n",
+		"GET\r\n\r\n",
+		"GET  HTTP/1.1\r\n\r\n",
+		"GET / HTTP/1.1\r\n: v\r\n\r\n",
+		"GET / HTTP/1.1\r\n \r\n\r\n",
+		"GET / HTTP/1.1\r\n\tx\r\n\r\n",
+		"GET http://[ HTTP/1.1\r\n\r\n",
+		"\r\r\n\r\n",
+		"\r\n\n",
+		"$bad $bad $bad\r\n$bad: $bad\r\n\r\n$bad",
+		"GET / HTTP/1.1\r\n\r",
+		"GET / HTTP/1.1\r\nA:\r\n\r\n",
+		"GET /\n\n",
+	]
+	for(r in reqs): {
+		let _ = Request.parse(r).is_err()
+		let _2 = Response.parse(r).is_err()
+	}
+	let heads = [
+		"HTTP/1.1\r\n\r\n",
+		"HTTP/1.1 abc\r\n\r\n",
+		"HTTP/1.1 99999999999999999999999 X\r\n\r\n",
+		"HTTP/1.1 -5 X\r\n\r\n",
+		"HTTP/1.1  200\r\n\r\n",
+	]
+	for(h in heads): {
+		let _ = Response.parse(h)
+	}
+	let chunks = [
+		"",
+		"zz\r\n",
+		"\r\n",
+		"5\r\nab",
+		"5\r\nabcdeX",
+		"3\r\nabc",
+		"3\r\nabc\r",
+		"ffffffffffffffff\r\n",
+		"fffffffffffffffff\r\n",
+		"7fffffffffffffff\r\nab\r\n",
+		"0\r\n",
+		"0\r\nX: y",
+		"0\r\n:\r\n\r\n",
+		"-1\r\n",
+		";\r\n",
+		"3;\r\nabc\r\n0\r\n\r\n",
+		"3\nabc\n0\n\n",
+		"3\r\nabc\r\r\n",
+		"0\r\n$bad\r\n\r\n",
+		"$bad\r\n",
+	]
+	for(c in chunks): {
+		let _ = _scan_chunked(c)
+		let _2 = Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$c").is_err()
+	}
+	let base = parse_url("https://example.com/a/b?q=1").unwrap()
+	let rel = parse_url("/").unwrap()
+	let refs = [
+		"",
+		"#",
+		"?",
+		"//",
+		"///",
+		"..",
+		"../../..",
+		"a/../../b",
+		"://x",
+		"1http://x",
+		"/..",
+		"/../",
+		"./",
+		".",
+		"?#",
+		bad.copy(),
+		"x?$bad#$bad",
+	]
+	for(r in refs): {
+		let _ = resolve_reference(base, r)
+		let _2 = resolve_reference(rel, r)
+	}
+	for(s in ["", " ", "HTTP/1.1", "HTTP/1.1 x", "HTTP/1.1 99999999999999999999999"]): {
+		let _ = _status_of(s)
+	}
+
+	let wires = [
+		"\r",
+		"\r\n",
+		"\n",
+		"\r\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: ,\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length:\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: y",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: ,\r\n\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding:\r\n\r\n",
+		"GET / HTTP/1.1\r\n",
+		"$bad\r\n\r\n",
+		"GET / HTTP/1.1\r\n bad\r\n\r\n",
+	]
+	for(method in ["", "GET", "HEAD"]):
+		for(w in wires): {
+			let pair = net.socketpair().unwrap()
+			let _ = pair.first.send(w) ?? 0
+			pair.first.close()
+			let reader = _MessageReader.plain(pair.second.raw_fd())
+			let _2 = reader.read_message(method, 500).is_err()
+			let _3 = reader.read_message(method, 500).is_err()
+		}
+	for(w in [
+		"HTTP/1.1\r\n\r\nbody",
+		"HTTP/1.1 abc\r\n\r\nxyz",
+		"X\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n",
+	]): {
+		let pair = net.socketpair().unwrap()
+		let _ = pair.first.send(w) ?? 0
+		pair.first.close()
+		let reader = _MessageReader.plain(pair.second.raw_fd())
+		let _2 = reader.read_message("GET", 500).is_err()
+	}
+
+	// Spot-check that the clearly invalid inputs above are reported as errors.
+	for(u in [
+		"http://[",
+		"http://[::1",
+		"http://h:99999",
+		"http://h:-1",
+		"http://h:abc",
+		"http://[::1]x",
+		"http://[::1]:0",
+	]): assert(parse_url(u).is_err(), "parse_url rejects $u")
+	for(r in [
+		"",
+		"\r\n\r\n",
+		"GET\r\n\r\n",
+		"GET / HTTP/1.1\r\n: v\r\n\r\n",
+		"GET / HTTP/1.1\r\n \r\n\r\n",
+		"GET / HTTP/1.1\r\n\r",
+	]): assert(Request.parse(r).is_err(), "Request.parse rejects")
+	for(h in heads): assert(Response.parse(h).is_err(), "Response.parse rejects")
+	for(c in [
+		"zz\r\n",
+		"-1\r\n",
+		";\r\n",
+		"fffffffffffffffff\r\n",
+		"7fffffffffffffff\r\nab\r\n",
+		"3\r\nabcX",
+	]): assert(
+		Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$c").is_err(),
+		"bad chunk",
+	)
+	for(w in [
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+		"GET / HTTP/1.1\r\n bad\r\n\r\n",
+	]): {
+		let pair = net.socketpair().unwrap()
+		let _ = pair.first.send(w) ?? 0
+		pair.first.close()
+		let reader = _MessageReader.plain(pair.second.raw_fd())
+		let got! = reader.read_message("", 500)
+		assert(got!.is_err(), "read_message rejects")
+	}
+}
+
+@test("http Server answers malformed requests with 400 and keeps serving")
+bind test_http_server_rejects_malformed = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	let port = srv.listen() ?? -1
+	if(port <= 0): func <- // no loopback networking available here
+	for(wire in [
+		"garbage\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nBad Name: v\r\n\r\n",
+	]): {
+		let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+			default: func <-
+		let sent = conn.send(wire) ?? 0
+		assert(sent > 0, "malformed request sent")
+		let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): rw.write(req.path), 2000) ?? false
+		let reply = conn.recv(4096, 2000) ?? ""
+		assert(reply.starts_with("HTTP/1.1 400 "), "malformed request gets 400 Bad Request")
+		let _ = served
+	}
+	let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+		default: func <-
+	let _ = conn.send("GET /ok HTTP/1.1\r\nHost: x\r\n\r\n") ?? 0
+	let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): rw.write(req.path), 2000) ?? false
+	assert(served, "server still serves after malformed requests")
+	assert((conn.recv(4096, 2000) ?? "").ends_with("/ok"), "well-formed request answered")
 }
