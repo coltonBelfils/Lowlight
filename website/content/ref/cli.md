@@ -64,7 +64,7 @@ Flags shared by these commands:
 | Command | Does |
 |---|---|
 | `lowlight fmt [-w] [--check] [paths...]` | format source ([Formatting](formatter.html)) |
-| `lowlight doc [-o dir] [--format html\|md] [--check-links] [paths...]` | generate API documentation ([Documentation comments](documentation.html)) |
+| `lowlight doc [-o dir] [--format html\|md] [--check-links] [--check-panics] [paths...]` | generate API documentation ([Documentation comments](documentation.html)) |
 | `lowlight lsp --stdio [--log file]` | run the language server for editors |
 | `lowlight version` | print the version |
 

@@ -42,9 +42,11 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 	}
 
 	var units []PackageUnit
+	crossRefs := make(map[string]bool)
 	for _, pkg := range pkgOrder {
 		fset := pkgFuncs[pkg.ID]
 		subProg := buildPackageSubProgram(prog, pkg, fset, false)
+		noteCrossUnitRefs(subProg, fset, crossRefs)
 		g := newLLVMEmitter(subProg)
 		g.unitMode = UnitPackage
 		g.defineFuncs = fset
@@ -65,6 +67,7 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 	lg := newLLVMEmitter(prog)
 	lg.unitMode = UnitLinkMain
 	lg.defineFuncs = linkFuncs
+	lg.crossUnitRefs = crossRefs
 	lg.emitAll()
 
 	return SplitUnits{
@@ -82,9 +85,11 @@ func EmitCSplit(prog *ir.Program) SplitUnits {
 	}
 
 	var units []PackageUnit
+	crossRefs := make(map[string]bool)
 	for _, pkg := range pkgOrder {
 		fset := pkgFuncs[pkg.ID]
 		subProg := buildPackageSubProgram(prog, pkg, fset, true)
+		noteCrossUnitRefs(subProg, fset, crossRefs)
 		g := newCEmitter(subProg, UnitPackage, fset)
 		g.emitAll()
 		units = append(units, PackageUnit{
@@ -101,12 +106,42 @@ func EmitCSplit(prog *ir.Program) SplitUnits {
 		}
 	}
 	lg := newCEmitter(prog, UnitLinkMain, linkFuncs)
+	lg.crossUnitRefs = crossRefs
 	lg.emitAll()
 
 	return SplitUnits{
 		PackageUnits: units,
 		LinkUnit:     lg.sb.String(),
 	}
+}
+
+// noteCrossUnitRefs records in refs every function a package unit uses but does not define.
+// Those are defined in another unit, so they must keep external linkage there.
+func noteCrossUnitRefs(sub *ir.Program, defined map[string]bool, refs map[string]bool) {
+	for _, fn := range sub.Funcs {
+		if !defined[fn.CName] {
+			refs[fn.CName] = true
+		}
+	}
+}
+
+// funcIsUnitLocal reports whether fn, defined in a unit of the given mode, can get internal
+// (LLVM) / static (C11) linkage, which lets clang inline it and drop it when unused.
+//
+// A standalone unit is the whole program, so every Lowlight function is local to it. In a split
+// build, package units keep external linkage: other units may call them, and their cached objects
+// must not depend on who does. The link unit's functions are local unless a package unit uses them.
+func funcIsUnitLocal(fn *ir.Function, mode UnitMode, crossUnitRefs map[string]bool) bool {
+	if fn.CName == "main" {
+		return false
+	}
+	switch mode {
+	case UnitStandalone:
+		return true
+	case UnitLinkMain:
+		return !crossUnitRefs[fn.CName]
+	}
+	return false
 }
 
 func newCEmitter(prog *ir.Program, mode UnitMode, defineFuncs map[string]bool) *cEmitter {

@@ -1153,7 +1153,7 @@ int main(void) {
 
 	t.Run("RawFD_LLVM", func(t *testing.T) {
 		tmp := t.TempDir()
-		rawSendRe := regexp.MustCompile(`define i64 @(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
+		rawSendRe := regexp.MustCompile(`define (?:internal )?i64 @(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
 		m := rawSendRe.FindStringSubmatch(llvmSrc)
 		if len(m) < 2 {
 			t.Fatal("failed to locate LLVM raw_send_all definition")

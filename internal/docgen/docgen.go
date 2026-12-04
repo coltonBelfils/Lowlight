@@ -20,15 +20,17 @@ type Options struct {
 	OutputDir   string
 	Format      string // "html" (default) or "md"
 	CheckLinks  bool
+	CheckPanics bool // report public functions that can panic but lack a `# Panics` doc section
 	ProjectRoot string
 }
 
 // Result summarizes a docgen run.
 type Result struct {
-	ModulesCount int
-	SymbolsCount int
-	BrokenLinks  []BrokenLink
-	OutputDir    string
+	ModulesCount  int
+	SymbolsCount  int
+	BrokenLinks   []BrokenLink
+	MissingPanics []MissingPanicsDoc // filled only when Options.CheckPanics is set
+	OutputDir     string
 }
 
 // Generate parses/typechecks all Lowlight files in opts.Paths, checks intra-doc links,
@@ -63,8 +65,15 @@ func Generate(opts Options) (*Result, error) {
 		OutputDir:    opts.OutputDir,
 	}
 
+	if opts.CheckPanics {
+		res.MissingPanics = idx.LintPanics(requestedSet)
+	}
+
 	if opts.CheckLinks && len(broken) > 0 {
 		return res, fmt.Errorf("found %d unresolved intra-doc link(s)", len(broken))
+	}
+	if len(res.MissingPanics) > 0 {
+		return res, fmt.Errorf("found %d public function(s) that can panic without a `# Panics` doc section", len(res.MissingPanics))
 	}
 
 	if opts.OutputDir != "" {

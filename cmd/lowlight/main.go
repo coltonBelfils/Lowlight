@@ -654,7 +654,7 @@ Package Management:
 
 Tooling:
   lowlight fmt       [-w] [--check] [--indent tabs|spaces] [--tab-width N] [--line-width N] [<path...>]
-  lowlight doc       [-o <dir>] [--format html|md] [--check-links] [<path...>]
+  lowlight doc       [-o <dir>] [--format html|md] [--check-links] [--check-panics] [<path...>]
   lowlight lsp       [--stdio] [--log <file>]
   lowlight env       [--json] [<path>]   show the toolchain and which std/ a build of <path> uses
   lowlight version

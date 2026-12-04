@@ -586,6 +586,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 	if outBin == "" {
 		outBin = defaultOutputBinWithManifest(opts.EntryPath, ctx)
 	}
+	outBin = withTargetExeSuffix(outBin, checked.Target)
 	absOut, err := filepath.Abs(outBin)
 	if err != nil {
 		absOut = outBin
@@ -656,6 +657,26 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 	return absOut, BuildStats{}, nil
 }
 
+// targetExeSuffix returns the executable file suffix for target t: ".exe" on Windows, otherwise "".
+func targetExeSuffix(t manifest.TargetInfo) string {
+	if t.OS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// withTargetExeSuffix adds the target's executable suffix to an output path that has no
+// extension. Windows linkers append ".exe" to such a path themselves, so without this the
+// driver would report (and try to run) a file that does not exist. A path that already has
+// an extension is left alone.
+func withTargetExeSuffix(path string, t manifest.TargetInfo) string {
+	suffix := targetExeSuffix(t)
+	if suffix == "" || filepath.Ext(filepath.Base(path)) != "" {
+		return path
+	}
+	return path + suffix
+}
+
 func targetSystemLibs(t manifest.TargetInfo) []string {
 	if t.IsUnix {
 		return []string{"-lm", "-ldl"}
@@ -691,6 +712,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 	if outBin == "" {
 		outBin = defaultOutputBinWithManifest(opts.EntryPath, ctx)
 	}
+	outBin = withTargetExeSuffix(outBin, checked.Target)
 	absOut, err := filepath.Abs(outBin)
 	if err != nil {
 		absOut = outBin

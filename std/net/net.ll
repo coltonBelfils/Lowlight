@@ -755,9 +755,19 @@ bind TcpStream.send = fn(&self, data: string) Result[int]: {
 	if(res == 0): value(data.len()) else: err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
+// The most bytes one `recv`/`recv_bytes` call asks the OS for. A single read never returns more
+// than the socket's receive buffer holds, so a larger buffer only wastes memory; and since the
+// buffer is allocated up front, an uncapped `max_len` taken from input would abort the program.
+const _MAX_RECV_CHUNK = 1048576
+
+// The buffer size for a receive of `max_len`: `4096` when `max_len <= 0`, capped at `_MAX_RECV_CHUNK`.
+const _recv_limit = fn(max_len: int) int:
+	if(max_len <= 0): 4096 else if(max_len > _MAX_RECV_CHUNK): _MAX_RECV_CHUNK else: max_len
+
 // Reads up to `max_len` bytes (defaulting to `4096` when `max_len <= 0`) waiting up to `timeout_ms`.
 //
-// Returns the bytes received by a single OS read, which may be fewer than `max_len`.
+// Returns the bytes received by a single OS read, which may be fewer than `max_len` (and is at
+// most 1 MiB).
 //
 // - `max_len`: Maximum byte count to read in one call.
 // - `timeout_ms`: Timeout in milliseconds (negative waits indefinitely).
@@ -767,7 +777,7 @@ bind TcpStream.send = fn(&self, data: string) Result[int]: {
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string]: {
 	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
-	let limit = if(max_len <= 0): 4096 else: max_len
+	let limit = _recv_limit(max_len)
 	unsafe {
 		let raw = alloc_raw[u8](limit)
 		let n = raw_recv(self._fd, raw, limit, timeout_ms)
@@ -797,14 +807,14 @@ bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
 
 // Reads up to `max_len` bytes (defaulting to `4096` when `max_len <= 0`) as raw bytes, waiting up
 // to `timeout_ms` (negative waits indefinitely). Like [`TcpStream.recv`], one OS read may return
-// fewer bytes than `max_len`.
+// fewer bytes than `max_len`, and at most 1 MiB.
 //
 // # Errors
 // [`RecvResult.eof`] when the peer has closed the connection, [`RecvResult.timeout`] when no
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv_bytes = fn(&self, max_len: int, timeout_ms: int) RecvResult[[u8]]: {
 	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
-	let limit = if(max_len <= 0): 4096 else: max_len
+	let limit = _recv_limit(max_len)
 	unsafe {
 		let out = List[u8].with_capacity(limit)
 		let n = raw_recv(self._fd, out.data, limit, timeout_ms)
@@ -1404,4 +1414,54 @@ bind test_net_connect_safety_and_zero_copy = fn(): {
 		when refused(_): refused_ok = true
 		default: {}
 	assert(refused_ok, "closed loopback port reports refused across freeaddrinfo")
+}
+
+@test("net functions return errors, never panic, on hostile addresses, lengths, and timeouts")
+bind test_net_hostile_input_never_panics = fn(): {
+	let nul_host = "127.0.0.1"
+	nul_host.push_byte(u8(0))
+	let hosts = ["", nul_host.copy(), "127.0.0.1", "::1", "*", "0.0.0.0"]
+	let ports = [-9223372036854775807 - 1, -1, 0, 65536, 70000, 9223372036854775807]
+	for(h in hosts):
+		for(p in ports): {
+			let _ = TcpStream.connect(h, p, 100)
+			let _ = TcpListener.listen(h, p)
+		}
+	assert(raw_tcp_listen(nul_host, 0, 1) == -1, "NUL host is rejected")
+
+	let pair = socketpair().unwrap()
+	let _ = pair.first.send("abcdef") ?? 0
+	for(n in [-9223372036854775807 - 1, -1, 0, 1]): {
+		let _ = pair.second.recv(n, 50)
+		let _ = pair.second.recv_bytes(n, 50)
+	}
+	let _ = pair.first.send("ghij") ?? 0
+	for(n in [9223372036854775807, 4611686018427387904, 1099511627776]): {
+		let _ = pair.second.recv(n, 50)
+		let _ = pair.second.recv_bytes(n, 50)
+	}
+	for(t in [-9223372036854775807 - 1, 0, 9223372036854775807]): {
+		let _ = pair.first.send("k") ?? 0
+		let _ = pair.second.recv(16, t)
+	}
+	let no_groups: [int] = []
+	assert(
+		_recv_limit(9223372036854775807) == _MAX_RECV_CHUNK and _recv_limit(-1) == 4096 and _recv_limit(
+			10
+		) == 10,
+		"receive sizes are bounded",
+	)
+	for(groups in [
+		no_groups,
+		[1],
+		[0, 0, 0, 0, 0, 65535, -1, 99999999],
+		[-1, -1, -1, -1, -1, -1, -1, -1],
+		[0, 0, 0, 0, 0, 0, 0, 0, 0],
+	]): let _ = format_ipv6(groups)
+	pair.first.close()
+	let _ = pair.second.recv(16, 50)
+	let _ = pair.second.recv(16, 50)
+	pair.second.close()
+	let _ = pair.second.send("x")
+	let _ = pair.second.recv(16, 0)
 }

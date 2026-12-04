@@ -575,3 +575,97 @@ bind test_string_lines_trailing_newline = fn(): {
 	assert(join_strings("\n".lines(), "|") == "", "a lone newline is one empty line")
 	assert("\n".lines().len() == 1, "a lone newline is one empty line")
 }
+
+// Strings that are not valid UTF-8, or sit at awkward boundaries.
+const _hostile_strings = fn() [string]: {
+	let out: [string] = [
+		"",
+		" ",
+		"a",
+		"\t\n",
+		"é",
+		"日本",
+		"😀",
+		"ß",
+		"Σ",
+		"ΑΣ",
+		"Σ'",
+		"İ",
+		"\"",
+		"\"\"",
+		"\"\\",
+		"\"\\u\"",
+		"\"\\uD800\"",
+		"\"\\uD800\\u0041\"",
+		"\"\\uDC00\"",
+		"\"\\uZZZZ\"",
+		"\"\\u12\"",
+		"\"\\x\"",
+		"\"a\"b\"",
+		"\\",
+		"a_b-c d",
+		"__",
+		"--",
+		"  a  ",
+		"\r\n\r\n",
+		"a\n\nb\n",
+	]
+	for(bytes in [
+		[255],
+		[128],
+		[192],
+		[224, 128],
+		[240, 159, 152],
+		[237, 160, 128],
+		[192, 128],
+		[244, 144, 128, 128],
+		[97, 255, 98],
+		[206],
+		[195, 255],
+	]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		out.push(s.copy())
+		out.push("x${s}y")
+		out.push("\"$s\"")
+		out.push("Σ$s")
+	}
+	out
+}
+
+@test("strings functions never panic on invalid UTF-8 or out-of-range arguments")
+bind test_strings_hostile_input_never_panics = fn(): {
+	let nums = [-9223372036854775807 - 1, -5, -1, 0, 1, 2, 3, 7, 100]
+	for(s in _hostile_strings()): {
+		let _ = s.is_whitespace() or s.is_ascii()
+		for(t in ["", "a", "é", "\"", s.copy()]): {
+			let _? = s.last_index_of(t)
+			let _2 = s.count(t)
+		}
+		let _3 = s.capitalize() + s.reverse() + join(s.split_whitespace(), "|") + join(
+			s.lines(),
+			"|",
+		)
+		let _4 = s.chars_list().len() + s.bytes_list().len()
+		for(n in nums): {
+			let _5 = s.repeat(n) + s.pad_left_char(n, 'x') + s.pad_right_char(n, 'é') + s.center_char(
+				n,
+				'😀',
+			)
+		}
+		let buf = ByteBuffer.from_string(s)
+		for(n in nums): {
+			let _6 = buf.seek(n)
+			let _7? = buf.read_u8()
+			let _8? = buf.read_u16()
+			let _9? = buf.read_u32_be()
+			let _10? = buf.read_u64()
+			let _11? = buf.read_bytes(n)
+		}
+		let _12 = buf.to_string() + "${buf.remaining()}"
+	}
+	let empty = ByteBuffer.new()
+	assert(empty.read_u8() == none and empty.read_u64_be() == none, "reads past the end are none")
+	assert(not empty.seek(-1) and not empty.seek(1), "out-of-range seeks are refused")
+	assert("abc".repeat(-3) == "", "negative repeat is empty")
+}

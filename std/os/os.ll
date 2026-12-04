@@ -994,3 +994,71 @@ bind test_os_safety_and_chmod000 = fn(): {
 	assert(_test_chmod(locked, 493), "restore permissions on locked dir")
 	remove_all(locked): default panic
 }
+
+@test("os functions return errors, never panic, on hostile paths, commands, and errno values")
+bind test_os_hostile_input_never_panics = fn(): {
+	let base = _test_tmp_path("os_hostile")
+	let _ = remove_all(base)
+	mkdir_p(base): default panic
+
+	let names: [string] = [
+		"",
+		".",
+		"..",
+		"/",
+		"//",
+		"a/",
+		"a//b",
+		"./a",
+		"a/..",
+		"a/./b",
+		" ",
+		"é",
+		"😀",
+	]
+	for(bytes in [[0], [97, 0, 98], [255], [128], [192, 128], [237, 160, 128]]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		names.push(own s)
+	}
+	let long = ""
+	for(_ in 0..300): long.push("x")
+	names.push(long.copy())
+	let deep = ""
+	for(_ in 0..600): deep.push("d/")
+	names.push(own deep)
+
+	for(name in names): {
+		let p = if(name.contains_byte(u8(0)) or name.is_empty()): name.copy() else: "$base/$name"
+		let _ = file_exists(p) or file_exists(name)
+		let _ = mkdir(p)
+		let _ = mkdir_p(p)
+		let _ = remove_all(p)
+		if(name.contains_byte(u8(0))): {
+			assert(
+				not file_exists(p) and mkdir_p(p).is_err() and remove_all(p).is_err(),
+				"interior NUL is rejected",
+			)
+			assert(
+				exec(name).is_err() and system_run(name).is_err() and system_run_status(name).is_err(),
+				"NUL command is rejected",
+			)
+		}
+	}
+
+	// Bare dangerous names are refused outright, without touching the filesystem.
+	for(bad in ["", "/", "//", ".", "..", "./", "../", "a/.", "a/.."]):
+		assert(remove_all(bad).is_err(), "remove_all refuses a dangerous path")
+
+	for(cmd in ["", "true"]): {
+		let _ = exec(cmd)
+		let _ = system_run(cmd)
+		let _ = system_run_status(cmd)
+	}
+	for(code in [-9223372036854775807 - 1, -1, 0, 1, 22, 133, 4096, 9223372036854775807]): {
+		let _ = errno_name(code).len() + error_from_errno(code, "x").to_string().len()
+		let _ = _decode_wait_status(code)
+	}
+	let _ = num_cpus() + pid() + temp_dir().len() + os_name().len() + arch().len()
+	remove_all(base): default panic
+}

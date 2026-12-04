@@ -790,3 +790,138 @@ bind test_crash = fn(): {
 		t.Fatalf("expected summary JSON event, got stdout:\n%s", stdout.String())
 	}
 }
+
+func TestTargetLinkFlags(t *testing.T) {
+	cases := []struct {
+		triple string
+		libs   []string
+		suffix string
+	}{
+		{"aarch64-apple-darwin", []string{"-lm", "-ldl"}, ""},
+		{"x86_64-unknown-linux-gnu", []string{"-lm", "-ldl"}, ""},
+		{"x86_64-pc-windows-msvc", nil, ".exe"},
+		{"x86_64-w64-windows-gnu", nil, ".exe"},
+	}
+	for _, tc := range cases {
+		tgt := manifest.ParseTarget(tc.triple)
+		if got := targetSystemLibs(tgt); strings.Join(got, " ") != strings.Join(tc.libs, " ") {
+			t.Errorf("[%s] targetSystemLibs = %v, want %v", tc.triple, got, tc.libs)
+		}
+		if got := targetExeSuffix(tgt); got != tc.suffix {
+			t.Errorf("[%s] targetExeSuffix = %q, want %q", tc.triple, got, tc.suffix)
+		}
+		out := filepath.Join("build", "app")
+		if got, want := withTargetExeSuffix(out, tgt), out+tc.suffix; got != want {
+			t.Errorf("[%s] withTargetExeSuffix(%q) = %q, want %q", tc.triple, out, got, want)
+		}
+		for _, keep := range []string{filepath.Join("build", "app.exe"), filepath.Join("my.dir", "app.bin")} {
+			if got := withTargetExeSuffix(keep, tgt); got != keep {
+				t.Errorf("[%s] withTargetExeSuffix(%q) = %q, want it unchanged", tc.triple, keep, got)
+			}
+		}
+	}
+	if got := withTargetExeSuffix(filepath.Join("my.dir", "app"), manifest.ParseTarget("x86_64-pc-windows-msvc")); got != filepath.Join("my.dir", "app.exe") {
+		t.Errorf("a dot in the directory name must not count as an extension, got %q", got)
+	}
+}
+
+// TestFunctionLinkage checks that functions no other unit can reach get internal (LLVM) / static
+// (C11) linkage, while symbols another split unit calls stay external.
+func TestFunctionLinkage(t *testing.T) {
+	tmpDir := t.TempDir()
+	writePkg := func(dir, tomlSrc, llName, llSrc string) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, manifest.ManifestFilename), []byte(tomlSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, llName), []byte(llSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePkg(filepath.Join(tmpDir, "dep_c"),
+		"[package]\nname = \"dep_c\"\nversion = \"0.1.0\"\n",
+		"dep_c.ll",
+		"bind add_c = fn(x: int) int: x + 1\nbind apply_c = fn(f: cl(x: int) int, x: int) int: f(x)\n",
+	)
+	appDir := filepath.Join(tmpDir, "app")
+	writePkg(appDir,
+		"[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_c = { path = \"../dep_c\" }\n",
+		"main.ll",
+		"import \"dep_c\" as c\n\nbind helper_main = fn(x: int) int: x * 2\n\nbind main = fn(): {\n\tlet k = 3\n\tlet _ = c.add_c(helper_main(41))\n\tlet _ = c.apply_c(cl(x: int) int: x + k, 1)\n}\n",
+	)
+	entryPath := filepath.Join(appDir, "main.ll")
+
+	llvmSrc, checked, err := EmitLLVM(Options{EntryPath: entryPath})
+	if err != nil {
+		t.Fatalf("EmitLLVM failed: %v", err)
+	}
+	cSrc, _, err := EmitC(Options{EntryPath: entryPath})
+	if err != nil {
+		t.Fatalf("EmitC failed: %v", err)
+	}
+	mirProg := ir.Lower(checked, false, false)
+	cSplit := codegen.EmitCSplit(mirProg)
+	llvmSplit := codegen.EmitLLVMSplit(mirProg)
+	if len(cSplit.PackageUnits) != 1 || len(llvmSplit.PackageUnits) != 1 {
+		t.Fatalf("expected 1 package unit, got c=%d llvm=%d", len(cSplit.PackageUnits), len(llvmSplit.PackageUnits))
+	}
+	cDep, llDep := cSplit.PackageUnits[0].Source, llvmSplit.PackageUnits[0].Source
+
+	// want asserts that src contains a line starting with prefix.
+	want := func(label, src, prefix string) {
+		t.Helper()
+		for _, line := range strings.Split(src, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				return
+			}
+		}
+		t.Errorf("%s: no line starts with %q", label, prefix)
+	}
+
+	// Standalone: one unit, so every Lowlight function but the C entry point is local.
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_fn_dep_dep_c_add_c(")
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_fn_helper_main(")
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_lambda_")
+	want("standalone LLVM", llvmSrc, "define i32 @main(")
+	want("standalone C", cSrc, "static int64_t ll_fn_dep_dep_c_add_c(")
+	want("standalone C", cSrc, "static int64_t ll_fn_helper_main(")
+	want("standalone C", cSrc, "int main(")
+
+	// Package units export everything: the link unit and other packages call into them.
+	want("split LLVM dep_c", llDep, "define i64 @ll_fn_dep_dep_c_add_c(")
+	want("split LLVM dep_c", llDep, "define i64 @ll_fn_dep_dep_c_apply_c(")
+	want("split C dep_c", cDep, "int64_t ll_fn_dep_dep_c_add_c(")
+
+	// The link unit keeps external only what a package unit references; dep_c hashes through
+	// _hash_mix_u64, which lives in the link unit. Everything else is local to it.
+	if !strings.Contains(llDep, "declare i64 @ll_fn__hash_mix_u64(") {
+		t.Fatalf("test premise changed: dep_c unit no longer references ll_fn__hash_mix_u64")
+	}
+	want("split LLVM link", llvmSplit.LinkUnit, "define i64 @ll_fn__hash_mix_u64(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal i64 @ll_fn_helper_main(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal void @ll_user_main(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal i64 @ll_lambda_")
+	want("split C link", cSplit.LinkUnit, "uint64_t ll_fn__hash_mix_u64(")
+	want("split C link", cSplit.LinkUnit, "static int64_t ll_fn_helper_main(")
+	want("split C link", cSplit.LinkUnit, "static int64_t ll_lambda_")
+
+	if _, err := exec.LookPath("clang"); err == nil {
+		check := func(lang string, extra []string, src, label string) {
+			args := append([]string{"-x", lang}, extra...)
+			args = append(args, "-", "-fsyntax-only")
+			cmd := exec.Command("clang", args...)
+			cmd.Stdin = strings.NewReader(src)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("clang rejected %s: %v\n%s", label, err, string(out))
+			}
+		}
+		check("c", []string{"-std=c11", "-Wall", "-Werror"}, cSrc, "standalone C11")
+		check("ir", []string{"-Wno-override-module"}, llvmSrc, "standalone LLVM")
+		check("c", []string{"-std=c11"}, cDep, "split C dep_c")
+		check("c", []string{"-std=c11"}, cSplit.LinkUnit, "split C link")
+		check("ir", []string{"-Wno-override-module"}, llDep, "split LLVM dep_c")
+		check("ir", []string{"-Wno-override-module"}, llvmSplit.LinkUnit, "split LLVM link")
+	}
+}

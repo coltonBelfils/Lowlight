@@ -41,6 +41,16 @@ func runDoc(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: found %d unresolved intra-doc link(s)\n", len(broken))
 			return 1
 		}
+		if opts.CheckPanics {
+			missing := ld.Index.LintPanics(requestedSet)
+			for _, m := range missing {
+				fmt.Fprintln(os.Stderr, m.String())
+			}
+			if len(missing) > 0 {
+				fmt.Fprintf(os.Stderr, "error: found %d public function(s) that can panic without a `# Panics` doc section\n", len(missing))
+				return 1
+			}
+		}
 		s, probs, berr := site.BuildAPIDocs(site.APIDocsConfig{Loaded: ld, OutDir: htmlOut})
 		if berr != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", berr)
@@ -63,6 +73,9 @@ func runDoc(args []string) int {
 		for _, bl := range res.BrokenLinks {
 			fmt.Fprintln(os.Stderr, bl.String())
 		}
+		for _, m := range res.MissingPanics {
+			fmt.Fprintln(os.Stderr, m.String())
+		}
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -74,6 +87,9 @@ func runDoc(args []string) int {
 	} else {
 		fmt.Fprintf(os.Stdout, "Verified doc links across %d module(s) (%d symbols): all links valid\n",
 			res.ModulesCount, res.SymbolsCount)
+		if opts.CheckPanics {
+			fmt.Fprintln(os.Stdout, "Every public function that can panic documents it in a `# Panics` section")
+		}
 	}
 	return 0
 }
@@ -109,6 +125,8 @@ func parseDocFlags(args []string) (docgen.Options, error) {
 			opts.Format = strings.TrimPrefix(arg, "--format=")
 		case arg == "--check-links":
 			opts.CheckLinks = true
+		case arg == "--check-panics":
+			opts.CheckPanics = true
 		case arg == "--project-root":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("--project-root expects a directory path")
@@ -125,8 +143,8 @@ func parseDocFlags(args []string) (docgen.Options, error) {
 		}
 	}
 
-	if opts.CheckLinks && !hasOutFlag(args) {
-		// Allow `--check-links` to verify links cleanly without polluting workspace unless `-o` was passed.
+	if (opts.CheckLinks || opts.CheckPanics) && !hasOutFlag(args) {
+		// Allow the checks to run cleanly without polluting the workspace unless `-o` was passed.
 		opts.OutputDir = ""
 	}
 	return opts, nil

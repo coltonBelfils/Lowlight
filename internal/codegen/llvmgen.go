@@ -47,20 +47,22 @@ type helperDecl struct {
 }
 
 type llvmEmitter struct {
-	prog         *ir.Program
-	unitMode     UnitMode
-	defineFuncs  map[string]bool
-	sb           strings.Builder
-	strings      map[string]*stringLitEntry
-	stringList   []*stringLitEntry
-	nextStrID    int
-	nextRegID    int
-	nextBlockID  int
-	isTerminated bool
-	currentBlock string
-	localSlots   map[*ir.Local]string
-	movedSlots   map[string]string
-	entryAllocas []string
+	prog        *ir.Program
+	unitMode    UnitMode
+	defineFuncs map[string]bool
+	// crossUnitRefs names the link unit's functions that package units call (split builds only).
+	crossUnitRefs   map[string]bool
+	sb              strings.Builder
+	strings         map[string]*stringLitEntry
+	stringList      []*stringLitEntry
+	nextStrID       int
+	nextRegID       int
+	nextBlockID     int
+	isTerminated    bool
+	currentBlock    string
+	localSlots      map[*ir.Local]string
+	movedSlots      map[string]string
+	entryAllocas    []string
 	declaredFns     map[string]bool
 	declaredSigs    map[string]string
 	declaredTyps    map[string]bool
@@ -1407,7 +1409,11 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	retTy := g.llvmType(fn.RetType)
 
 	var headerSB strings.Builder
-	headerSB.WriteString(fmt.Sprintf("define %s @%s(%s) {\n", retTy, fn.CName, strings.Join(paramDecls, ", ")))
+	linkage := ""
+	if funcIsUnitLocal(fn, g.unitMode, g.crossUnitRefs) {
+		linkage = "internal "
+	}
+	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s) {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", ")))
 	headerSB.WriteString("entry:\n")
 
 	var paramInitSB strings.Builder
@@ -1511,7 +1517,11 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	if g.needsPointerToStringWrapper(fn) {
 		pTy := g.llvmType(fn.Params[0].Type)
 		align := g.typeAlign(fn.Params[0].Type)
-		g.line("define void @%s_p(ptr %%res, ptr %%self) {", fn.CName)
+		pLinkage := ""
+		if g.unitMode == UnitStandalone {
+			pLinkage = "internal "
+		}
+		g.line("define %svoid @%s_p(ptr %%res, ptr %%self) {", pLinkage, fn.CName)
 		g.line("entry:")
 		g.indentLine(1, "%%val = load %s, ptr %%self, align %d", pTy, align)
 		g.indentLine(1, "%%ret = call %%struct.ll_string @%s(%s %%val)", fn.CName, pTy)

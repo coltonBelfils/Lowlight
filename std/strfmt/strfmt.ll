@@ -156,8 +156,9 @@ const format_currency = fn(amount: float, symbol: string, precision: int) string
 // Formats signed integer `val` left-padded with `'0'` to at least `width` characters.
 const pad_int_zeros = fn(val: int, width: int) string: {
 	let s = "$val"
+	// Compare before subtracting: `width - s.len()` would wrap for a very negative width.
+	if(width <= s.len()): func <- s
 	let diff = width - s.len()
-	if(diff <= 0): func <- s
 	let out = ""
 	if(s.starts_with("-")): {
 		out.push("-")
@@ -173,8 +174,8 @@ const pad_int_zeros = fn(val: int, width: int) string: {
 // Formats signed integer `val` left-padded with spaces to at least `width` characters.
 const pad_int_spaces = fn(val: int, width: int) string: {
 	let s = "$val"
+	if(width <= s.len()): func <- s
 	let diff = width - s.len()
-	if(diff <= 0): func <- s
 	let out = ""
 	for(i in 0..diff): out.push(" ")
 	out.push(s)
@@ -205,8 +206,9 @@ const _strfmt_first_char = fn(fill: string) char: {
 
 // Left-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
 const string.pad_left_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
+	let count = _strfmt_char_count(self)
+	if(width <= count): func <- self.copy()
+	let diff = width - count
 	let fill_unit = _strfmt_first_char(fill).to_string()
 	let out = string.with_capacity(self.len() + diff * fill_unit.len())
 	for(i in 0..diff): out.push(fill_unit)
@@ -219,8 +221,9 @@ const string.pad_left = fn(self, width: int) string: self.pad_left_fill(width, "
 
 // Right-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
 const string.pad_right_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
+	let count = _strfmt_char_count(self)
+	if(width <= count): func <- self.copy()
+	let diff = width - count
 	let fill_unit = _strfmt_first_char(fill).to_string()
 	let out = string.with_capacity(self.len() + diff * fill_unit.len())
 	out.push(self)
@@ -233,8 +236,9 @@ const string.pad_right = fn(self, width: int) string: self.pad_right_fill(width,
 
 // Centers the string within `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
 const string.center_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
+	let count = _strfmt_char_count(self)
+	if(width <= count): func <- self.copy()
+	let diff = width - count
 	let left_pad = diff / 2
 	let right_pad = diff - left_pad
 	let fill_unit = _strfmt_first_char(fill).to_string()
@@ -665,4 +669,110 @@ bind test_strfmt_bytes_and_quote_controls = fn(): {
 	let del_q = del_s.quote()
 	assert(del_q == "\"\\u007f\"", "DEL quote escaping")
 	assert(del_q.unquote() == del_s, "DEL unquote round-trip")
+}
+
+// Strings that are not valid UTF-8, or sit at awkward boundaries.
+const _hostile_strings = fn() [string]: {
+	let out: [string] = [
+		"",
+		" ",
+		"a",
+		"\t\n",
+		"é",
+		"日本",
+		"😀",
+		"ß",
+		"Σ",
+		"ΑΣ",
+		"Σ'",
+		"İ",
+		"\"",
+		"\"\"",
+		"\"\\",
+		"\"\\u\"",
+		"\"\\uD800\"",
+		"\"\\uD800\\u0041\"",
+		"\"\\uDC00\"",
+		"\"\\uZZZZ\"",
+		"\"\\u12\"",
+		"\"\\x\"",
+		"\"a\"b\"",
+		"\\",
+		"a_b-c d",
+		"__",
+		"--",
+		"  a  ",
+		"\r\n\r\n",
+		"a\n\nb\n",
+	]
+	for(bytes in [
+		[255],
+		[128],
+		[192],
+		[224, 128],
+		[240, 159, 152],
+		[237, 160, 128],
+		[192, 128],
+		[244, 144, 128, 128],
+		[97, 255, 98],
+		[206],
+		[195, 255],
+	]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		out.push(s.copy())
+		out.push("x${s}y")
+		out.push("\"$s\"")
+		out.push("Σ$s")
+	}
+	out
+}
+
+@test("strfmt functions never panic on invalid UTF-8 or out-of-range arguments")
+bind test_strfmt_hostile_input_never_panics = fn(): {
+	let nums = [-9223372036854775807 - 1, -5, -1, 0, 1, 2, 3, 7, 100]
+	for(s in _hostile_strings()): {
+		for(n in nums): {
+			let _ = s.pad_left(n) + s.pad_right_fill(n, "é") + s.center_fill(n, "") + s.pad_left_fill(
+				n,
+				s.copy(),
+			)
+			let _2 = s.truncate(n) + s.truncate_with(n, "…") + s.truncate_with(n, "") + s.indent(n)
+		}
+		let _3 = s.to_title() + s.to_snake_case() + s.to_kebab_case() + s.to_camel_case() + s.quote()
+		let _4? = s.unquote()
+		let _5 = s.count_occurrences("") + s.count_occurrences("a") + s.count_occurrences(s.copy())
+	}
+	for(n in [-9223372036854775807 - 1, -1234567, -1, 0, 999, 1024, 9223372036854775807]): {
+		let _ = n.format_commas() + n.format_bytes() + pad_int_zeros(n, 5) + pad_int_spaces(n, -3) + n.pad_zeros(
+			30
+		)
+	}
+	for(f in [0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e308, -1e-308, 123456.789]):
+		for(p in [-5, -1, 0, 3, 40]): {
+			let _ = f.format_float(p) + f.format_commas(p) + f.format_percent(p) + f.format_currency(
+				"€",
+				p,
+			)
+		}
+	assert(
+		"\"\\uD800\"".unquote() == none and "\"\\uDC00\"".unquote() == none,
+		"lone surrogates are none",
+	)
+	assert(
+		"\"\\u12\"".unquote() == none and "\"a\"b\"".unquote() == none,
+		"short escape or inner quote is none",
+	)
+	assert("\"\\uD83D\\uDE00\"".unquote() == "😀", "surrogate pair decodes")
+	assert("日本語".truncate_with(4, "") == "日", "truncation lands on a character boundary")
+	let min = -9223372036854775807 - 1
+	assert(
+		"ab".pad_left(min) == "ab" and "ab".pad_right(min) == "ab" and "ab".center(min) == "ab",
+		"int-minimum width does not wrap",
+	)
+	assert(
+		pad_int_zeros(7, min) == "7" and pad_int_spaces(7, min) == "7",
+		"int-minimum numeric width does not wrap",
+	)
+	for(n in [min, -1, 0, 5]): assert(pad_int_zeros(-42, n).len() < 10, "small padding only")
 }

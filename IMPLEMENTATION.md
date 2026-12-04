@@ -45,6 +45,7 @@ Lowlight/
 │   ├── markdown/                  # Dependency-free Markdown renderer (blocks, GFM tables, doc-link hooks)
 │   ├── site/                      # Static documentation sites: `lowlight doc` package pages and the Lowlight website
 │   └── lsp/                       # Built-in Language Server Protocol (LSP 3.17) server
+├── compiler/                      # Self-hosted compiler port in progress (`diag.ll`; `testdata/` holds Go-parity goldens)
 ├── std/                           # Standard library package directories (`std/<pkg>/`)
 │   ├── core/                      # Implicit prelude (`core.ll`, `interfaces.ll`, `comp.ll`, `target.ll`, `tuples.ll`, collections, `result.ll`, `error.ll`, `primitives.ll`)
 │   ├── derive/                    # Generic `@derivable` implementations (`Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`)
@@ -52,6 +53,9 @@ Lowlight/
 │   ├── strings/                   # Extended string searching, splitting, trimming, and transformations (`const`)
 │   ├── fs/                        # File system operations (`File`, `read_file`, `write_file`, `exists`)
 │   ├── os/                        # OS processes, environment, and paths
+│   ├── process/                   # `Command`: run programs directly (fork/execve), args, cwd, env
+│   ├── io/                        # `Reader`, `Writer`, `Seeker`, `Closer`; `copy`, `read_all`, `write_all`
+│   ├── flag/                      # Command-line flag parsing (`FlagSet`, `Flags`)
 │   ├── math/                      # Math functions and constants (`const PI`, `E`, `INF`, `NAN`, trig, rounding)
 │   ├── pool/                      # Safe generational handle pool (`Pool[T]`, `Handle[T]`)
 │   ├── sort/                      # In-place sorting, comparators, binary search
@@ -474,6 +478,9 @@ The Lowlight standard library is organized as directory-as-package modules under
 | `std/strings/` | Extended `const` string searching, splitting, trimming, replacement, transformations, and `ByteBuffer` |
 | `std/fs/` | Safe file operations (`File`, `read_file`, `write_file`, `exists`, `copy_file`, `remove_file`) |
 | `std/os/` | Subprocesses (`exec`, `system_run`), directories (`mkdir_p`, `remove_all`), env, system info |
+| `std/process/` | `Command` builder run with fork/execve: args, working directory, environment edits, `ExitStatus` |
+| `std/io/` | Stream interfaces `Reader`, `Writer`, `Seeker`, `Closer` and generic `copy`, `read_all`, `write_all` |
+| `std/flag/` | `FlagSet`/`Flags`: long and short bool/value flags, positionals, `--`, usage text |
 | `std/math/` | `const` mathematical constants (`PI`, `E`, `INF`, `NAN`), trig, exp, log, clamp, and rounding |
 | `std/pool/` | Generational index pool (`Pool[T]`, `Handle[T]`) with recycled slots and ABA protection |
 | `std/sort/` | In-place sorting, custom comparators, binary search, and `Set`/`Map` sorted helpers |

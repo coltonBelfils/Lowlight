@@ -1,0 +1,55 @@
+=== pos_strings
+|3:4|a.ll:1:2|0:5
+=== utf8_tab
+utf8.ll:1:16: error: bad token
+     1 | let x = "é" +     bad
+       |                   ^~~
+
+=== multiline
+ml.ll:1:9: error: unterminated string
+     1 | let s = "unterminated
+       |         ^~~~~~~~~~~~~
+
+=== zero_and_related
+error: global target error
+
+a.ll:2:7: error: redefined symbol
+     2 | const Y = 2
+       |       ^
+       = note: a.ll:1:7: previous definition here
+            1 | const X = 1
+              |       ^
+       = note: declared in a generated file
+       = note: 9:1: position without a file
+
+=== codes_hints_severities
+crlf.ll:2:6: [E0042] error: unused variable `y`
+     2 |     let y = 1
+       |         ^
+       = hint: prefix it with `_`
+
+crlf.ll:1:1: warning: shadowed binding
+     1 | bind f = fn():
+       | ^~~~
+
+crlf.ll:2:10: note: comp.log: hi
+     2 |     let y = 1
+       |             ^
+
+crlf.ll:7:1: [E0001] error: past the last line
+
+crlf.ll:1:0: error: column zero
+     1 | bind f = fn():
+       | ^~
+       = hint: check the lexer
+
+crlf.ll:1:14: error: at end of line
+     1 | bind f = fn():
+       |              ^
+
+crlf.ll:1:6: error: end before start
+     1 | bind f = fn():
+       |      ^
+
+other.ll:1:1: error: file without source
+

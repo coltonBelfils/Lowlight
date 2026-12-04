@@ -176,3 +176,69 @@ bind test_unicode_fold = fn(): {
 	assert(fold("ẞ") == "ss", "capital sharp s")
 	assert(UNICODE_VERSION.len() > 0, "version is recorded")
 }
+
+// Strings that are not valid UTF-8, or sit at awkward boundaries.
+const _hostile_strings = fn() [string]: {
+	let out: [string] = [
+		"",
+		" ",
+		"a",
+		"\t\n",
+		"é",
+		"日本",
+		"😀",
+		"ß",
+		"Σ",
+		"ΑΣ",
+		"Σ'",
+		"İ",
+		"\"",
+		"\"\"",
+		"\"\\",
+		"\"\\u\"",
+		"\"\\uD800\"",
+		"\"\\uD800\\u0041\"",
+		"\"\\uDC00\"",
+		"\"\\uZZZZ\"",
+		"\"\\u12\"",
+		"\"\\x\"",
+		"\"a\"b\"",
+		"\\",
+		"a_b-c d",
+		"__",
+		"--",
+		"  a  ",
+		"\r\n\r\n",
+		"a\n\nb\n",
+	]
+	for(bytes in [
+		[255],
+		[128],
+		[192],
+		[224, 128],
+		[240, 159, 152],
+		[237, 160, 128],
+		[192, 128],
+		[244, 144, 128, 128],
+		[97, 255, 98],
+		[206],
+		[195, 255],
+	]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		out.push(s.copy())
+		out.push("x${s}y")
+		out.push("\"$s\"")
+		out.push("Σ$s")
+	}
+	out
+}
+
+@test("unicode case mapping never panics on invalid UTF-8")
+bind test_unicode_hostile_input_never_panics = fn(): {
+	for(s in _hostile_strings()): {
+		let _ = to_upper(s) + to_lower(s) + fold(s)
+		let _2 = equal_fold(s, s.copy())
+	}
+	assert(to_lower("ΑΣ") == "ας" and to_lower("Σ") == "σ", "final sigma only after a cased letter")
+}

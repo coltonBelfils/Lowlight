@@ -7,6 +7,7 @@
 // error's code (`e.has_code("EACCES")`). Failures callers commonly handle on their own, such as a
 // missing file, are separate members of the result.
 
+import "std/io"
 import "std/os"
 import "std/sort"
 
@@ -560,8 +561,11 @@ bind File.write_bytes = fn(&self, data: [u8]) Result[int]: {
 	else: value(written)
 }
 
+// The most bytes one [`File.read_bytes`] call reads (16 MiB).
+const _MAX_READ_CHUNK = 16777216
+
 // Reads the next piece of the file: at least one byte and at most `max_bytes` (which must be
-// positive). Call it until it reports [`ReadResult.eof`].
+// positive), and never more than 16 MiB in one call. Call it until it reports [`ReadResult.eof`].
 //
 // ```lowlight
 // for(true): {
@@ -579,21 +583,54 @@ bind File.read_bytes = fn(&self, max_bytes: int) ReadResult[[u8]]: {
 	if(not self.is_valid()): func <- err(Error.new("file is not open"))
 	if(max_bytes <= 0):
 		func <- err(Error.new("read_bytes needs a positive byte count, got $max_bytes"))
+	// The buffer is allocated up front, so bound it: a huge `max_bytes` taken from input would
+	// otherwise abort the program. A short read is already part of this function's contract.
+	let want = if(max_bytes > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max_bytes
 	unsafe {
-		let out = List[u8].with_capacity(max_bytes)
-		let n = self._read_raw(out.data, max_bytes)
+		let out = List[u8].with_capacity(want)
+		let n = self._read_raw(out.data, want)
 		if(n <= 0): {
 			if(self._has_err): func <- err(os.error_from_errno(os.last_errno(), "read error"))
 			func <- eof(Error.new("end of file"))
 		}
 		out.len = n
-		if(max_bytes > 65536 and n * 4 < max_bytes): {
+		if(want > 65536 and n * 4 < want): {
 			let shrunk = out.copy()
 			func <- value(own shrunk)
 		}
 		value(own out)
 	}
 }
+
+// Reads at most `max` bytes (and never more than 16 MiB) from the file, appending them to `buf`,
+// and returns how many were read: `0` at the end of the file or when `max` isn't positive.
+// Together with [`File.write`], [`File.seek`], and [`File.close`] this makes `File` an
+// [`io.Reader`], [`io.Writer`], [`io.Seeker`], and [`io.Closer`].
+//
+// # Errors
+// Fails if the stream is closed or the read fails, with the OS's description.
+bind File.read = fn(&self, buf: &[u8], max: int) Result[int]: {
+	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(max <= 0): func <- value(0)
+	let want = if(max > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max
+	unsafe {
+		buf.reserve(buf.len + want)
+		let n = self._read_raw(ptr_add(buf.data, buf.len), want)
+		if(n <= 0): {
+			if(self._has_err): func <- err(os.error_from_errno(os.last_errno(), "read error"))
+			func <- value(0)
+		}
+		buf.len += n
+		value(n)
+	}
+}
+
+// Writes all of `data` and returns the byte count, like [`File.write_bytes`]; the
+// [`io.Writer`] method.
+//
+// # Errors
+// Fails if the stream is closed or not every byte was written, with the OS's description.
+bind File.write = fn(&self, data: [u8]) Result[int]: self.write_bytes(data)
 
 // Reads all remaining bytes from the current stream cursor to EOF into a byte list (`[u8]`).
 //
@@ -1961,6 +1998,40 @@ bind test_fs_walk_dir = fn(): {
 	let _ = os.remove_all(base)
 }
 
+@test("fs File is an io Reader, Writer, Seeker, and Closer")
+bind test_fs_file_io_interfaces = fn(): {
+	let base = _test_tmp_path("io_ifaces")
+	let _ = os.remove_all(base)
+	os.mkdir_p(base): default panic
+	let text = ""
+	for(i in 0..50000): text.push_byte(u8(65 + i % 26))
+	write_file("$base/src.txt", text): default panic
+
+	let src = File.open_read("$base/src.txt"): default panic
+	let dst = File.open_write("$base/dst.txt"): default panic
+	assert((io.copy(&src, &dst) ?? -1) == 50000)
+	assert(not dst.close().is_err())
+	assert((read_file("$base/dst.txt") ?? "") == text)
+
+	assert((src.seek(10, io.SEEK_START) ?? -1) == 10)
+	let buf: [u8] = []
+	assert((src.read(&buf, 3) ?? -1) == 3)
+	assert(buf[0] == u8(75) and buf[2] == u8(77))
+	assert((src.read(&buf, 0) ?? -1) == 0 and buf.len() == 3)
+	let rest = io.read_all(&src) ?? []
+	assert(rest.len() == 50000 - 13)
+	assert((src.read(&buf, 10) ?? -1) == 0)
+	assert(not src.close().is_err())
+	assert(src.read(&buf, 10).is_err())
+
+	let out = File.open_write("$base/out.txt"): default panic
+	let payload: [u8] = [u8(104), u8(105)]
+	assert(not io.write_all(&out, payload).is_err())
+	assert(not out.close().is_err())
+	assert((read_file("$base/out.txt") ?? "") == "hi")
+	os.remove_all(base): default panic
+}
+
 @test("fs create_temp_file creates unique owner-only files that callers remove")
 bind test_fs_create_temp_file = fn(): {
 	let base = _test_tmp_path("tempfile")
@@ -2007,4 +2078,94 @@ bind test_fs_create_temp_file = fn(): {
 	assert(got_bad, "a prefix with / is rejected")
 
 	let _ = os.remove_all(base)
+}
+
+// Path names that are hostile to path handling: NUL bytes, invalid UTF-8, trailing slashes,
+// dot segments, and names longer than NAME_MAX.
+@test_only
+bind _hostile_names = fn() [string]: {
+	let out: [string] = [
+		"",
+		".",
+		"..",
+		"/",
+		"//",
+		"a/",
+		"a//b",
+		"./a",
+		"a/..",
+		" ",
+		"-rf",
+		"~",
+		"*",
+		"\n",
+		"é",
+		"😀",
+	]
+	for(bytes in [[0], [97, 0, 98], [255], [128], [192, 128], [237, 160, 128], [97, 255, 47, 98]]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		out.push(own s)
+	}
+	let long = ""
+	for(_ in 0..300): long.push("x")
+	out.push(long.copy())
+	let deep = ""
+	for(_ in 0..600): deep.push("d/")
+	out.push(own deep)
+	out
+}
+
+@test("fs functions return errors, never panic, on hostile paths")
+bind test_fs_hostile_paths_never_panic = fn(): {
+	let base = _test_tmp_path("fs_hostile")
+	let _ = os.remove_all(base)
+	os.mkdir_p(base): default panic
+	write_file("$base/real.txt", "data"): default panic
+
+	for(name in _hostile_names()): {
+		let p = if(name.contains_byte(u8(0)) or name.is_empty()): name.copy() else: "$base/$name"
+
+		// Read-only calls may also see the bare name (".", "/", ...).
+		for(q in [p.copy(), name.copy()]): {
+			let _ = exists(q) or is_dir(q) or is_file(q) or is_symlink(q)
+			let _ = file_size(q)
+			let _ = modified_time_ms(q)
+			let _ = read_link(q)
+			let _ = read_file(q)
+			let _ = read_bytes(q)
+			let _ = File.open_read(q)
+			if(not (q == "/" or q == "//" or q == ".." or q == "~")): {
+				let _ = read_dir(q)
+			}
+		}
+
+		// Writes and removals only ever touch `base`, or names rejected before any syscall.
+		let _ = write_file(p, "x")
+		let _ = append_file(p, "y")
+		let _ = write_bytes(p, [u8(1)])
+		let _ = copy_file("$base/real.txt", p)
+		let _ = copy_file(p, "$base/copy.txt")
+		let _ = rename_file(p, "$base/renamed")
+		let _ = rename_file("$base/renamed", p)
+		let _ = symlink("$base/real.txt", p)
+		let _ = symlink(p, "$base/link")
+		let _ = File.open(p, "wb")
+		let _ = File.open("$base/real.txt", name.copy())
+		// The prefix is hostile, the directory is not: `p` may be `base/..`, outside `base`.
+		let _ = create_temp_file(base, name.copy())
+		let _ = remove_file(p)
+		let _ = remove_file("$base/link")
+		if(name.contains_byte(u8(0))): {
+			assert(write_file(p, "x").is_err() and not exists(p), "interior NUL is rejected")
+			assert((read_file(p) ?? "unread") == "unread", "reading an interior-NUL path fails")
+		}
+	}
+	let _ = walk_dir(base)
+	assert((read_file("$base/real.txt") ?? "") == "data", "the real file was not clobbered")
+	let big_ask = File.open_read("$base/real.txt"): default panic
+	let got = big_ask.read_bytes(9223372036854775807) ?? []
+	assert(got.len() == 4, "a huge read_bytes count is bounded, not an out-of-memory abort")
+	big_ask.close(): default panic
+	os.remove_all(base): default panic
 }

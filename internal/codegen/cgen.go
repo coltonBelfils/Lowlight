@@ -39,17 +39,19 @@ type cEmitter struct {
 	prog        *ir.Program
 	unitMode    UnitMode
 	defineFuncs map[string]bool
-	sb          strings.Builder
-	optSet      map[string]bool
-	vecSet      map[string]bool
+	// crossUnitRefs names the link unit's functions that package units call (split builds only).
+	crossUnitRefs map[string]bool
+	sb            strings.Builder
+	optSet        map[string]bool
+	vecSet        map[string]bool
 	// externAliases maps a user `extern` function's C symbol to the primary private name, while
 	// externAliasesByEF and externAliasSigs distinguish duplicate C symbols with differing signatures.
 	externAliases     map[string]string
 	externAliasesByEF map[*sema.ExternFunc]string
 	externAliasSigs   map[string]string
 	staticValSyms     map[*ir.StaticVal]string
-	constArrCounter int
-	loweredLambdas  map[*sema.LambdaInfo]bool
+	constArrCounter   int
+	loweredLambdas    map[*sema.LambdaInfo]bool
 }
 
 func (g *cEmitter) isLambdaLowered(li *sema.LambdaInfo) bool {
@@ -1189,10 +1191,13 @@ func (g *cEmitter) emitVTables() {
 // -----------------------------------------------------------------------------
 
 func (g *cEmitter) funcSignature(fn *ir.Function) string {
-	return funcSignatureCWithMode(fn, g.unitMode)
+	defined := g.unitMode == UnitStandalone || fn.IsAlwaysInline || g.defineFuncs[fn.CName]
+	return funcSignatureC(fn, defined && funcIsUnitLocal(fn, g.unitMode, g.crossUnitRefs))
 }
 
-func funcSignatureCWithMode(fn *ir.Function, mode UnitMode) string {
+// funcSignatureC formats fn's C prototype; isStatic gives it internal linkage. Always-inline
+// functions are `static inline` in every unit.
+func funcSignatureC(fn *ir.Function, isStatic bool) string {
 	var ps []string
 	if fn.IsLambda {
 		ps = append(ps, "void* _ll_env")
@@ -1213,9 +1218,9 @@ func funcSignatureCWithMode(fn *ir.Function, mode UnitMode) string {
 	} else if fn.IsNoInline {
 		attr = "__attribute__((noinline)) "
 	}
-	storage := "static "
-	if mode != UnitStandalone && !fn.IsAlwaysInline {
-		storage = ""
+	storage := ""
+	if isStatic || fn.IsAlwaysInline {
+		storage = "static "
 	}
 	return fmt.Sprintf("%s%s%s %s(%s)", storage, attr, CType(fn.RetType), fn.CName, strings.Join(ps, ", "))
 }

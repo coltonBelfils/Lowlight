@@ -394,7 +394,7 @@ Write doc comments with `//` directly above exported declarations and as a modul
 - **Intra-doc links:** Link to types, methods, functions, and modules with backtick brackets: ``[`Url`]``, ``[`DateTime.new`]``, ``[`Result.err`]``, ``[`std/time`]``. Validate links with `lowlight doc --check-links`.
 - **Parameters & sections:** Document non-obvious parameters using bulleted `- \`name\`: ...` items (or `# Arguments`), and use standard section headings where applicable:
   - `# Errors` — Conditions under which a `Result` / `result` returns a failure.
-  - `# Panics` — Preconditions or invariants whose violation triggers `panic`.
+  - `# Panics` — Preconditions or invariants whose violation triggers `panic`. `lowlight doc --check-panics` reports public functions that panic without one.
   - `# Ownership` — Notable move/borrow semantics (`Consumes ownership of ...`).
   - `# Safety` — Required invariants for `unsafe` callers or pointer parameters.
   - `# Example` — A `lowlight` fenced code block showing typical usage.

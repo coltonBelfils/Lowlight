@@ -393,3 +393,93 @@ func TestMultiFilePackageModAliases(t *testing.T) {
 		t.Fatalf("expected [`core.List`] to resolve to List, got %+v", e)
 	}
 }
+
+func TestPanicsLint(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "lintme.ll")
+	src := `// Module for the panics lint.
+
+define Box struct [v: int]
+
+// Calls panic directly, undocumented.
+bind explode = fn(x: int) int: {
+	if(x < 0): panic("negative")
+	x
+}
+
+// Calls panic directly, documented.
+//
+// # Panics
+// If ` + "`x`" + ` is negative.
+bind documented = fn(x: int) int: {
+	if(x < 0): panic("negative")
+	x
+}
+
+// Indexes through a must_ method, undocumented.
+bind first = fn(xs: [int]) int: xs.must_get(0)
+
+// Unwraps a result, undocumented.
+bind parsed = fn(s: string) int: Result[int].value(1).unwrap()
+
+// Ends a result chain with default panic, undocumented.
+bind chained = fn() int: Result[int].value(1): default panic
+
+// Only builds a closure that panics; calling this function does not panic.
+bind make_bomb = fn() cl() int: cl() int: panic("later")
+
+// Plain indexing traps, but the lint ignores it.
+bind at = fn(xs: [int], i: int) int: xs[i]
+
+// Method that panics, undocumented.
+bind Box.must_positive = fn(self) int: {
+	if(self.v <= 0): panic("not positive")
+	self.v
+}
+
+bind _private_panics = fn(): panic("hidden")
+
+@test_only
+bind helper_panics = fn(): panic("test helper")
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := docgen.Generate(docgen.Options{Paths: []string{path}, Format: "md", CheckPanics: true})
+	if err == nil || !strings.Contains(err.Error(), "# Panics") {
+		t.Fatalf("expected a missing # Panics error, got %v", err)
+	}
+	got := map[string]string{}
+	for _, m := range res.MissingPanics {
+		got[m.ItemName] = m.Reason
+		if !strings.Contains(m.String(), "lintme.ll:") || m.Line <= 0 {
+			t.Errorf("finding lacks a file:line location: %s", m.String())
+		}
+	}
+	want := map[string]string{
+		"explode":           "calls panic",
+		"first":             "calls must_get",
+		"parsed":            "calls unwrap",
+		"chained":           "uses `default panic`",
+		"Box.must_positive": "calls panic",
+	}
+	for name, reason := range want {
+		if got[name] != reason {
+			t.Errorf("%s: got reason %q, want %q", name, got[name], reason)
+		}
+	}
+	for _, name := range []string{"documented", "make_bomb", "at", "_private_panics", "helper_panics"} {
+		if r, ok := got[name]; ok {
+			t.Errorf("%s should not be reported (got %q)", name, r)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("got %d findings %v, want %d", len(got), got, len(want))
+	}
+
+	// Without the flag the lint does not run.
+	res2, err2 := docgen.Generate(docgen.Options{Paths: []string{path}, Format: "md"})
+	if err2 != nil || len(res2.MissingPanics) != 0 {
+		t.Fatalf("lint ran without CheckPanics: err=%v findings=%v", err2, res2.MissingPanics)
+	}
+}
