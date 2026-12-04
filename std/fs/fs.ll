@@ -8,6 +8,7 @@
 // missing file, are separate members of the result.
 
 import "std/os"
+import "std/sort"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern fopen as _fs_fopen: fn(path: ptr[u8], mode: ptr[u8]) ptr[u8]
@@ -25,12 +26,22 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern rename as _fs_rename: fn(old_path: ptr[u8], new_path: ptr[u8]) i32
 	extern symlink as _fs_symlink: fn(target: ptr[u8], linkpath: ptr[u8]) i32
 	extern readlink as _fs_readlink: fn(path: ptr[u8], buf: ptr[u8], bufsize: int) int
+	extern closedir as _fs_closedir: fn(dir: ptr[u8]) i32
+	extern mkstemp as _fs_mkstemp: fn(template: ptr[u8]) i32
+	extern fdopen as _fs_fdopen: fn(fd: i32, mode: ptr[u8]) ptr[u8]
+	extern close as _fs_close: fn(fd: i32) i32
 	comptime if(comp.TARGET.arch == comp.TargetArch.amd64): {
 		extern "stat\$INODE64" as _fs_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
 		extern "fstat\$INODE64" as _fs_fstat: fn(fd: i32, buf: ptr[u8]) i32
+		extern "lstat\$INODE64" as _fs_lstat: fn(path: ptr[u8], buf: ptr[u8]) i32
+		extern "opendir\$INODE64" as _fs_opendir: fn(path: ptr[u8]) ptr[u8]
+		extern "readdir\$INODE64" as _fs_readdir: fn(dir: ptr[u8]) ptr[u8]
 	} else comptime if(comp.TARGET.arch == comp.TargetArch.arm64): {
 		extern stat as _fs_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
 		extern fstat as _fs_fstat: fn(fd: i32, buf: ptr[u8]) i32
+		extern lstat as _fs_lstat: fn(path: ptr[u8], buf: ptr[u8]) i32
+		extern opendir as _fs_opendir: fn(path: ptr[u8]) ptr[u8]
+		extern readdir as _fs_readdir: fn(dir: ptr[u8]) ptr[u8]
 	} else: {
 		const _fs_unsupported_darwin_arch = comp.compile_error("std/fs: unsupported Darwin architecture")
 	}
@@ -916,6 +927,403 @@ bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 }
 
 // -----------------------------------------------------------------------------
+// Metadata and directory listing
+// -----------------------------------------------------------------------------
+
+// What kind of filesystem object a path or [`DirEntry`] names.
+@derive(Equatable, Copyable, Printable)
+define FileKind enum [
+	// A regular file.
+	file,
+	// A directory.
+	dir,
+	// A symbolic link (never followed when reported by [`read_dir`]).
+	symlink,
+	// Anything else: a device, socket, FIFO, ...
+	other,
+]
+
+// One entry of a directory listing from [`read_dir`].
+define DirEntry struct [
+	// The entry's name inside the directory (no `/`; never `.` or `..`).
+	name: string,
+	// What the entry is. A symbolic link is reported as [`FileKind.symlink`], not followed.
+	kind: FileKind,
+]
+
+define _StatInfo struct [
+	// 0 on success, otherwise the errno.
+	code: int,
+	mode: int,
+	mtime_ms: int,
+]
+
+// stat (follow = true) or lstat (follow = false) on `path`.
+bind _stat_path = fn(path: string, follow: bool) _StatInfo: {
+	if(path.len() == 0 or path.contains_byte(u8(0))): func <- _StatInfo[code: 22, mode: 0, mtime_ms: 0]
+	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_newfstatat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 79 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 262 else: comp.compile_error("std/fs: unsupported Linux architecture for newfstatat")
+		let mode_off = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 16 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 24 else: comp.compile_error("std/fs: unsupported Linux architecture for stat layout")
+		// AT_SYMLINK_NOFOLLOW
+		let flags = if(follow): 0 else: 256
+		unsafe {
+			let st = alloc_raw[u8](160)
+			let rc = syscall(sys_newfstatat, -100, int(ptr_addr(path.c_str())), int(ptr_addr(st)), flags, 0, 0)
+			let info = if(rc == 0): _StatInfo[
+				code: 0,
+				mode: int(ptr_read(ptr_cast[u32](ptr_add(st, mode_off)))),
+				mtime_ms: ptr_read(ptr_cast[int](ptr_add(st, 88))) * 1000 + ptr_read(ptr_cast[int](ptr_add(st, 96))) / 1000000,
+			] else: _StatInfo[code: -rc, mode: 0, mtime_ms: 0]
+			free_raw(st)
+			info
+		}
+	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		unsafe {
+			let st = alloc_raw[u8](144)
+			let rc = if(follow): _fs_stat(path.c_str(), st) else: _fs_lstat(path.c_str(), st)
+			let info = if(rc == i32(0)): _StatInfo[
+				code: 0,
+				mode: int(ptr_read(ptr_cast[u16](ptr_add(st, 4)))),
+				mtime_ms: ptr_read(ptr_cast[int](ptr_add(st, 48))) * 1000 + ptr_read(ptr_cast[int](ptr_add(st, 56))) / 1000000,
+			] else: _StatInfo[code: os.last_errno(), mode: 0, mtime_ms: 0]
+			free_raw(st)
+			info
+		}
+	} else: {
+		let _ = follow
+		_StatInfo[code: 38, mode: 0, mtime_ms: 0]
+	}
+}
+
+bind _kind_from_mode = fn(mode: int) FileKind: {
+	let fmt = mode & 61440
+	if(fmt == 32768): FileKind.file
+	else if(fmt == 16384): FileKind.dir
+	else if(fmt == 40960): FileKind.symlink
+	else: FileKind.other
+}
+
+// Reports whether `path` names a directory, following symbolic links. A missing or unreadable
+// path is `false`.
+bind is_dir = fn(path: string) bool: {
+	let info = _stat_path(path, true)
+	info.code == 0 and _kind_from_mode(info.mode) == FileKind.dir
+}
+
+// Reports whether `path` names a regular file, following symbolic links. A missing or
+// unreadable path is `false`.
+bind is_file = fn(path: string) bool: {
+	let info = _stat_path(path, true)
+	info.code == 0 and _kind_from_mode(info.mode) == FileKind.file
+}
+
+// Reports whether `path` itself is a symbolic link (the link is not followed, so a dangling link
+// is `true`). A missing or unreadable path is `false`.
+bind is_symlink = fn(path: string) bool: {
+	let info = _stat_path(path, false)
+	info.code == 0 and _kind_from_mode(info.mode) == FileKind.symlink
+}
+
+// The last modification time of `path`, in milliseconds since the Unix epoch, following
+// symbolic links.
+//
+// # Errors
+// [`FileResult.not_found`] if nothing exists at `path`; [`FileResult.err`] for any other
+// failure, with the OS's description.
+bind modified_time_ms = fn(path: string) FileResult[int]: {
+	let info = _stat_path(path, true)
+	if(info.code == 0): func <- value(info.mtime_ms)
+	os.set_last_errno(info.code)
+	let e = os.error_from_errno(info.code, "failed to read the modification time of \"$path\"")
+	if(os.errno_name(info.code) == "ENOENT"): not_found(e) else: err(e)
+}
+
+// The kind of an entry whose dirent type was unknown: lstat it.
+bind _entry_kind = fn(dir_path: string, name: string) FileKind: {
+	let info = _stat_path("$dir_path/$name", false)
+	if(info.code != 0): FileKind.other else: _kind_from_mode(info.mode)
+}
+
+// dirent d_type: DT_DIR = 4, DT_REG = 8, DT_LNK = 10, DT_UNKNOWN = 0.
+bind _kind_from_dtype = fn(dtype: int, dir_path: string, name: string) FileKind: {
+	if(dtype == 4): FileKind.dir
+	else if(dtype == 8): FileKind.file
+	else if(dtype == 10): FileKind.symlink
+	else if(dtype == 0): _entry_kind(dir_path, name)
+	else: FileKind.other
+}
+
+// Lists the entries of the directory at `path`, sorted by name. `.` and `..` are left out, and
+// symbolic links are reported as links, not followed.
+//
+// ```lowlight
+// let entries = fs.read_dir("src"): default panic
+// for(e in entries): if(e.kind == fs.FileKind.file): println(e.name)
+// ```
+//
+// # Errors
+// [`FileResult.not_found`] if nothing exists at `path`; [`FileResult.err`] if `path` isn't a
+// directory or can't be read, with the OS's description.
+bind read_dir = fn(path: string) FileResult[[DirEntry]]: {
+	let what = "failed to read directory \"$path\""
+	if(path.len() == 0 or path.contains_byte(u8(0))): {
+		os.set_last_errno(22)
+		func <- err(os.error_from_errno(22, what))
+	}
+	let entries: [DirEntry] = []
+	let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/fs: unsupported Linux architecture for openat")
+		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/fs: unsupported Linux architecture for close")
+		let sys_getdents64 = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 61 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 217 else: comp.compile_error("std/fs: unsupported Linux architecture for getdents64")
+		// O_RDONLY | O_DIRECTORY | O_CLOEXEC
+		let open_flags = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 540672 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 589824 else: comp.compile_error("std/fs: unsupported Linux architecture for open flags")
+		unsafe {
+			let fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), open_flags, 0, 0, 0)
+			while(fd == -4): fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), open_flags, 0, 0, 0)
+			if(fd < 0): -fd
+			else: {
+				let buf = alloc_raw[u8](8192)
+				let read_err = 0
+				for(true): {
+					let n = syscall(sys_getdents64, fd, int(ptr_addr(buf)), 8192, 0, 0, 0)
+					if(n == -4): next <-
+					if(n == 0): for <-
+					if(n < 0): {
+						read_err = -n
+						for <-
+					}
+					let off = 0
+					for(off + 19 <= n): {
+						let rlen = int(ptr_read(ptr_cast[u16](ptr_add(buf, off + 16))))
+						if(rlen <= 0 or off + rlen > n): for <-
+						let name = str_from_cstr(ptr_add(buf, off + 19))
+						if(name != "." and name != ".."): {
+							let kind = _kind_from_dtype(int(ptr_read(ptr_add(buf, off + 18))), path, name)
+							entries.push(DirEntry[name: own name, kind: kind])
+						}
+						off += rlen
+					}
+				}
+				free_raw(buf)
+				let _ = syscall(sys_close, fd, 0, 0, 0, 0, 0)
+				read_err
+			}
+		}
+	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		unsafe {
+			let d = _fs_opendir(path.c_str())
+			if(is_null(d)): os.last_errno()
+			else: {
+				let read_err = 0
+				for(true): {
+					os.set_last_errno(0)
+					let de = _fs_readdir(d)
+					if(is_null(de)): {
+						read_err = os.last_errno()
+						for <-
+					}
+					let name = str_from_cstr(ptr_add(de, 21))
+					if(name != "." and name != ".."): {
+						let kind = _kind_from_dtype(int(ptr_read(ptr_add(de, 20))), path, name)
+						entries.push(DirEntry[name: own name, kind: kind])
+					}
+				}
+				let _ = _fs_closedir(d)
+				read_err
+			}
+		}
+	} else: 38
+	if(code != 0): {
+		os.set_last_errno(code)
+		let e = os.error_from_errno(code, what)
+		func <- if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+	}
+	entries.sort_by(cl(a: DirEntry, b: DirEntry) int: a.name.cmp(b.name))
+	value(own entries)
+}
+
+// One entry found by [`walk_dir`].
+define WalkEntry struct [
+	// The entry's path relative to the walked root, with `/` between components (`src/main.ll`).
+	path: string,
+	// What the entry is. A symbolic link is reported as [`FileKind.symlink`] and never descended
+	// into.
+	kind: FileKind,
+	// How deep the entry is: `1` for the root's own children, `2` for theirs, and so on.
+	depth: int,
+]
+
+bind _walk_into = fn(dir: string, rel: string, depth: int, out: &[WalkEntry]) FileResult[int]: {
+	let entries = read_dir(dir):
+		when not_found(own e): func <- not_found(e)
+		default err(own e): func <- err(e)
+	for(e in entries): {
+		let child_rel = if(rel.len() == 0): e.name.copy() else: "$rel/${e.name}"
+		out.push(WalkEntry[path: child_rel.copy(), kind: e.kind, depth: depth])
+		if(e.kind == FileKind.dir): {
+			let child_dir = if(dir.ends_with("/")): "$dir${e.name}" else: "$dir/${e.name}"
+			_walk_into(child_dir, child_rel, depth + 1, &out):
+				// Removed while walking: nothing left to list.
+				when not_found(_): {}
+				default err(own err_v): func <- err(err_v)
+		}
+	}
+	value(entries.len())
+}
+
+// Lists everything under the directory `root`, depth first: each directory's entries in name
+// order, with a subdirectory's contents right after the subdirectory itself. `root` itself is not
+// listed.
+//
+// Symbolic links are listed but never followed, so a link back to an ancestor can't loop and the
+// walk never leaves `root`.
+//
+// ```lowlight
+// let all = fs.walk_dir("src"): default panic
+// for(e in all): if(e.kind == fs.FileKind.file and e.path.ends_with(".ll")): println(e.path)
+// ```
+//
+// # Errors
+// [`FileResult.not_found`] if nothing exists at `root`; [`FileResult.err`] if `root` isn't a
+// directory or a directory under it can't be read, with the OS's description. A directory removed
+// during the walk is skipped.
+bind walk_dir = fn(root: string) FileResult[[WalkEntry]]: {
+	let out: [WalkEntry] = []
+	_walk_into(root, "", 1, &out):
+		when not_found(own e): func <- not_found(e)
+		default err(own e): func <- err(e)
+	value(own out)
+}
+
+// A newly created temporary file from [`create_temp_file`]: the open file and where it is.
+//
+// Dropping it closes the file but leaves it on disk; remove it with [`remove_file`] when done.
+define TempFile struct [
+	// The file, open for reading and writing.
+	file: File,
+	// The file's full path.
+	path: string,
+]
+
+// Creates a new, empty file with a unique name in `dir` (the system temporary directory,
+// [`os.temp_dir`], when `dir` is `""`) and opens it for reading and writing. The name is
+// `prefix` followed by random characters.
+//
+// The file is created exclusively (it never opens a file that already exists, so another process
+// can't plant one at the name) and is readable and writable only by its owner (mode `0600`).
+// Nothing removes it automatically.
+//
+// ```lowlight
+// let tmp = fs.create_temp_file("", "report-"): default panic
+// tmp.file.write_string("draft"): default panic
+// fs.remove_file(tmp.path): default panic
+// ```
+//
+// # Errors
+// [`FileResult.not_found`] if `dir` doesn't exist; [`FileResult.err`] if `prefix` contains `/`
+// or a NUL byte (`EINVAL`), or the file can't be created, with the OS's description.
+bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
+	let base = if(dir.len() == 0): os.temp_dir() else: dir.copy()
+	if(base.len() > 1 and base.ends_with("/")): base = base[0..base.len() - 1]
+	if(prefix.contains_byte(u8(47)) or prefix.contains_byte(u8(0)) or base.contains_byte(u8(0))): {
+		os.set_last_errno(22)
+		func <- err(os.error_from_errno(22, "invalid temporary file prefix \"$prefix\" in \"$base\""))
+	}
+	let what = "failed to create a temporary file in \"$base\""
+	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/fs: unsupported Linux architecture for openat")
+		let sys_getrandom = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 278 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 318 else: comp.compile_error("std/fs: unsupported Linux architecture for getrandom")
+		// O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC
+		let flags = 524482
+		let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+		let code = 17
+		for(_ in 0..100): {
+			let path = "$base/$prefix"
+			let got = 0
+			unsafe {
+				let rnd = alloc_raw[u8](12)
+				got = syscall(sys_getrandom, int(ptr_addr(rnd)), 12, 0, 0, 0, 0)
+				while(got == -4): got = syscall(sys_getrandom, int(ptr_addr(rnd)), 12, 0, 0, 0, 0)
+				if(got == 12):
+					for(i in 0..12): path.push_byte(alphabet.byte_at(int(ptr_read(ptr_add(rnd, i))) % 36))
+				free_raw(rnd)
+			}
+			if(got != 12): {
+				code = if(got < 0): -got else: 5
+				for <-
+			}
+			let fd = unsafe syscall(sys_openat, -100, int(ptr_addr(path.c_str())), flags, 384, 0, 0)
+			while(fd == -4): fd = unsafe syscall(sys_openat, -100, int(ptr_addr(path.c_str())), flags, 384, 0, 0)
+			if(fd >= 0): func <- value(
+				TempFile[
+					file: File[
+						_handle: unsafe null_ptr[u8](),
+						_fd: fd,
+						_is_open: true,
+						_has_err: false,
+						_wbuf: unsafe null_ptr[u8](),
+						_wlen: 0,
+						_wcap: 0,
+					],
+					path: own path,
+				]
+			)
+			code = -fd
+			// Only a name collision is worth another try.
+			if(code != 17): for <-
+		}
+		os.set_last_errno(code)
+		let e = os.error_from_errno(code, what)
+		if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		// mkstemp creates the file with O_EXCL and mode 0600.
+		let template = "$base/${prefix}XXXXXXXXXX"
+		let n = template.len()
+		unsafe {
+			let buf = alloc_raw[u8](n + 1)
+			for(i in 0..n): ptr_write(ptr_add(buf, i), template.byte_at(i))
+			ptr_write(ptr_add(buf, n), u8(0))
+			let fd = _fs_mkstemp(buf)
+			if(fd < i32(0)): {
+				let code = os.last_errno()
+				free_raw(buf)
+				let e = os.error_from_errno(code, what)
+				func <- if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+			}
+			let path = str_from_cstr(buf)
+			free_raw(buf)
+			// FD_CLOEXEC, as File.open sets.
+			let _ = _fs_fcntl(fd, i32(2), i32(1))
+			let fp = _fs_fdopen(fd, "w+b".c_str())
+			if(is_null(fp)): {
+				let code = os.last_errno()
+				let _ = _fs_close(fd)
+				let _ = _fs_remove(path.c_str())
+				os.set_last_errno(code)
+				func <- err(os.error_from_errno(code, what))
+			}
+			value(
+				TempFile[
+					file: File[
+						_handle: fp,
+						_fd: -1,
+						_is_open: true,
+						_has_err: false,
+						_wbuf: null_ptr[u8](),
+						_wlen: 0,
+						_wcap: 0,
+					],
+					path: own path,
+				]
+			)
+		}
+	} else: {
+		let _ = what.len()
+		err(Error.new("create_temp_file is unsupported on this target"))
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
 
@@ -1422,6 +1830,181 @@ bind test_fs_symlink_and_read_link = fn(): {
 	assert(read_link("${base}/missing").is_err(), "read_link on missing path fails")
 	assert(read_link(target).is_err(), "read_link on regular file fails")
 	assert(symlink(target, link).is_err(), "symlink fails when destination already exists")
+
+	let _ = os.remove_all(base)
+}
+
+@test("fs is_dir, is_file, is_symlink, and modified_time_ms on files, directories, links, and missing paths")
+bind test_fs_metadata = fn(): {
+	let base = _test_tmp_path("meta")
+	let _ = os.remove_all(base)
+	os.mkdir_p("${base}/sub"): default panic
+	let file = "${base}/a.txt"
+	write_file(file, "x"): default panic
+	let file_link = "${base}/file_link"
+	let dir_link = "${base}/dir_link"
+	let dangling = "${base}/dangling"
+	symlink(file, file_link): default panic
+	symlink("${base}/sub", dir_link): default panic
+	symlink("${base}/nope", dangling): default panic
+	let missing = "${base}/missing"
+
+	assert(is_file(file) and not is_dir(file) and not is_symlink(file), "regular file")
+	assert(is_dir("${base}/sub") and not is_file("${base}/sub") and not is_symlink("${base}/sub"), "directory")
+	assert(is_symlink(file_link) and is_file(file_link) and not is_dir(file_link), "link to a file")
+	assert(is_symlink(dir_link) and is_dir(dir_link) and not is_file(dir_link), "link to a directory")
+	assert(is_symlink(dangling) and not is_file(dangling) and not is_dir(dangling), "dangling link")
+	assert(not is_file(missing) and not is_dir(missing) and not is_symlink(missing), "missing path")
+	assert(not is_file("") and not is_dir("") and not is_symlink(""), "empty path")
+
+	let mtime = modified_time_ms(file): default panic
+	// 2020-01-01 .. 2200-01-01: a plausible wall-clock time in milliseconds.
+	assert(mtime > 1577836800000 and mtime < 7258118400000, "modified_time_ms is epoch milliseconds")
+	let via_link = modified_time_ms(file_link): default panic
+	assert(via_link == mtime, "modified_time_ms follows symlinks")
+	let got_missing = false
+	modified_time_ms(missing):
+		when not_found(_): got_missing = true
+		default: {}
+	assert(got_missing, "modified_time_ms reports a missing path as not_found")
+	let got_dangling = false
+	modified_time_ms(dangling):
+		when not_found(_): got_dangling = true
+		default: {}
+	assert(got_dangling, "modified_time_ms through a dangling link is not_found")
+
+	let _ = os.remove_all(base)
+}
+
+@test("fs read_dir lists empty, populated, and missing directories")
+bind test_fs_read_dir = fn(): {
+	let base = _test_tmp_path("readdir")
+	let _ = os.remove_all(base)
+	os.mkdir_p("${base}/empty"): default panic
+	os.mkdir_p("${base}/full/zdir"): default panic
+	write_file("${base}/full/b.txt", "b"): default panic
+	write_file("${base}/full/a.txt", "a"): default panic
+	symlink("${base}/full/a.txt", "${base}/full/link"): default panic
+
+	let empty = read_dir("${base}/empty"): default panic
+	assert(empty.len() == 0, "empty directory has no entries")
+
+	let full = read_dir("${base}/full"): default panic
+	assert(full.len() == 4, "populated directory lists every entry but . and ..")
+	assert(full[0].name == "a.txt" and full[0].kind == FileKind.file, "a.txt is a file")
+	assert(full[1].name == "b.txt" and full[1].kind == FileKind.file, "b.txt is a file")
+	assert(full[2].name == "link" and full[2].kind == FileKind.symlink, "link is reported as a link")
+	assert(full[3].name == "zdir" and full[3].kind == FileKind.dir, "zdir is a directory")
+
+	let got_missing = false
+	read_dir("${base}/missing"):
+		when not_found(_): got_missing = true
+		default: {}
+	assert(got_missing, "read_dir on a missing directory is not_found")
+	let got_not_dir = false
+	read_dir("${base}/full/a.txt"):
+		when err(e): got_not_dir = e.has_code("ENOTDIR")
+		default: {}
+	assert(got_not_dir, "read_dir on a file fails with ENOTDIR")
+	let got_empty = false
+	read_dir(""):
+		when err(e): got_empty = e.has_code("EINVAL")
+		default: {}
+	assert(got_empty, "read_dir rejects an empty path")
+
+	let _ = os.remove_all(base)
+}
+
+@test("fs walk_dir lists nested directories depth first and does not follow symlink loops")
+bind test_fs_walk_dir = fn(): {
+	let base = _test_tmp_path("walk")
+	let _ = os.remove_all(base)
+	os.mkdir_p("${base}/root/a/deep"): default panic
+	os.mkdir_p("${base}/root/b"): default panic
+	write_file("${base}/root/top.txt", "t"): default panic
+	write_file("${base}/root/a/one.txt", "1"): default panic
+	write_file("${base}/root/a/deep/two.txt", "2"): default panic
+	// A loop back to the root and a link to the parent of the walk.
+	symlink("${base}/root", "${base}/root/a/loop"): default panic
+	symlink(base, "${base}/root/b/up"): default panic
+
+	let all = walk_dir("${base}/root"): default panic
+	let got: [string] = []
+	for(e in all): got.push("${e.depth}:${e.path}:${e.kind}")
+	let want = [
+		"1:a:FileKind.dir",
+		"2:a/deep:FileKind.dir",
+		"3:a/deep/two.txt:FileKind.file",
+		"2:a/loop:FileKind.symlink",
+		"2:a/one.txt:FileKind.file",
+		"1:b:FileKind.dir",
+		"2:b/up:FileKind.symlink",
+		"1:top.txt:FileKind.file",
+	]
+	assert(got.len() == want.len(), "walk_dir lists every entry once: ${got.len()}")
+	for(i in 0..want.len()): assert(got[i] == want[i], "walk_dir entry $i: ${got[i]} != ${want[i]}")
+
+	let with_slash = walk_dir("${base}/root/a/"): default panic
+	assert(with_slash.len() == 4 and with_slash[0].path == "deep", "a trailing / on the root is fine")
+
+	let got_missing = false
+	walk_dir("${base}/missing"):
+		when not_found(_): got_missing = true
+		default: {}
+	assert(got_missing, "walk_dir on a missing root is not_found")
+	let got_not_dir = false
+	walk_dir("${base}/root/top.txt"):
+		when err(e): got_not_dir = e.has_code("ENOTDIR")
+		default: {}
+	assert(got_not_dir, "walk_dir on a file fails with ENOTDIR")
+
+	let _ = os.remove_all(base)
+}
+
+@test("fs create_temp_file creates unique owner-only files that callers remove")
+bind test_fs_create_temp_file = fn(): {
+	let base = _test_tmp_path("tempfile")
+	let _ = os.remove_all(base)
+	os.mkdir_p(base): default panic
+
+	let a = create_temp_file(base, "unit-"): default panic
+	let b = create_temp_file("${base}/", "unit-"): default panic
+	assert(a.path != b.path, "two temp files get different names")
+	assert(a.path.starts_with("${base}/unit-") and b.path.starts_with("${base}/unit-"), "name is dir/prefix...")
+	assert(a.path.len() > "${base}/unit-".len(), "random characters follow the prefix")
+	assert(is_file(a.path) and is_file(b.path), "both files exist")
+	assert((_stat_path(a.path, true).mode & 511) == 384, "temp file mode is 0600")
+
+	a.file.write_string("scratch"): default panic
+	a.file.seek(0, SEEK_SET): default panic
+	let back = a.file.read_to_string(): default panic
+	assert(back == "scratch", "temp file is open for reading and writing")
+	a.file.close(): default panic
+	let on_disk = read_file(a.path): default panic
+	assert(on_disk == "scratch", "written content is on disk")
+
+	let listed = read_dir(base): default panic
+	assert(listed.len() == 2, "exactly the two temp files exist")
+	remove_file(a.path): default panic
+	remove_file(b.path): default panic
+	assert(not exists(a.path) and not exists(b.path), "callers remove temp files")
+	let after = read_dir(base): default panic
+	assert(after.len() == 0, "nothing is left behind")
+
+	let in_tmp = create_temp_file("", "lowlight-unit-"): default panic
+	assert(in_tmp.path.starts_with(os.temp_dir()), "empty dir means the system temp directory")
+	remove_file(in_tmp.path): default panic
+
+	let got_missing = false
+	create_temp_file("${base}/missing", "x"):
+		when not_found(_): got_missing = true
+		default: {}
+	assert(got_missing, "a missing directory is not_found")
+	let got_bad = false
+	create_temp_file(base, "a/b"):
+		when err(e): got_bad = e.has_code("EINVAL")
+		default: {}
+	assert(got_bad, "a prefix with / is rejected")
 
 	let _ = os.remove_all(base)
 }
