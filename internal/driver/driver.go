@@ -44,7 +44,8 @@ type Options struct {
 	CC            string
 	Backend       BackendKind // Target backend: "llvm" (default) or "c11"
 	Release       bool
-	ReleaseSet    bool // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	ReleaseSet    bool   // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	OptLevel      string // Optional C/LLVM optimization level from --opt: "0", "1", "2", "3", "s" or "z" (empty: -O2 with --release, else -O0)
 	ExtraCFlags   []string
 	Env           []string  // Optional extra environment variables when running
 	WarnWriter    io.Writer // Optional writer for compiler warnings (defaults to os.Stderr)
@@ -61,6 +62,36 @@ type Options struct {
 	CacheRoot     string    // Optional override for dependency/object cache directory
 	NoIncremental bool      // Disable two-phase per-package `.o` incremental caching
 	ManifestCtx   *manifest.ProjectContext
+}
+
+// ValidOptLevel reports whether level is accepted by --opt.
+func ValidOptLevel(level string) bool {
+	switch level {
+	case "0", "1", "2", "3", "s", "z":
+		return true
+	}
+	return false
+}
+
+// effectiveOptLevel returns the optimization level passed to the C/LLVM compiler.
+func (o Options) effectiveOptLevel() string {
+	if o.OptLevel != "" {
+		return o.OptLevel
+	}
+	if o.Release {
+		return "2"
+	}
+	return "0"
+}
+
+// optArgs returns the debug-info and optimization flags for the C/LLVM compiler.
+// Debug builds keep -g; --opt changes only the -O level.
+func (o Options) optArgs() []string {
+	var a []string
+	if !o.Release {
+		a = append(a, "-g")
+	}
+	return append(a, "-O"+o.effectiveOptLevel())
 }
 
 func (o Options) warnOut() io.Writer {
@@ -634,11 +665,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		}
 		args = append(args, "--target="+opts.TargetTriple)
 	}
-	if opts.Release {
-		args = append(args, "-O2")
-	} else {
-		args = append(args, "-g", "-O0")
-	}
+	args = append(args, opts.optArgs()...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, cFile)
 	args = append(args, mFlags...)
@@ -755,11 +782,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 	if opts.TargetTriple != "" {
 		args = append(args, "--target="+opts.TargetTriple)
 	}
-	if opts.Release {
-		args = append(args, "-O2")
-	} else {
-		args = append(args, "-g", "-O0")
-	}
+	args = append(args, opts.optArgs()...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, llFile)
 	args = append(args, mFlags...)

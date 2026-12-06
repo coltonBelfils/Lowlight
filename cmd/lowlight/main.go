@@ -394,6 +394,14 @@ flagLoop:
 			default:
 				return opts, nil, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", args[i])
 			}
+		case "--opt":
+			if i+1 >= len(args) {
+				return opts, nil, fmt.Errorf("missing argument for --opt")
+			}
+			i++
+			if err := setOptLevel(&opts, args[i]); err != nil {
+				return opts, nil, err
+			}
 		case "--cc":
 			if i+1 >= len(args) {
 				return opts, nil, fmt.Errorf("missing argument for --cc")
@@ -430,6 +438,12 @@ flagLoop:
 					opts.Backend = driver.BackendC11
 				default:
 					return opts, nil, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", val)
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--opt=") {
+				if err := setOptLevel(&opts, strings.TrimPrefix(arg, "--opt=")); err != nil {
+					return opts, nil, err
 				}
 				continue
 			}
@@ -483,6 +497,16 @@ flagLoop:
 	return opts, progArgs, nil
 }
 
+// setOptLevel validates and stores an --opt level.
+func setOptLevel(opts *driver.Options, level string) error {
+	level = strings.TrimPrefix(strings.TrimSpace(level), "-O")
+	if !driver.ValidOptLevel(level) {
+		return fmt.Errorf("invalid --opt level %q (expected 0, 1, 2, 3, s or z)", level)
+	}
+	opts.OptLevel = level
+	return nil
+}
+
 func parseTestFlags(args []string) (driver.Options, error) {
 	var opts driver.Options
 	if cflags := os.Getenv("LOWLIGHT_CFLAGS"); cflags != "" {
@@ -528,6 +552,14 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			default:
 				return opts, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", args[i])
 			}
+		case "--opt":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("missing argument for --opt")
+			}
+			i++
+			if err := setOptLevel(&opts, args[i]); err != nil {
+				return opts, err
+			}
 		case "--cc":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("missing argument for --cc")
@@ -556,6 +588,12 @@ func parseTestFlags(args []string) (driver.Options, error) {
 					opts.Backend = driver.BackendC11
 				default:
 					return opts, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", val)
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--opt=") {
+				if err := setOptLevel(&opts, strings.TrimPrefix(arg, "--opt=")); err != nil {
+					return opts, err
 				}
 				continue
 			}
@@ -634,9 +672,9 @@ func printUsage(w *os.File) {
 	fmt.Fprint(w, `Lowlight v1.0 Compiler & Package Manager
 
 Usage:
-  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path>]
-  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path>] [-- <args...>]
-  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path...>]
+  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path>]
+  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path>] [-- <args...>]
+  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path...>]
   lowlight check     [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>|--all-targets] [<path>]
   lowlight expand    [-o <file>] [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>] [<path>]
   lowlight emit-llvm [-o <file.ll>] [-p <pkg>] [--locked] [--offline] [--target <triple>] [--release] [<path>]
@@ -671,6 +709,7 @@ Flags:
   --target <triple> Target triple for cross-compilation (e.g. "aarch64-unknown-linux-gnu")
   --all-targets     Check across all canonical platform targets (lowlight check)
   --release         Optimize (-O2); bounds, division, and shift checks stay on
+  --opt <level>     C/LLVM optimization level: 0, 1, 2, 3, s or z (default: 2 with --release, else 0)
   --cc <compiler>   C/LLVM compiler executable (default: $LOWLIGHT_CC, $CC, or clang/cc)
   --stdio           Run Language Server Protocol (LSP 3.17) over stdin/stdout
   --log <file>      Append JSON-RPC LSP trace logs to <file>

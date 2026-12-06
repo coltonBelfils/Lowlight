@@ -1,9 +1,11 @@
 package docgen
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,7 +103,7 @@ type Loaded struct {
 }
 
 // Load collects the .ll files under paths (skipping tests, hidden directories, editors/,
-// vendor/, node_modules/, and docs/), type-checks them tolerantly, and indexes every
+// vendor/, node_modules/, docs/, build/, and files git ignores), type-checks them tolerantly, and indexes every
 // documented declaration.
 func Load(paths []string, projectRoot string) (*Loaded, error) {
 	files, rootDir, err := collectInputFiles(paths, projectRoot)
@@ -199,13 +201,14 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 			}
 			continue
 		}
+		var walked []string
 		err = filepath.WalkDir(abs, func(fp string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
 				base := d.Name()
-				if (strings.HasPrefix(base, ".") && base != ".") || base == "vendor" || base == "editors" || base == "node_modules" || base == "docs" {
+				if fp != abs && skipDocDir(base) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -218,15 +221,19 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 				if filepath.Base(fp) == "json.ll" && filepath.Base(filepath.Dir(fp)) == "std" {
 					return nil
 				}
-				if !seen[fp] {
-					seen[fp] = true
-					files = append(files, fp)
-				}
+				walked = append(walked, fp)
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, "", err
+		}
+		ignored := gitIgnored(abs, walked)
+		for _, fp := range walked {
+			if !seen[fp] && !ignored[fp] {
+				seen[fp] = true
+				files = append(files, fp)
+			}
 		}
 	}
 	sort.Strings(files)
@@ -241,6 +248,53 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 		}
 	}
 	return files, root, nil
+}
+
+// skipDocDir reports whether a directory found while walking an input directory holds
+// no documentable sources: hidden, vendored, generated, or build output.
+func skipDocDir(base string) bool {
+	if strings.HasPrefix(base, ".") {
+		return true
+	}
+	switch base {
+	case "vendor", "editors", "node_modules", "docs", "build":
+		return true
+	}
+	return false
+}
+
+// gitIgnored returns the subset of files (paths under dir) that git ignores.
+// Outside a git work tree, or without git on PATH, nothing is ignored.
+func gitIgnored(dir string, files []string) map[string]bool {
+	ignored := make(map[string]bool)
+	if len(files) == 0 {
+		return ignored
+	}
+	// Pass paths relative to dir: git resolves its work tree through symlinks (macOS
+	// /var -> /private/var), so absolute inputs can look like they are outside it.
+	byRel := make(map[string]string, len(files))
+	var in bytes.Buffer
+	for _, f := range files {
+		rel, err := filepath.Rel(dir, f)
+		if err != nil {
+			continue
+		}
+		byRel[rel] = f
+		in.WriteString(rel)
+		in.WriteByte(0)
+	}
+	cmd := exec.Command("git", "-C", dir, "check-ignore", "-z", "--stdin")
+	cmd.Stdin = &in
+	out, _ := cmd.Output() // exit 1: nothing ignored; 128: not a repo.
+	for _, p := range bytes.Split(out, []byte{0}) {
+		if len(p) == 0 {
+			continue
+		}
+		if f, ok := byRel[string(p)]; ok {
+			ignored[f] = true
+		}
+	}
+	return ignored
 }
 
 func detectRootForFiles(files []string) string {

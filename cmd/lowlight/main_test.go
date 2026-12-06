@@ -1,7 +1,9 @@
 package main
 
 import (
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -251,5 +253,48 @@ func TestWorkspaceBuild(t *testing.T) {
 	}
 	if cnt := strings.Count(stderrOut, "deprecated"); cnt != 1 {
 		t.Fatalf("expected deprecated warning emitted once (not duplicated by double Check), got count=%d:\n%s", cnt, stderrOut)
+	}
+}
+
+func TestDocSkipGitignoredMarkdown(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	dir := t.TempDir()
+	for rel, body := range map[string]string{
+		"lib.ll":       "/// Kept.\npub bind kept_fn = fn(): {}\n",
+		"gen/gen.ll":   "/// Ignored.\npub bind ignored_fn = fn(): {}\n",
+		"build/out.ll": "/// Build output.\npub bind build_fn = fn(): {}\n",
+		".gitignore":   "gen/\n",
+	} {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	out := filepath.Join(t.TempDir(), "md")
+	if code := runDoc([]string{"--format", "md", "-o", out, "--project-root", dir, dir}); code != 0 {
+		t.Fatalf("runDoc exit %d", code)
+	}
+	var all strings.Builder
+	_ = filepath.WalkDir(out, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := os.ReadFile(p)
+			all.Write(b)
+		}
+		return nil
+	})
+	got := all.String()
+	if !strings.Contains(got, "Module `lib`") {
+		t.Fatalf("expected module lib in generated docs:\n%s", got)
+	}
+	if strings.Contains(got, "Module `gen`") || strings.Contains(got, "Module `out`") {
+		t.Fatalf("gitignored or build/ sources leaked into docs:\n%s", got)
 	}
 }

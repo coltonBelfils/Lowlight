@@ -636,9 +636,9 @@ target = "x86_64-unknown-linux-gnu"
 func TestPhase7ObjCacheKeyAndCheckAllTargets(t *testing.T) {
 	tmpDir := t.TempDir()
 	pu := codegen.PackageUnit{PkgID: "pkg", Source: "src"}
-	k1 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, false, nil, []string{"embed:data.txt=111"}, pu)
-	k2 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, false, nil, []string{"embed:data.txt=222"}, pu)
-	k3 := computeObjCacheKey(BackendLLVM, "cc", "clang-17", "aarch64-apple-darwin", false, false, nil, []string{"embed:data.txt=111"}, pu)
+	k1 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=111"}, pu)
+	k2 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=222"}, pu)
+	k3 := computeObjCacheKey(BackendLLVM, "cc", "clang-17", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=111"}, pu)
 	if k1 == k2 {
 		t.Fatalf("expected computeObjCacheKey to change when extraInputs (embed hash) changes")
 	}
@@ -923,5 +923,59 @@ func TestFunctionLinkage(t *testing.T) {
 		check("c", []string{"-std=c11"}, cSplit.LinkUnit, "split C link")
 		check("ir", []string{"-Wno-override-module"}, llDep, "split LLVM dep_c")
 		check("ir", []string{"-Wno-override-module"}, llvmSplit.LinkUnit, "split LLVM link")
+	}
+}
+
+func TestOptFlagArgsAndCacheKey(t *testing.T) {
+	cases := []struct {
+		opts Options
+		want string
+	}{
+		{Options{}, "-g -O0"},
+		{Options{Release: true}, "-O2"},
+		{Options{OptLevel: "3"}, "-g -O3"},
+		{Options{Release: true, OptLevel: "s"}, "-Os"},
+		{Options{Release: true, OptLevel: "z"}, "-Oz"},
+	}
+	for _, c := range cases {
+		if got := strings.Join(c.opts.optArgs(), " "); got != c.want {
+			t.Errorf("optArgs(%+v) = %q, want %q", c.opts, got, c.want)
+		}
+	}
+	for _, l := range []string{"0", "1", "2", "3", "s", "z"} {
+		if !ValidOptLevel(l) {
+			t.Errorf("ValidOptLevel(%q) = false", l)
+		}
+	}
+	for _, l := range []string{"", "4", "fast", "-O2"} {
+		if ValidOptLevel(l) {
+			t.Errorf("ValidOptLevel(%q) = true", l)
+		}
+	}
+	pu := codegen.PackageUnit{PkgID: "pkg", Source: "src"}
+	k2 := computeObjCacheKey(BackendLLVM, "cc", "v", "", true, "2", false, nil, nil, pu)
+	k3 := computeObjCacheKey(BackendLLVM, "cc", "v", "", true, "3", false, nil, nil, pu)
+	if k2 == k3 {
+		t.Fatalf("expected computeObjCacheKey to change with the optimization level")
+	}
+}
+
+func TestOptFlagBuildRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("bind main = fn(): {\n\tprintln(\"opt ok\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, backend := range []BackendKind{BackendLLVM, BackendC11} {
+		for _, level := range []string{"3", "s"} {
+			out := filepath.Join(tmpDir, "bin_"+string(backend)+"_"+level)
+			if _, err := Build(Options{EntryPath: src, Backend: backend, OutPath: out, OptLevel: level, CacheRoot: filepath.Join(tmpDir, "cache")}); err != nil {
+				t.Fatalf("Build %s --opt=%s failed: %v", backend, level, err)
+			}
+			got, err := exec.Command(out).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(got)) != "opt ok" {
+				t.Fatalf("%s --opt=%s binary: err=%v output=%q", backend, level, err, got)
+			}
+		}
 	}
 }

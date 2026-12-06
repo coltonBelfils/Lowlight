@@ -196,10 +196,10 @@ func collectObjCacheInputs(checked *sema.CheckedProgram, compileFlags []string) 
 	return inputs
 }
 
-func computeObjCacheKey(backend BackendKind, cc, ccVer, targetTriple string, release, testMode bool, compileFlags, extraInputs []string, pu codegen.PackageUnit) string {
+func computeObjCacheKey(backend BackendKind, cc, ccVer, targetTriple string, release bool, optLevel string, testMode bool, compileFlags, extraInputs []string, pu codegen.PackageUnit) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "lowlight-obj-v2\ncompiler=%s\nbackend=%s\ncc=%s\nccver=%s\ntarget=%s\nrelease=%v\ntest=%v\npkg=%s\n",
-		Version, backend, cc, ccVer, targetTriple, release, testMode, pu.PkgID)
+	fmt.Fprintf(h, "lowlight-obj-v2\ncompiler=%s\nbackend=%s\ncc=%s\nccver=%s\ntarget=%s\nrelease=%v\nopt=%s\ntest=%v\npkg=%s\n",
+		Version, backend, cc, ccVer, targetTriple, release, optLevel, testMode, pu.PkgID)
 	for _, f := range compileFlags {
 		h.Write([]byte("flag="))
 		h.Write([]byte(f))
@@ -277,12 +277,7 @@ func buildTwoPhase(
 		if opts.TargetTriple != "" {
 			a = append(a, "--target="+opts.TargetTriple)
 		}
-		if opts.Release {
-			a = append(a, "-O2")
-		} else {
-			a = append(a, "-g", "-O0")
-		}
-		return a
+		return append(a, opts.optArgs()...)
 	}
 
 	srcExt := ".ll"
@@ -298,7 +293,7 @@ func buildTwoPhase(
 	extraInputs := collectObjCacheInputs(checked, compileFlags)
 	var objFiles []string
 	for idx, pu := range split.PackageUnits {
-		key := computeObjCacheKey(backend, cc, ccVer, targetKey, opts.Release, opts.TestMode, compileFlags, extraInputs, pu)
+		key := computeObjCacheKey(backend, cc, ccVer, targetKey, opts.Release, opts.effectiveOptLevel(), opts.TestMode, compileFlags, extraInputs, pu)
 		cacheObj := filepath.Join(cacheDir, fmt.Sprintf("%s-%s.o", pu.PkgTag, key[:32]))
 		if cacheWritable {
 			if st, statErr := os.Stat(cacheObj); statErr == nil && !st.IsDir() && st.Size() > 0 {
