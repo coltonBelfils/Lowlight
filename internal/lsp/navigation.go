@@ -510,6 +510,10 @@ func collectEnclosingASTSpans(af *ast.File, offset int) []diag.Span {
 			walkType(v.Elem)
 		case *ast.OwnType:
 			walkType(v.Elem)
+		case *ast.PinType:
+			walkType(v.Elem)
+		case *ast.ScopedType:
+			walkType(v.Elem)
 		case *ast.VectorType:
 			walkType(v.Elem)
 		case *ast.StackArrayType:

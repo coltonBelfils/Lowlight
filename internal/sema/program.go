@@ -75,7 +75,10 @@ type Symbol struct {
 	ConstEmbeds          []EmbeddedFileInfo
 	ConstAttemptedEmbeds []string
 	ScopeDepth    int
-	ArenaDepth    int // > 0 if this value holds `ref[T]` tied to a local Arena at ArenaDepth
+	ArenaDepth    int // > 0 if this value is tethered (a `ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
+	IsPinParam    bool // a `pin` parameter or `pin self` receiver: the caller's anchor, pinned for the whole body
+	IsLendAnchor  bool // the non-`pin` receiver of a method with a `scoped` result: values lent from it may be returned
+	IsScopedParam bool // a `scoped` closure parameter: it may borrow the caller's locals, so it cannot escape the call
 	DeclFuncDepth int // function/lambda nesting level where declared
 	MustUse       bool
 	Deprecated    bool
@@ -274,6 +277,11 @@ type Capture struct {
 	Type     types.Type
 	OuterSym *Symbol
 	Moved    bool // true when a Resource variable moved into the closure
+	// Borrowed captures (scoped closures, §7.7) hold a pointer to the outer variable: Type is then
+	// `ptr[Elem]`. Mut is set for `&name` entries, which the closure may mutate.
+	Borrowed bool
+	Mut      bool
+	Elem     types.Type
 }
 
 // LambdaInfo holds resolved metadata for an `*ast.FuncLit`.
@@ -613,6 +621,8 @@ type CheckOptions struct {
 
 // Analyzer orchestrates all semantic passes.
 type Analyzer struct {
+	// anchorSigChecked records declarations whose `pin` / `scoped` signature rules were checked.
+	anchorSigChecked map[any]bool
 	Rep             *diag.Reporter
 	ProjectRoot     string
 	StdDir          string

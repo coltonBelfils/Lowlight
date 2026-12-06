@@ -469,12 +469,22 @@ func (ex *astExpander) paramTypeToASTTypeExpr(p types.FuncParam) ast.TypeExpr {
 	}
 	switch p.Mode {
 	case types.ModeMut:
-		return &ast.MutBorrowType{Elem: pt, Span: expandSynthSpan}
+		pt = &ast.MutBorrowType{Elem: pt, Span: expandSynthSpan}
 	case types.ModeOwn:
-		return &ast.OwnType{Elem: pt, Span: expandSynthSpan}
-	default:
-		return pt
+		pt = &ast.OwnType{Elem: pt, Span: expandSynthSpan}
 	}
+	return wrapParamModeWords(p, pt)
+}
+
+// wrapParamModeWords re-applies a parameter's `scoped` and `pin` words to a synthesized type expression.
+func wrapParamModeWords(p types.FuncParam, pt ast.TypeExpr) ast.TypeExpr {
+	if p.Scoped {
+		pt = &ast.ScopedType{Elem: pt, Span: expandSynthSpan}
+	}
+	if p.Pin {
+		pt = &ast.PinType{Elem: pt, Span: expandSynthSpan}
+	}
+	return pt
 }
 
 func declIsVoidRet(val ast.Expr) bool {
@@ -1398,6 +1408,14 @@ func (ex *astExpander) expandTypeExpr(te ast.TypeExpr) ast.TypeExpr {
 		cp := *v
 		cp.Elem = ex.expandTypeExpr(v.Elem)
 		return &cp
+	case *ast.PinType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
+	case *ast.ScopedType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
 	default:
 		return ast.CloneTypeExpr(te)
 	}
@@ -1845,6 +1863,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			case types.ModeMut:
 				pt = &ast.MutBorrowType{Elem: pt, Span: expandSynthSpan}
 			}
+			pt = wrapParamModeWords(p, pt)
 			params = append(params, ast.Param{Type: pt, Span: expandSynthSpan})
 		}
 		var retAST ast.TypeExpr
@@ -1852,6 +1871,9 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			retAST = ex.typeToASTTypeExpr(v.Ret)
 			if retAST == nil {
 				return nil
+			}
+			if v.ScopedRet {
+				retAST = &ast.ScopedType{Elem: retAST, Span: expandSynthSpan}
 			}
 		}
 		return &ast.FuncType{Params: params, Ret: retAST, Closure: v.Closure, Span: expandSynthSpan}

@@ -1,7 +1,7 @@
 // std/core/arena — [`Arena`], the region allocator behind `ref[T]`.
 //
-// The checker's rules that keep a `ref[T]` from outliving its arena stay in the compiler; this
-// file is only the allocator.
+// `Arena` is an anchor (§7.6): `alloc` is a `pin` method with a `scoped` result, so the checker's
+// general anchor rules keep every `ref[T]` from outliving its arena. Nothing here is special-cased.
 
 // One block of an arena's memory.
 define _ArenaChunk struct [
@@ -88,7 +88,7 @@ bind Arena._new_chunk = fn(&self, need: int): {
 
 // Moves `value` into the arena and returns a reference to it, valid as long as the arena (and
 // until [`Arena.reset`]).
-bind Arena.alloc[T] = fn(&self, value: own T) ref[T]: {
+bind Arena.alloc[T] = fn(pin &self, value: own T) scoped ref[T]: {
 	let at = self._bump(max(type.size_of[T](), 1), max(type.align_of[T](), 1))
 	unsafe ptr_write(ptr_cast[T](at), own value)
 	if(not type.is_plain[T]()):

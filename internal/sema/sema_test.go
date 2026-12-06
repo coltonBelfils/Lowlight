@@ -163,7 +163,7 @@ bind main = fn(): {
 			want: "cannot escape",
 		},
 		{
-			name: "arena ref returned without &Arena param",
+			name: "arena ref returned without pin param and scoped result",
 			src: `
 define BoxedInt struct [ v: int ]
 bind leak = fn() ref[BoxedInt]: {
@@ -172,7 +172,7 @@ bind leak = fn() ref[BoxedInt]: {
 }
 bind main = fn(): {}
 `,
-			want: "unless it takes an `&Arena` parameter",
+			want: "unless its result is `scoped` and it takes a `pin` parameter",
 		},
 		{
 			name: "unwind across lambda boundary",

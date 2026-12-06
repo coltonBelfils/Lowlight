@@ -383,7 +383,7 @@ func (a *Analyzer) substSelfInType(t types.Type, repl types.Type, span diag.Span
 		if !changed {
 			return t
 		}
-		return &types.Func{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern}
+		return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Closure: v.Closure, Extern: v.Extern}
 	case *types.Struct:
 		if len(v.TypeArgs) > 0 && a != nil && a.Prog != nil {
 			args := make([]types.Type, len(v.TypeArgs))

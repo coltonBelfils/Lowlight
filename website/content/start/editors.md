@@ -17,7 +17,7 @@ Every Lowlight editor integration is powered by the same **language server**, bu
 - **Navigation**: go to definition, type definition, implementation, find references, workspace symbols, rename.
 - **Quick fixes**: add a missing `&` or `own`, rename a variable to end in `?` or `!`, add missing `match` arms or struct fields, implement an interface, add an import, and more.
 - **Generators and refactorings**: `Type.new` constructors, doc comment skeletons, `@test` scaffolds, extract variable or function, flip `if`/`else`.
-- **Formatting** identical to `lowlight fmt`, inlay hints for inferred types and parameter names, semantic highlighting, and run/test code lenses.
+- **Formatting** identical to `lowlight fmt`, inlay hints for inferred types, parameter names and what each closure captures, semantic highlighting, and run/test code lenses.
 
 ## VS Code and Cursor
 
@@ -38,7 +38,7 @@ The extension finds the `lowlight` executable on your `PATH` (or in the open wor
 | `lowlight.format.indent` | `"tabs"` | `"tabs"` or `"spaces"`, when no `.lowlightfmt` is present |
 | `lowlight.format.tabWidth` | `4` | indent width |
 | `lowlight.format.lineWidth` | `100` | maximum line width |
-| `lowlight.inlayHints.types` · `.parameters` | `true` | show inferred types and parameter names |
+| `lowlight.inlayHints.types` · `.parameters` · `.captures` | `true` | show inferred types, parameter names, and each closure's captures (`[&total, names, own msg]` after `cl`) |
 | `lowlight.target` | `""` | target triple for IDE checking, `comptime` expansion, and `setTarget` |
 | `lowlight.trace` | `false` | log language server traffic |
 

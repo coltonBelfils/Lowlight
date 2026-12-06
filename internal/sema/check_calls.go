@@ -171,7 +171,16 @@ func (fc *funcChecker) checkConstBinaryMethod(ty types.Type, isEq bool, span dia
 }
 
 func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) types.Type {
+	if mem, ok := call.Callee.(*ast.MemberExpr); ok {
+		// A method call reads its receiver `mem.Base`, not a field named after the method.
+		fc.registerReadPath(mem.Base)
+	}
 	retTy := fc.checkCallExprInner(call, expected)
+	if mem, ok := call.Callee.(*ast.MemberExpr); ok && mem.BaseMark != 0 {
+		// Calls that don't go through a method lookup (built-in methods) still get their mark checked;
+		// their receiver mode isn't known here, so no "doesn't change it" warning.
+		fc.checkMemberMark(mem, types.ModeMut, true)
+	}
 	// Arguments are evaluated in order, so one after an argument that never completes is
 	// never evaluated (LOW-69).
 	for i := 0; i+1 < len(call.Args); i++ {
@@ -183,18 +192,6 @@ func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) ty
 				Hint:     "this argument is never evaluated: an earlier argument always exits (`<-`, `panic`, `exit`)",
 			})
 			break
-		}
-	}
-	inf := fc.a.infoFor(call)
-	if retTy != nil && retTy != types.TypeInvalid {
-		if typeMayHoldArenaRef(retTy) || inf.CallKind == CallClosureValue || inf.CallKind == CallInterfaceMethod {
-			for _, arg := range call.Args {
-				if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-					if sym := fc.rootSymbolOfExpr(u.Operand); sym != nil && sym.Type != nil && types.IsArena(sym.Type) && sym.BindKind == BindOwned {
-						fc.pinArenaAt(sym, fc.curDepth())
-					}
-				}
-			}
 		}
 	}
 	return retTy
@@ -983,6 +980,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			return types.TypeInvalid
 		}
 		recvMode := fi.Sig.Params[0].Mode
+		fc.checkMemberMark(mem, recvMode, true)
 		if isOptChain && recvMode != types.ModeRead {
 			fc.a.Rep.Errorf(call.Span, "cannot call mutating or consuming method %q via optional `?.` chain", mem.Member)
 		}
@@ -1001,7 +999,11 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		} else {
 			switch recvMode {
 			case types.ModeMut:
-				mutRecvRoot = fc.checkMutablePlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+				if mem.BaseMark == token.Amp {
+					mutRecvRoot = fc.checkMarkedPlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+				} else {
+					mutRecvRoot = fc.checkMutablePlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+				}
 			case types.ModeOwn:
 				if isArenaRef {
 					fc.a.Rep.Errorf(call.Span, "cannot call consuming `own self` method %q through arena `ref[%s]`", mem.Member, actualRecvTy.String())
@@ -1023,11 +1025,11 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		if readRecvRoot != nil {
 			fc.activeBorrows[readRecvRoot]--
 		}
-		if types.IsArena(actualRecvTy) && !inMatchPattern {
-			fc.checkArenaMethodRules(mem, call, mutRecvRoot)
+		if !inMatchPattern {
+			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot, fi.Sig.ScopedRet && !hasPinParam(fi.Sig.Params))
 		}
 		if !inMatchPattern && recvMode == types.ModeMut {
-			fc.checkMutatingMethodRecvEscape(mBase, call.Args, call.Span)
+			fc.checkMutatingMethodRecvEscape(mBase, fi.Sig.Params[0].Pin, fi.Sig.Params[1:], call.Args, call.Span)
 		}
 		inf.CallKind = CallDirectFunc
 		fc.recordTargetFunc(inf, fi, call.Span)
@@ -1053,36 +1055,71 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	return ret
 }
 
-// checkArenaMethodRules applies the rules that keep `ref[T]`s from outliving their `Arena` to a
-// call of the std/core `Arena` method `mem` (after its arguments are checked): an arena can't be
-// allocated into itself, an `alloc` pins the arena for the current scope, and `reset` is refused
-// on a borrowed arena or while references from this scope may be live.
-func (fc *funcChecker) checkArenaMethodRules(mem *ast.MemberExpr, call *ast.CallExpr, mutRecv *Symbol) {
+// checkPinReceiverRules applies the anchor rules (§7.6) to a method call (after its arguments are
+// checked): a `pin` method pins its receiver until the end of the block, and cannot be handed the
+// anchor itself; any other `&self` method is refused while the receiver is pinned (it could
+// invalidate values that depend on it, as `Arena.reset` would).
+func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.MemberExpr, call *ast.CallExpr, mutRecv *Symbol, lends bool) {
 	sym := mutRecv
 	if sym == nil {
 		sym = fc.rootSymbolOfExpr(fc.a.resolvedMemberBase(mem))
 	}
-	switch mem.Member {
-	case "alloc":
-		if sym != nil && len(call.Args) == 1 {
-			if rr := fc.rootSymbolOfExpr(call.Args[0]); rr == sym {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "cannot pass arena %q into its own `alloc`", sym.Name)
+	if sym == nil {
+		// A temporary receiver is destroyed at the end of the statement, so nothing may depend on it.
+		if recv.Pin || lends {
+			fc.a.Rep.ErrorWithHint(call.Span,
+				fmt.Sprintf("cannot call `.%s()` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live", mem.Member),
+				"bind it to a variable first, for example `let a = ...`, so it lives until the end of the block")
+		}
+		return
+	}
+	if recv.Pin {
+		recvRoot, recvPath := fc.placePath(fc.a.resolvedMemberBase(mem))
+		for _, arg := range call.Args {
+			operand := arg
+			if u, ok := arg.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) {
+				operand = u.Operand
+			}
+			// A disjoint sibling field (`h.arena.alloc(h.count)`) is fine; the pinned place itself,
+			// anything inside it, or anything containing it is not.
+			argRoot, argPath := fc.placePath(operand)
+			if argRoot == nil || argRoot != sym {
+				continue
+			}
+			if recvRoot != sym || pinPathsOverlap(argPath, recvPath) {
+				fc.a.Rep.Errorf(arg.GetSpan(), "cannot pass %q into its own `pin` method `%s`", placeName(argRoot, argPath), mem.Member)
 			}
 		}
-		if sym != nil && sym.BindKind == BindOwned {
-			fc.pinArenaAt(sym, fc.curDepth())
-		}
-	case "reset":
-		if sym != nil && sym.BindKind != BindOwned {
-			fc.a.Rep.Errorf(call.Span, "cannot call `.reset()` on borrowed `&Arena` parameter %q (caller may hold live `ref[T]` allocations)", sym.Name)
-		} else if sym != nil && fc.isArenaPinned(sym) {
-			fc.a.Rep.ErrorWithHint(
-				call.Span,
-				fmt.Sprintf("cannot call `.reset()` on `Arena` %q while `ref[T]` allocations from this scope may still be live", sym.Name),
-				"wrap the phase that allocates `ref[T]` in a `{ ... }` block so references go out of scope before calling `.reset()`",
-			)
-		}
+		fc.applyPin(fc.a.resolvedMemberBase(mem), call.Span, fmt.Sprintf("`pin` method `%s`", mem.Member))
+		fc.holdScopedTasks(sym, mem.Member, true)
+		return
 	}
+	fc.pendingScopedLits = nil
+	if lends {
+		_, lpath := fc.placePath(fc.a.resolvedMemberBase(mem))
+		defer fc.lend(sym, lpath, call, recv.Mode == types.ModeMut, mem.Member)
+	}
+	if recv.Mode != types.ModeMut {
+		return
+	}
+	pRoot, path, pinned := fc.pinnedPlace(fc.a.resolvedMemberBase(mem))
+	if pRoot != sym {
+		path, pinned = nil, fc.isArenaPinned(sym)
+	}
+	if !pinned {
+		return
+	}
+	if sym.IsPinParam {
+		fc.a.Rep.ErrorWithHint(call.Span,
+			fmt.Sprintf("cannot call `.%s()` on `pin` parameter %q: the caller holds values that depend on it", mem.Member, sym.Name),
+			"only read-only and `pin` methods may be called on a pinned anchor")
+		return
+	}
+	fc.a.Rep.ErrorWithHint(
+		call.Span,
+		fmt.Sprintf("cannot call `.%s()` on %q while %s: values from its `pin` methods (such as `ref[T]` from `alloc`) may still be live", mem.Member, placeName(sym, path), fc.pinnedDesc(sym, path)),
+		fmt.Sprintf("wrap the phase that uses those values in a `{ ... }` block so they go out of scope before calling `.%s()`", mem.Member),
+	)
 }
 
 func (fc *funcChecker) checkEnumMemberCall(en *types.Enum, genEn *GenericEnumTemplate, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
@@ -1495,6 +1532,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	}
 
 	mBase := fc.a.resolvedMemberBase(mem)
+	fc.checkMemberMark(mem, found.RecvMode, true)
 	var mutRoot *Symbol
 	var readRecvRoot *Symbol
 	if found.RecvMode == types.ModeMut {
@@ -1504,7 +1542,11 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 			if isOptChain {
 				fc.a.Rep.Errorf(call.Span, "cannot call `&self` method %q via optional `?.` chain", mem.Member)
 			}
-			mutRoot = fc.checkMutablePlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+			if mem.BaseMark == token.Amp {
+				mutRoot = fc.checkMarkedPlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+			} else {
+				mutRoot = fc.checkMutablePlace(mBase, fmt.Sprintf("call `&self` method `%s` on", mem.Member))
+			}
 		}
 	} else if !inMatchPattern && found.RecvMode == types.ModeRead {
 		readRecvRoot = fc.rootSymbolOfExpr(mBase)
@@ -1516,8 +1558,11 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	if readRecvRoot != nil {
 		fc.activeBorrows[readRecvRoot]--
 	}
+	if !inMatchPattern {
+		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot, found.ScopedRet && !found.RecvPin && !hasPinParam(found.Params))
+	}
 	if !inMatchPattern && found.RecvMode == types.ModeMut {
-		fc.checkMutatingMethodRecvEscape(mBase, call.Args, call.Span)
+		fc.checkMutatingMethodRecvEscape(mBase, found.RecvPin, found.Params, call.Args, call.Span)
 	}
 	inf.CallKind = CallInterfaceMethod
 	inf.InterfaceMeth = found
@@ -1595,7 +1640,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	type mutEntry struct {
 		sym    *Symbol
 		expr   ast.Expr
-		isRecv bool
+		isRecv bool // the receiver, or a scoped closure's `&` capture: not a store target
 		span   diag.Span
 	}
 	var mutRoots []mutEntry
@@ -1611,8 +1656,49 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	}
 	var readRoots []readEntry
 
+	// Scoped closure arguments (§7.7) borrow the caller's variables for the call: their captures join the
+	// call's borrow-exclusivity checks, and a `pin` call holds them on (checkPinReceiverRules / holdScopedTasks).
+	var scopedUses []scopedLitUse
+	var pinArgAnchors []*Symbol
+	var pinArgNames []string
+	defer func() {
+		fc.pendingScopedLits = scopedUses
+		for i, anchor := range pinArgAnchors {
+			fc.holdScopedTasks(anchor, pinArgNames[i], false)
+		}
+		if len(pinArgAnchors) > 0 {
+			fc.pendingScopedLits = nil
+		}
+	}()
+	addScopedLit := func(arg ast.Expr) {
+		lit, ok := arg.(*ast.FuncLit)
+		if !ok {
+			return
+		}
+		li := fc.a.infoFor(lit).Lambda
+		if li == nil {
+			return
+		}
+		scopedUses = append(scopedUses, scopedLitUse{lit: lit, caps: li.Captures})
+		for _, c := range li.Captures {
+			if !c.Borrowed {
+				continue
+			}
+			if c.Mut {
+				mutRoots = append(mutRoots, mutEntry{sym: c.OuterSym, isRecv: true, span: lit.Span})
+			} else {
+				readRoots = append(readRoots, readEntry{sym: c.OuterSym, span: lit.Span})
+			}
+		}
+	}
+
 	for i, param := range params {
 		arg := args[i]
+		if param.Scoped {
+			if lit, ok := arg.(*ast.FuncLit); ok {
+				fc.scopedLits[lit] = true
+			}
+		}
 		switch param.Mode {
 		case types.ModeMut:
 			// Mandatory `&` prefix at direct call sites (Spec §5.2 / §6.3)!
@@ -1664,13 +1750,27 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			if dupMut {
 				continue
 			}
-			mroot := fc.checkMutablePlace(u.Operand, "mutably borrow")
+			mroot := fc.checkMarkedPlace(u.Operand, "mutably borrow")
+			if param.Pin {
+				fc.applyPin(u.Operand, arg.GetSpan(), fmt.Sprintf("`pin` parameter %q", param.Name))
+				if mroot != nil {
+					pinArgAnchors = append(pinArgAnchors, mroot)
+					pinArgNames = append(pinArgNames, param.Name)
+				}
+			} else if pRoot, ppath, pinned := fc.pinnedPlace(u.Operand); mroot != nil && pRoot == mroot && pinned {
+				fc.a.Rep.ErrorWithHint(arg.GetSpan(),
+					fmt.Sprintf("cannot pass %q as `&` to non-`pin` parameter %q while %s: values from its `pin` methods may still be live", placeName(mroot, ppath), param.Name, fc.pinnedDesc(mroot, ppath)),
+					"declare the parameter `pin &T`, or finish using those values in an inner `{ ... }` block first")
+			}
 			mutRoots = append(mutRoots, mutEntry{sym: mroot, expr: u.Operand, span: arg.GetSpan()})
 			lockSym(mroot)
 
 		case types.ModeOwn:
 			aty := fc.checkExprExpect(arg, param.Type, true)
 			fc.verifyAssignable(aty, param.Type, arg, arg.GetSpan(), fmt.Sprintf("argument %d", i+1))
+			if param.Scoped {
+				addScopedLit(arg)
+			}
 			if r := fc.rootSymbolOfExpr(arg); r != nil {
 				readRoots = append(readRoots, readEntry{sym: r, isPlainCopy: param.Type.IsPlain(), span: arg.GetSpan()})
 			}
@@ -1688,6 +1788,16 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			}
 			// Allow `[N: T]` stack arrays to pass as read-only `[T]` contiguous sequence views (Decision B9)!
 			aty := fc.checkReadOnlyArg(arg, param.Type, i+1)
+			if param.Scoped {
+				addScopedLit(arg)
+			}
+			if param.Pin {
+				fc.applyPin(arg, arg.GetSpan(), fmt.Sprintf("`pin` parameter %q", param.Name))
+				if r := fc.rootSymbolOfExpr(arg); r != nil {
+					pinArgAnchors = append(pinArgAnchors, r)
+					pinArgNames = append(pinArgNames, param.Name)
+				}
+			}
 			if r := fc.rootSymbolOfExpr(arg); r != nil {
 				isPlain := aty != nil && aty.IsPlain()
 				readRoots = append(readRoots, readEntry{sym: r, isPlainCopy: isPlain, span: arg.GetSpan()})
@@ -1727,9 +1837,16 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		}
 		// Arena escape check: prevent storing a `ref[T]` from an inner Arena into an outer mutable container (`escaped.push(r)`)!
 		hasRefBearingArg := false
+		anyTethered := false
 		for i, arg := range args {
 			ad := fc.arenaDepthOfExpr(arg)
-			if i < len(params) && params[i].Mode == types.ModeMut && types.IsArena(params[i].Type) {
+			if i < len(params) && params[i].Scoped {
+				continue // a scoped closure cannot outlive the call or its anchor
+			}
+			if ad > 0 && !(i < len(params) && params[i].Pin) {
+				anyTethered = true
+			}
+			if i < len(params) && params[i].Pin {
 				if asym := fc.rootSymbolOfExpr(arg); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > ad {
 					ad = asym.ScopeDepth
 				}
@@ -1738,13 +1855,16 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				hasRefBearingArg = true
 			}
 			if ad > 0 {
+				hasRefBearingArg = true
 				recvAd := fc.arenaDepthOfExpr(mr.expr)
-				if recvAd > 0 && recvAd < ad {
-					fc.a.Rep.Errorf(arg.GetSpan(), "arena reference `ref[T]` from an inner `Arena` cannot escape into an outer `Arena` allocation")
+				if fc.unsafeDepth > 0 {
+					// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+				} else if recvAd > 0 && recvAd < ad {
+					fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
 				} else if mr.sym != nil && mr.sym.ScopeDepth < ad {
-					fc.a.Rep.Errorf(arg.GetSpan(), "arena reference `ref[T]` cannot escape into %q declared in an outer scope", mr.sym.Name)
+					fc.reportAnchorEscape(arg, arg.GetSpan(), mr.sym.Name)
 				} else if mr.sym == nil && recvAd == 0 && fc.unsafeDepth == 0 {
-					fc.a.Rep.Errorf(callSpan, "arena reference `ref[T]` cannot escape into an outer reference target")
+					fc.a.Rep.Errorf(callSpan, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
 				}
 			}
 		}
@@ -1764,7 +1884,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			}
 			if types.IsArena(targetTy) {
 				fc.lowerOtherPinnedArenasTo(mr.sym, destDepth)
-			} else if typeMayHoldArenaRef(targetTy) {
+			} else if typeMayHoldArenaRef(targetTy) || anyTethered {
 				fc.lowerPinnedArenasTo(destDepth)
 			}
 		}
@@ -1774,16 +1894,16 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	// and forbid passing an inner-arena `ref[T]` (or `&Arena`) alongside an outer interior-mutable `ref[Node]`!
 	otherMayHoldRef := receiverMutRoot != nil && typeMayHoldArenaRef(receiverMutRoot.Type)
 	for _, p := range params {
-		if !types.IsArena(p.Type) && typeMayHoldArenaRef(p.Type) {
+		if !p.Pin && typeMayHoldArenaRef(p.Type) {
 			otherMayHoldRef = true
 			break
 		}
 	}
 	if otherMayHoldRef {
 		for i, p := range params {
-			if p.Mode == types.ModeMut && types.IsArena(p.Type) {
-				if asym := fc.rootSymbolOfExpr(args[i]); asym != nil && asym.BindKind == BindOwned {
-					fc.pinArenaAt(asym, fc.curDepth())
+			if p.Pin {
+				if asym, apath := fc.placePath(args[i]); asym != nil && asym.BindKind == BindOwned {
+					fc.pinPlace(asym, apath, fc.curDepth())
 				}
 			}
 		}
@@ -1803,13 +1923,13 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 					continue
 				}
 				adJ := fc.arenaDepthOfExpr(argJ)
-				if j < len(params) && params[j].Mode == types.ModeMut && types.IsArena(params[j].Type) {
+				if j < len(params) && params[j].Pin {
 					if asym := fc.rootSymbolOfExpr(argJ); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > adJ {
 						adJ = asym.ScopeDepth
 					}
 				}
 				if adJ > targetAd {
-					fc.a.Rep.Errorf(argJ.GetSpan(), "arena reference `ref[T]` from an inner `Arena` cannot be passed alongside outer %s that may store it", p.Type.String())
+					fc.a.Rep.Errorf(argJ.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot be passed alongside outer %s that may store it", p.Type.String())
 				}
 			}
 		}
@@ -1872,28 +1992,35 @@ func paramHasInteriorRefSlotVisited(t types.Type, seen map[types.Type]bool) bool
 	}
 }
 
-func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, args []ast.Expr, span diag.Span) {
+func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool, params []types.FuncParam, args []ast.Expr, span diag.Span) {
 	if recv == nil || fc.unsafeDepth > 0 {
 		return
 	}
 	recvAd := fc.arenaDepthOfExpr(recv)
 	placeRoot := fc.rootSymbolOfExpr(recv)
-	for _, arg := range args {
+	anyTethered := false
+	for i, arg := range args {
+		if i < len(params) && params[i].Scoped {
+			continue // held by holdScopedTasks, not stored as a value
+		}
 		ad := fc.arenaDepthOfExpr(arg)
-		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-			if asym := fc.rootSymbolOfExpr(u.Operand); asym != nil && asym.Type != nil && types.IsArena(asym.Type) && asym.BindKind == BindOwned && asym.ScopeDepth > ad {
+		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp && i < len(params) && params[i].Pin {
+			if asym := fc.rootSymbolOfExpr(u.Operand); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > ad {
 				ad = asym.ScopeDepth
 			}
 		}
 		if ad <= 0 {
 			continue
 		}
-		if recvAd > 0 && recvAd < ad {
-			fc.a.Rep.Errorf(arg.GetSpan(), "arena reference `ref[T]` from an inner `Arena` cannot escape into an outer `Arena` allocation")
+		anyTethered = true
+		if fc.unsafeDepth > 0 {
+			// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+		} else if recvAd > 0 && recvAd < ad {
+			fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
 		} else if placeRoot != nil && placeRoot.ScopeDepth < ad {
-			fc.a.Rep.Errorf(arg.GetSpan(), "arena reference `ref[T]` cannot escape into %q declared in an outer scope", placeRoot.Name)
+			fc.reportAnchorEscape(arg, arg.GetSpan(), placeRoot.Name)
 		} else if placeRoot == nil && recvAd == 0 {
-			fc.a.Rep.Errorf(span, "arena reference `ref[T]` cannot escape into an outer reference target")
+			fc.a.Rep.Errorf(span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
 		}
 	}
 	destDepth := 1
@@ -1901,10 +2028,13 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, args []ast.E
 		destDepth = placeRoot.ScopeDepth
 	}
 	recvTy := fc.a.infoFor(recv).Type
-	if types.IsArena(recvTy) {
+	if recvPin {
 		hasRefArg := false
-		for _, arg := range args {
-			if aInf := fc.a.infoFor(arg); aInf != nil && aInf.Type != nil && (typeMayHoldArenaRef(aInf.Type) || types.IsArena(aInf.Type)) {
+		for i, arg := range args {
+			if i < len(params) && params[i].Scoped {
+				continue
+			}
+			if aInf := fc.a.infoFor(arg); aInf != nil && aInf.Type != nil && (typeMayHoldArenaRef(aInf.Type) || (i < len(params) && params[i].Pin)) {
 				hasRefArg = true
 				break
 			}
@@ -1912,7 +2042,7 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, args []ast.E
 		if hasRefArg {
 			fc.lowerOtherPinnedArenasTo(placeRoot, destDepth)
 		}
-	} else if typeMayHoldArenaRef(recvTy) {
+	} else if typeMayHoldArenaRef(recvTy) || anyTethered {
 		fc.lowerPinnedArenasTo(destDepth)
 	}
 }
@@ -3695,4 +3825,109 @@ func (a *Analyzer) isCoreErrorType(t types.Type) bool {
 	}
 	mod := a.Prog.StructMods[st]
 	return mod != nil && mod.Pkg != nil && mod.Pkg.IsCore
+}
+
+// holdScopedTasks applies the `pin` half of scoped closures (§7.7): closures passed to a `pin` call
+// keep their borrows until the anchor's block ends, so they may only borrow variables declared before
+// the anchor, which stay lent until then. A value moved in with `own` that borrows from an anchor
+// extends that anchor's pin or lend to the same block (an anchor declared later is an error).
+// reportAnchorEscape reports storing value, which is tied to an anchor, into variable dest declared
+// in an outer scope. A scoped closure parameter gets a hint: only `unsafe` code may keep one (§7.7).
+func (fc *funcChecker) reportAnchorEscape(value ast.Expr, span diag.Span, dest string) {
+	msg := fmt.Sprintf("value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", dest)
+	if r := fc.rootSymbolOfExpr(value); r != nil && r.IsScopedParam {
+		fc.a.Rep.ErrorWithHint(span, msg,
+			"a `scoped` closure may borrow the caller's variables; only `unsafe` code may keep it, and must not let it outlive the anchor (as std's Scope does)")
+		return
+	}
+	fc.a.Rep.Errorf(span, "%s", msg)
+}
+
+func (fc *funcChecker) holdScopedTasks(anchor *Symbol, what string, method bool) {
+	uses := fc.pendingScopedLits
+	fc.pendingScopedLits = nil
+	if anchor == nil || len(uses) == 0 {
+		return
+	}
+	label := what
+	if !method {
+		label = fmt.Sprintf("parameter %s", what)
+	}
+	anchorDepth := anchor.ScopeDepth
+	// The task may run until the anchor is destroyed (a Scope joins its tasks then), so the anchor
+	// stays pinned until the end of its own block: it can't be moved or returned with its borrows.
+	fc.pinPlace(anchor, nil, anchorDepth)
+	declaredBefore := func(sym *Symbol) bool {
+		if sym == anchor {
+			return false
+		}
+		if sym.ScopeDepth != anchorDepth {
+			return sym.ScopeDepth < anchorDepth
+		}
+		return sym.Span.Start.File == anchor.Span.Start.File && sym.Span.Start.Offset < anchor.Span.Start.Offset
+	}
+	for _, use := range uses {
+		for _, c := range use.caps {
+			sym := c.OuterSym
+			if sym == nil {
+				continue
+			}
+			if c.Borrowed {
+				if !declaredBefore(sym) {
+					fc.a.Rep.ErrorWithHint(use.lit.Span,
+						fmt.Sprintf("the closure passed to `%s` borrows %q, which is not declared before %q: it could be destroyed while the closure still runs", label, sym.Name, anchor.Name),
+						fmt.Sprintf("declare %q before %q, or move it into the closure by marking a use `own %s`", sym.Name, anchor.Name, sym.Name))
+					continue
+				}
+				fc.addLend(sym, lendState{depth: anchorDepth, exclusive: c.Mut, method: what, task: true})
+				continue
+			}
+			// Moved or copied in: a borrowing value keeps its anchors' pins and lends.
+			if sym.ArenaDepth == 0 || sym.ArenaDepth < anchorDepth {
+				continue
+			}
+			// The moved value is tethered to anchors pinned or lent in blocks that end before this one.
+			d := sym.ArenaDepth
+			for asym, ls := range fc.lent {
+				if asym == anchor {
+					continue
+				}
+				for i, l := range ls {
+					if l.depth >= anchorDepth && l.depth <= d {
+						if !declaredBefore(asym) {
+							fc.reportTaskOutlivesAnchor(use.lit, label, sym, asym, anchor)
+							continue
+						}
+						updated := append([]lendState(nil), ls...)
+						updated[i].depth = anchorDepth
+						fc.lent[asym] = updated
+						ls = updated
+					}
+				}
+			}
+			for asym, entries := range fc.pins {
+				if asym == anchor {
+					continue
+				}
+				for i, e := range entries {
+					if e.depth >= anchorDepth && e.depth <= d {
+						if !declaredBefore(asym) {
+							fc.reportTaskOutlivesAnchor(use.lit, label, sym, asym, anchor)
+							continue
+						}
+						updated := append([]pinEntry(nil), entries...)
+						updated[i].depth = anchorDepth
+						fc.pins[asym] = updated
+						entries = updated
+					}
+				}
+			}
+		}
+	}
+}
+
+func (fc *funcChecker) reportTaskOutlivesAnchor(lit *ast.FuncLit, label string, moved, from, anchor *Symbol) {
+	fc.a.Rep.ErrorWithHint(lit.Span,
+		fmt.Sprintf("the closure passed to `%s` takes %q, which borrows from %q; %q is destroyed before %q's block ends, while the closure may still run", label, moved.Name, from.Name, from.Name, anchor.Name),
+		fmt.Sprintf("declare %q before %q", from.Name, anchor.Name))
 }

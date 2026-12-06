@@ -961,6 +961,9 @@ func (p *printer) printStructDecl(v *ast.StructDecl) {
 	}
 	p.write(v.Name)
 	p.printTypeParams(v.TypeParams)
+	if v.Scoped {
+		p.write(" scoped")
+	}
 	p.write(" struct [")
 	if len(v.Fields) == 0 && !p.hasCommentsInRange(v.Span.Start.Offset, v.Span.End.Offset) {
 		p.write("]")
@@ -1010,6 +1013,9 @@ func (p *printer) printEnumDecl(v *ast.EnumDecl) {
 	p.write("define ")
 	p.write(v.Name)
 	p.printTypeParams(v.TypeParams)
+	if v.Scoped {
+		p.write(" scoped")
+	}
 	if v.IsResult {
 		p.write(" result ")
 	} else {
@@ -1083,7 +1089,7 @@ func (p *printer) printInterfaceDecl(v *ast.InterfaceDecl) {
 		p.writeIndent()
 		p.write(m.Name)
 		p.write(": fn")
-		p.printMethodParamList(m.RecvMode, nil, m.Params)
+		p.printMethodParamList(m.RecvMode, m.RecvPin, nil, m.Params)
 		if m.Ret != nil {
 			p.write(" ")
 			p.printTypeExpr(m.Ret)
@@ -1100,10 +1106,13 @@ func (p *printer) printInterfaceDecl(v *ast.InterfaceDecl) {
 	p.write("]")
 }
 
-func (p *printer) printMethodParamList(mode ast.ReceiverMode, explicitTy ast.TypeExpr, params []ast.Param) {
+func (p *printer) printMethodParamList(mode ast.ReceiverMode, pin bool, explicitTy ast.TypeExpr, params []ast.Param) {
 	var parts []string
 	if mode != ast.ReceiverMode(-1) {
 		var recv strings.Builder
+		if pin {
+			recv.WriteString("pin ")
+		}
 		if explicitTy != nil {
 			recv.WriteString("self: ")
 			switch mode {
@@ -1156,7 +1165,7 @@ func (p *printer) printMethodDecl(v *ast.MethodDecl) {
 	p.write(v.Name)
 	p.printTypeParams(v.TypeParams)
 	p.write(" = fn")
-	p.printMethodParamList(v.RecvMode, v.RecvExplicitTy, v.Params)
+	p.printMethodParamList(v.RecvMode, v.RecvPin, v.RecvExplicitTy, v.Params)
 	if v.Ret != nil {
 		p.write(" ")
 		p.printTypeExpr(v.Ret)
@@ -1242,6 +1251,12 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 		p.printTypeExpr(v.Elem)
 	case *ast.OwnType:
 		p.write("own ")
+		p.printTypeExpr(v.Elem)
+	case *ast.PinType:
+		p.write("pin ")
+		p.printTypeExpr(v.Elem)
+	case *ast.ScopedType:
+		p.write("scoped ")
 		p.printTypeExpr(v.Elem)
 	case *ast.VectorType:
 		p.write("[")
@@ -1552,6 +1567,9 @@ func (p *printer) printStmt(s ast.Stmt) {
 			p.write(" = unpack ")
 			p.printValueWithFallbackUnwind(v.Value, v.FallbackUnwind)
 		} else {
+			if v.MutMark {
+				p.write("&")
+			}
 			p.printExpr(v.Target)
 			p.write(" ")
 			p.write(assignOpString(v.Op))
@@ -2162,6 +2180,32 @@ func (p *printer) printRangeExpr(v *ast.RangeExpr) {
 	p.printRangeOperand(v.High)
 }
 
+// printChainRoot prints the root of a member chain, with the first link's base mark.
+func (p *printer) printChainRoot(root ast.Expr, links []chainLink) {
+	if len(links) == 0 {
+		p.printPostfixBase(root)
+		return
+	}
+	p.printMemberBase(links[0].member, root)
+}
+
+// printMemberBase prints the base of member access mem, with its scoped-closure mark if it has one:
+// `(&items)` / `(own tx)` (§7.7).
+func (p *printer) printMemberBase(mem *ast.MemberExpr, base ast.Expr) {
+	switch mem.BaseMark {
+	case token.Amp:
+		p.write("(&")
+		p.printExpr(base)
+		p.write(")")
+	case token.KwOwn:
+		p.write("(own ")
+		p.printExpr(base)
+		p.write(")")
+	default:
+		p.printPostfixBase(base)
+	}
+}
+
 func (p *printer) printPostfixBase(base ast.Expr) {
 	wrap := !isPostfixOrPrimary(base)
 	if wrap {
@@ -2223,7 +2267,7 @@ func (p *printer) printMemberOrCallChain(e ast.Expr) {
 	// Default: inline (handles single call, single member, or terminal multiline arg call).
 	switch v := e.(type) {
 	case *ast.MemberExpr:
-		p.printPostfixBase(v.Base)
+		p.printMemberBase(v, v.Base)
 		p.printMemberSuffix(v)
 	case *ast.CallExpr:
 		p.printPostfixBase(v.Callee)
@@ -2233,7 +2277,7 @@ func (p *printer) printMemberOrCallChain(e ast.Expr) {
 }
 
 func (p *printer) printChainHeaderForWrapCheck(root ast.Expr, links []chainLink) {
-	p.printPostfixBase(root)
+	p.printChainRoot(root, links)
 	for i, lk := range links {
 		p.printMemberSuffix(lk.member)
 		if lk.call != nil {
@@ -2259,9 +2303,15 @@ func extractMethodChain(e ast.Expr) (ast.Expr, []chainLink) {
 			}
 			links = append(links, chainLink{member: mem, call: v})
 			cur = mem.Base
+			if mem.BaseMark != 0 {
+				goto done // the marked base `(&x)` starts the chain
+			}
 		case *ast.MemberExpr:
 			links = append(links, chainLink{member: v})
 			cur = v.Base
+			if v.BaseMark != 0 {
+				goto done
+			}
 		default:
 			goto done
 		}
@@ -2299,7 +2349,7 @@ func (p *printer) wasChainMultiline(root ast.Expr, links []chainLink) bool {
 }
 
 func (p *printer) printWrappedChain(root ast.Expr, links []chainLink) {
-	p.printPostfixBase(root)
+	p.printChainRoot(root, links)
 	if len(links[0].member.BaseTypeArgs) > 0 {
 		p.printTypeArgList(links[0].member.BaseTypeArgs)
 	}
@@ -2325,7 +2375,7 @@ func (p *printer) printWrappedChain(root ast.Expr, links []chainLink) {
 }
 
 func (p *printer) printChainInline(root ast.Expr, links []chainLink) {
-	p.printPostfixBase(root)
+	p.printChainRoot(root, links)
 	for _, lk := range links {
 		p.printChainLink(lk)
 	}

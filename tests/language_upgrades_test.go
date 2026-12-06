@@ -382,7 +382,7 @@ define Node struct [
     edges: [ref[Node]],
 ]
 
-bind alloc_helper = fn(a: &Arena, id: int, name: string) ref[Node]: {
+bind alloc_helper = fn(a: pin &Arena, id: int, name: string) scoped ref[Node]: {
     a.alloc(Node[id: id, name: name.copy(), edges: []])
 }
 
@@ -503,22 +503,38 @@ bind main = fn(): {
 		{
 			name: "borrowed_mut_arena_param_reset_forbidden",
 			src: `
-bind wipe = fn(a: &Arena): {
+bind wipe = fn(a: pin &Arena): {
     a.reset()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot call `.reset()` on borrowed",
+			wantErrPart: "cannot call `.reset()` on `pin` parameter",
 		},
 		{
 			name: "borrowed_mut_arena_param_reassign_forbidden",
 			src: `
-bind swap_out = fn(a: &Arena): {
+bind swap_out = fn(a: pin &Arena): {
     a = Arena.new()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot reassign borrowed `&Arena`",
+			wantErrPart: "cannot reassign `pin` parameter",
+		},
+		{
+			name: "pinned_arena_passed_to_plain_borrow_forbidden",
+			src: `
+define Node struct [val: int]
+bind wipe = fn(a: &Arena): {
+    a.reset()
+}
+bind main = fn(): {
+    let arena = Arena.new()
+    let n = arena.alloc(Node[val: 1])
+    wipe(&arena)
+    println(n.val)
+}
+`,
+			wantErrPart: "as `&` to non-`pin` parameter \"a\" while it is pinned",
 		},
 		{
 			name: "unwind_escape_from_block_with_local_arena",
@@ -539,7 +555,7 @@ bind main = fn(): {
 			name: "return_local_arena_ref_even_when_unrelated_arena_param_exists",
 			src: `
 define Node struct [val: int]
-bind sneaky = fn(caller_arena: &Arena) ref[Node]: {
+bind sneaky = fn(caller_arena: pin &Arena) scoped ref[Node]: {
     let local_arena = Arena.new()
     local_arena.alloc(Node[val: 42])
 }

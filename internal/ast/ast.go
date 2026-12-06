@@ -112,6 +112,7 @@ func (d *ExternFnDecl) SetAttributes(a []Attribute) { d.Attributes = a }
 type StructDecl struct {
 	Name       string
 	Packed     bool
+	Scoped     bool // `define Name scoped struct [...]`: values borrow from an anchor (§7.6)
 	TypeParams []TypeParam
 	Fields     []StructField
 	Doc        string
@@ -144,6 +145,7 @@ type EnumDecl struct {
 	BaseType   TypeExpr // optional underlying integer type (defaults to `int` for pure tag enums)
 	Variants   []EnumVariant
 	IsResult   bool // `define Name result [...]`: exactly one `value` member plus failure variants
+	Scoped     bool // `define Name scoped enum [...]`: values borrow from an anchor (§7.6)
 	Doc        string
 	DocSpan    diag.Span
 	Span       diag.Span
@@ -187,6 +189,7 @@ const (
 type InterfaceMethod struct {
 	Name     string
 	RecvMode ReceiverMode
+	RecvPin  bool // `pin self` / `pin &self`
 	Params   []Param
 	Ret      TypeExpr // nil for void
 	Doc      string
@@ -217,22 +220,23 @@ func (d *DistinctTypeDecl) SetAttributes(a []Attribute) { d.Attributes = a }
 // MethodDecl: `bind Point.translate = fn(&self, dx: int, dy: int): { ... }`
 // Also supports generic receivers `bind Pair[A, B].swap[C] = ...`
 type MethodDecl struct {
-	IsConst        bool   // true when declared with `const`, false when declared with `bind`
-	RecvModule     string // optional imported package qualifier in `bind pkg.Type.method = ...`
+	IsConst            bool   // true when declared with `const`, false when declared with `bind`
+	RecvModule         string // optional imported package qualifier in `bind pkg.Type.method = ...`
 	RecvType           string
 	RecvTypeParams     []string
 	RecvTypeParamDecls []TypeParam // full declarations including `[N: const Type]` when parsed from source
-	Name           string
-	TypeParams     []TypeParam
-	RecvMode       ReceiverMode
-	RecvExplicitTy TypeExpr // optional explicit type in `(self: Point)`
-	Params         []Param
-	Ret            TypeExpr // nil for void
-	Body           Expr
-	Doc            string
-	DocSpan        diag.Span
-	Span           diag.Span
-	Attributes     []Attribute
+	Name               string
+	TypeParams         []TypeParam
+	RecvMode           ReceiverMode
+	RecvPin            bool     // `pin self` / `pin &self`
+	RecvExplicitTy     TypeExpr // optional explicit type in `(self: Point)`
+	Params             []Param
+	Ret                TypeExpr // nil for void
+	Body               Expr
+	Doc                string
+	DocSpan            diag.Span
+	Span               diag.Span
+	Attributes         []Attribute
 }
 
 func (*MethodDecl) declNode()                     {}
@@ -331,6 +335,25 @@ type OwnType struct {
 
 func (*OwnType) typeNode()            {}
 func (t *OwnType) GetSpan() diag.Span { return t.Span }
+
+// PinType: `pin T` or `pin &T`, a parameter mode prefix: the argument (an anchor) is pinned until
+// the end of the caller's enclosing block.
+type PinType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (*PinType) typeNode()            {}
+func (t *PinType) GetSpan() diag.Span { return t.Span }
+
+// ScopedType: `scoped T` on a parameter or return type: the value cannot escape its anchor.
+type ScopedType struct {
+	Elem TypeExpr
+	Span diag.Span
+}
+
+func (*ScopedType) typeNode()            {}
+func (t *ScopedType) GetSpan() diag.Span { return t.Span }
 
 // VectorType: `[T]`
 type VectorType struct {
@@ -445,7 +468,10 @@ type AssignStmt struct {
 	UnpackTargets  []Expr
 	Value          Expr
 	FallbackUnwind *UnwindStmt // only for `target = opt ?? unwind`
-	Span           diag.Span
+	// MutMark is set for `&target = v` / `&target += v`: in a scoped closure it marks a change to a
+	// captured variable (§7.7). Target is the place without the `&`.
+	MutMark bool
+	Span    diag.Span
 }
 
 func (*AssignStmt) stmtNode()            {}
@@ -623,7 +649,10 @@ type MemberExpr struct {
 	Member       string
 	MemberHasOpt bool // true if member token itself had trailing `?` (e.g. `u.address?` or `u?.address?.city`)
 	QuestDot     bool // true if `?.` token was used explicitly (`find(id)?.name`)
-	Span         diag.Span
+	// BaseMark is token.Amp or token.KwOwn for a marked base, `(&items).push(x)` or `(own tx).send(v)`:
+	// in a scoped closure it says the captured variable is changed or taken (§7.7). Base is the operand.
+	BaseMark token.Kind
+	Span     diag.Span
 }
 
 func (*MemberExpr) exprNode()            {}
@@ -822,16 +851,16 @@ const (
 type IfExpr struct {
 	IsComptime bool
 	CondKind   IfCondKind
-	MutUnwrap bool     // true for `if (&user?)` or `if (&expr as name)`
-	OptVar    string   // e.g., `"user?"` for IfCondOptVar
-	BindName  string    // unwrapped non-optional name (`"user"` or `as name`)
-	BindIsOpt bool      // true when BindName was written with a `?` suffix (token.OptIdent)
-	BindSpan  diag.Span // span of BindName token (used for diagnostics / quickfixes)
-	Cond      Expr     // boolean expression (IfCondBool) or optional expression (IfCondOptBind)
-	EvalType  TypeExpr // optional explicit evaluation type
-	Then      Expr
-	Else      Expr // nil when `else` is omitted
-	Span      diag.Span
+	MutUnwrap  bool      // true for `if (&user?)` or `if (&expr as name)`
+	OptVar     string    // e.g., `"user?"` for IfCondOptVar
+	BindName   string    // unwrapped non-optional name (`"user"` or `as name`)
+	BindIsOpt  bool      // true when BindName was written with a `?` suffix (token.OptIdent)
+	BindSpan   diag.Span // span of BindName token (used for diagnostics / quickfixes)
+	Cond       Expr      // boolean expression (IfCondBool) or optional expression (IfCondOptBind)
+	EvalType   TypeExpr  // optional explicit evaluation type
+	Then       Expr
+	Else       Expr // nil when `else` is omitted
+	Span       diag.Span
 }
 
 func (*IfExpr) exprNode()            {}

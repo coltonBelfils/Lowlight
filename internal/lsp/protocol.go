@@ -572,6 +572,7 @@ type InlayHint struct {
 	Kind         InlayHintKind `json:"kind,omitempty"`
 	PaddingLeft  bool          `json:"paddingLeft,omitempty"`
 	PaddingRight bool          `json:"paddingRight,omitempty"`
+	Tooltip      string        `json:"tooltip,omitempty"`
 }
 
 type RenameParams struct {

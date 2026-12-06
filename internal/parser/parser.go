@@ -493,9 +493,19 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 		tparams = p.parseTypeParams()
 	}
 
+	// `scoped` is contextual: `define Name[T] scoped struct [...]` marks a borrowing type (§7.6).
+	scoped := false
+	if p.cur().Kind == token.Ident && p.cur().Text == "scoped" && p.defineKindAt(1) {
+		scoped = true
+		p.advance()
+	}
+
 	// `result` is contextual: `define Name[T] result [...]`.
 	if p.cur().Kind == token.Ident && p.cur().Text == "result" && p.peekAt(1).Kind == token.LBracket {
-		return p.parseEnumBody(kw, nameTok, tparams, packed, true)
+		return markScoped(p.parseEnumBody(kw, nameTok, tparams, packed, true), scoped)
+	}
+	if scoped && p.cur().Kind != token.KwStruct && p.cur().Kind != token.KwEnum {
+		p.rep.Errorf(p.cur().Span, "only a struct, enum, or result can be declared `scoped`")
 	}
 
 	switch p.cur().Kind {
@@ -551,13 +561,14 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 		return &ast.StructDecl{
 			Name:       nameTok.Text,
 			Packed:     packed,
+			Scoped:     scoped,
 			TypeParams: tparams,
 			Fields:     fields,
 			Span:       diag.Span{Start: kw.Span.Start, End: closeBr.Span.End},
 		}
 
 	case token.KwEnum:
-		return p.parseEnumBody(kw, nameTok, tparams, packed, false)
+		return markScoped(p.parseEnumBody(kw, nameTok, tparams, packed, false), scoped)
 
 	case token.KwInterface:
 		if packed {
@@ -572,7 +583,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			mTok := p.expect(token.Ident, "interface method name")
 			p.expect(token.Colon, "after interface method name")
 			p.declFuncKeyword("interface method")
-			recvMode, _, params, mEnd := p.parseMethodParams()
+			recvMode, recvPin, _, params, mEnd := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.canStartSigReturnType(true) {
 				ret = p.parseTypeExpr()
@@ -581,6 +592,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			methods = append(methods, ast.InterfaceMethod{
 				Name:     mTok.Text,
 				RecvMode: recvMode,
+				RecvPin:  recvPin,
 				Params:   params,
 				Ret:      ret,
 				Span:     diag.Span{Start: mTok.Span.Start, End: mEnd},
@@ -744,6 +756,27 @@ func (p *Parser) parseEnumBody(kw, nameTok token.Token, tparams []ast.TypeParam,
 	}
 }
 
+// defineKindAt reports whether the token at offset k starts a definition kind:
+// `struct`, `enum`, `interface`, or the contextual `result [`.
+func (p *Parser) defineKindAt(k int) bool {
+	t := p.peekAt(k)
+	switch t.Kind {
+	case token.KwStruct, token.KwEnum, token.KwInterface:
+		return true
+	case token.Ident:
+		return t.Text == "result" && p.peekAt(k+1).Kind == token.LBracket
+	}
+	return false
+}
+
+// markScoped records a `scoped` marker on a parsed enum or result declaration.
+func markScoped(d ast.Decl, scoped bool) ast.Decl {
+	if ed, ok := d.(*ast.EnumDecl); ok && scoped {
+		ed.Scoped = true
+	}
+	return d
+}
+
 func (p *Parser) looksLikeTypeParamsInDefine() bool {
 	// `define Name[T, ...]` is followed after `]` by `struct`, `enum`, `interface`, or a base type.
 	// Note that `define Alias [int]` (distinct type over vector `[int]`) would have `[int]` at the end of the line (`Semi`/`EOF`)!
@@ -760,7 +793,7 @@ func (p *Parser) looksLikeTypeParamsInDefine() bool {
 				if i+1 < len(p.toks) {
 					next = p.toks[i+1].Kind
 				}
-				if next == token.Ident && i+1 < len(p.toks) && p.toks[i+1].Text == "result" {
+				if next == token.Ident && i+1 < len(p.toks) && (p.toks[i+1].Text == "result" || p.toks[i+1].Text == "scoped") {
 					return true
 				}
 				return next == token.KwStruct || next == token.KwEnum || next == token.KwInterface
@@ -874,7 +907,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		// Note: associated functions WITHOUT `self` (like `bind Arena.new = fn() Arena` or `bind Pool[T].new = fn() Pool[T]`)
 		// are also super idiomatic! Let's check if the parameter list starts with `self` / `&self` / `own self`!
 		if p.paramListStartsWithSelf() {
-			recvMode, recvExplicitTy, params, _ := p.parseMethodParams()
+			recvMode, recvPin, recvExplicitTy, params, _ := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.cur().Kind != token.Colon && p.canStartHeaderType() {
 				ret = p.parseTypeExpr()
@@ -890,6 +923,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 				Name:               mNameTok.Text,
 				TypeParams:         methodTParams,
 				RecvMode:           recvMode,
+				RecvPin:            recvPin,
 				RecvExplicitTy:     recvExplicitTy,
 				Params:             params,
 				Ret:                ret,
@@ -996,16 +1030,25 @@ func (p *Parser) paramListStartsWithSelf() bool {
 	if (k1 == token.Amp || k1 == token.KwOwn) && k2 == token.KwSelf {
 		return true
 	}
+	if p.typeModifierAt(1, "pin") && (k2 == token.KwSelf || ((k2 == token.Amp || k2 == token.KwOwn) && p.peekAt(3).Kind == token.KwSelf)) {
+		return true
+	}
 	return false
 }
 
-// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`.
-func (p *Parser) parseMethodParams() (ast.ReceiverMode, ast.TypeExpr, []ast.Param, diag.Pos) {
+// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`,
+// each optionally prefixed with the contextual mode word `pin` (`pin self`, `pin &self`).
+func (p *Parser) parseMethodParams() (ast.ReceiverMode, bool, ast.TypeExpr, []ast.Param, diag.Pos) {
 	openP := p.expect(token.LParen, "opening method parameters `(`")
 	mode := ast.RecvRead
 	var explicitTy ast.TypeExpr
 	var lastEnd diag.Pos
 	hadComma := false
+	pin := false
+	if p.typeModifierAt(0, "pin") {
+		p.advance()
+		pin = true
+	}
 
 	switch p.cur().Kind {
 	case token.Amp:
@@ -1055,7 +1098,7 @@ func (p *Parser) parseMethodParams() (ast.ReceiverMode, ast.TypeExpr, []ast.Para
 
 	closeP := p.expect(token.RParen, "closing method parameters `)`")
 	p.checkTrailingComma(openP, closeP, 1+len(params), lastEnd, hadComma, "parameter list")
-	return mode, explicitTy, params, closeP.Span.End
+	return mode, pin, explicitTy, params, closeP.Span.End
 }
 
 func (p *Parser) parseParamList(requireNames bool) ([]ast.Param, diag.Pos) {
@@ -1170,8 +1213,37 @@ func (p *Parser) canStartHeaderType() bool {
 	}
 }
 
+// typeModifierAt reports whether the token at offset off is the contextual type modifier `word`
+// (`pin` or `scoped`): an identifier with that text followed by something that starts a type.
+// `pin[T]` / `scoped[T]` written without a space are generic type names, not modifiers.
+func (p *Parser) typeModifierAt(off int, word string) bool {
+	t := p.peekAt(off)
+	if t.Kind != token.Ident || t.Text != word {
+		return false
+	}
+	n := p.peekAt(off + 1)
+	switch n.Kind {
+	case token.Ident, token.KwSelfType, token.Question, token.HashBrack, token.PlusBrack, token.LParen,
+		token.KwFn, token.KwCl, token.KwExtern, token.Amp, token.KwOwn, token.KwSelf:
+		return true
+	case token.LBracket:
+		return n.Span.Start.Offset != t.Span.End.Offset
+	}
+	return false
+}
+
 func (p *Parser) parseTypeExpr() ast.TypeExpr {
 	start := p.cur().Span.Start
+	if p.typeModifierAt(0, "pin") {
+		p.advance()
+		elem := p.parseTypeExpr()
+		return &ast.PinType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
+	}
+	if p.typeModifierAt(0, "scoped") {
+		p.advance()
+		elem := p.parseTypeExpr()
+		return &ast.ScopedType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
+	}
 	switch p.cur().Kind {
 	case token.Question:
 		p.advance()
@@ -1607,10 +1679,17 @@ func (p *Parser) tryParseAssignStmt(expr ast.Expr, inStmtContext bool) *ast.Assi
 		if fbUnwind != nil {
 			endPos = fbUnwind.Span.End
 		}
+		// `&total += n`: the `&` marks a change to a captured variable in a scoped closure (§7.7).
+		target := expr
+		mutMark := false
+		if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.Amp && !isUnpack {
+			target, mutMark = u.Operand, true
+		}
 		return &ast.AssignStmt{
 			Op:             op,
 			IsUnpack:       isUnpack,
-			Target:         expr,
+			MutMark:        mutMark,
+			Target:         target,
 			UnpackTargets:  unpackTargets,
 			Value:          val,
 			FallbackUnwind: fbUnwind,
@@ -1946,11 +2025,19 @@ func (p *Parser) parsePostfixExpr() ast.Expr {
 			} else {
 				member = p.expect(token.Ident, "field or method name after `.`").Text
 			}
+			// `(&items).push(x)` / `(own tx).send(v)`: a unary operand here can only come from parentheses.
+			// The mark marks a captured variable in a scoped closure as changed or taken (§7.7).
+			base := left
+			var mark token.Kind
+			if u, ok := left.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) && !isQuestDot {
+				base, mark = u.Operand, u.Op
+			}
 			left = &ast.MemberExpr{
-				Base:         left,
+				Base:         base,
 				Member:       member,
 				MemberHasOpt: hasOpt,
 				QuestDot:     isQuestDot,
+				BaseMark:     mark,
 				Span:         diag.Span{Start: left.GetSpan().Start, End: p.peekAt(-1).Span.End},
 			}
 
@@ -2521,6 +2608,9 @@ func (p *Parser) looksLikeFuncLitAt(off int) bool {
 		if k3 == token.RParen || k3 == token.Comma || k3 == token.Colon {
 			return true
 		}
+	}
+	if p.typeModifierAt(off+1, "pin") && (k2 == token.KwSelf || ((k2 == token.Amp || k2 == token.KwOwn) && p.peekAt(off+3).Kind == token.KwSelf)) {
+		return true
 	}
 	return false
 }

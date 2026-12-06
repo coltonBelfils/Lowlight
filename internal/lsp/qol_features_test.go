@@ -372,3 +372,54 @@ bind main = fn(): {
 		t.Errorf("unexpected local fn signature help: %+v", sig)
 	}
 }
+
+// TestLSPCaptureInlayHints: each closure gets a hint after `cl` listing its captures and how they are
+// captured (§7.7): `&x` changed through a borrow, a bare name read (borrowed or copied), `own x` moved.
+func TestLSPCaptureInlayHints(t *testing.T) {
+	src := `bind run = fn(f: scoped cl()): f()
+
+bind main = fn(): {
+	let total = 0
+	let names = ["a"]
+	let msg = "m"
+	run(cl(): {
+		&total += names.len()
+		println(own msg)
+	})
+	let label = "x"
+	let show = cl(): println(label)
+	show()
+	println(total)
+}
+`
+	rh := newResultHarness(t, src)
+	if diags := rh.h.waitDiagnostics(rh.uri); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+	var hints []lsp.InlayHint
+	rh.h.request("textDocument/inlayHint", lsp.InlayHintParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: rh.uri},
+		Range:        lsp.Range{Start: lsp.Position{Line: 0}, End: lsp.Position{Line: 40}},
+	}, &hints)
+	want := map[string]lsp.Position{
+		"[&total, names, own msg]": rh.at("run(cl()", 0, 6),
+		"[own label]":              rh.at("show = cl()", 0, 9),
+	}
+	for label, pos := range want {
+		found := false
+		for _, h := range hints {
+			if h.Label == label {
+				found = true
+				if h.Position != pos {
+					t.Errorf("hint %q at %+v, want %+v", label, h.Position, pos)
+				}
+				if !strings.Contains(h.Tooltip, "Captures:") {
+					t.Errorf("hint %q has no tooltip: %q", label, h.Tooltip)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("missing capture hint %q in %+v", label, hints)
+		}
+	}
+}

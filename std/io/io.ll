@@ -1,8 +1,9 @@
 // std/io — The byte stream interfaces [`Reader`], [`Writer`], [`Seeker`], and [`Closer`], and the
-// helpers that work on any of them: [`read_all`], [`write_all`], and [`copy`].
+// helpers that work on any of them: [`read_all`], [`write_all`], and [`copy`]. [`stdin`],
+// [`stdout`], and [`stderr`] return handles to the process's standard streams.
 //
 // Write a function against these interfaces, as a generic bound, and it works with every stream
-// that has the methods: [`fs.File`], sockets, in-memory buffers, and your own types. Interfaces
+// that has the methods: `fs.File`, sockets, in-memory buffers, and your own types. Interfaces
 // are structural: a type satisfies one by having its methods, with no declaration.
 //
 // ```lowlight
@@ -16,6 +17,8 @@
 // 	println("copied $n bytes")
 // }
 // ```
+
+import "std/os"
 
 // A source of bytes.
 define Reader interface [
@@ -109,6 +112,179 @@ bind copy[R: Reader, W: Writer] = fn(src: &R, dst: &W) Result[int]: {
 	}
 	value(total)
 }
+
+// -----------------------------------------------------------------------------
+// Standard streams
+// -----------------------------------------------------------------------------
+
+comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+	extern read as _io_read: fn(fd: i32, buf: ptr[u8], count: int) int
+	extern write as _io_write: fn(fd: i32, buf: ptr[u8], count: int) int
+	extern fflush as _io_fflush: fn(fp: ptr[u8]) i32
+}
+
+// The process's standard input, an unbuffered [`Reader`] over file descriptor 0. Get one with
+// [`stdin`].
+define Stdin struct [
+	_fd: i32 = 0
+]
+
+// The process's standard output, an unbuffered [`Writer`] over file descriptor 1. Get one with
+// [`stdout`].
+//
+// Each write first flushes what `print` and `println` have buffered, so output from both stays in
+// program order.
+define Stdout struct [
+	_fd: i32 = 1
+]
+
+// The process's standard error, an unbuffered [`Writer`] over file descriptor 2. Get one with
+// [`stderr`].
+//
+// Each write first flushes what `eprint` and `eprintln` have buffered, so output from both stays
+// in program order.
+define Stderr struct [
+	_fd: i32 = 2
+]
+
+// Returns a handle to the process's standard input. Bind it to a variable before reading: the
+// [`Reader`] method takes `&self`.
+//
+// ```lowlight
+// let input = io.stdin()
+// let data = io.read_all(&input) ?? []
+// ```
+bind stdin = fn() Stdin: Stdin[]
+
+// Returns a handle to the process's standard output.
+//
+// ```lowlight
+// let out = io.stdout()
+// io.write_all(&out, bytes): default panic
+// ```
+bind stdout = fn() Stdout: Stdout[]
+
+// Returns a handle to the process's standard error.
+bind stderr = fn() Stderr: Stderr[]
+
+// Reads at most `max` bytes from file descriptor `fd` into `buf`, retrying on `EINTR`.
+bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
+	if(max <= 0): func <- value(0)
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
+		unsafe {
+			buf.reserve(buf.len + max)
+			for(true): {
+				let n = _io_read(fd, ptr_add(buf.data, buf.len), max)
+				if(n < 0): {
+					let e = os.last_errno()
+					if(e == 4): next <-
+					func <- err(os.error_from_errno(e, "failed to read $what"))
+				}
+				buf.len += n
+				func <- value(n)
+			}
+			value(0)
+		}
+	else: {
+		let _ = fd
+		err(Error.new("reading $what is unsupported on this target"))
+	}
+}
+
+// Flushes C stdio's buffers, then writes all `count` bytes at `data` to `fd`, retrying on `EINTR`
+// and short writes.
+bind _fd_write = fn(fd: i32, data: ptr[u8], count: int, what: string) Result[int]: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		unsafe {
+			// fflush(NULL) flushes every output stream, so earlier print/println output comes first.
+			let _ = _io_fflush(null_ptr[u8]())
+			let off = 0
+			while(off < count): {
+				let n = _io_write(fd, ptr_add(data, off), count - off)
+				if(n < 0): {
+					let e = os.last_errno()
+					if(e == 4): next <-
+					func <- err(os.error_from_errno(e, "failed to write $what after $off bytes"))
+				}
+				if(n == 0):
+					func <- err(Error.new("short write to $what: wrote $off of $count bytes"))
+				off += n
+			}
+			value(off)
+		}
+	} else: {
+		let _ = fd
+		let _ = data
+		err(Error.new("writing $what is unsupported on this target"))
+	}
+}
+
+// Flushes C stdio's output buffers (what `print` and friends have written).
+bind _stdio_flush = fn(what: string) Status:
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
+		if(unsafe _io_fflush(null_ptr[u8]()) != i32(0)):
+			err(os.error_from_errno(os.last_errno(), "failed to flush $what"))
+		else: value
+	else: value
+
+// Reads at most `max` bytes of standard input, appending them to `buf`, and returns how many were
+// read: `0` at end of input or when `max` isn't positive. On a terminal a read returns once a line
+// is entered. The [`Reader`] method.
+//
+// # Errors
+// Fails if the read fails, with the OS's description.
+bind Stdin.read = fn(&self, buf: &[u8], max: int) Result[int]:
+	_fd_read(self._fd, &buf, max, "standard input")
+
+// Writes all of `data` to standard output and returns the byte count. The [`Writer`] method.
+//
+// # Errors
+// Fails if the write fails (for example, a closed pipe), with the OS's description.
+bind Stdout.write = fn(&self, data: [u8]) Result[int]: {
+	if(data.len() == 0): func <- value(0)
+	unsafe _fd_write(self._fd, data.data, data.len(), "standard output")
+}
+
+// Writes all of `s` to standard output and returns the byte count.
+//
+// # Errors
+// Fails if the write fails, with the OS's description.
+bind Stdout.write_string = fn(&self, s: string) Result[int]: {
+	if(s.len() == 0): func <- value(0)
+	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard output")
+}
+
+// Flushes output that `print` and `println` have buffered. Writes through this handle are not
+// buffered, so they need no flush.
+//
+// # Errors
+// Fails if the flush fails, with the OS's description.
+bind Stdout.flush = fn(&self) Status: _stdio_flush("standard output")
+
+// Writes all of `data` to standard error and returns the byte count. The [`Writer`] method.
+//
+// # Errors
+// Fails if the write fails, with the OS's description.
+bind Stderr.write = fn(&self, data: [u8]) Result[int]: {
+	if(data.len() == 0): func <- value(0)
+	unsafe _fd_write(self._fd, data.data, data.len(), "standard error")
+}
+
+// Writes all of `s` to standard error and returns the byte count.
+//
+// # Errors
+// Fails if the write fails, with the OS's description.
+bind Stderr.write_string = fn(&self, s: string) Result[int]: {
+	if(s.len() == 0): func <- value(0)
+	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard error")
+}
+
+// Flushes output that `eprint` and `eprintln` have buffered. Writes through this handle are not
+// buffered, so they need no flush.
+//
+// # Errors
+// Fails if the flush fails, with the OS's description.
+bind Stderr.flush = fn(&self) Status: _stdio_flush("standard error")
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -239,4 +415,53 @@ bind test_io_dynamic_reader = fn(): {
 	assert(_read_through(&r) == 3)
 	assert(_read_through(&r) == 3)
 	assert(_read_through(&r) == 0)
+}
+
+@test_only
+extern pipe as _test_pipe: fn(fds: ptr[i32]) i32
+
+@test_only
+extern close as _test_close: fn(fd: i32) i32
+
+@test("io stdin, stdout, and stderr handles read and write their descriptors")
+bind test_io_std_handles = fn(): {
+	assert(stdin()._fd == i32(0))
+	assert(stdout()._fd == i32(1))
+	assert(stderr()._fd == i32(2))
+	let so = stdout()
+	let se = stderr()
+	assert(so.flush().is_ok())
+	assert(se.flush().is_ok())
+	assert((so.write([]) ?? -1) == 0)
+	assert((se.write_string("") ?? -1) == 0)
+
+	unsafe {
+		let fds = alloc_raw[i32](2)
+		assert(_test_pipe(fds) == i32(0), "pipe() succeeds")
+		let out = Stdout[_fd: fds[1]]
+		let errh = Stderr[_fd: fds[1]]
+		assert((out.write(_bytes("hello, ")) ?? -1) == 7)
+		assert((out.write_string("world") ?? -1) == 5)
+		assert((errh.write_string("!") ?? -1) == 1)
+		write_all(&out, _bytes(" bye")): default panic
+		let _ = _test_close(fds[1])
+
+		let input = Stdin[_fd: fds[0]]
+		let small: [u8] = []
+		assert((input.read(&small, 3) ?? -1) == 3)
+		assert(_str(small) == "hel")
+		assert((input.read(&small, 0) ?? -1) == 0)
+		let rest = read_all(&input) ?? _bytes("failed")
+		assert(_str(rest) == "lo, world! bye")
+		assert((input.read(&small, 10) ?? -1) == 0)
+		let _ = _test_close(fds[0])
+		free_raw(fds)
+
+		// The descriptors are closed now, so both directions fail with EBADF.
+		match(input.read(&small, 4)):
+			when value(_): assert(false)
+			default err(e): assert(e.has_code("EBADF"))
+		assert(out.write(_bytes("x")).is_err())
+		assert(errh.write_string("x").is_err())
+	}
 }

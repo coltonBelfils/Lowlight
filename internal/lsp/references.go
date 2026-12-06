@@ -588,6 +588,10 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			return inTypeExpr(v.Elem)
 		case *ast.OwnType:
 			return inTypeExpr(v.Elem)
+		case *ast.PinType:
+			return inTypeExpr(v.Elem)
+		case *ast.ScopedType:
+			return inTypeExpr(v.Elem)
 		case *ast.VectorType:
 			return inTypeExpr(v.Elem)
 		case *ast.StackArrayType:
@@ -1625,6 +1629,10 @@ func collectOccsInModule(
 		case *ast.MutBorrowType:
 			scanTypeExpr(v.Elem)
 		case *ast.OwnType:
+			scanTypeExpr(v.Elem)
+		case *ast.PinType:
+			scanTypeExpr(v.Elem)
+		case *ast.ScopedType:
 			scanTypeExpr(v.Elem)
 		case *ast.VectorType:
 			scanTypeExpr(v.Elem)

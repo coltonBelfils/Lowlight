@@ -864,3 +864,74 @@ func TestWrappedGenericMethodChain(t *testing.T) {
 		t.Fatalf("expected idempotent wrapped generic chain:\nfirst:\n%s\nsecond:\n%s", out, out2)
 	}
 }
+
+func TestFormatPinAndScoped(t *testing.T) {
+	src := `define Pool struct [
+	n: int,
+]
+
+bind Pool.take = fn(pin &self) scoped int: {
+	self.n += 1
+	self.n
+}
+
+bind Pool.peek = fn(pin self) int: self.n
+
+bind take_from = fn(p: pin &Pool) scoped int: p.take()
+
+bind as_value = fn(f: fn(pin &Pool) scoped int) int: 0
+`
+	out := mustFormat(t, src, format.Options{})
+	for _, want := range []string{"fn(pin &self) scoped int", "fn(pin self) int", "fn(p: pin &Pool) scoped int", "fn(f: fn(pin &Pool) scoped int) int"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("formatted output lost %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestScopedTypeMarkerRoundTrips(t *testing.T) {
+	src := `define View scoped struct [
+	first: int
+]
+
+define Pair[T] scoped struct [
+	a: T
+]
+
+define Wrap scoped enum [
+	held: View,
+	empty,
+]
+
+define Pick[T] scoped result [
+	value: T,
+	missing,
+]
+`
+	got := mustFormat(t, src, format.DefaultOptions())
+	if got != src {
+		t.Fatalf("scoped marker mismatch!\n--- got ---\n%s--- want ---\n%s", got, src)
+	}
+}
+
+func TestCaptureMarksRoundTrip(t *testing.T) {
+	src := `bind run = fn(f: scoped cl()): f()
+
+bind main = fn(): {
+	let total = 0
+	let items = [1]
+	let msg = "x"
+	run(cl(): {
+		&total += 1
+		&total = 2
+		(&items).push(3)
+		(&items).clear()
+		println((own msg).len())
+	})
+}
+`
+	got := mustFormat(t, src, format.DefaultOptions())
+	if got != src {
+		t.Fatalf("capture marks mismatch!\n--- got ---\n%s--- want ---\n%s", got, src)
+	}
+}

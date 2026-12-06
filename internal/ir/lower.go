@@ -440,12 +440,18 @@ func lowerLambda(
 		To:   &types.Ptr{Elem: &types.Struct{CName: li.EnvCName}},
 	}
 	for _, capItem := range li.Captures {
-		fl.captureFields[capItem.OuterSym] = &ExprField{
+		field := &ExprField{
 			Base:      envTyped,
 			FieldName: capItem.CName,
 			Typ:       capItem.Type,
 			IsPtr:     true,
 		}
+		if capItem.Borrowed {
+			// A scoped closure's borrowed capture holds a pointer to the outer variable (§7.7).
+			fl.captureFields[capItem.OuterSym] = &ExprDeref{Ptr: field, Typ: capItem.Elem}
+			continue
+		}
+		fl.captureFields[capItem.OuterSym] = field
 	}
 
 	fnScope := fl.pushScope(li.FuncTargetID, "", "", nil, nil, true)

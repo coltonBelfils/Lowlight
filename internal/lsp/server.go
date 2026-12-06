@@ -33,6 +33,7 @@ type FormatConfig struct {
 type InlayHintConfig struct {
 	Types      bool `json:"types"`
 	Parameters bool `json:"parameters"`
+	Captures   bool `json:"captures"` // what each closure captures and how: `[&total, names, own msg]` after `cl`
 }
 
 // ServerConfig stores dynamic workspace/didChangeConfiguration settings.
@@ -47,6 +48,7 @@ func defaultServerConfig() ServerConfig {
 		InlayHints: InlayHintConfig{
 			Types:      true,
 			Parameters: true,
+			Captures:   true,
 		},
 	}
 }
@@ -1540,6 +1542,12 @@ func (s *Server) applyConfigLocked(raw json.RawMessage) {
 				var b bool
 				if json.Unmarshal(v, &b) == nil {
 					s.config.InlayHints.Parameters = b
+				}
+			}
+			if v, ok := ihMap["captures"]; ok {
+				var b bool
+				if json.Unmarshal(v, &b) == nil {
+					s.config.InlayHints.Captures = b
 				}
 			}
 		}

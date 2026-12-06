@@ -654,6 +654,8 @@ These words are **contextual**: they have special meaning only in the positions 
 | `panic` | directly after `default` in a result chain, not followed by `(` | `default panic` |
 | `result` | after `define Name[...]` | `define Lookup result [...]` |
 | `packed` | between `define` and a struct name | `define packed Header struct [...]` |
+| `pin` | before a parameter's mode and type, or before `self` | `arena: pin &Arena`, `fn(pin &self)` |
+| `scoped` | before a function's return type or a closure parameter's type, or after a type's name in `define` | `fn(pin &self, v: own T) scoped ref[T]`, `f: scoped cl()`, `define View scoped struct [...]` |
 
 `void` and `never` are type names, not keywords. `void` is accepted only as a return type ([§3.15](#315-void-and-never)).
 
@@ -976,9 +978,9 @@ bind main = fn(): {
 
 An `Arena` is a region allocator: `arena.alloc(value)` moves `value` into the arena and returns a `ref[T]`, a plain reference that is valid as long as the arena is. Dropping the arena (or `arena.reset()`) frees everything in it at once, running any `Drop` implementations in reverse order of allocation.
 
-The compiler guarantees that no `ref[T]` outlives its arena ([§7.6](#76-arenas-and-references)). `Arena.new()` creates one, and `Arena.with_capacity(bytes)` one whose first chunk holds `bytes`. `arena.bytes_used()` reports the bytes handed out since the last reset, including alignment padding.
+The compiler guarantees that no `ref[T]` outlives its arena ([§7.6](#76-anchors-and-references)). `Arena.new()` creates one, and `Arena.with_capacity(bytes)` one whose first chunk holds `bytes`. `arena.bytes_used()` reports the bytes handed out since the last reset, including alignment padding.
 
-`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. `reset` keeps the largest chunk for reuse. Only the lifetime rules of [§7.6](#76-arenas-and-references) are in the compiler; they apply to the struct marked `@lang("arena")`.
+`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. `reset` keeps the largest chunk for reuse. Its lifetime rules are not special-cased: `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, and the general anchor rules of [§7.6](#76-anchors-and-references) apply. The `@lang("arena")` marker remains only for code generation and compile-time evaluation.
 
 ### 3.14 Raw pointers
 
@@ -1059,8 +1061,8 @@ Target  = ( Name | "_" ) [ ":" Type ] ;
 
 ```ebnf
 FuncDecl = ( "bind" | "const" ) Ident [ TypeParams ] "=" FuncLit ;
-FuncLit  = ( "fn" | "cl" ) "(" [ Params ] ")" [ Type ] ":" Body ;
-Param    = Name ":" [ "&" | "own" ] Type ;
+FuncLit  = ( "fn" | "cl" ) "(" [ Params ] ")" [ [ "scoped" ] Type ] ":" Body ;
+Param    = Name ":" [ "pin" | "scoped" ] [ "&" | "own" ] Type ;
 Body     = Expr | Block ;
 ```
 
@@ -1126,7 +1128,7 @@ bind main = fn(): {
 ### 4.5 Type declarations
 
 ```ebnf
-TypeDecl = "define" [ "packed" ] Name [ TypeParams ] TypeBody ;
+TypeDecl = "define" [ "packed" ] Name [ TypeParams ] [ "scoped" ] TypeBody ;
 TypeBody = "struct" "[" [ Fields ] "]"
          | "enum" [ IntType ] "[" [ Variants ] "]"
          | "result" "[" Variants "]"
@@ -1393,7 +1395,7 @@ Converting to `string` is `.to_string()` or interpolation. Parsing a string is `
 Assignment is a statement, not an expression:
 
 ```ebnf
-Assign = Place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ) Expr
+Assign = [ "&" ] Place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ) Expr
        | Place { "," Place } "=" "unpack" Expr ;
 Place  = Name | Place "." Name | Place "[" Expr "]" | "*" Expr ;
 ```
@@ -1403,6 +1405,7 @@ Place  = Name | Place "." Name | Place "[" Expr "]" | "*" Expr ;
 3. The right side is evaluated first. Assigning to a place that holds a resource releases the old value after the new one is computed, so `s = s + "!"` is safe.
 4. Assigning an existing resource variable moves it, so write `own`: `slot = own value`.
 5. `a, b = unpack t` assigns each element of a tuple; `a, b = unpack +[b, a]` swaps.
+6. A leading `&` (`&total += n`) marks a change to a variable captured by a scoped closure ([§7.7](#77-closures-and-captures)); anywhere else it is an error.
 
 ---
 
@@ -1824,6 +1827,7 @@ bind main = fn(): {
 3. A read-only parameter cannot be modified, moved out of, or passed on as `&` or `own`. To keep a copy, call `.copy()`.
 4. Receivers follow the same modes: `self`, `&self`, `own self` ([§4.4](#44-methods-and-associated-functions)). For `&self`, the receiver is borrowed automatically without writing `&`.
 5. A function type records its parameter modes: `fn(&[int])` and `fn([int])` are different types.
+6. A mode may be prefixed with `pin` (`x: pin &T`, `pin self`, `pin &self`) to make the argument an **anchor** that stays pinned after the call ([§7.6](#76-anchors-and-references)). `pin` is part of the function type.
 
 ### 7.4 Borrowing rules
 
@@ -1868,9 +1872,17 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 - Resource constants are destroyed at program exit, in reverse order of initialization.
 - A panic ends the process **without** running destruction ([§9.3](#93-panics)).
 
-### 7.6 Arenas and references
+### 7.6 Anchors and references
 
-An `Arena` owns many values that are destroyed together. `arena.alloc(v)` moves `v` into the arena and returns a `ref[T]`, a plain, non-null reference usable like the value itself (`r.field`, `r.method()`).
+An **anchor** is a value that other values depend on: an `Arena` and the `ref[T]` references it hands out, or a collection and a view into it. Lowlight has no lifetime annotations. Instead, two contextual words in signatures ([§2.6](#26-keywords)) say which values depend on which, and the compiler keeps every dependent value inside the block that its anchor is pinned or lent for.
+
+- `pin` before a parameter's mode (`x: pin &T`, `pin self`, `pin &self`) makes that argument an anchor. `pin own` is an error: an anchor that is moved into the call cannot stay pinned afterwards.
+- `scoped` before the return type (`fn(...) scoped T`) marks the result as dependent: it cannot outlive its anchor.
+- `scoped` before a closure parameter's type (`f: scoped cl()`) lets the argument borrow the caller's variables ([§7.7](#77-closures-and-captures)).
+
+A type becomes an anchor just by having `pin` methods; there is no type-level marker for anchors. The values that depend on an anchor are different: their type must be declared as **borrowing** (see below), unless it is `ref[T]`.
+
+**Arenas.** An `Arena` owns many values that are destroyed together. `arena.alloc(v)` moves `v` into the arena and returns a `ref[T]`, a plain, non-null reference usable like the value itself (`r.field`, `r.method()`). `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, so the rules below are what keep every `ref[T]` from outliving its arena.
 
 ```lowlight
 define Node struct [
@@ -1884,12 +1896,69 @@ bind main = fn(): {
 }
 ```
 
-The compiler guarantees that no `ref[T]` outlives its arena:
+**Pinning.** Calling a `pin` method, or passing a value to a `pin` parameter, pins the value until the end of the enclosing block. While it is pinned:
 
-1. Allocating from an arena **pins** it for the rest of the scope where the allocation happened. A pinned arena cannot be reset, reassigned, or moved, including into a closure.
-2. A `ref[T]` cannot escape the scope of its arena: it cannot be returned, stored into a value from an outer scope, or assigned to an outer variable.
-3. The exception is a function that receives the arena as `&Arena`: references allocated from it may be returned, because the arena belongs to the caller.
-4. When the scope that pinned the arena ends, the arena is unpinned. Dropping or resetting it then destroys everything it holds, in reverse order of allocation.
+1. it cannot be moved (including into a closure) or reassigned, and none of its fields or elements can be assigned;
+2. it cannot have a non-`pin` `&self` method called on it (so `arena.reset()` is an error), or be passed as `&` to a non-`pin` parameter;
+3. it may still be read, and it may be passed to other `pin` methods and parameters.
+
+When the block ends, the value is unpinned and can be reset, reassigned or moved again. Pinning applies to the **place** that was passed or called on, not to the whole variable: after `h.arena.alloc(...)`, only `h.arena` is pinned, so `h.errors.push(e)` and `h.count += 1` are still allowed. Moving or reassigning `h` itself is not, because that would move the arena too. An element step (`xs[i]`) counts as any element of `xs`. A temporary value (the result of a call or literal, not stored in a variable) can't be pinned or lent: `Shelf.new().view()` and `Desk.new().issue()` are errors, because the temporary is destroyed at the end of the statement while the `scoped` result could outlive it. Bind it to a variable first. Only an owned variable or a `pin` parameter can be pinned: passing a plain `&T` or read-only parameter to a `pin` position is an error, because the caller hasn't agreed to keep it pinned.
+
+Inside a function, a `pin` parameter counts as pinned for the whole body, since the caller keeps it pinned for the whole call. The receiver of a `pin` method is the exception. A `pin` method implements the anchor itself, so it may change `self` freely; `Arena.alloc` bumps its own offset, for example. A `pin` method cannot be passed its own anchor as another argument.
+
+**Lending.** A `scoped` result of a method **without** `pin` lends out the receiver, in the receiver's mode, until the end of the block:
+
+- for `&self`, the lend is exclusive: the receiver cannot be used at all, not even read;
+- for `self`, the lend is shared: the receiver can be read, but not mutated (by assignment, `&self` methods or `&` arguments), moved or reassigned.
+
+```lowlight fragment
+bind Shelf.view_mut = fn(&self) scoped View: ...
+
+let v = shelf.view_mut()
+shelf.size()             // error: `shelf` is exclusively lent to the result of `.view_mut()`
+```
+
+Like pinning, lending applies to the **place** the method was called on. After `c.shelf.view_mut()`, only `c.shelf` is lent: `c.count` can still be read and changed and `c.other.add(1)` still works, but reading `c.shelf` (or anything inside it), using `c` as a whole (`c.total()`, passing `c`), moving or reassigning `c` are errors until the lend ends.
+
+**Borrowing types.** A struct, enum or result whose values point into something they don't own is declared with `scoped` after its name (and type parameters):
+
+```lowlight fragment
+define View scoped struct [
+	first: int,
+]
+define Pick[T] scoped result [...]
+```
+
+A type is **borrowing** if it is `ref[T]`, a type declared `scoped`, or a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count as borrowing too, since they may hold one. Only borrowing values carry a tether: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
+
+**Scoped results.** A `scoped` result is **tethered** to its anchors: the `pin` receiver and `pin` arguments of the call, or the lent receiver. Its type must be borrowing: `fn(self) scoped int` is an error, since an `int` could not carry the tether into the next call. Any other call or constructor whose result type is borrowing carries the tethers of its arguments: if `v` is tethered, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. A tethered value cannot leave the block its anchor is pinned or lent in. It cannot be yielded out of that block, returned, stored into a variable, collection or field declared outside it, or captured by a closure that escapes it.
+
+```lowlight fragment
+let t = {
+	let arena = Arena.new()
+	arena.alloc(Node[value: 1])    // error: cannot escape the block that owns `arena`
+}
+```
+
+**Returning tethered values.** A function may return a tethered value only as its own `scoped` result, tied to its own anchor:
+
+1. a function with a `scoped` result takes at most one `pin` parameter, and the result is tied to it (more than one would need lifetime annotations);
+2. a method with a `scoped` result and no `pin` parameter lends its receiver, and may return values lent from that receiver;
+3. a `scoped` result with neither a `pin` parameter nor a receiver is an error;
+4. a function that returns a type containing `ref[T]` must mark the result `scoped` and take the arena as `pin &Arena`.
+
+```lowlight fragment
+bind Node.make = fn(arena: pin &Arena, name: string) scoped ref[Node]:
+	arena.alloc(Node[name: name.copy(), edges: []])
+```
+
+Values tied to a `pin` parameter cannot be returned without `scoped`, and values lent from any other parameter cannot be returned at all. A function that returns a borrowing type without `scoped`, such as `bind id = fn(v: View) View: v`, may only return values that are not tethered inside it; at each call, its result is tethered to whatever its arguments were tethered to.
+
+A borrowing value made directly in `unsafe` code from a raw pointer (`ptr[T]`) is not tethered to anything: the code that makes it takes responsibility for the pointer staying valid, as with `@unsafe_guarantee`. Standard library code uses this for values that live for the rest of the program, for example the read-only reference that `process.keep` returns. Safe code can only get a tethered borrowing value from a `scoped` result. There is no marker at the call site: a `pin &` argument is written `&arena`, and receivers are borrowed automatically as usual.
+
+`scoped` on a closure parameter (`f: scoped cl()`) lets the argument borrow the caller's variables ([§7.7](#77-closures-and-captures)). Inside the function, a scoped parameter is tethered to the call: it can be called and passed to other `scoped` parameters, but not stored (outside `unsafe`), returned or captured. On a `pin` method or a function with a `pin` parameter, the closure's borrows are held until the end of the anchor's block, as `Scope.spawn` needs: see "Scoped closures and anchors" in [§7.7](#77-closures-and-captures).
+
+When the anchor's block ends, the anchor is unpinned. Dropping or resetting an arena then destroys everything it holds, in reverse order of allocation.
 
 ### 7.7 Closures and captures
 
@@ -1900,7 +1969,66 @@ A function literal that uses variables from its enclosing scope captures them wh
 - variables bound by mutable borrow (`&` parameters, `&` loop variables, `if(&x?)`) cannot be captured;
 - inside the closure, captured variables are read-only.
 
+Scoped closures, below, borrow instead, and may change a variable where a use is marked `&`.
+
 The closure value owns its captures and destroys them when it is destroyed. A closure is a resource; `.copy()` duplicates it and its captures. Only `cl(...)` literals capture; an `fn(...)` literal that uses an outer variable is an error ([§3.12](#312-functions-and-closures)).
+
+**Scoped closures.** A closure literal written directly as the argument for a `scoped` parameter ([§7.6](#76-anchors-and-references)) cannot outlive the call, so it borrows instead of taking. How it captures each variable is decided by the marks on that variable's uses in the body, the same `&` and `own` that mark changes and moves at a call site:
+
+- a variable it only reads is **borrowed** (plain values are still copied);
+- a variable with a use marked `&` is **borrowed mutably**, and the closure changes the caller's variable. Every use that changes it carries the mark: `&total += n` or `&total = v` for an assignment, `(&items).push(x)` for a method that changes its receiver, and `f(&count)` for a `&` argument, which is marked anyway;
+- a variable with a use marked `own` is **moved** into the closure: `println(own msg)`, or `(own tx).send(v)` for a method call. The closure keeps it; that use only reads it.
+
+```lowlight fragment
+bind run = fn(f: scoped cl()): f()
+
+let total = 0
+let names = ["a", "b"]
+let words: [string] = []
+run(cl(): { &total += names.len() })   // reads `names`, changes `total`
+run(cl(): (&words).push("x"))          // changes `words`
+run(cl(): println(own msg))            // `msg` moves into the closure
+```
+
+Rules:
+
+1. Changing a captured variable without a `&` mark on that use is an error, so every change to the caller's variables is visible at the change. A `&` mark on anything other than a captured variable is an error.
+2. Only a mutable variable (`let`, or a `&` parameter) can be changed through a capture.
+3. A scoped closure may run more than once, so it can't give away a variable it took: passing it to an `own` parameter or moving it with `let b = own msg` is an error (pass `msg.copy()`). A closure can't both take a variable (`own`) and change the caller's (`&`).
+4. In a nested scoped closure, a `&` mark makes every enclosing scoped closure borrow the variable mutably. An `own` mark can only take a variable from the scope directly around the closure.
+5. Within one call, the usual borrow rules apply across the arguments: two closures cannot both change `x`, and one cannot change `x` while another argument reads or borrows it.
+6. In any other closure, captured variables are read-only, marked or not.
+
+Editors show each closure's captures as an inlay hint after `cl`, in the form `[&total, names, own msg]`.
+
+**Scoped closures and anchors.** A scoped closure passed to a `pin` method or to a function's `pin` parameter may run after the call returns, until the anchor's block ends (`Scope.spawn` starts a task that the scope joins when it is destroyed). So:
+
+1. it may only borrow variables declared **before** the anchor (they are destroyed after it);
+2. those variables stay borrowed until the anchor's block ends: shared for read captures, exclusive for `&` captures; and
+3. the anchor itself stays pinned until the end of its own block, even when the call is in an inner block, so it can't be moved or returned while its tasks may hold borrows.
+
+```lowlight fragment
+let names = ["a"]
+{
+	let crew = Crew.new()                      // Crew.spawn = fn(pin &self, task: scoped own cl())
+	crew.spawn(cl(): println(names[0]))
+	names.push("b")                            // error: `names` is borrowed by the task until this block ends
+}
+names.push("b")                                // fine
+```
+
+A borrowing value moved or copied into such a closure (for example a view from `chunks_mut`, captured with `own`) keeps the anchor it came from pinned or lent until the same block ends, and that anchor must also be declared before the closure's anchor.
+
+**Keeping a scoped closure.** Inside the `pin` method, the scoped parameter is still tethered to the call: safe code may call it but not store it, even in `self`, because a stored `cl()` could be copied back out as an ordinary closure that outlives the variables it borrows. Only `unsafe` code may store it ([§10](#10-unsafe-code-and-foreign-functions)), and that code must not let it, or a copy of it, outlive the anchor. The standard library's `Scope` keeps its tasks this way and runs or joins them all when it is destroyed:
+
+```lowlight fragment
+bind Crew.spawn = fn(pin &self, task: scoped own cl()): unsafe { self.tasks.push(own task) }
+bind Crew.drop = fn(&self): {
+	for(t in self.tasks): t()                  // every task finishes before the borrowed variables are destroyed
+}
+```
+
+Inside `unsafe`, storing any value tied to an anchor is not checked.
 
 ---
 
@@ -2053,7 +2181,7 @@ The location reported is where the panic was raised. Inside a function marked `@
 
 > **At a glance**
 > - `unsafe expr` or `unsafe { ... }` allows raw-pointer operations, raw allocation, and calls to `extern` functions.
-> - Inside `unsafe`, ownership, borrowing, and destruction rules still apply; only the listed operations are added.
+> - Inside `unsafe`, ownership, borrowing, and destruction rules still apply; only the listed operations are added, and values tied to an anchor may be stored.
 > - `extern "header.h"` and `extern name: fn(params) Ret` declare foreign functions.
 
 ### 10.1 Unsafe expressions
@@ -2081,7 +2209,9 @@ The following operations are **unsafe**: each is an error unless it appears insi
 - `fn_from_ptr`;
 - `s.c_str()`, which exposes a string's bytes as a `ptr[u8]`.
 
-In unsafe code the programmer, not the compiler, guarantees that pointers are valid, aligned, non-null where required, and point to live memory of the right type. All other rules (types, moves, borrows, destruction) still apply.
+One check is relaxed rather than an operation added: inside `unsafe`, storing a value tied to an anchor (a `ref[T]`, a `scoped` result or a `scoped` closure parameter) into a longer-lived place is allowed ([§7.7](#77-closures-and-captures)).
+
+In unsafe code the programmer, not the compiler, guarantees that pointers are valid, aligned, non-null where required, and point to live memory of the right type, and that stored anchored values don't outlive what they borrow. All other rules (types, moves, borrows, destruction) still apply.
 
 ### 10.2 Raw pointers
 
@@ -2762,7 +2892,7 @@ For each function, the checker tracks a **move state** for every local resource 
 - A loop body that moves an outer variable must reassign it on every path before the next iteration.
 - A field can be moved out only of an `own self` receiver. Doing so consumes the receiver: `self` counts as moved, so no other field can be read afterwards, and the remaining fields are destroyed individually.
 
-Borrow checking is local because borrows never outlive a call or a branch ([§7.4](#74-borrowing-rules)). For each call, the checker compares the places passed as `&`, `own`, and read-only arguments and reports overlaps. For each `for` loop and each narrowed optional, it records the borrowed place and rejects mutation or moves of it inside the body. Arena pinning ([§7.6](#76-arenas-and-references)) is tracked per scope.
+Borrow checking is local because borrows never outlive a call or a branch ([§7.4](#74-borrowing-rules)). For each call, the checker compares the places passed as `&`, `own`, and read-only arguments and reports overlaps. For each `for` loop and each narrowed optional, it records the borrowed place and rejects mutation or moves of it inside the body. Anchor pinning and lending ([§7.6](#76-anchors-and-references)) are tracked per scope.
 
 ### 17.3 Patterns and exhaustiveness
 
@@ -2911,7 +3041,7 @@ An implementation is conforming when it does all of the following. Each item lin
 - [ ] Requires `own` for moves of existing variables, and rejects use after move, including maybe-moved variables ([§7.2](#72-moves)).
 - [ ] Enforces parameter modes and the borrowing rules ([§7.3](#73-parameter-modes), [§7.4](#74-borrowing-rules)).
 - [ ] Destroys values deterministically in reverse declaration order, running `drop` first ([§7.5](#75-destruction)).
-- [ ] Prevents `ref[T]` from outliving its arena ([§7.6](#76-arenas-and-references)).
+- [ ] Prevents `ref[T]` from outliving its arena ([§7.6](#76-anchors-and-references)).
 
 **Generics, comptime, failure, unsafe, testing**
 - [ ] Monomorphizes type and const generic parameters (`[N: const Type]`), checks bounds, and rejects optional type arguments ([§8](#8-generics)).
@@ -2974,7 +3104,7 @@ FuncDecl    = ( "bind" | "const" ) Ident [ TypeParams ] "=" FuncLit ;     (* mus
 MethodDecl  = ( "bind" | "const" ) TypeRef "." Ident [ TypeParams ] "=" FuncLit ; (* must be "fn" *)
 TypeRef     = ( Ident | PrimitiveType | "string" ) [ TypeParams ] ;
 
-TypeDecl    = "define" [ "packed" ] Ident [ TypeParams ] TypeBody ;
+TypeDecl    = "define" [ "packed" ] Ident [ TypeParams ] [ "scoped" ] TypeBody ;
 TypeBody    = "struct" "[" [ Field { "," Field } ] "]"
             | "enum" [ IntType ] "[" [ Variant { "," Variant } ] "]"
             | "result" "[" Variant { "," Variant } "]"
@@ -2999,11 +3129,11 @@ Type        = PrimitiveType | "string" | "void" | "never"
             | "#[" Type "]"                                     (* set *)
             | "#[" Type ":" Type "]"                            (* map *)
             | "+[" [ Type { "," Type } ] "]"                    (* tuple *)
-            | ( "fn" | "cl" ) "(" [ ParamType { "," ParamType } ] ")" [ Type ]  (* function, closure *)
+            | ( "fn" | "cl" ) "(" [ ParamType { "," ParamType } ] ")" [ [ "scoped" ] Type ]  (* function, closure *)
             | "ref" "[" Type "]" | "ptr" "[" Type "]"
             | "Self"
             | [ Ident "." ] Ident [ TypeArgs ] ;                (* named, possibly from a package *)
-ParamType   = [ "&" | "own" ] Type ;
+ParamType   = [ "pin" | "scoped" ] [ "&" | "own" ] Type ;
 TypeArgs    = "[" Type { "," Type } "]" ;
 PrimitiveType = "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
               | "float" | "f32" | "f64" | "bool" | "char" ;
@@ -3015,7 +3145,7 @@ IntType     = "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64
 ```ebnf
 Block       = "{" { Stmt ";" } [ Expr ] "}" ;
 Stmt        = { Attribute } ( VarDecl | TypeDecl | Assign | Expr ) ;
-Assign      = Place AssignOp Expr
+Assign      = [ "&" ] Place AssignOp Expr
             | Place { "," Place } "=" "unpack" Expr ;
 AssignOp    = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" ;
 Place       = Name | Place "." Name | Place "[" Expr "]" | "*" UnaryExpr ;
@@ -3063,9 +3193,9 @@ Primary     = Literal | Name | "self" | "Self"
             | "(" Expr ")" ;
 TypeName    = [ Ident "." ] Ident ;                                             (* begins with an uppercase letter *)
 FieldInit   = Name ":" Expr ;
-FuncLit     = ( "fn" | "cl" ) "(" [ Params ] ")" [ Type ] ":" Body ;
+FuncLit     = ( "fn" | "cl" ) "(" [ Params ] ")" [ [ "scoped" ] Type ] ":" Body ;
 Params      = Param { "," Param } ;
-Param       = ( Name ":" [ "&" | "own" ] Type ) | [ "&" | "own" ] "self" [ ":" Type ] ;
+Param       = ( Name ":" [ "pin" | "scoped" ] [ "&" | "own" ] Type ) | [ "pin" ] [ "&" | "own" ] "self" [ ":" Type ] ;
 Labeled     = Ident ":" ( Block | ForExpr | WhileExpr ) ;
 ```
 
@@ -3112,6 +3242,8 @@ ChainEnd    = "default" [ FailureCases ] ":" Body
 | `panic` | `default panic` in a result chain |
 | `result` | `define Name result [...]` |
 | `packed` | `define packed Name struct [...]` |
+| `pin` | `x: pin &T`, `pin &self` |
+| `scoped` | `fn(...) scoped T`, `f: scoped cl()`, `define Name scoped struct [...]` |
 
 **Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `ref`, `ptr`, the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
 
@@ -3166,7 +3298,7 @@ Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-ari
 
 | Term | Meaning |
 |---|---|
-| **arena** | an owner of many values destroyed together, handing out `ref[T]` references ([§7.6](#76-arenas-and-references)) |
+| **arena** | an owner of many values destroyed together, handing out `ref[T]` references ([§7.6](#76-anchors-and-references)) |
 | **associated function** | a function attached to a type without a receiver, called as `Type.name()` ([§4.4](#44-methods-and-associated-functions)) |
 | **bind** | declare an immutable name ([§4.2](#42-bind-const-and-let)) |
 | **body** | the block or single expression after a `:` in a function, `if`, loop, or arm ([§6.1](#61-bodies)) |

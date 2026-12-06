@@ -861,6 +861,10 @@ func formatTypeStr(t ast.TypeExpr) string {
 		return "&" + formatTypeStr(v.Elem)
 	case *ast.OwnType:
 		return "own " + formatTypeStr(v.Elem)
+	case *ast.PinType:
+		return "pin " + formatTypeStr(v.Elem)
+	case *ast.ScopedType:
+		return "scoped " + formatTypeStr(v.Elem)
 	case *ast.VectorType:
 		return "[" + formatTypeStr(v.Elem) + "]"
 	case *ast.StackArrayType:
@@ -956,7 +960,11 @@ func formatStructHeader(v *ast.StructDecl) string {
 	if v.Packed || ast.FindAttribute(v.Attributes, "packed") != nil {
 		packed = "packed "
 	}
-	return fmt.Sprintf("define %s%s%s struct", packed, v.Name, formatTypeParams(v.TypeParams))
+	scoped := ""
+	if v.Scoped {
+		scoped = " scoped"
+	}
+	return fmt.Sprintf("define %s%s%s%s struct", packed, v.Name, formatTypeParams(v.TypeParams), scoped)
 }
 
 func formatEnumHeader(v *ast.EnumDecl) string {
@@ -964,10 +972,14 @@ func formatEnumHeader(v *ast.EnumDecl) string {
 	if v.BaseType != nil {
 		base = " " + formatTypeStr(v.BaseType)
 	}
-	if v.IsResult {
-		return fmt.Sprintf("define %s%s result", v.Name, formatTypeParams(v.TypeParams))
+	scoped := ""
+	if v.Scoped {
+		scoped = " scoped"
 	}
-	return fmt.Sprintf("define %s%s enum%s", v.Name, formatTypeParams(v.TypeParams), base)
+	if v.IsResult {
+		return fmt.Sprintf("define %s%s%s result", v.Name, formatTypeParams(v.TypeParams), scoped)
+	}
+	return fmt.Sprintf("define %s%s%s enum%s", v.Name, formatTypeParams(v.TypeParams), scoped, base)
 }
 
 func formatInterfaceHeader(v *ast.InterfaceDecl) string {

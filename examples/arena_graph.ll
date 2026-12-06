@@ -11,7 +11,7 @@ define GraphNode struct [
 	edges: [ref[GraphNode]],
 ]
 
-bind GraphNode.alloc = fn(arena: &Arena, id: int, label: string) ref[GraphNode]:
+bind GraphNode.alloc = fn(arena: pin &Arena, id: int, label: string) scoped ref[GraphNode]:
 	arena.alloc(GraphNode[id: id, label: label.copy(), edges: []])
 
 bind connect = fn(from: &ref[GraphNode], to: ref[GraphNode]): from.edges.push(to)

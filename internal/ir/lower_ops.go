@@ -2838,7 +2838,9 @@ func (fl *funcLowerer) lowerFuncLitExpr(_ *ast.FuncLit, inf *sema.ExprInfo) Expr
 	for _, capItem := range li.Captures {
 		fl.tc.visit(capItem.Type)
 		var valExpr Expr
-		if capField, ok := fl.captureFields[capItem.OuterSym]; ok {
+		if capItem.Borrowed {
+			valExpr = fl.captureAddress(capItem)
+		} else if capField, ok := fl.captureFields[capItem.OuterSym]; ok {
 			// Nested lambda capturing from an enclosing lambda's env
 			if capItem.Type.IsPlain() {
 				valExpr = capField
@@ -2977,4 +2979,25 @@ func (fl *funcLowerer) lowerResultFallback(b *ast.BinaryExpr, en *types.Enum, re
 func isOptionalType(t types.Type) bool {
 	_, ok := t.(*types.Optional)
 	return ok
+}
+
+// captureAddress is the address of the variable a scoped closure borrows (§7.7): a local's slot, the
+// pointer a `&` parameter already holds, an enclosing closure's capture, or a global.
+func (fl *funcLowerer) captureAddress(c sema.Capture) Expr {
+	ptrTy := c.Type
+	if capField, ok := fl.captureFields[c.OuterSym]; ok {
+		if d, isDeref := capField.(*ExprDeref); isDeref {
+			return d.Ptr // already borrowed by the enclosing closure
+		}
+		return &ExprAddrOf{Place: capField, Typ: ptrTy}
+	}
+	if loc, ok := fl.symLocals[c.OuterSym]; ok {
+		if loc.IsMutPtr {
+			// A `&` parameter already holds the referent's address.
+			return &ExprAddrOf{Place: &ExprDeref{Ptr: NewLocalExpr(loc), Typ: c.Elem}, Typ: ptrTy}
+		}
+		return &ExprAddrOf{Place: NewLocalExpr(loc), Typ: ptrTy}
+	}
+	g := &ExprGlobal{Global: &Global{Name: c.OuterSym.CName, CName: c.OuterSym.CName, Type: c.Elem}}
+	return &ExprAddrOf{Place: g, Typ: ptrTy}
 }

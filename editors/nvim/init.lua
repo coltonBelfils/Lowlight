@@ -40,6 +40,7 @@ vim.api.nvim_create_autocmd('FileType', {
         inlayHints = {
           types = true,
           parameters = true,
+          captures = true,
         },
         target = '',
       },

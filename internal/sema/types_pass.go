@@ -1251,8 +1251,9 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				Name:   td.Name,
 				CName:  cname,
 				PkgDir: mod.Dir,
-				Packed: td.Packed || ast.FindAttribute(td.Attributes, "packed") != nil,
-				Doc:    td.Doc,
+				Packed:    td.Packed || ast.FindAttribute(td.Attributes, "packed") != nil,
+				Borrowing: td.Scoped,
+				Doc:       td.Doc,
 			}
 			a.checkAttributes(td.Attributes, st, td.Span, "struct")
 			if langItem == "arena" {
@@ -1364,6 +1365,7 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				Doc:        td.Doc,
 				IsTagged:   isTagged,
 				IsResult:   td.IsResult,
+				Borrowing:  td.Scoped,
 				Underlying: types.TypeInt,
 			}
 			a.checkAttributes(td.Attributes, en, td.Span, "enum")
@@ -1894,11 +1896,7 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 					ifc.UsesSelf = true
 				}
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pty, p.Span, "interface parameter")
-				fparams = append(fparams, types.FuncParam{
-					Name: p.Name,
-					Mode: pmode,
-					Type: pty,
-				})
+				fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type))
 			}
 			ret := types.Type(types.TypeVoid)
 			if m.Ret != nil {
@@ -1908,11 +1906,13 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 				}
 			}
 			ifc.Methods = append(ifc.Methods, types.InterfaceMethod{
-				Name:     m.Name,
-				RecvMode: recvModeToParamMode(m.RecvMode),
-				Params:   fparams,
-				Ret:      ret,
-				Doc:      m.Doc,
+				Name:      m.Name,
+				RecvMode:  recvModeToParamMode(m.RecvMode),
+				RecvPin:   m.RecvPin,
+				ScopedRet: isScopedResult(m.Ret),
+				Params:    fparams,
+				Ret:       ret,
+				Doc:       m.Doc,
 			})
 		}
 	}
@@ -2136,6 +2136,30 @@ func (a *Analyzer) checkResultIdentRule(name string, ty types.Type, span diag.Sp
 // while rejecting nested references like `&&T` or `&own T`.
 func (a *Analyzer) resolveParamType(mod *Module, te ast.TypeExpr, subst map[string]types.Type, allowSelf bool) (types.ParamMode, types.Type) {
 	switch v := te.(type) {
+	case *ast.PinType:
+		switch v.Elem.(type) {
+		case *ast.OwnType:
+			a.Rep.ErrorWithHint(v.Span, "cannot combine `pin` and `own` on the same parameter",
+				"a pinned anchor stays with its owner: write `pin &T` or `pin T`")
+			return types.ModeOwn, types.TypeInvalid
+		case *ast.PinType:
+			a.Rep.Errorf(v.Span, "duplicate `pin` on the same parameter")
+			return types.ModeRead, types.TypeInvalid
+		case *ast.ScopedType:
+			a.Rep.Errorf(v.Span, "cannot combine `pin` and `scoped` on the same parameter")
+			return types.ModeRead, types.TypeInvalid
+		}
+		return a.resolveParamType(mod, v.Elem, subst, allowSelf)
+	case *ast.ScopedType:
+		switch v.Elem.(type) {
+		case *ast.PinType:
+			a.Rep.Errorf(v.Span, "cannot combine `scoped` and `pin` on the same parameter")
+			return types.ModeRead, types.TypeInvalid
+		case *ast.ScopedType:
+			a.Rep.Errorf(v.Span, "duplicate `scoped` on the same parameter")
+			return types.ModeRead, types.TypeInvalid
+		}
+		return a.resolveParamType(mod, v.Elem, subst, allowSelf)
 	case *ast.MutBorrowType:
 		if _, bad := v.Elem.(*ast.MutBorrowType); bad {
 			a.Rep.Errorf(v.Span, "nested reference types (`&&T`) do not exist in Lowlight")
@@ -2163,6 +2187,14 @@ func (a *Analyzer) resolveParamType(mod *Module, te ast.TypeExpr, subst map[stri
 func (a *Analyzer) resolveReturnType(mod *Module, te ast.TypeExpr, subst map[string]types.Type, allowSelf bool) types.Type {
 	if te == nil {
 		return types.TypeVoid
+	}
+	if st, ok := te.(*ast.ScopedType); ok {
+		inner := a.resolveReturnType(mod, st.Elem, subst, allowSelf)
+		if inner.Equals(types.TypeVoid) {
+			a.Rep.Errorf(st.Span, "a `scoped` result needs a value: `scoped void` is not a type")
+			return types.TypeInvalid
+		}
+		return inner
 	}
 	if nt, ok := te.(*ast.NamedType); ok && nt.Module == "" && nt.Name == "void" && len(nt.TypeArgs) == 0 {
 		return types.TypeVoid
@@ -2235,6 +2267,10 @@ func isDirectSubstTypeParam(te ast.TypeExpr, subst map[string]types.Type) bool {
 			te = v.Elem
 		case *ast.OwnType:
 			te = v.Elem
+		case *ast.PinType:
+			te = v.Elem
+		case *ast.ScopedType:
+			te = v.Elem
 		case *ast.NamedType:
 			if v.Module == "" && len(v.TypeArgs) == 0 {
 				_, ok := subst[v.Name]
@@ -2274,6 +2310,14 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 
 	case *ast.OwnType:
 		a.Rep.Errorf(v.Span, "`own` is a parameter passing mode and is only valid on function/method parameters")
+		return types.TypeInvalid
+
+	case *ast.PinType:
+		a.Rep.Errorf(v.Span, "`pin` is a parameter passing mode and is only valid on function/method parameters")
+		return types.TypeInvalid
+
+	case *ast.ScopedType:
+		a.Rep.Errorf(v.Span, "`scoped` is only valid on a function parameter or return type")
 		return types.TypeInvalid
 
 	case *ast.OptionalType:
@@ -2382,13 +2426,13 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			if p.Name != "" {
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "function type parameter")
 			}
-			ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
+			ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
 		}
 		ret := types.Type(types.TypeVoid)
 		if v.Ret != nil {
 			ret = a.resolveReturnType(mod, v.Ret, subst, allowSelf)
 		}
-		ft := &types.Func{Params: ps, Ret: ret, Closure: v.Closure, Extern: v.Extern}
+		ft := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(v.Ret), Closure: v.Closure, Extern: v.Extern}
 		if v.Extern {
 			a.checkCSignature(ft, v.Span)
 		}
@@ -3121,8 +3165,9 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		Name:     tmpl.Decl.Name,
 		CName:    cname,
 		PkgDir:   pkgDir,
-		Packed:   tmpl.Decl.Packed || ast.FindAttribute(tmpl.Decl.Attributes, "packed") != nil,
-		Doc:      tmpl.Decl.Doc,
+		Packed:    tmpl.Decl.Packed || ast.FindAttribute(tmpl.Decl.Attributes, "packed") != nil,
+		Borrowing: tmpl.Decl.Scoped,
+		Doc:       tmpl.Decl.Doc,
 		TypeArgs: typeArgs,
 	}
 	for _, ta := range typeArgs {
@@ -3283,11 +3328,7 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 			if typeUsesSelf(pty) {
 				inst.UsesSelf = true
 			}
-			fparams = append(fparams, types.FuncParam{
-				Name: p.Name,
-				Mode: pmode,
-				Type: pty,
-			})
+			fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type))
 		}
 		ret := types.Type(types.TypeVoid)
 		if m.Ret != nil {
@@ -3297,11 +3338,13 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 			}
 		}
 		inst.Methods = append(inst.Methods, types.InterfaceMethod{
-			Name:     m.Name,
-			RecvMode: recvModeToParamMode(m.RecvMode),
-			Params:   fparams,
-			Ret:      ret,
-			Doc:      m.Doc,
+			Name:      m.Name,
+			RecvMode:  recvModeToParamMode(m.RecvMode),
+			RecvPin:   m.RecvPin,
+			ScopedRet: isScopedResult(m.Ret),
+			Params:    fparams,
+			Ret:       ret,
+			Doc:       m.Doc,
 		})
 	}
 	return inst
@@ -3831,6 +3874,7 @@ func (a *Analyzer) instantiateEnum(tmpl *GenericEnumTemplate, typeArgs []types.T
 		Doc:        tmpl.Decl.Doc,
 		IsTagged:   true,
 		IsResult:   tmpl.Decl.IsResult,
+		Borrowing:  tmpl.Decl.Scoped,
 		TypeArgs:   typeArgs,
 		Underlying: types.TypeInt,
 	}
@@ -3901,10 +3945,16 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 			for _, p := range decl.Params {
 				pm, pt := a.resolveParamType(mod, p.Type, nil, false)
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "extern parameter")
+				if pin, scoped := paramModeWords(p.Type); pin || scoped {
+					a.Rep.Errorf(p.Span, "`pin` and `scoped` are not allowed on `extern` function parameters")
+				}
 				ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
 			}
 			ret := types.Type(types.TypeVoid)
 			if decl.Ret != nil {
+				if isScopedResult(decl.Ret) {
+					a.Rep.Errorf(decl.Ret.GetSpan(), "an `extern` function cannot return a `scoped` result")
+				}
 				ret = a.resolveReturnType(mod, decl.Ret, nil, false)
 			}
 			sig := &types.Func{Params: ps, Ret: ret, Extern: true}
@@ -4177,7 +4227,7 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
-		ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
+		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
 		pnames = append(pnames, p.Name)
 		pspans = append(pspans, p.Span)
 	}
@@ -4194,10 +4244,11 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 	} else if tag := a.moduleTag(mod); tag != "" {
 		cname = fmt.Sprintf("ll_fn_%s_%s", tag, sanitizeSymbolName(name))
 	}
-	sig := &types.Func{Params: ps, Ret: ret, Extern: fl.Extern}
+	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), Extern: fl.Extern}
 	if fl.Extern {
 		a.checkCSignature(sig, fl.Span)
 	}
+	a.checkAnchorSignatureOnce(fl, sig, false, pnames, pspans, fl.Span)
 	return &FuncInstance{
 		Name:        name,
 		CName:       cname,
@@ -4228,6 +4279,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 			Name: "self",
 			Mode: recvModeToParamMode(decl.RecvMode),
 			Type: recvTy,
+			Pin:  decl.RecvPin,
 		})
 		pnames = append(pnames, "self")
 		pspans = append(pspans, decl.Span)
@@ -4238,7 +4290,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
-		ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
+		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
 		pnames = append(pnames, p.Name)
 		pspans = append(pspans, p.Span)
 	}
@@ -4267,7 +4319,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 	fi := &FuncInstance{
 		Name:          fmt.Sprintf("%s.%s", recvTy.String(), decl.Name),
 		CName:         fmt.Sprintf("ll_m_%s_%s", recvTy.Mangled(), sanitizeSymbolName(cSuffix)),
-		Sig:           &types.Func{Params: ps, Ret: ret},
+		Sig:           &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(decl.Ret)},
 		IsMethod:      true,
 		IsStaticAssoc: isStatic,
 		RecvType:      recvTy,
@@ -4289,6 +4341,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		fi.DeriveIfaceName = deriveInfoEntry.Iface
 	}
 	a.checkAttributes(decl.Attributes, fi, decl.Span, "method")
+	a.checkAnchorSignatureOnce(decl, fi.Sig, !isStatic, pnames, pspans, decl.Span)
 	if deriveInfoEntry != nil && fi.IsConst && fi.Sig != nil && types.FindComptimeOnlyType(fi.Sig) != nil {
 		fi.ComptimeOnly = true
 	}
@@ -5005,13 +5058,13 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 {
 			return false
 		}
-		if fi.Sig.Params[0].Mode != req.RecvMode {
+		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet {
 			return false
 		}
 		for pi, rp := range req.Params {
 			fp := fi.Sig.Params[pi+1]
 			expected := a.substituteSelf(rp.Type, concrete)
-			if fp.Mode != rp.Mode || !fp.Type.Equals(expected) {
+			if fp.Mode != rp.Mode || fp.Pin != rp.Pin || fp.Scoped != rp.Scoped || !fp.Type.Equals(expected) {
 				return false
 			}
 		}
@@ -5104,7 +5157,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 		params := make([]types.FuncParam, len(v.Params))
 		for i, p := range v.Params {
 			sub := a.substituteSelf(p.Type, concrete)
-			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub}
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped}
 			if sub != p.Type {
 				changed = true
 			}
@@ -5114,7 +5167,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 			changed = true
 		}
 		if changed {
-			return &types.Func{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern}
+			return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Closure: v.Closure, Extern: v.Extern}
 		}
 		return t
 	case *types.Struct:
@@ -5468,4 +5521,102 @@ func (a *Analyzer) checkCReturn(ret types.Type, span diag.Span) {
 			fmt.Sprintf("an `extern fn` can't return %s: C has no equivalent type", ret.String()),
 			"return a number, `bool`, `char`, `ptr[T]`, or a plain struct")
 	}
+}
+
+// paramModeWords reports the `pin` and `scoped` words written on a parameter type expression.
+func paramModeWords(te ast.TypeExpr) (pin, scoped bool) {
+	for {
+		switch v := te.(type) {
+		case *ast.PinType:
+			pin = true
+			te = v.Elem
+		case *ast.ScopedType:
+			scoped = true
+			te = v.Elem
+		default:
+			return
+		}
+	}
+}
+
+// isScopedResult reports whether a return type expression is written `scoped T`.
+func isScopedResult(te ast.TypeExpr) bool {
+	_, ok := te.(*ast.ScopedType)
+	return ok
+}
+
+// newFuncParam builds a FuncParam carrying the `pin` / `scoped` words written on te.
+func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeExpr) types.FuncParam {
+	pin, scoped := paramModeWords(te)
+	return types.FuncParam{Name: name, Mode: mode, Type: ty, Pin: pin, Scoped: scoped}
+}
+
+// checkAnchorSignature applies the signature rules for `pin` and `scoped` (§7.6): a `pin` parameter
+// is read-only or `&`; a `scoped` result is tied to exactly one anchor (the single `pin` parameter,
+// or else the receiver it lends out); `scoped` parameters are not implemented yet.
+func (a *Analyzer) checkAnchorSignature(sig *types.Func, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
+	if sig == nil {
+		return
+	}
+	at := func(i int) diag.Span {
+		if i < len(spans) && spans[i].Start.File != "" {
+			return spans[i]
+		}
+		return span
+	}
+	name := func(i int) string {
+		if i < len(names) && names[i] != "" {
+			return names[i]
+		}
+		return fmt.Sprintf("#%d", i+1)
+	}
+	pins := 0
+	for i, p := range sig.Params {
+		if p.Pin {
+			pins++
+			// Ordinary parameters report `pin own T` while resolving their type; only the receiver
+			// (`pin own self`) reaches here.
+			if p.Mode == types.ModeOwn && hasReceiver && i == 0 {
+				a.Rep.ErrorWithHint(at(i), "cannot combine `pin` and `own` on the receiver",
+					"a pinned anchor stays with its owner: write `pin &self` or `pin self`")
+			}
+		}
+		if p.Scoped {
+			fnTy, isFn := types.UnwrapDistinct(p.Type).(*types.Func)
+			switch {
+			case p.Pin:
+				a.Rep.Errorf(at(i), "parameter %q cannot be both `pin` and `scoped`", name(i))
+			case p.Type == nil || p.Type == types.TypeInvalid:
+			case !isFn || fnTy.Extern:
+				a.Rep.ErrorWithHint(at(i), fmt.Sprintf("a `scoped` parameter must be a closure, but %q has type %s", name(i), p.Type.String()),
+					"write `scoped cl(...)`: a closure passed there may borrow the caller's variables")
+			case p.Mode == types.ModeMut:
+				a.Rep.Errorf(at(i), "a `scoped` closure parameter is read-only or `own`, not `&` (parameter %q)", name(i))
+			}
+		}
+	}
+	if !sig.ScopedRet {
+		return
+	}
+	switch {
+	case pins > 1:
+		a.Rep.ErrorWithHint(span, "a function with a `scoped` result may take at most one `pin` parameter",
+			"the result would need to say which anchor it is tied to, which takes lifetime annotations; split the function")
+	case pins == 0 && !hasReceiver:
+		a.Rep.ErrorWithHint(span, "a `scoped` result needs an anchor: a `pin` parameter or a method receiver",
+			"write `pin` on the parameter the result depends on, e.g. `fn(arena: pin &Arena) scoped ref[T]`")
+	}
+}
+
+// checkAnchorSignatureOnce runs checkAnchorSignature once per declaration, however many generic
+// instances are built from it.
+func (a *Analyzer) checkAnchorSignatureOnce(key any, sig *types.Func, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
+	if a.anchorSigChecked == nil {
+		a.anchorSigChecked = make(map[any]bool)
+	}
+	if a.anchorSigChecked[key] {
+		return
+	}
+	a.anchorSigChecked[key] = true
+	a.checkAnchorSignature(sig, hasReceiver, names, spans, span)
 }

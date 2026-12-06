@@ -486,22 +486,23 @@ type StructField struct {
 
 // Struct represents a concrete (or monomorphized) struct type.
 type Struct struct {
-	Name          string
-	CName         string
-	PkgDir        string
-	Packed        bool
-	MustUse       bool
-	Deprecated    bool
-	DeprecatedMsg  string
+	Name              string
+	CName             string
+	PkgDir            string
+	Packed            bool
+	Borrowing         bool // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	MustUse           bool
+	Deprecated        bool
+	DeprecatedMsg     string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
 	Doc               string
-	Fields        []StructField
-	HasCustomDrop bool
-	BoxedOptional bool // true if `?ThisStruct` closes a recursive cycle and compiles to `ThisStruct*`
-	TypeArgs      []Type
+	Fields            []StructField
+	HasCustomDrop     bool
+	BoxedOptional     bool // true if `?ThisStruct` closes a recursive cycle and compiles to `ThisStruct*`
+	TypeArgs          []Type
 	// Lang is the `@lang("...")` item this struct was instantiated from
 	// ("list", "array", "set", "map", "range"), or "" for ordinary structs.
 	Lang          string
@@ -605,23 +606,24 @@ type EnumVariant struct {
 // Enum represents a strongly-typed tag enum (`define Status enum ...`)
 // or a payload-carrying / generic tagged union (`define Result[T, E] enum ...`).
 type Enum struct {
-	Name          string
-	CName         string
-	PkgDir        string
-	MustUse       bool
-	Deprecated    bool
-	DeprecatedMsg  string
+	Name              string
+	CName             string
+	PkgDir            string
+	MustUse           bool
+	Deprecated        bool
+	DeprecatedMsg     string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
 	Doc               string
-	IsTagged      bool   // true when any variant carries a payload or enum has generic type parameters
-	IsResult      bool   // declared with `define Name result [...]`: one `value` member plus failure variants
-	TypeArgs      []Type // populated for monomorphized generic enums
-	HasCustomDrop bool
-	Underlying    *Primitive // integer type for pure tag enums, default `TypeInt`
-	Variants      []EnumVariant
+	IsTagged          bool   // true when any variant carries a payload or enum has generic type parameters
+	IsResult          bool   // declared with `define Name result [...]`: one `value` member plus failure variants
+	Borrowing         bool   // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	TypeArgs          []Type // populated for monomorphized generic enums
+	HasCustomDrop     bool
+	Underlying        *Primitive // integer type for pure tag enums, default `TypeInt`
+	Variants          []EnumVariant
 
 	plainComputed bool
 	plainCached   bool
@@ -726,15 +728,15 @@ func (e *Enum) VariantByName(name string) (*EnumVariant, bool) {
 
 // Distinct represents `define UserID int`.
 type Distinct struct {
-	Name       string
-	CName      string
-	PkgDir         string
+	Name              string
+	CName             string
+	PkgDir            string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
 	Doc               string
-	Base           Type
+	Base              Type
 }
 
 func (d *Distinct) String() string  { return d.Name }
@@ -896,6 +898,24 @@ type FuncParam struct {
 	Name string
 	Mode ParamMode
 	Type Type
+	// Pin marks a `pin` parameter (or `pin self` receiver): the argument, an anchor, is pinned until
+	// the end of the caller's enclosing block (§7.6).
+	Pin bool
+	// Scoped marks a `scoped` parameter: its borrows may not outlive the call, or, on a `pin`
+	// function, the anchor's block.
+	Scoped bool
+}
+
+// Prefix renders the parameter's mode words, e.g. `pin &` or `scoped own `.
+func (p FuncParam) Prefix() string {
+	s := ""
+	if p.Pin {
+		s += "pin "
+	}
+	if p.Scoped {
+		s += "scoped "
+	}
+	return s + p.Mode.Prefix()
 }
 
 // Func represents `(params...): Ret` (or void when Ret == TypeVoid).
@@ -907,9 +927,12 @@ type FuncParam struct {
 // Func is a function type: `fn(params) Ret`, a function that captures nothing (a plain code
 // pointer), or `cl(params) Ret`, a closure that owns its captured variables.
 type Func struct {
-	Params  []FuncParam
-	Ret     Type // TypeVoid if void
-	Closure bool
+	Params []FuncParam
+	Ret    Type // TypeVoid if void
+	// ScopedRet marks a `scoped` result: tethered to the function's `pin` parameter, or (with no `pin`
+	// parameter) lending out the receiver until the end of the caller's block.
+	ScopedRet bool
+	Closure   bool
 	// Extern marks an `extern fn(...)`: a C function pointer, called with the platform's C calling
 	// convention and no closure environment.
 	Extern bool
@@ -918,7 +941,7 @@ type Func struct {
 func (f *Func) String() string {
 	ps := make([]string, len(f.Params))
 	for i, p := range f.Params {
-		ps[i] = p.Mode.Prefix() + p.Type.String()
+		ps[i] = p.Prefix() + p.Type.String()
 	}
 	kw := "fn"
 	if f.Closure {
@@ -929,7 +952,11 @@ func (f *Func) String() string {
 	if f.Ret == nil || f.Ret.Equals(TypeVoid) {
 		return kw + "(" + strings.Join(ps, ", ") + ")"
 	}
-	return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), f.Ret.String())
+	ret := f.Ret.String()
+	if f.ScopedRet {
+		ret = "scoped " + ret
+	}
+	return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), ret)
 }
 
 // SameSignature reports whether f and o take and return the same types, ignoring fn vs cl.
@@ -938,16 +965,17 @@ func (f *Func) SameSignature(o *Func) bool {
 		return false
 	}
 	for i := range f.Params {
-		if f.Params[i].Mode != o.Params[i].Mode || !f.Params[i].Type.Equals(o.Params[i].Type) {
+		if f.Params[i].Mode != o.Params[i].Mode || f.Params[i].Pin != o.Params[i].Pin ||
+			f.Params[i].Scoped != o.Params[i].Scoped || !f.Params[i].Type.Equals(o.Params[i].Type) {
 			return false
 		}
 	}
-	return f.Ret.Equals(o.Ret)
+	return f.ScopedRet == o.ScopedRet && f.Ret.Equals(o.Ret)
 }
 
 // AsClosure returns the closure type with f's signature.
 func (f *Func) AsClosure() *Func {
-	return &Func{Params: f.Params, Ret: f.Ret, Closure: true}
+	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, Closure: true}
 }
 
 func (f *Func) Mangled() string {
@@ -961,6 +989,12 @@ func (f *Func) Mangled() string {
 	}
 	for _, p := range f.Params {
 		sb.WriteByte('_')
+		if p.Pin {
+			sb.WriteString("pin_")
+		}
+		if p.Scoped {
+			sb.WriteString("scoped_")
+		}
 		switch p.Mode {
 		case ModeMut:
 			sb.WriteString("mut_")
@@ -970,6 +1004,9 @@ func (f *Func) Mangled() string {
 		sb.WriteString(p.Type.Mangled())
 	}
 	sb.WriteString("__ret_")
+	if f.ScopedRet {
+		sb.WriteString("scoped_")
+	}
 	if f.Ret == nil {
 		sb.WriteString("void")
 	} else {
@@ -990,11 +1027,13 @@ func (f *Func) IsPlain() bool {
 
 // InterfaceMethod describes one required method on an Interface.
 type InterfaceMethod struct {
-	Name     string
-	RecvMode ParamMode
-	Params   []FuncParam
-	Ret      Type // may be TypeSelf inside Copyable
-	Doc      string
+	Name      string
+	RecvMode  ParamMode
+	RecvPin   bool // `pin self` / `pin &self`
+	Params    []FuncParam
+	Ret       Type // may be TypeSelf inside Copyable
+	ScopedRet bool
+	Doc       string
 }
 
 // SelfPlaceholder represents `Self` inside interface definitions.
@@ -1009,9 +1048,9 @@ func (*SelfPlaceholder) IsPlain() bool      { return true }
 
 // Interface represents `define Printable interface [...]`.
 type Interface struct {
-	Name       string
-	CName      string
-	PkgDir         string
+	Name              string
+	CName             string
+	PkgDir            string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude

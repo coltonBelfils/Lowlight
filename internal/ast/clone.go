@@ -399,6 +399,14 @@ func CloneTypeExpr(te TypeExpr) TypeExpr {
 		cp := *v
 		cp.Elem = CloneTypeExpr(v.Elem)
 		return &cp
+	case *PinType:
+		cp := *v
+		cp.Elem = CloneTypeExpr(v.Elem)
+		return &cp
+	case *ScopedType:
+		cp := *v
+		cp.Elem = CloneTypeExpr(v.Elem)
+		return &cp
 	case *OptionalType:
 		cp := *v
 		cp.Elem = CloneTypeExpr(v.Elem)
