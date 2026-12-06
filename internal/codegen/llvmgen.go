@@ -3750,11 +3750,7 @@ func (g *llvmEmitter) emitVTables() {
 				g.indentRaw(1, "%res = load %struct.ll_string, ptr %_tostr_res, align 8")
 				g.indentRaw(1, "ret %struct.ll_string %res")
 			} else {
-				if retTy == "void" {
-					g.indentLine(1, "ret void")
-				} else {
-					g.indentLine(1, "ret %s zeroinitializer", retTy)
-				}
+				panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
 			}
 			g.line("}")
 			g.line("")

@@ -885,6 +885,21 @@ bind _core_list_sum[T: Addable] = fn(xs: [T]) T: {
 	acc
 }
 
+// List fields are left out until List[T].eq can land (std/json defines List[Json].eq; LOW-360).
+@derive(Equatable)
+define _CollectionEqHolder[T] struct [item: T, tags: #[string], meta: #[string: int]]
+
+@test("Set and Map == compare contents, and @derive(Equatable) accepts them as fields")
+bind test_collection_equality = fn(): {
+	assert(#[1, 2, 3] == #[3, 2, 1] and #[1, 2] != #[1, 2, 3] and #[1] != #[2], "Set == ignores order")
+	assert(#["a": 1, "b": 2] == #["b": 2, "a": 1], "Map == ignores order")
+	assert(#["a": 1] != #["a": 2] and #["a": 1] != #["b": 1] and #["a": 1] != #["a": 1, "b": 2], "Map !=")
+	let h1 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 1]]
+	let h2 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 1]]
+	let h3 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 2]]
+	assert(h1 == h2 and h1 != h3, "derived equality over collection fields")
+}
+
 @test("List optional element get, string join, slicing, and contains")
 bind test_list_builtin_retirement_parity = fn(): {
 	let opts: [?int] = [10, none, 30]

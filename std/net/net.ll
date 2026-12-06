@@ -1,9 +1,10 @@
-// std/net — TCP sockets, listeners, and bidirectional socket pairs.
+// std/net — TCP and UDP sockets, listeners, bidirectional socket pairs, and host lookup.
 //
-// Provides [`TcpStream`], [`TcpListener`], and [`SocketPair`] with deterministic
-// [`Drop`] cleanup for socket descriptors and timeout-aware I/O. Failures carry the OS's
-// description; the ones callers commonly handle on their own (a refused connection, a timeout,
-// the peer closing the connection) are separate members of each result.
+// Provides [`TcpStream`], [`TcpListener`], [`SocketPair`], [`UdpSocket`] (in `udp.ll`), and
+// [`lookup_host`], with deterministic [`Drop`] cleanup for socket descriptors and timeout-aware
+// I/O. Failures carry the OS's description; the ones callers commonly handle on their own (a
+// refused connection, a timeout, the peer closing the connection) are separate members of each
+// result.
 
 import "std/os"
 import "std/time"
@@ -893,6 +894,36 @@ bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 	if(rc == 0): value else: err(Error.new("failed to set TCP_NODELAY"))
 }
 
+// Formats the IP address in IPv4 or IPv6 socket address `sa` as text (`"127.0.0.1"`, `"::1"`),
+// or returns `none` for other address families.
+bind _sockaddr_ip = fn(sa: ptr[u8]) ?string:
+	unsafe {
+		let b0 = int(ptr_read(sa))
+		let b1 = int(ptr_read(ptr_add(sa, 1)))
+		let fam16 = int(ptr_read(ptr_cast[u16](sa)))
+		let is_v4 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 16 and b1 == 2
+		else: fam16 == 2
+		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 28 and b1 == 30
+		else: fam16 == 10
+		if(is_v4): {
+			let ip = int(ptr_read(ptr_add(sa, 4))) << 24 | int(ptr_read(ptr_add(sa, 5))) << 16 | int(
+				ptr_read(ptr_add(sa, 6))
+			) << 8 | int(ptr_read(ptr_add(sa, 7)))
+			func <- _format_ipv4(ip)
+		}
+		if(is_v6): {
+			let groups: [int] = []
+			for(i in 0..8): {
+				let g = int(ptr_read(ptr_add(sa, 8 + i * 2))) << 8 | int(
+					ptr_read(ptr_add(sa, 9 + i * 2))
+				)
+				groups.push(g)
+			}
+			func <- format_ipv6(groups)
+		}
+		none
+	}
+
 bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	if(fd < 0): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
@@ -914,35 +945,13 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 				free_raw(sa)
 				func <- none
 			}
-			let b0 = int(ptr_read(sa))
-			let b1 = int(ptr_read(ptr_add(sa, 1)))
-			let fam16 = int(ptr_read(ptr_cast[u16](sa)))
-			let is_v4 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b0 == 16 and b1 == 2) else: (fam16 == 2)
-			let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b0 == 28 and b1 == 30) else: (fam16 == 10)
 			let port = (int(ptr_read(ptr_add(sa, 2))) << 8) | int(ptr_read(ptr_add(sa, 3)))
-			if(is_v4): {
-				let ip = (int(ptr_read(ptr_add(sa, 4))) << 24) |
-					(int(ptr_read(ptr_add(sa, 5))) << 16) |
-					(int(ptr_read(ptr_add(sa, 6))) << 8) |
-					int(ptr_read(ptr_add(sa, 7)))
-				free_raw(len_slot)
-				free_raw(sa)
-				func <- "${_format_ipv4(ip)}:$port"
-			}
-			if(is_v6): {
-				let groups: [int] = []
-				for(i in 0..8): {
-					let g = (int(ptr_read(ptr_add(sa, 8 + i * 2))) << 8) |
-						int(ptr_read(ptr_add(sa, 9 + i * 2)))
-					groups.push(g)
-				}
-				free_raw(len_slot)
-				free_raw(sa)
-				func <- "[${format_ipv6(groups)}]:$port"
-			}
+			let ip? = _sockaddr_ip(sa)
 			free_raw(len_slot)
 			free_raw(sa)
-			none
+			let text = ip? ?? func <- none
+			if(text.contains_byte(u8(58))): "[$text]:$port"
+			else: "$text:$port"
 		}
 	} else: {
 		let _ = peer
@@ -1155,6 +1164,54 @@ bind dial_tcp = fn(host: string, port: int) ConnectResult: TcpStream.connect(hos
 
 // Binds and listens for TCP connections on `host:port` (shorthand for [`TcpListener.listen`]).
 bind listen_tcp = fn(host: string, port: int) ListenResult: TcpListener.listen(host, port)
+
+// Resolves `host` (a host name or an IPv4/IPv6 literal) with the system resolver
+// (`getaddrinfo`) and returns its addresses as text (`"127.0.0.1"`, `"::1"`), in resolver order
+// without duplicates. The call blocks the thread; it is an interim binding until a native
+// resolver lands.
+//
+// # Errors
+// Fails with code `invalid_host` when `host` is empty or contains a NUL byte, `lookup_failed`
+// when the resolver cannot resolve it, and on targets without `getaddrinfo`.
+bind lookup_host = fn(host: string) Result[[string]]: {
+	if(host.len() == 0 or host.contains_byte(u8(0))):
+		func <- err(Error.coded("invalid_host", "invalid host name \"$host\""))
+	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
+		let hints = unsafe alloc_raw[u8](48)
+		unsafe fill_bytes(hints, u8(0), 48)
+
+		// AF_UNSPEC with SOCK_STREAM: one entry per address instead of one per socket type.
+		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
+		let res_slot = unsafe alloc_raw[ptr[u8]](1)
+		unsafe ptr_write(res_slot, null_ptr[u8]())
+		let gai_rc = unsafe _net_getaddrinfo(host.c_str(), null_ptr[u8](), hints, res_slot)
+		let res0 = unsafe ptr_read(res_slot)
+		unsafe free_raw(res_slot)
+		unsafe free_raw(hints)
+		if(gai_rc != i32(0) or unsafe is_null(res0)): {
+			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+			func <- err(
+				Error.coded(
+					"lookup_failed",
+					"cannot resolve \"$host\" (getaddrinfo error ${int(gai_rc)})",
+				)
+			)
+		}
+		let addr_off = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 32 else: 24
+		let out: [string] = []
+		let rp = res0
+		unsafe {
+			while(not is_null(rp)): {
+				let sa = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
+				if(not is_null(sa)):
+					if(_sockaddr_ip(sa) as ip): if(not out.contains(ip)): out.push(ip.copy())
+				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			}
+			_net_freeaddrinfo(res0)
+		}
+		value(own out)
+	} else: err(Error.new("lookup_host is unsupported on this target"))
+}
 
 // -----------------------------------------------------------------------------
 // Inline Unit Tests
@@ -1470,4 +1527,24 @@ bind test_net_hostile_input_never_panics = fn(): {
 	pair.second.close()
 	let _ = pair.second.send("x")
 	let _ = pair.second.recv(16, 0)
+}
+
+@test("net lookup_host resolves localhost and IPv4/IPv6 literals")
+bind test_net_lookup_host = fn(): {
+	let v4 = lookup_host("127.0.0.1"):
+		default err(e): panic("lookup 127.0.0.1: ${e.message()}")
+	assert(v4.len() == 1 and v4[0] == "127.0.0.1", "IPv4 literal resolves to itself")
+	let v6 = lookup_host("::1"):
+		default err(e): panic("lookup ::1: ${e.message()}")
+	assert(v6.len() == 1 and v6[0] == "::1", "IPv6 literal resolves to itself")
+	let local = lookup_host("localhost"):
+		default err(e): panic("lookup localhost: ${e.message()}")
+	assert(
+		local.contains("127.0.0.1") or local.contains("::1"),
+		"localhost resolves to a loopback address",
+	)
+	for(i in 0..local.len()):
+		for(j in i + 1..local.len()): assert(local[i] != local[j], "lookup_host removes duplicates")
+	assert(lookup_host("").is_err(), "empty host")
+	assert(lookup_host("local\0host").is_err(), "NUL in host")
 }

@@ -1288,6 +1288,404 @@ const string.to_datetime = fn(self) ?DateTime: {
 }
 
 // -----------------------------------------------------------------------------
+// Layout-Based Parsing (`DateTime.parse` for strftime, `DateTime.parse_go` for Go layouts)
+// -----------------------------------------------------------------------------
+
+// Cursor and collected fields while parsing `text` against a layout.
+define _DtParse struct [
+	text: string,
+	pos: int,
+	year: int,
+	month: int,
+	day: int,
+	hour: int,
+	minute: int,
+	second: int,
+	nano: int,
+	off: int,
+	// `-1` when no AM/PM marker was parsed, `0` for AM, `1` for PM.
+	pm: int,
+	hour12: bool,
+	err: string,
+]
+
+const _DtParse.new = fn(text: string) _DtParse: _DtParse[
+	text: text.copy(),
+	pos: 0,
+	year: 1970,
+	month: 1,
+	day: 1,
+	hour: 0,
+	minute: 0,
+	second: 0,
+	nano: 0,
+	off: 0,
+	pm: -1,
+	hour12: false,
+	err: "",
+]
+
+// Records the first error; later errors are ignored.
+const _DtParse.fail = fn(&self, msg: string):
+	if(self.err.is_empty()): self.err = "$msg at byte ${self.pos} of \"${self.text}\""
+
+const _DtParse.digit_at = fn(self, i: int) bool:
+	i < self.text.len() and self.text.byte_at(i) >= u8(48) and self.text.byte_at(i) <= u8(57)
+
+// Reads between `min_d` and `max_d` ASCII digits.
+const _DtParse.num = fn(&self, min_d: int, max_d: int, what: string) int: {
+	let v = 0
+	let d = 0
+	for(d < max_d and self.digit_at(self.pos)): {
+		v = v * 10 + int(self.text.byte_at(self.pos)) - 48
+		d += 1
+		self.pos += 1
+	}
+	if(d < min_d): self.fail("expected $what")
+	v
+}
+
+// Reads a day padded with one leading space or zero (`_2`, `%e`).
+const _DtParse.space_num = fn(&self, what: string) int: {
+	if(self.pos < self.text.len() and self.text.byte_at(self.pos) == u8(32)): self.pos += 1
+	self.num(1, 2, what)
+}
+
+// Expects `lit` at the cursor.
+const _DtParse.lit = fn(&self, lit: string):
+	if(self.text[self.pos..self.text.len()].starts_with(lit)): self.pos += lit.len()
+	else: self.fail("expected \"$lit\"")
+
+// Matches a month (`weekday == false`) or weekday name, full or abbreviated, returning its
+// number (month `1..=12`, weekday `0..=6`).
+const _DtParse.name = fn(&self, full: bool, weekday: bool) int: {
+	let rem = self.text[self.pos..self.text.len()].to_string()
+	let count = if(weekday): 7 else: 12
+	for(k in 0..count): {
+		let idx = if(weekday): k else: k + 1
+		let nm = if(weekday and full): weekday_full(idx)
+		else if(weekday): weekday_abbr(idx)
+		else if(full): month_full(idx)
+		else: month_abbr(idx)
+		if(rem.starts_with(nm)): {
+			self.pos += nm.len()
+			func <- idx
+		}
+	}
+	self.fail(if(weekday): "expected a weekday name" else: "expected a month name")
+	0
+}
+
+// Reads `AM`/`PM` (`upper`) or `am`/`pm`.
+const _DtParse.ampm = fn(&self, upper: bool): {
+	let am = if(upper): "AM" else: "am"
+	let pm = if(upper): "PM" else: "pm"
+	let rem = self.text[self.pos..self.text.len()].to_string()
+	if(rem.starts_with(am)): self.pm = 0
+	else if(rem.starts_with(pm)): self.pm = 1
+	else: {
+		self.fail("expected $am or $pm")
+		func <-
+	}
+	self.pos += 2
+}
+
+// Reads a fraction of a second after its separator: exactly `digits` digits, or 1+ digits
+// when `digits == 0`. Digits past nanoseconds are truncated.
+const _DtParse.frac = fn(&self, digits: int): {
+	let d = 0
+	let scale = 100000000
+	let nano = 0
+	for(self.digit_at(self.pos) and (digits == 0 or d < digits)): {
+		if(d < 9): {
+			nano += (int(self.text.byte_at(self.pos)) - 48) * scale
+			scale /= 10
+		}
+		d += 1
+		self.pos += 1
+	}
+	if(d == 0 or (digits > 0 and d != digits)): self.fail("expected fractional seconds")
+	self.nano = nano
+}
+
+// Reads a UTC offset: `Z`/`z` when `allow_z`, else `±HH`, `±HHMM`, or `±HH:MM`. `colon` is
+// `0` (hours only), `1` (`HHMM`), or `2` (`HH:MM`); `-1` accepts any of them.
+const _DtParse.offset = fn(&self, allow_z: bool, colon: int): {
+	let n = self.text.len()
+	if(self.pos >= n): {
+		self.fail("expected a UTC offset")
+		func <-
+	}
+	let sign = self.text.byte_at(self.pos)
+	if(allow_z and (sign == u8(90) or sign == u8(122))): {
+		self.pos += 1
+		self.off = 0
+		func <-
+	}
+	if(sign != u8(43) and sign != u8(45)): {
+		self.fail("expected a UTC offset")
+		func <-
+	}
+	self.pos += 1
+	let oh = self.num(2, 2, "offset hours")
+	let om = 0
+	let has_colon = self.pos < n and self.text.byte_at(self.pos) == u8(58)
+	if(colon == 2 or (colon == -1 and has_colon)): {
+		self.lit(":")
+		om = self.num(2, 2, "offset minutes")
+	} else if(colon == 1 or (colon == -1 and self.digit_at(self.pos))):
+		om = self.num(2, 2, "offset minutes")
+	if(oh > 23 or om > 59): self.fail("UTC offset out of range")
+	self.off = oh * 3600 + om * 60
+	if(sign == u8(45)): self.off = -self.off
+}
+
+// Reads a zone abbreviation (letters only). `UTC`, `GMT` and `Z` mean offset zero; like Go,
+// any other abbreviation is accepted and also treated as offset zero.
+const _DtParse.zone_name = fn(&self): {
+	let start = self.pos
+	let n = self.text.len()
+	for(self.pos < n): {
+		let b = self.text.byte_at(self.pos)
+		if(not ((b >= u8(65) and b <= u8(90)) or (b >= u8(97) and b <= u8(122)))): func <-
+		self.pos += 1
+	}
+	if(self.pos == start): self.fail("expected a zone abbreviation")
+}
+
+// Two-digit years follow POSIX and Go: `69..=99` are 1969..1999, `00..=68` are 2000..2068.
+const _two_digit_year = fn(yy: int) int:
+	if(yy >= 69): 1900 + yy else: 2000 + yy
+
+// Validates the collected fields and builds the [`DateTime`].
+const _DtParse.finish = fn(self) Result[DateTime]: {
+	if(not self.err.is_empty()): func <- err(Error.coded("parse_datetime", self.err.copy()))
+	if(self.pos != self.text.len()): func <- err(
+		Error.coded(
+			"parse_datetime",
+			"unexpected trailing text at byte ${self.pos} of \"${self.text}\"",
+		)
+	)
+	let hour = self.hour
+	if(self.hour12): {
+		if(hour < 1 or hour > 12): func <- err(
+			Error.coded("parse_datetime", "12-hour clock hour $hour out of range 1..=12")
+		)
+		if(self.pm == 1 and hour < 12): hour += 12
+		if(self.pm == 0 and hour == 12): hour = 0
+	} else if(self.pm == 1 and hour < 12): hour += 12
+	let err? = _civil_error(self.year, self.month, self.day, hour, self.minute, self.second)
+	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
+	let local_sec = _days_from_civil(self.year, self.month, self.day) * 86400 + hour * 3600 + self.minute * 60 + self.second
+	let zone = if(self.off == 0): "UTC" else: format_tz_offset(self.off, false)
+	value(_build_datetime(local_sec - self.off, self.nano, self.off, own zone, false))
+}
+
+// Parses `text` with C/POSIX `strftime` specifiers, the inverse of [`DateTime.format`].
+//
+// Supports `%Y %y %m %d %e %H %I %M %S %L %f %p %P %z %Z %a %A %b %h %B %F %T %R %%`; other
+// characters must match literally. Missing fields default to 1970-01-01 00:00:00 UTC. `%z`
+// accepts `Z`, `±HH`, `±HHMM`, or `±HH:MM`. Weekday names are checked for form but not
+// against the date. The result keeps the parsed fixed offset (UTC when none was given).
+//
+// # Errors
+// Fails with code `parse_datetime` when `text` does not match `pattern` or has trailing text,
+// and `invalid_datetime` when the fields are out of range (e.g. February 30).
+const DateTime.parse = fn(pattern: string, text: string) Result[DateTime]: {
+	let p = _DtParse.new(text)
+	let n = pattern.len()
+	let i = 0
+	for(i < n and p.err.is_empty()): {
+		let ch = pattern[i..i + 1]
+		if(ch != "%" or i + 1 >= n): {
+			p.lit(ch)
+			i += 1
+			next <-
+		}
+		let spec = pattern[i + 1..i + 2]
+		i += 2
+		if(spec == "Y"): p.year = p.num(4, 4, "4-digit year")
+		else if(spec == "y"): p.year = _two_digit_year(p.num(2, 2, "2-digit year"))
+		else if(spec == "m"): p.month = p.num(2, 2, "2-digit month")
+		else if(spec == "d"): p.day = p.num(2, 2, "2-digit day")
+		else if(spec == "e"): p.day = p.space_num("day")
+		else if(spec == "H"): p.hour = p.num(2, 2, "2-digit hour")
+		else if(spec == "I"): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.hour12 = true
+		} else if(spec == "M"): p.minute = p.num(2, 2, "2-digit minute")
+		else if(spec == "S"): p.second = p.num(2, 2, "2-digit second")
+		else if(spec == "L"): p.frac(3)
+		else if(spec == "f"): p.frac(6)
+		else if(spec == "p"): p.ampm(true)
+		else if(spec == "P"): p.ampm(false)
+		else if(spec == "z"): p.offset(true, -1)
+		else if(spec == "Z"): p.zone_name()
+		else if(spec == "a"): let _ = p.name(false, true)
+		else if(spec == "A"): let _ = p.name(true, true)
+		else if(spec == "b" or spec == "h"): p.month = p.name(false, false)
+		else if(spec == "B"): p.month = p.name(true, false)
+		else if(spec == "F"): {
+			p.year = p.num(4, 4, "4-digit year")
+			p.lit("-")
+			p.month = p.num(2, 2, "2-digit month")
+			p.lit("-")
+			p.day = p.num(2, 2, "2-digit day")
+		} else if(spec == "T" or spec == "R"): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.lit(":")
+			p.minute = p.num(2, 2, "2-digit minute")
+			if(spec == "T"): {
+				p.lit(":")
+				p.second = p.num(2, 2, "2-digit second")
+			}
+		} else if(spec == "%"): p.lit("%")
+		else: {
+			p.lit("%")
+			p.lit(spec)
+		}
+	}
+	p.finish()
+}
+
+// Parses `text` with a Go reference layout (`"2006-01-02T15:04:05Z07:00"`), the inverse of
+// [`DateTime.format_go`].
+//
+// Supports the tokens [`DateTime.format_go`] writes: `2006 06 01 1 Jan January 02 2 _2 15 03 3
+// 04 4 05 5 PM pm Mon Monday MST Z07:00 Z0700 Z07 -07:00 -0700 -07` and fractions `.000`/`,000`
+// (exactly that many digits) or `.999`/`,999` (optional, any length). As in Go, a fraction may
+// also follow the seconds in `text` when the layout has none. Other characters match literally.
+// Missing fields default to 1970-01-01 00:00:00 UTC.
+//
+// # Errors
+// Fails with code `parse_datetime` when `text` does not match `layout` or has trailing text,
+// and `invalid_datetime` when the fields are out of range.
+const DateTime.parse_go = fn(layout: string, text: string) Result[DateTime]: {
+	let p = _DtParse.new(text)
+	let n = layout.len()
+	let i = 0
+	for(i < n and p.err.is_empty()): {
+		let rem = layout[i..n].to_string()
+		if(rem.starts_with("January")): {
+			p.month = p.name(true, false)
+			i += 7
+		} else if(rem.starts_with("Jan")): {
+			p.month = p.name(false, false)
+			i += 3
+		} else if(rem.starts_with("Monday")): {
+			let _ = p.name(true, true)
+			i += 6
+		} else if(rem.starts_with("Mon")): {
+			let _ = p.name(false, true)
+			i += 3
+		} else if(rem.starts_with("2006")): {
+			p.year = p.num(4, 4, "4-digit year")
+			i += 4
+		} else if(rem.starts_with("06")): {
+			p.year = _two_digit_year(p.num(2, 2, "2-digit year"))
+			i += 2
+		} else if(rem.starts_with("01")): {
+			p.month = p.num(2, 2, "2-digit month")
+			i += 2
+		} else if(rem.starts_with("02")): {
+			p.day = p.num(2, 2, "2-digit day")
+			i += 2
+		} else if(rem.starts_with("_2")): {
+			p.day = p.space_num("day")
+			i += 2
+		} else if(rem.starts_with("15")): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			i += 2
+		} else if(rem.starts_with("03")): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.hour12 = true
+			i += 2
+		} else if(rem.starts_with("04")): {
+			p.minute = p.num(2, 2, "2-digit minute")
+			i += 2
+		} else if(rem.starts_with("05")): {
+			p.second = p.num(2, 2, "2-digit second")
+			i += 2
+			p.go_implicit_frac(layout, i)
+		} else if(rem.starts_with("PM")): {
+			p.ampm(true)
+			i += 2
+		} else if(rem.starts_with("pm")): {
+			p.ampm(false)
+			i += 2
+		} else if(rem.starts_with("MST")): {
+			p.zone_name()
+			i += 3
+		} else if(rem.starts_with("Z07:00")): {
+			p.offset(true, 2)
+			i += 6
+		} else if(rem.starts_with("Z0700")): {
+			p.offset(true, 1)
+			i += 5
+		} else if(rem.starts_with("Z07")): {
+			p.offset(true, 0)
+			i += 3
+		} else if(rem.starts_with("-07:00")): {
+			p.offset(false, 2)
+			i += 6
+		} else if(rem.starts_with("-0700")): {
+			p.offset(false, 1)
+			i += 5
+		} else if(rem.starts_with("-07")): {
+			p.offset(false, 0)
+			i += 3
+		} else if(_frac_run_len(layout, i) > 0): {
+			let run = _frac_run_len(layout, i)
+			let optional = layout.byte_at(i + 1) == u8(57)
+			let sep = layout[i..i + 1].to_string()
+			let has_sep = p.pos < p.text.len() and p.text[p.pos..p.pos + 1] == sep
+			if(optional and not has_sep): {
+				i += run + 1
+				next <-
+			}
+			p.lit(sep)
+			p.frac(if(optional): 0 else: run)
+			i += run + 1
+		} else if(rem.starts_with("1")): {
+			p.month = p.num(1, 2, "month")
+			i += 1
+		} else if(rem.starts_with("2")): {
+			p.day = p.num(1, 2, "day")
+			i += 1
+		} else if(rem.starts_with("3")): {
+			p.hour = p.num(1, 2, "hour")
+			p.hour12 = true
+			i += 1
+		} else if(rem.starts_with("4")): {
+			p.minute = p.num(1, 2, "minute")
+			i += 1
+		} else if(rem.starts_with("5")): {
+			p.second = p.num(1, 2, "second")
+			i += 1
+			p.go_implicit_frac(layout, i)
+		} else: {
+			p.lit(layout[i..i + 1].to_string())
+			i += 1
+		}
+	}
+	p.finish()
+}
+
+// Go accepts a fraction right after the seconds even when the layout has none, as long as
+// the layout does not continue with a digit or its own fraction there.
+const _DtParse.go_implicit_frac = fn(&self, layout: string, i: int): {
+	if(i < layout.len() and (_frac_run_len(layout, i) > 0 or (layout.byte_at(i) >= u8(48) and layout.byte_at(
+		i
+	) <= u8(57)))): func <-
+	if(self.pos + 1 < self.text.len() and self.text.byte_at(self.pos) == u8(46) and self.digit_at(
+		self.pos + 1
+	)): {
+		self.pos += 1
+		self.frac(0)
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
 
@@ -1731,4 +2129,102 @@ bind test_time_hostile_input_never_panics = fn(): {
 		let _ = format_tz_offset(m, true) + format_tz_offset(m, false)
 	}
 	let _ = days_in_month(2024, 0) + days_in_month(2024, 13)
+}
+
+@test("DateTime.parse_go round-trips RFC 3339 and Go layouts")
+bind test_time_parse_go_round_trip = fn(): {
+	let base = DateTime.from_unix_nanos(1780000245123456789, false)
+	let layouts = [
+		ISO8601.copy(),
+		DATETIME_FORMAT.copy(),
+		RFC2822.copy(),
+		"2006-01-02T15:04:05.000000000Z07:00",
+		"Monday, January _2 2006 03:04:05.999 PM -0700",
+		"Jan 2 '06 3:4:5 pm MST",
+		"02/01/2006 15h04",
+	]
+	for(layout in layouts): {
+		let text = base.format_go(layout)
+		let back = DateTime.parse_go(layout, text):
+			default err(e): panic("parse_go \"$layout\" on \"$text\": ${e.message()}")
+		assert(
+			back.format_go(layout) == text,
+			"parse_go round-trip for \"$layout\": got \"${back.format_go(layout)}\", want \"$text\"",
+		)
+	}
+	let off = DateTime.parse_go(ISO8601, "2026-03-01T13:00:00+05:30"): default panic
+	let utc = "2026-03-01T07:30:00Z".to_datetime() ?? panic("to_datetime")
+	assert(
+		off.offset_secs == 19800 and off.unix_secs == utc.unix_secs,
+		"parse_go keeps the fixed offset",
+	)
+	let frac = DateTime.parse_go(DATETIME_FORMAT, "2026-03-01 13:00:00.25"): default panic
+	assert(
+		frac.nanosecond == 250000000,
+		"parse_go accepts a fraction after seconds the layout lacks",
+	)
+	let kitchen = DateTime.parse_go("3:04PM", "12:30AM"): default panic
+	assert(
+		kitchen.hour == 0 and kitchen.minute == 30 and kitchen.year == 1970,
+		"12 AM is midnight; missing date fields default",
+	)
+}
+
+@test("DateTime.parse round-trips strftime patterns")
+bind test_time_parse_strftime_round_trip = fn(): {
+	let base = DateTime.from_unix_nanos(1780000245123456789, false)
+	let patterns = [
+		C_FMT_ISO8601.copy(),
+		C_FMT_DATETIME.copy(),
+		"%a, %d %b %Y %H:%M:%S %z",
+		"%A %B %e %y %I:%M:%S.%L %p",
+		"%F %T.%f %Z",
+		"%R on %d/%m/%Y, 100%%",
+	]
+	for(pattern in patterns): {
+		let text = base.format(pattern)
+		let back = DateTime.parse(pattern, text):
+			default err(e): panic("parse \"$pattern\" on \"$text\": ${e.message()}")
+		assert(
+			back.format(pattern) == text,
+			"parse round-trip for \"$pattern\": got \"${back.format(pattern)}\", want \"$text\"",
+		)
+	}
+	let rfc = DateTime.parse("%Y-%m-%dT%H:%M:%S%z", "2026-11-04T15:30:45-08:00"): default panic
+	assert(rfc.offset_secs == -28800 and rfc.hour == 15, "%z accepts ±HH:MM")
+	let pm = DateTime.parse("%I %P", "07 pm"): default panic
+	assert(pm.hour == 19, "%I with %P")
+}
+
+@test("DateTime.parse and parse_go reject mismatched or invalid text")
+bind test_time_parse_errors = fn(): {
+	let cases = [
+		["%Y-%m-%d", "2026-13-01", "invalid_datetime"],
+		["%Y-%m-%d", "2026-02-30", "invalid_datetime"],
+		["%Y-%m-%d", "2026-2-03", "parse_datetime"],
+		["%Y-%m-%d", "2026-02-03 extra", "parse_datetime"],
+		["%H:%M", "12-30", "parse_datetime"],
+		["%I %p", "13 PM", "parse_datetime"],
+		["%b %d", "Foo 01", "parse_datetime"],
+		["%z", "+2400", "parse_datetime"],
+	]
+	for(c in cases): {
+		let code = match(DateTime.parse(c[0], c[1])):
+			when value(_): "ok"
+			default err(e): e.code() ?? "none"
+		assert(code == c[2], "parse \"${c[0]}\" on \"${c[1]}\": code $code, want ${c[2]}")
+	}
+	assert(
+		DateTime.parse_go(ISO8601, "2026-03-01 13:00:00Z").is_err(),
+		"parse_go wants the T separator",
+	)
+	assert(
+		DateTime.parse_go("2006-01-02", "2026-03-01T").is_err(),
+		"parse_go rejects trailing text",
+	)
+	assert(DateTime.parse_go("Jan 2", "Jan 32").is_err(), "parse_go rejects day 32")
+	assert(
+		DateTime.parse_go("2006-01-02 15:04:05.000", "2026-03-01 13:00:00.5").is_err(),
+		".000 needs exactly 3 digits",
+	)
 }

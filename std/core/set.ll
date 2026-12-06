@@ -295,6 +295,19 @@ const Set[T].copy = fn(self) Set[T]: {
 	out
 }
 
+// Reports whether both sets hold the same elements, in any order (satisfies [`Equatable`]).
+const Set[T].eq = fn(self, other: Set[T]) bool: {
+	if(self.len != other.len): func <- false
+	let i = 0
+	for(i < self.ent_len): {
+		unsafe {
+			if(self.entries[i].alive and not other.has(self.entries[i].key)): func <- false
+		}
+		i += 1
+	}
+	true
+}
+
 // A new set holding every element that is in `self`, `other`, or both: `#[1, 2].union(#[2, 3])`
 // is `#[1, 2, 3]`. Elements are copied; `self`'s come first, then `other`'s new ones.
 const Set[T].union = fn(self, other: Set[T]) Set[T]: {

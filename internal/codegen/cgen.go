@@ -1155,6 +1155,9 @@ func (g *cEmitter) emitVTables() {
 			} else if im.Name == "to_string" {
 				targetFn = g.toStrFn(vt.Concrete)
 			}
+			if targetFn == "" {
+				panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
+			}
 			if fi != nil && fi.TrackCaller {
 				// Interface method signatures carry no caller location, so a `@track_caller`
 				// implementation reached through dynamic dispatch reports the dispatch shim.

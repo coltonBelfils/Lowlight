@@ -1319,6 +1319,10 @@ const string.chars = fn(self) [char]: {
 	out
 }
 
+// Returns an [`Iterator`] over the string's UTF-8 scalar codepoints, so a [`string`] can be
+// used as an `Iterable[char]` value.
+const string.iter = fn(self) Iterator[char]: self.chars().iter()
+
 // Reports whether the string begins with byte sequence `prefix`.
 const string.starts_with = fn(self, prefix: string) bool: {
 	let plen = prefix.len()

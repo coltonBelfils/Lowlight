@@ -402,6 +402,27 @@ const Map[K, V].copy = fn(self) Map[K, V]: {
 	out
 }
 
+// Reports whether both maps hold the same keys with equal values, in any order (satisfies
+// [`Equatable`] when `V` does).
+const Map[K, V].eq = fn(self, other: Map[K, V]) bool: {
+	comptime if(not comp.implements[V, Equatable]()): {
+		comp.compile_error("Map equality needs Equatable values")
+	}
+	if(self.len != other.len): func <- false
+	let i = 0
+	for(i < self.ent_len): {
+		unsafe {
+			if(self.entries[i].alive): {
+				let j = other._find_entry(self.entries[i].key, self.entries[i].key.hash())
+				if(j < 0): func <- false
+				if(other.entries[j].val != self.entries[i].val): func <- false
+			}
+		}
+		i += 1
+	}
+	true
+}
+
 // `a + b` merges two maps (satisfies [`Addable`]): a new map with copies of every entry of `a`,
 // then every entry of `b`. On a key present in both, `b`'s value wins (the key keeps `a`'s
 // position). Neither operand changes.

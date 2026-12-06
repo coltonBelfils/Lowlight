@@ -578,8 +578,12 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			markType(v.IfcType)
 			markType(v.ConcreteType)
 			walkExpr(v.Value)
+			// Lowering leaves VTable nil; both backends name the instance from the
+			// concrete and interface types, so collect it the same way (LOW-42).
 			if v.VTable != nil {
 				usedVTables[ir.VTableInstanceName(v.VTable.Concrete, v.VTable.Iface)] = true
+			} else if v.IfcType != nil && v.ConcreteType != nil {
+				usedVTables[ir.VTableInstanceName(v.ConcreteType, v.IfcType)] = true
 			}
 		case *ir.ExprAlloc:
 			markType(v.AllocType)
