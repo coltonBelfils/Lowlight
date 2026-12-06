@@ -311,6 +311,24 @@ const Set[T].union = fn(self, other: Set[T]) Set[T]: {
 	out
 }
 
+// `a + b` is [`Set.union`] (satisfies [`Addable`]): a new set with copies of every element of
+// either operand. Neither operand changes.
+const Set[T].add = fn(self, other: Set[T]) Set[T]: self.union(other)
+
+// `a += b` inserts a copy of every element of `other` that `self` lacks (satisfies
+// [`AddAssignable`]).
+const Set[T].add_assign = fn(&self, other: Set[T]): {
+	let i = 0
+	for(i < other.ent_len): {
+		unsafe {
+			if(other.entries[i].alive and not self.has(other.entries[i].key)): {
+				let _ = self.insert(other.entries[i].key.copy())
+			}
+		}
+		i += 1
+	}
+}
+
 // A new set holding the elements of `self` that are also in `other`:
 // `#[1, 2, 3].intersection(#[2, 3, 4])` is `#[2, 3]`. Elements are copied, in `self`'s order.
 const Set[T].intersection = fn(self, other: Set[T]) Set[T]: {
@@ -498,6 +516,33 @@ bind test_set_in_place_rehash_low_load = fn(): {
 	assert(s.buck_cap == 16, "buck_cap stays 16 at low load")
 	assert(compactions >= 3, "tombstones compacted in place multiple times")
 	assert(s.ent_len <= 11, "ent_len bounded by load factor")
+}
+
+@test("Set[T] + is union and += inserts copies")
+bind test_set_add_operators = fn(): {
+	let a = #[1, 2, 3]
+	let b = #[2, 3, 4]
+	let u = a + b
+	assert(
+		u.to_string() == "#[1, 2, 3, 4]" and a.len() == 3 and b.len() == 3,
+		"+ unions without changing operands",
+	)
+	a += b
+	a += #[5]
+	assert(a.to_string() == "#[1, 2, 3, 4, 5]", "+= appends new elements in other's order")
+	let empty: #[int] = #[]
+	a += empty
+	assert(a.len() == 5 and (empty + empty).is_empty(), "empty operands")
+
+	let words = #["red" + ""]
+	let more = #["red" + "", "blue" + ""]
+	words += more
+	words += more
+	assert(
+		words.len() == 2 and words.contains("blue") and more.len() == 2,
+		"Resource += copies once",
+	)
+	assert((words + #["green" + ""]).len() == 3, "Resource +")
 }
 
 @test("Set[T] union, intersection, difference, and is_subset")

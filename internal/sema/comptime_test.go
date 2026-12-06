@@ -974,17 +974,17 @@ bind main = fn(): assert(BIG == 250000)
 	}
 }
 
-func BenchmarkComptimeCollectionsAndRecursion(b *testing.B) {
-	src := `
-const sum_to = fn(n: int) int: {
-	let xs: [int] = []
-	for(i in 0..n): xs.push(i)
-	let acc = 0
-	for(v in xs): acc += v
-	acc
-}
-const OUT = sum_to(200)
-`
+// benchCheck type-checks src b.N times. Every case below pays the same fixed cost (parsing and
+// checking the prelude); BenchmarkComptimeBaseline measures that cost alone, so a case's
+// comptime cost is its time minus the baseline.
+func benchCheck(b *testing.B, src string) {
+	b.Helper()
+	b.ReportAllocs()
+	rep := diag.NewReporter()
+	_ = Check("bench.ll", src, "", rep) // warm caches outside the timed loop
+	if rep.HasErrors() {
+		b.Fatal(rep.Format())
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		rep := diag.NewReporter()
@@ -993,6 +993,91 @@ const OUT = sum_to(200)
 			b.Fatal(rep.Format())
 		}
 	}
+}
+
+func BenchmarkComptimeBaseline(b *testing.B) {
+	benchCheck(b, "const OUT = 1\n")
+}
+
+func BenchmarkComptimeCollectionsAndRecursion(b *testing.B) {
+	benchCheck(b, `
+const sum_to = fn(n: int) int: {
+	let xs: [int] = []
+	for(i in 0..n): xs.push(i)
+	let acc = 0
+	for(v in xs): acc += v
+	acc
+}
+const fib = fn(n: int) int: if(n < 2): n else: fib(n - 1) + fib(n - 2)
+const OUT = sum_to(200)
+const FIB = fib(15)
+`)
+}
+
+func BenchmarkComptimeReflection(b *testing.B) {
+	benchCheck(b, `
+define Record struct [
+	id: int,
+	name: string,
+	tags: [string],
+	score?: ?float,
+]
+
+define Tag enum [alpha, beta: int, gamma: string]
+
+@comptime_only
+const describe = fn() string: {
+	let out = comp.type_name[Record]() + "{"
+	for(f in comp.fields_of[Record]()): {
+		out += f.name + ":" + f.type_name
+		if(f.implements(Equatable)): out += "=eq"
+		out += ","
+	}
+	for(v in comp.variants_of[Tag]()): {
+		out += v.name
+		if(v.has_payload): out += "(_)"
+	}
+	assert(comp.implements[Record, Printable]() == false)
+	out + "}"
+}
+
+const DESC: string = describe()
+`)
+}
+
+func BenchmarkComptimeDeriveExpansion(b *testing.B) {
+	benchCheck(b, `
+@derive(Equatable, Comparable, Hashable, Copyable, Printable)
+define Point struct [x: int, y: int, label: string]
+
+@derive(Equatable, Comparable, Hashable, Copyable, Printable)
+define Shape enum [circle: float, rect: Point, empty]
+
+@derive(Equatable, Copyable, Printable)
+define Wrapper[T] struct [item: T, other: T]
+
+const ORIGIN = Point[x: 0, y: 0, label: "o"]
+const SAME = ORIGIN == Point[x: 0, y: 0, label: "o"]
+const TEXT = Shape.rect(ORIGIN.copy()).to_string()
+const HASHED = ORIGIN.hash()
+const WRAPPED = Wrapper[int][item: 1, other: 2] == Wrapper[int][item: 1, other: 2]
+`)
+}
+
+func BenchmarkComptimeStdCoreExecution(b *testing.B) {
+	benchCheck(b, `
+const words = fn() string: {
+	let counts: #[string: int] = #[]
+	for(w in "the quick brown fox jumps over the lazy dog the end".split(" ")): {
+		counts.insert(w.copy(), (counts.get(w) ?? 0) + 1)
+	}
+	let keys = counts.keys()
+	let seen = #["x"]
+	for(k in keys): seen.insert(k.to_upper())
+	"${counts.must_get("the")}:${seen.len()}:" + keys.join(",")
+}
+const OUT: string = words()
+`)
 }
 
 func checkComptimeTargetSrc(t *testing.T, triple, src string) (*CheckedProgram, *diag.Reporter) {

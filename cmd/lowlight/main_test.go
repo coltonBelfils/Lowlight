@@ -298,3 +298,16 @@ func TestDocSkipGitignoredMarkdown(t *testing.T) {
 		t.Fatalf("gitignored or build/ sources leaked into docs:\n%s", got)
 	}
 }
+
+func TestNativeFlagParsing(t *testing.T) {
+	opts, _, err := parseCommonFlags([]string{"--native", "a.ll"}, false, false, false)
+	if err != nil || !opts.Native {
+		t.Fatalf("--native: opts=%+v err=%v", opts, err)
+	}
+	if _, _, err := parseCommonFlags([]string{"--native", "--target", "x86_64-unknown-linux-gnu", "a.ll"}, false, false, false); err == nil {
+		t.Fatalf("expected --native with --target to be rejected")
+	}
+	if topts, err := parseTestFlags([]string{"--native", "."}); err != nil || !topts.Native {
+		t.Fatalf("test --native: opts=%+v err=%v", topts, err)
+	}
+}

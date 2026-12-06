@@ -3,11 +3,14 @@ package driver
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"lowlight/internal/codegen"
 	"lowlight/internal/ir"
@@ -976,6 +979,201 @@ func TestOptFlagBuildRuns(t *testing.T) {
 			if err != nil || strings.TrimSpace(string(got)) != "opt ok" {
 				t.Fatalf("%s --opt=%s binary: err=%v output=%q", backend, level, err, got)
 			}
+		}
+	}
+}
+
+func TestNativeFlagArgsAndCacheKey(t *testing.T) {
+	if got := nativeCPUFlag("arm64"); got != "-mcpu=native" {
+		t.Fatalf("arm64: %q", got)
+	}
+	if got := nativeCPUFlag("amd64"); got != "-march=native" {
+		t.Fatalf("amd64: %q", got)
+	}
+	args := strings.Join(Options{Release: true, Native: true}.optArgs(), " ")
+	if !strings.Contains(args, "-O2") || !strings.Contains(args, "native") {
+		t.Fatalf("optArgs with Native = %q", args)
+	}
+	if (Options{Release: true}).objCacheOptKey() == (Options{Release: true, Native: true}).objCacheOptKey() {
+		t.Fatalf("--native must change the object cache key")
+	}
+}
+
+func TestNativeFlagBuildRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("bind main = fn(): {\n\tprintln(\"native ok\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, backend := range []BackendKind{BackendLLVM, BackendC11} {
+		out := filepath.Join(tmpDir, "bin_"+string(backend))
+		if _, err := Build(Options{EntryPath: src, Backend: backend, OutPath: out, Release: true, Native: true, CacheRoot: filepath.Join(tmpDir, "cache")}); err != nil {
+			t.Fatalf("Build %s --native failed: %v", backend, err)
+		}
+		got, err := exec.Command(out).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(got)) != "native ok" {
+			t.Fatalf("%s --native binary: err=%v output=%q", backend, err, got)
+		}
+	}
+}
+
+func TestIncrementalCacheEvictLRU(t *testing.T) {
+	dir := t.TempDir()
+	old := objCacheEvictGrace
+	objCacheEvictGrace = time.Minute
+	defer func() { objCacheEvictGrace = old }()
+	now := time.Now()
+	mk := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldest := mk("a-1.o", 100, 5*time.Hour)
+	older := mk("b-2.o", 100, 4*time.Hour)
+	kept := mk("c-3.o", 100, 6*time.Hour) // oldest, but used by this build
+	recent := mk("d-4.o", 100, 10*time.Second)
+	staleTmp := mk(".tmp-obj-1.o", 10, 2*time.Hour)
+	freshTmp := mk(".tmp-obj-2.o", 10, time.Second)
+	other := mk("notes.txt", 1000, 9*time.Hour)
+
+	evictObjCache(dir, 250, []string{kept})
+
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if exists(oldest) || exists(older) {
+		t.Fatalf("expected the two LRU entries to be evicted")
+	}
+	for _, p := range []string{kept, recent, freshTmp, other} {
+		if !exists(p) {
+			t.Fatalf("%s should survive eviction", filepath.Base(p))
+		}
+	}
+	if exists(staleTmp) {
+		t.Fatalf("abandoned temp object should be removed")
+	}
+
+	// Under budget: nothing more goes.
+	evictObjCache(dir, 1<<20, nil)
+	if !exists(kept) || !exists(recent) {
+		t.Fatalf("entries under budget must not be evicted")
+	}
+	if objCacheBudget(Options{ObjCacheMaxBytes: -1}) > 0 {
+		t.Fatalf("negative ObjCacheMaxBytes must disable eviction")
+	}
+	t.Setenv("LOWLIGHT_OBJ_CACHE_MAX_MB", "3")
+	if got := objCacheBudget(Options{}); got != 3<<20 {
+		t.Fatalf("LOWLIGHT_OBJ_CACHE_MAX_MB budget = %d", got)
+	}
+}
+
+func TestIncrementalCacheEvictDuringBuild(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("import \"std/math\"\n\nbind main = fn(): {\n\tprintln(\"evict ok ${math.sqrt(4.0)}\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := filepath.Join(tmpDir, "cache")
+	objDir := filepath.Join(cacheRoot, "obj")
+	if err := os.MkdirAll(objDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	junk := filepath.Join(objDir, "junk-0123.o")
+	if err := os.WriteFile(junk, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(junk, ts, ts)
+	out := filepath.Join(tmpDir, "bin")
+	if _, err := Build(Options{EntryPath: src, Backend: BackendLLVM, OutPath: out, CacheRoot: cacheRoot, ObjCacheMaxBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(junk); err == nil {
+		t.Fatalf("expected stale cache entry to be evicted over budget")
+	}
+	if got, err := exec.Command(out).CombinedOutput(); err != nil || !strings.HasPrefix(string(got), "evict ok") {
+		t.Fatalf("binary: err=%v out=%q", err, got)
+	}
+}
+
+func TestParallelPhase1MatchesSerial(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	prog := "import \"std/math\"\n\nbind main = fn(): {\n\tprintln(\"x\".to_upper())\n\tprintln(\"${math.sqrt(4.0)}\")\n}\n"
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	objs := func(jobs string) map[string][]byte {
+		t.Setenv("LOWLIGHT_JOBS", jobs)
+		cache := filepath.Join(tmpDir, "cache-"+jobs)
+		_, stats, err := BuildWithStats(Options{EntryPath: src, Backend: BackendLLVM, Release: true, OutPath: filepath.Join(tmpDir, "bin-"+jobs), CacheRoot: cache})
+		if err != nil {
+			t.Fatalf("jobs=%s: %v", jobs, err)
+		}
+		if stats.PackageUnits < 1 {
+			t.Fatalf("expected package units, got %d", stats.PackageUnits)
+		}
+		m := map[string][]byte{}
+		ents, _ := os.ReadDir(filepath.Join(cache, "obj"))
+		for _, e := range ents {
+			b, _ := os.ReadFile(filepath.Join(cache, "obj", e.Name()))
+			m[e.Name()] = b
+		}
+		return m
+	}
+	serial, parallel := objs("1"), objs("8")
+	if len(serial) == 0 || len(serial) != len(parallel) {
+		t.Fatalf("object counts differ: serial=%d parallel=%d", len(serial), len(parallel))
+	}
+	for name, b := range serial {
+		if !bytes.Equal(b, parallel[name]) {
+			t.Fatalf("object %s differs between serial and parallel builds", name)
+		}
+	}
+}
+
+func TestParallelPackageTestsOutputMatchesSerial(t *testing.T) {
+	root := t.TempDir()
+	for i, name := range []string{"alpha", "beta", "gamma", "delta"} {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf("@test(\"%s works\")\nbind test_%s = fn(): {\n\tassert(%d + 1 == %d, \"math\")\n}\n", name, name, i, i+1)
+		if name == "gamma" {
+			body += "@test(\"gamma fails\")\nbind test_gamma_bad = fn(): {\n\tassert(false, \"nope\")\n}\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+"_test.ll"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	timing := regexp.MustCompile(`\(\d+µs`)
+	run := func(jobs string, jsonMode bool) (int, string, string) {
+		t.Setenv("LOWLIGHT_JOBS", jobs)
+		var out, errb bytes.Buffer
+		code, err := Test(Options{Targets: []string{root}, TestJSON: jsonMode, CacheRoot: filepath.Join(root, ".cache-"+jobs)}, &out, &errb)
+		if err != nil {
+			t.Fatalf("jobs=%s json=%v: %v", jobs, jsonMode, err)
+		}
+		norm := timing.ReplaceAllString(out.String(), "(Nµs")
+		norm = regexp.MustCompile(`"(durationUs|elapsed[A-Za-z]*)":\d+`).ReplaceAllString(norm, `"$1":0`)
+		return code, norm, errb.String()
+	}
+	for _, jsonMode := range []bool{false, true} {
+		c1, o1, e1 := run("1", jsonMode)
+		c8, o8, e8 := run("8", jsonMode)
+		if c1 != 1 || c8 != 1 {
+			t.Fatalf("json=%v: expected exit 1 from failing gamma, got serial=%d parallel=%d", jsonMode, c1, c8)
+		}
+		if o1 != o8 || e1 != e8 {
+			t.Fatalf("json=%v: parallel output differs from serial\n--- serial ---\n%s%s\n--- parallel ---\n%s%s", jsonMode, o1, e1, o8, e8)
+		}
+		if !jsonMode && !strings.Contains(o8, "across 4 package(s)") {
+			t.Fatalf("missing total line:\n%s", o8)
 		}
 	}
 }

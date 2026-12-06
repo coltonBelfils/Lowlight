@@ -367,6 +367,10 @@ flagLoop:
 		case "--release":
 			opts.Release = true
 			opts.ReleaseSet = true
+		case "--native":
+			opts.Native = true
+		case "--strict-fp":
+			opts.StrictFP = true
 		case "--workspace":
 			opts.Workspace = true
 		case "--locked":
@@ -484,6 +488,9 @@ flagLoop:
 			}
 		}
 	}
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, nil, errNativeCross
+	}
 
 	if opts.EntryPath == "" && opts.Package == "" && !opts.Workspace {
 		// Allow zero-arg invocation inside a `lowlight.toml` project or workspace (§12.6).
@@ -496,6 +503,8 @@ flagLoop:
 	}
 	return opts, progArgs, nil
 }
+
+var errNativeCross = fmt.Errorf("--native tunes for the build machine's CPU and cannot be combined with --target")
 
 // setOptLevel validates and stores an --opt level.
 func setOptLevel(opts *driver.Options, level string) error {
@@ -521,6 +530,10 @@ func parseTestFlags(args []string) (driver.Options, error) {
 		case "--release":
 			opts.Release = true
 			opts.ReleaseSet = true
+		case "--native":
+			opts.Native = true
+		case "--strict-fp":
+			opts.StrictFP = true
 		case "--json":
 			opts.TestJSON = true
 		case "--list":
@@ -635,6 +648,9 @@ func parseTestFlags(args []string) (driver.Options, error) {
 	if len(targets) == 1 {
 		opts.EntryPath = targets[0]
 	}
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, errNativeCross
+	}
 	return opts, nil
 }
 
@@ -672,9 +688,9 @@ func printUsage(w *os.File) {
 	fmt.Fprint(w, `Lowlight v1.0 Compiler & Package Manager
 
 Usage:
-  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path>]
-  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path>] [-- <args...>]
-  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--cc <compiler>] [<path...>]
+  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>]
+  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>] [-- <args...>]
+  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path...>]
   lowlight check     [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>|--all-targets] [<path>]
   lowlight expand    [-o <file>] [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>] [<path>]
   lowlight emit-llvm [-o <file.ll>] [-p <pkg>] [--locked] [--offline] [--target <triple>] [--release] [<path>]
@@ -709,6 +725,8 @@ Flags:
   --target <triple> Target triple for cross-compilation (e.g. "aarch64-unknown-linux-gnu")
   --all-targets     Check across all canonical platform targets (lowlight check)
   --release         Optimize (-O2); bounds, division, and shift checks stay on
+  --strict-fp       Never fuse float multiply-add into FMA (on by default only in --release)
+  --native          Tune code for this machine's CPU (-mcpu=native / -march=native); not with --target
   --opt <level>     C/LLVM optimization level: 0, 1, 2, 3, s or z (default: 2 with --release, else 0)
   --cc <compiler>   C/LLVM compiler executable (default: $LOWLIGHT_CC, $CC, or clang/cc)
   --stdio           Run Language Server Protocol (LSP 3.17) over stdin/stdout

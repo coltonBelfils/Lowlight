@@ -28,7 +28,7 @@ bind main = fn(): {
 }
 `
 	want := "2\n3\nc\n-1\n-\nb#2\n1"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "optchain_boxed_self_ref", src, release)
 		if got := strings.TrimSpace(out); got != want {
 			t.Fatalf("release=%v: unexpected output:\n%s\nwant:\n%s", release, got, want)
@@ -150,7 +150,7 @@ bind main = fn(): {
 }
 `
 	want := "10:-1:30:-1\n7:-1\nalpha-beta-gamma|one,two!\ntrue:[2, 3]:[3, 4]\ntrue:[5, 6]:[6, 7]\ntrue:true:false\n[10, 99, 30]|[[1, 88], [3, 4]]"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "vec_std_core_list", src, release)
 		if got := strings.TrimSpace(out); got != want {
 			t.Fatalf("release=%v: unexpected output:\n%s\nwant:\n%s", release, got, want)
@@ -232,7 +232,7 @@ bind main = fn(): {
 	println("own_self_field_move_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "own_self_field_move", src, release)
 		if got := strings.TrimSpace(out); got != "own_self_field_move_ok" {
 			t.Fatalf("release=%v: got %q, want own_self_field_move_ok", release, got)
@@ -266,7 +266,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "borrowed_iface_copy", src, release, backend)
 			if got := strings.TrimSpace(out); got != "hello world!" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "hello world!")
@@ -297,7 +297,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "assign_or_guard_opt", src, release, backend)
 			if got := strings.TrimSpace(out); got != "17:-1:23:-2" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "17:-1:23:-2")
@@ -325,7 +325,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "prim_to_string", src, release, backend)
 			if got := strings.TrimSpace(out); got != "42:true:99:3.5:A" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "42:true:99:3.5:A")
@@ -359,7 +359,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "bool_i1_cast", src, release, backend)
 			if got := strings.TrimSpace(out); got != "9:true" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "9:true")
@@ -392,7 +392,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "diverging_assign", src, release, backend)
 			if got := strings.TrimSpace(out); got != "42:5:77:13" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "42:5:77:13")
@@ -434,7 +434,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "alignment_llvm", src, release, backend)
 			if got := strings.TrimSpace(out); got != "7:-123:3:9001:44:30:55:9" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "7:-123:3:9001:44:30:55:9")
@@ -459,7 +459,7 @@ bind main = fn(): {
 `
 	var expected string
 	for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := strings.TrimSpace(runInlineStrictBackend(t, "float_modulo", src, release, backend))
 			if expected == "" {
 				expected = out
@@ -498,7 +498,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "match_neg_zero", src, release, backend)
 			if got := strings.TrimSpace(out); got != "111:111:333:444:444:555" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "111:111:333:444:444:555")
@@ -536,7 +536,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "multi_match_ownership", src, release, backend)
 			if got := strings.TrimSpace(out); got != "alpha:beta|alpha:beta" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "alpha:beta|alpha:beta")
@@ -577,7 +577,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "opt_chain_callable_field", src, release, backend)
 			if got := strings.TrimSpace(out); got != "17:14:107|-1:-2:-3" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "17:14:107|-1:-2:-3")
@@ -621,7 +621,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "implements_nested_self", src, release, backend)
 			if got := strings.TrimSpace(out); got != "true:false" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "true:false")
@@ -652,7 +652,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "boxed_optional_temp_leak", src, release, backend)
 			if got := strings.TrimSpace(out); got != "980" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "980")
@@ -692,7 +692,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "boxed_optional_resource", src, release, backend)
 			if got := strings.TrimSpace(out); got != "a->b:hello:temp_9" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "a->b:hello:temp_9")
@@ -713,7 +713,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "extern_mut_param", src, release, backend)
 			if got := strings.TrimSpace(out); got != "3:75" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "3:75")
@@ -740,7 +740,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "extern_libc_collision", src, release, backend)
 			if got := strings.TrimSpace(out); got != "5:true:true" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "5:true:true")
@@ -779,7 +779,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			out := runInlineStrictBackend(t, "derive_diagnostics", src, release, backend)
 			if got := strings.TrimSpace(out); got != "Good:ok|Good:ok" {
 				t.Fatalf("backend=%s release=%v: got %q, want %q", backend, release, got, "Good:ok|Good:ok")

@@ -124,7 +124,7 @@ bind main = fn(): {
     println("math_nan_inf_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "std_math_nan_inf", src, release)
 		if strings.TrimSpace(out) != "math_nan_inf_ok" {
 			t.Fatalf("[release=%v] unexpected stdout: %q", release, out)
@@ -179,7 +179,7 @@ bind main = fn(): {
     println("fs_os_edge_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "std_fs_exists_mkdir_p", src, release)
 		if strings.TrimSpace(out) != "fs_os_edge_ok" {
 			t.Fatalf("[release=%v] unexpected stdout: %q", release, out)
@@ -217,7 +217,7 @@ func TestCoreReadFileNonSeekable(t *testing.T) {
 	}
 
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			name := fmt.Sprintf("%s_release_%v", backend, release)
 			t.Run(name, func(t *testing.T) {
 				subTmp := t.TempDir()

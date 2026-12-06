@@ -141,7 +141,7 @@ bind main = fn(): {
 	println("static_baking_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "comptime_static_baking", src, release)
 		if got := strings.TrimSpace(out); got != "static_baking_ok" {
 			t.Fatalf("release=%v: got %q, want %q", release, got, "static_baking_ok")

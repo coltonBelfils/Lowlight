@@ -46,6 +46,11 @@ type Program struct {
 
 	// Release enables release optimizations (--release) while preserving deterministic bounds/shift traps.
 	Release bool
+
+	// FPContract lets the backend fuse a float multiply and add into one fused multiply-add
+	// (LLVM `contract` flags), matching C11's -ffp-contract=on. Set for --release builds
+	// unless --strict-fp asks for IEEE-exact separate rounding.
+	FPContract bool
 }
 
 // StaticThunk records a top-level static function referenced as a first-class closure value.

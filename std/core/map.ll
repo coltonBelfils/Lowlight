@@ -402,6 +402,28 @@ const Map[K, V].copy = fn(self) Map[K, V]: {
 	out
 }
 
+// `a + b` merges two maps (satisfies [`Addable`]): a new map with copies of every entry of `a`,
+// then every entry of `b`. On a key present in both, `b`'s value wins (the key keeps `a`'s
+// position). Neither operand changes.
+const Map[K, V].add = fn(self, other: Map[K, V]) Map[K, V]: {
+	let out = self.copy()
+	out += other
+	out
+}
+
+// `a += b` inserts a copy of every entry of `other` into `self` (satisfies [`AddAssignable`]).
+// On a key present in both, `other`'s value replaces `self`'s.
+const Map[K, V].add_assign = fn(&self, other: Map[K, V]): {
+	let i = 0
+	for(i < other.ent_len): {
+		unsafe {
+			if(other.entries[i].alive):
+				self.insert(other.entries[i].key.copy(), other.entries[i].val.copy())
+		}
+		i += 1
+	}
+}
+
 // Formats the map as `"#[k1: v1, k2: v2, ...]"`.
 const Map[K, V].to_string = fn(self) string: {
 	let out = "#["
@@ -586,6 +608,37 @@ bind test_map_in_place_rehash_low_load = fn(): {
 	assert(m.buck_cap == 16, "buck_cap stays 16 at low load")
 	assert(compactions >= 3, "tombstones compacted in place multiple times")
 	assert(m.ent_len <= 11, "ent_len bounded by load factor")
+}
+
+@test("Map[K, V] + merges and += inserts copies, right side winning on shared keys")
+bind test_map_add_operators = fn(): {
+	let a = #["x": 1, "y": 2]
+	let b = #["y": 20, "z": 30]
+	let m = a + b
+	assert(
+		m.to_string() == "#[x: 1, y: 20, z: 30]",
+		"+ merges; right side wins, key keeps left position",
+	)
+	assert(a.must_get("y") == 2 and b.len() == 2, "+ leaves operands unchanged")
+	a += b
+	a += #["w": 0]
+	assert(
+		a.len() == 4 and a.must_get("y") == 20 and a.must_get("w") == 0,
+		"+= inserts and overwrites",
+	)
+	let empty: #[string: int] = #[]
+	assert(
+		(empty + empty).is_empty() and (empty + b).len() == 2 and (b + empty).must_get("z") == 30,
+		"empty operands",
+	)
+
+	let names = #["k" + "": "v1" + ""]
+	let other = #["k" + "": "v2" + "", "j" + "": "v3" + ""]
+	names += other
+	assert(
+		names.must_get("k") == "v2" and names.len() == 2 and other.len() == 2,
+		"Resource keys and values",
+	)
 }
 
 @test("Map[K, V] get_or_insert, update, with, entries, and push moving its entry")

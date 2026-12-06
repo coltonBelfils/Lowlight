@@ -83,7 +83,9 @@ bind _query_local_tz = fn(epoch_sec: int) _LocalTzInfo: {
 
 // Signed elapsed nanosecond span.
 //
-// Implements [`Printable`].
+// Implements [`Printable`], [`Equatable`], [`Comparable`], [`Hashable`], [`Addable`] (`a + b`), and
+// [`AddAssignable`] (`a += b`).
+@derive(Equatable, Comparable, Hashable)
 define Duration struct [
 	// Signed duration magnitude in nanoseconds.
 	nanos: int
@@ -113,6 +115,17 @@ const Duration.to_millis = fn(self) float: float(self.nanos) / 1000000.0
 // Converts the duration to floating-point seconds.
 const Duration.to_secs = fn(self) float: float(self.nanos) / 1000000000.0
 
+// Returns the sum of two durations (satisfies [`Addable`]): `a + b`.
+const Duration.add = fn(self, other: Duration) Duration: Duration[nanos: self.nanos + other.nanos]
+
+// Adds `other` to this duration in place (satisfies [`AddAssignable`]): `a += b`.
+const Duration.add_assign = fn(&self, other: Duration): {
+	self.nanos += other.nanos
+}
+
+// Returns `self - other`.
+const Duration.sub = fn(self, other: Duration) Duration: Duration[nanos: self.nanos - other.nanos]
+
 // Formats the duration automatically using `ns`, `µs`, `ms`, or `s` units.
 const Duration.to_string = fn(self) string: {
 	let sign = if(self.nanos < 0): "-" else: ""
@@ -133,6 +146,11 @@ const Duration.to_string = fn(self) string: {
 // let _ = sleep_ms(5)
 // let elapsed = start.elapsed()
 // ```
+//
+// Implements [`Equatable`], [`Comparable`] (earlier instants are smaller), and [`Hashable`].
+// Instants only compare meaningfully within one process; [`Instant.add_duration`],
+// [`Instant.sub_duration`], and [`Instant.since`] do the arithmetic.
+@derive(Equatable, Comparable, Hashable)
 define Instant struct [
 	// Monotonic timestamp in nanoseconds.
 	nanos: int
@@ -158,6 +176,16 @@ bind Instant.elapsed_nanos = fn(self) int: {
 	let d = self.elapsed()
 	d.to_nanos()
 }
+
+// Returns the instant `d` after this one.
+const Instant.add_duration = fn(self, d: Duration) Instant: Instant[nanos: self.nanos + d.nanos]
+
+// Returns the instant `d` before this one.
+const Instant.sub_duration = fn(self, d: Duration) Instant: Instant[nanos: self.nanos - d.nanos]
+
+// Returns the signed [`Duration`] from `earlier` to this instant (`self - earlier`).
+const Instant.since = fn(self, earlier: Instant) Duration:
+	Duration[nanos: self.nanos - earlier.nanos]
 
 // Returns the raw current monotonic clock value in nanoseconds.
 bind now_nanos = fn() int: _monotonic_nanos()
@@ -292,6 +320,9 @@ const format_tz_offset = fn(offset_secs: int, with_colon: bool) string: {
 // let dt = DateTime.must_new(2026, 1, 15, 9, 30, 0, false)
 // assert(dt.to_date_only() == "2026-01-15")
 // ```
+//
+// Implements [`Equatable`], [`Comparable`], and [`Hashable`] by instant: values in different
+// zones that name the same moment are equal.
 @derive(Copyable)
 define DateTime struct [
 	// Full calendar year (e.g. `2026`).
@@ -1093,6 +1124,23 @@ const DateTime.to_time_string = fn(self) string: self.to_time_only()
 // Formats this [`DateTime`] in [`RFC2822`] email layout (`"Mon, 02 Jan 2006 15:04:05 -0700"`).
 const DateTime.to_rfc2822 = fn(self) string: self.to_rfc1123z()
 
+// Reports whether `self` and `other` are the same instant (satisfies [`Equatable`]). The zone is
+// ignored: 12:00 UTC equals 13:00 at offset +01:00.
+const DateTime.eq = fn(self, other: DateTime) bool:
+	self.unix_secs == other.unix_secs and self.nanosecond == other.nanosecond
+
+// Orders by instant, earlier first (satisfies [`Comparable`]), ignoring the zone like
+// [`DateTime.eq`].
+const DateTime.cmp = fn(self, other: DateTime) int: {
+	if(self.unix_secs != other.unix_secs): func <- if(self.unix_secs < other.unix_secs): -1 else: 1
+	if(self.nanosecond == other.nanosecond): 0
+	else if(self.nanosecond < other.nanosecond): -1
+	else: 1
+}
+
+// Hashes the instant (satisfies [`Hashable`]); equal [`DateTime`]s in different zones hash alike.
+const DateTime.hash = fn(self) u64: self.unix_secs.hash() * u64(31) ^ self.nanosecond.hash()
+
 // Returns `self` shifted by `dsec` seconds plus `dnano` nanoseconds (`|dnano| < 1e9`), keeping
 // the same zone semantics (host local time, UTC, or the parsed fixed offset).
 bind DateTime._shift = fn(self, dsec: int, dnano: int) DateTime: {
@@ -1261,6 +1309,53 @@ bind test_time_duration = fn(): {
 	assert(d_s.to_secs() == 1.5, "duration to_secs")
 
 	assert(Duration.from_nanos(50).to_string() == "50 ns", "duration string ns")
+}
+
+@test("time Duration, Instant, and DateTime equality, ordering, map keys, and + / -")
+bind test_time_operators = fn(): {
+	let a = Duration.from_secs(1.0)
+	let b = Duration.from_millis(500.0)
+	assert(a + b == Duration.from_millis(1500.0), "Duration +")
+	assert(a.sub(b) == b and b.sub(a).to_nanos() == -500000000, "Duration sub")
+	let acc = Duration.from_nanos(0)
+	acc += a
+	acc += b
+	assert(acc == Duration.from_secs(1.5), "Duration +=")
+	assert(
+		b < a and a > b and a >= Duration.from_secs(1.0) and b <= b.sub(Duration.from_nanos(0)) and a != b,
+		"Duration ordering",
+	)
+	let ds = #[a, b, Duration.from_secs(1.0)]
+	assert(ds.len() == 2, "Duration as a Set element")
+
+	let t0 = Instant[nanos: 1000]
+	let t1 = t0.add_duration(Duration.from_nanos(250))
+	assert(
+		t1.nanos == 1250 and t1.sub_duration(Duration.from_nanos(250)) == t0,
+		"Instant +/- duration",
+	)
+	assert(
+		t1.since(t0) == Duration.from_nanos(250) and t0.since(t1).to_nanos() == -250,
+		"Instant since",
+	)
+	assert(t0 < t1 and t1 > t0 and t0 == Instant[nanos: 1000], "Instant ordering")
+	let seen = #[t0: "start"]
+	assert(seen.must_get(Instant[nanos: 1000]) == "start", "Instant as a Map key")
+
+	let utc = DateTime.must_new(2026, 3, 1, 12, 0, 0, false)
+	let later = utc.add_duration(Duration.from_secs(90.0))
+	assert(
+		later > utc and utc < later and later.sub_duration(Duration.from_secs(90.0)) == utc,
+		"DateTime + / - and ordering",
+	)
+	let plus_one = "2026-03-01T13:00:00+01:00".to_datetime() ?? panic("parse offset")
+	assert(plus_one == utc and plus_one.hour == 13, "same instant in another zone is equal")
+	assert(plus_one.hash() == utc.hash() and plus_one.cmp(utc) == 0, "hash and cmp agree with eq")
+	let nano = utc.add_duration(Duration.from_nanos(1))
+	assert(nano != utc and nano > utc and utc.cmp(nano) == -1, "nanosecond precision")
+	let by_time = #[utc.copy(): 1]
+	by_time.insert(plus_one.copy(), 2)
+	assert(by_time.len() == 1 and by_time.must_get(utc) == 2, "DateTime as a Map key")
 }
 
 @test("time Instant and monotonic clock")

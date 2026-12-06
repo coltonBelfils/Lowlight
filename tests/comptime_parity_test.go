@@ -82,7 +82,7 @@ bind main = fn(): {
 }
 `
 	want := "15|123:hi!|0.3|0.333333|0.5|inf|nan|8:é:[0, -1, 20, -3, 40, -5]|30:4:1:2\n[5, 1, 4, 2, 3]|[1, 2, 3, 4, 5]|[5, 4, 3, 2, 1]|[fig, pear, apple]\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "comptime_parity", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
@@ -169,7 +169,7 @@ bind main = fn(): {
 }
 `
 	want := "0.3|[two, zwei]|[one, eins]|8:8:true|io: bad|ONE:two:three:2\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "comptime_simheap_parity", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
@@ -239,7 +239,7 @@ bind main = fn(): {
 }
 `
 	want := "64:8:64bit:56:100:7:X:a b|-15:Y:a_b\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "comptime_phase4_const_generics", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
@@ -382,7 +382,7 @@ bind main = fn(): {
 }
 `
 	want := "800:400:100:37:164:164:6:106:201:34\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "comptime_phase4_local_cf", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
@@ -445,7 +445,7 @@ bind main = fn(): {
 	}
 	want := "15:5:49:99:77\n"
 	root := projectRoot(t)
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
 			var stdout, stderr bytes.Buffer
 			rc, err := driver.Run(driver.Options{
@@ -662,7 +662,7 @@ bind main = fn(): {
 		t.Fatal(err)
 	}
 	root := projectRoot(t)
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
 			var stdout, stderr bytes.Buffer
 			rc, err := driver.Run(driver.Options{
@@ -851,7 +851,7 @@ bind main = fn(): {
 		t.Fatal(err)
 	}
 	root := projectRoot(t)
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
 			var stdout, stderr bytes.Buffer
 			rc, err := driver.Run(driver.Options{
@@ -895,7 +895,7 @@ bind main = fn(): {
 		t.Fatal(err)
 	}
 	root := projectRoot(t)
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		for _, backend := range []driver.BackendKind{driver.BackendC11, driver.BackendLLVM} {
 			var stdout, stderr bytes.Buffer
 			rc, err := driver.Run(driver.Options{
@@ -1034,7 +1034,7 @@ bind main = fn(): {
 }
 `
 	want := "STRASSE|όσος|true|true:Z|olleh:3:305419896|0.5:1024:true|ff:true:1,234,567:hello_world|true:29:Thu, 26 Nov 2026 12:34:56 UTC|200:Not Found\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "comptime_stdlib_parity", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)
@@ -1088,7 +1088,7 @@ bind main = fn(): {
 }
 `
 	want := "other|some:none|some:42|other|str:none|str:hi|str:filled\n"
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "as_variant_optional", src, release)
 		if got != want {
 			t.Fatalf("release=%v mismatch:\ngot:\n%s\nwant:\n%s", release, got, want)

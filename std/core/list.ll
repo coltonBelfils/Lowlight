@@ -471,6 +471,19 @@ const List[T].copy = fn(self) List[T]: {
 	]
 }
 
+// Returns a new list holding copies of this list's elements followed by copies of `other`'s
+// (satisfies [`Addable`]): `[1, 2] + [3]` is `[1, 2, 3]`. Neither operand changes.
+const List[T].add = fn(self, other: List[T]) List[T]: {
+	let out = List[T].with_capacity(self.len + other.len)
+	out.extend(self.copy())
+	out.extend(other.copy())
+	out
+}
+
+// Appends copies of `other`'s elements to the end of this list, in order (satisfies
+// [`AddAssignable`]): `xs += ys` is `xs.extend(ys.copy())`.
+const List[T].add_assign = fn(&self, other: List[T]): self.extend(other.copy())
+
 // Returns elements `lo` up to `hi` of the list as a borrowed view that owns nothing.
 // The compiler lowers `xs[lo..hi]` to this when the slice is only borrowed, and to [`List._slice`] otherwise.
 @inline
@@ -831,6 +844,45 @@ bind test_list_fallible_and_must = fn(): {
 	assert(xs.must_remove(2) == "c", "must_remove")
 	assert(xs.must_swap_remove(0) == "z", "must_swap_remove")
 	assert(xs.join(",") == "d", "must_ forms change the list")
+}
+
+@test("List + concatenates and += appends copies (Plain and Resource)")
+bind test_list_add_operators = fn(): {
+	let a = [1, 2]
+	let b = [3]
+	let c = a + b
+	assert(c.len() == 3 and c[0] == 1 and c[2] == 3, "int list +")
+	assert(a.len() == 2 and b.len() == 1, "+ leaves both operands unchanged")
+	a += b
+	a += [4, 5]
+	assert(a.len() == 5 and a[4] == 5 and b.len() == 1, "int list +=")
+	let empty: [int] = []
+	assert(
+		(empty + empty).is_empty() and (empty + b).len() == 1 and (b + empty)[0] == 3,
+		"empty operands",
+	)
+
+	let names = ["x"]
+	let more = names + ["y", "z"]
+	names += more
+	assert(names.len() == 4 and names[3] == "z" and more.len() == 3, "string list + and +=")
+	more[0] = "changed"
+	assert(names[1] == "x", "+= copies elements rather than sharing them")
+
+	let nested = [[1], [2, 3]]
+	let joined = nested + [[4]]
+	assert(joined.len() == 3 and joined[1].len() == 2 and joined[2][0] == 4, "nested list +")
+	assert(_core_list_sum([[1], [2, 3]]).len() == 3, "List satisfies Addable in generic code")
+}
+
+bind _core_list_sum[T: Addable] = fn(xs: [T]) T: {
+	let acc = xs[0].copy()
+	let i = 1
+	for(i < xs.len()): {
+		acc += xs[i]
+		i += 1
+	}
+	acc
 }
 
 @test("List optional element get, string join, slicing, and contains")

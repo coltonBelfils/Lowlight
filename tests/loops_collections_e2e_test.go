@@ -45,7 +45,7 @@ bind main = fn(): {
     assert(a4[2] == 7)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "stack_array_literals_positive", src, release)
 	}
 }
@@ -168,7 +168,7 @@ bind main = fn(): {
     assert(sum == 10)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "while_loop_positive", src, release)
 	}
 }
@@ -237,7 +237,7 @@ bind main = fn(): {
     assert(side_sum == 10)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "for_comprehensions_positive", src, release)
 	}
 }
@@ -353,7 +353,7 @@ bind main = fn(): {
     assert(val_pushed? == 99)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "map_entry_iteration_collection", src, release)
 	}
 }

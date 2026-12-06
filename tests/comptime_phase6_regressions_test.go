@@ -161,7 +161,7 @@ bind main = fn(): {
 	println("PHASE6_E2E_OK")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		got := runInlineStrict(t, "phase6_e2e", src, release)
 		if got != "PHASE6_E2E_OK\n" {
 			t.Fatalf("release=%v unexpected stdout: %q", release, got)

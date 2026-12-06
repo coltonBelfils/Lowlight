@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -25,6 +27,45 @@ type BuildStats struct {
 	PackageUnits   int
 	CacheHits      int
 	CacheMisses    int
+}
+
+// maxParallelCompiles bounds concurrent Phase 1 compiler processes. LOWLIGHT_JOBS
+// overrides the default of runtime.NumCPU().
+func maxParallelCompiles() int {
+	if v := strings.TrimSpace(os.Getenv("LOWLIGHT_JOBS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	if n := runtime.NumCPU(); n > 0 {
+		return n
+	}
+	return 1
+}
+
+// publishObjCacheEntry copies tmpObj into the cache at cacheObj through a temp file in
+// cacheDir and a rename, so concurrent builds never observe a partial `.o`.
+func publishObjCacheEntry(cacheDir, tmpObj, cacheObj string) bool {
+	stage, err := os.CreateTemp(cacheDir, ".tmp-obj-*.o")
+	if err != nil {
+		return false
+	}
+	stagePath := stage.Name()
+	raw, err := os.ReadFile(tmpObj)
+	if err == nil {
+		_, err = stage.Write(raw)
+	}
+	if closeErr := stage.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(stagePath, cacheObj)
+	}
+	if err != nil {
+		_ = os.Remove(stagePath)
+		return false
+	}
+	return true
 }
 
 func resolveObjCacheDir(opts Options, ctx *manifest.ProjectContext) string {
@@ -291,22 +332,36 @@ func buildTwoPhase(
 	}
 	ccVer := ccVersionFingerprint(cc)
 	extraInputs := collectObjCacheInputs(checked, compileFlags)
-	var objFiles []string
+	// Phase 1: look up every package unit, then compile the misses in parallel (bounded
+	// by maxParallelCompiles). Results keep package order, so the link line and any
+	// reported error are the same as a serial build's.
+	objFiles := make([]string, len(split.PackageUnits))
+	type missJob struct {
+		idx      int
+		pu       codegen.PackageUnit
+		cacheObj string
+	}
+	var misses []missJob
 	for idx, pu := range split.PackageUnits {
-		key := computeObjCacheKey(backend, cc, ccVer, targetKey, opts.Release, opts.effectiveOptLevel(), opts.TestMode, compileFlags, extraInputs, pu)
+		key := computeObjCacheKey(backend, cc, ccVer, targetKey, opts.Release, opts.objCacheOptKey(), opts.TestMode, compileFlags, extraInputs, pu)
 		cacheObj := filepath.Join(cacheDir, fmt.Sprintf("%s-%s.o", pu.PkgTag, key[:32]))
 		if cacheWritable {
 			if st, statErr := os.Stat(cacheObj); statErr == nil && !st.IsDir() && st.Size() > 0 {
 				stats.CacheHits++
-				objFiles = append(objFiles, cacheObj)
+				touchObjCacheEntry(cacheObj)
+				objFiles[idx] = cacheObj
 				continue
 			}
 		}
-
 		stats.CacheMisses++
+		misses = append(misses, missJob{idx: idx, pu: pu, cacheObj: cacheObj})
+	}
+
+	compileUnit := func(job missJob) (string, error) {
+		idx, pu := job.idx, job.pu
 		unitSrcPath := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_%s%s", idx, pu.PkgTag, srcExt))
 		if err := os.WriteFile(unitSrcPath, []byte(pu.Source), 0o644); err != nil {
-			return stats, fmt.Errorf("failed to write Phase 1 unit %s: %w", pu.PkgID, err)
+			return "", fmt.Errorf("failed to write Phase 1 unit %s: %w", pu.PkgID, err)
 		}
 
 		tmpObj := filepath.Join(tmpDir, fmt.Sprintf("pkg_%d_%s.o", idx, pu.PkgTag))
@@ -318,36 +373,39 @@ func buildTwoPhase(
 		cmd := exec.Command(cc, args...)
 		cmd.Stderr = &ccStderr
 		cmd.Stdout = &ccStderr
-		if runErr := cmd.Run(); runErr != nil {
-			return stats, fmt.Errorf("%s Phase 1 compilation failed for package %q (%s %s):\n%s\n%w",
+		acquireCCSlot()
+		runErr := cmd.Run()
+		releaseCCSlot()
+		if runErr != nil {
+			return "", fmt.Errorf("%s Phase 1 compilation failed for package %q (%s %s):\n%s\n%w",
 				strings.ToUpper(string(backend)), pu.PkgID, cc, strings.Join(args, " "), strings.TrimSpace(ccStderr.String()), runErr)
 		}
-
-		finalObj := tmpObj
-		if cacheWritable {
-			// Atomically populate cache entry using a temp file inside cacheDir so concurrent builds never observe partial `.o` files.
-			if stage, createErr := os.CreateTemp(cacheDir, ".tmp-obj-*.o"); createErr == nil {
-				stagePath := stage.Name()
-				rawObj, readErr := os.ReadFile(tmpObj)
-				if readErr == nil {
-					_, writeErr := stage.Write(rawObj)
-					closeErr := stage.Close()
-					if writeErr == nil && closeErr == nil {
-						if renErr := os.Rename(stagePath, cacheObj); renErr == nil {
-							finalObj = cacheObj
-						} else {
-							_ = os.Remove(stagePath)
-						}
-					} else {
-						_ = os.Remove(stagePath)
-					}
-				} else {
-					_ = stage.Close()
-					_ = os.Remove(stagePath)
-				}
-			}
+		if cacheWritable && publishObjCacheEntry(cacheDir, tmpObj, job.cacheObj) {
+			return job.cacheObj, nil
 		}
-		objFiles = append(objFiles, finalObj)
+		return tmpObj, nil
+	}
+
+	errs := make([]error, len(split.PackageUnits))
+	sem := make(chan struct{}, maxParallelCompiles())
+	var wg sync.WaitGroup
+	for _, job := range misses {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(job missJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			objFiles[job.idx], errs[job.idx] = compileUnit(job)
+		}(job)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return stats, err
+		}
+	}
+	if cacheWritable {
+		evictObjCache(cacheDir, objCacheBudget(opts), objFiles)
 	}
 
 	// Phase 2: Compile shared specialization/runtime/entry link unit and link with cached Phase 1 `.o` objects.

@@ -75,6 +75,15 @@ type llvmEmitter struct {
 	constArrCounter int
 }
 
+// fpFlags returns the fast-math flags for float add/sub/mul: `contract ` when the program
+// allows fused multiply-add (release builds without --strict-fp), else nothing.
+func (g *llvmEmitter) fpFlags() string {
+	if g.prog != nil && g.prog.FPContract {
+		return "contract "
+	}
+	return ""
+}
+
 func newLLVMEmitter(prog *ir.Program) *llvmEmitter {
 	funcSet := make(map[string]bool)
 	for _, fn := range prog.Funcs {
@@ -2935,7 +2944,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 	switch op {
 	case token.Plus:
 		if isFloat {
-			g.indentLine(1, "%s = fadd %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fadd %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = add %s %s, %s", r, tyStr, lVal, rVal)
 		}
@@ -2943,7 +2952,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 
 	case token.Minus:
 		if isFloat {
-			g.indentLine(1, "%s = fsub %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fsub %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = sub %s %s, %s", r, tyStr, lVal, rVal)
 		}
@@ -2951,7 +2960,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 
 	case token.Star:
 		if isFloat {
-			g.indentLine(1, "%s = fmul %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fmul %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = mul %s %s, %s", r, tyStr, lVal, rVal)
 		}

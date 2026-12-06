@@ -456,46 +456,61 @@ func runTestsJSON(opts Options, candidates []testListTarget, target manifest.Tar
 	var totalPassed, totalFailed, totalTests, totalPackages int
 	anyFailed := false
 
+	var runnable []testListTarget
 	for _, cand := range candidates {
-		if !cand.isDir && opts.SrcOverride == "" && !fileMayHaveTests(cand.path) {
-			continue
+		if cand.isDir || opts.SrcOverride != "" || fileMayHaveTests(cand.path) {
+			runnable = append(runnable, cand)
 		}
-
+	}
+	jobs := maxParallelCompiles()
+	type unitResult struct {
+		p, f, t, code int
+		err           error
+	}
+	results := make([]unitResult, len(runnable))
+	// Packages build and run in parallel; each one's events are buffered and replayed in
+	// candidate order, so the NDJSON stream matches a serial run.
+	runOrdered(len(runnable), jobs, stdout, stderr, func(i int, out *unitOutput) {
+		cand := runnable[i]
 		discovered := discoverTestsInCandidate(opts, cand, target, baseDir, filterRe)
-
 		unitOpts := opts
 		unitOpts.EntryPath = cand.path
 		unitOpts.Targets = nil
 		unitOpts.Package = ""
 		unitOpts.Workspace = false
 		unitOpts.ManifestCtx = nil
-
-		p, f, t, code, runErr := runSingleTestJSON(unitOpts, cand.path, discovered, baseDir, stdout, stderr)
-		if runErr != nil {
-			if errors.Is(runErr, ErrNoTests) {
-				continue
-			}
+		unitOpts.noStdin = len(runnable) > 1 && jobs > 1
+		var r unitResult
+		r.p, r.f, r.t, r.code, r.err = runSingleTestJSON(unitOpts, cand.path, discovered, baseDir, &out.stdout, &out.stderr)
+		if r.err != nil && !errors.Is(r.err, ErrNoTests) {
 			absCand, _ := filepath.Abs(cand.path)
-			anyFailed = true
-			totalPackages++
-			totalFailed++
-			emitTestJSONEvent(stdout, TestEvent{
+			emitTestJSONEvent(&out.stdout, TestEvent{
 				Event:   "build_error",
 				Package: relativeToBase(absCand, baseDir),
 				File:    filepath.ToSlash(absCand),
-				Message: runErr.Error(),
+				Message: r.err.Error(),
 			})
-			continue
 		}
-
+		results[i] = r
+	}, func(i int) {
+		r := results[i]
+		if r.err != nil {
+			if errors.Is(r.err, ErrNoTests) {
+				return
+			}
+			anyFailed = true
+			totalPackages++
+			totalFailed++
+			return
+		}
 		totalPackages++
-		totalPassed += p
-		totalFailed += f
-		totalTests += t
-		if code != 0 || f > 0 {
+		totalPassed += r.p
+		totalFailed += r.f
+		totalTests += r.t
+		if r.code != 0 || r.f > 0 {
 			anyFailed = true
 		}
-	}
+	})
 
 	emitTestJSONEvent(stdout, TestEvent{
 		Event:    "summary",
@@ -556,7 +571,9 @@ func runSingleTestJSON(
 	} else {
 		cmd.Stderr = os.Stderr
 	}
-	cmd.Stdin = os.Stdin
+	if !opts.noStdin {
+		cmd.Stdin = os.Stdin
+	}
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}

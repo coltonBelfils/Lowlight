@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,8 @@ type Options struct {
 	Backend       BackendKind // Target backend: "llvm" (default) or "c11"
 	Release       bool
 	ReleaseSet    bool   // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	StrictFP      bool   // --strict-fp: never fuse float multiply-add, even in --release (-ffp-contract=off)
+	Native        bool   // Tune for the build machine's CPU (--native: -mcpu=native on arm64, else -march=native)
 	OptLevel      string // Optional C/LLVM optimization level from --opt: "0", "1", "2", "3", "s" or "z" (empty: -O2 with --release, else -O0)
 	ExtraCFlags   []string
 	Env           []string  // Optional extra environment variables when running
@@ -61,7 +64,12 @@ type Options struct {
 	Offline       bool      // Disallow any network access (`--offline`)
 	CacheRoot     string    // Optional override for dependency/object cache directory
 	NoIncremental bool      // Disable two-phase per-package `.o` incremental caching
-	ManifestCtx   *manifest.ProjectContext
+	// ObjCacheMaxBytes caps the incremental object cache; LRU entries beyond it are evicted
+	// after each build. 0 uses LOWLIGHT_OBJ_CACHE_MAX_MB or 2 GiB; negative disables eviction.
+	ObjCacheMaxBytes int64
+
+	noStdin     bool // Test binaries run in parallel get no stdin
+	ManifestCtx *manifest.ProjectContext
 }
 
 // ValidOptLevel reports whether level is accepted by --opt.
@@ -91,7 +99,39 @@ func (o Options) optArgs() []string {
 	if !o.Release {
 		a = append(a, "-g")
 	}
-	return append(a, "-O"+o.effectiveOptLevel())
+	a = append(a, "-O"+o.effectiveOptLevel())
+	if o.StrictFP {
+		a = append(a, "-ffp-contract=off")
+	}
+	if o.Native {
+		a = append(a, nativeCPUFlag(runtime.GOARCH))
+	}
+	return a
+}
+
+// nativeCPUFlag returns the clang flag that targets the host CPU. AArch64 clang only
+// accepts -mcpu=native reliably; x86 and others use -march=native.
+func nativeCPUFlag(goarch string) string {
+	if goarch == "arm64" {
+		return "-mcpu=native"
+	}
+	return "-march=native"
+}
+
+// fpContract reports whether float multiply-add may be fused: release builds, unless --strict-fp.
+func (o Options) fpContract() bool { return o.Release && !o.StrictFP }
+
+// objCacheOptKey folds every flag from optArgs that is not otherwise hashed into the
+// incremental object cache key.
+func (o Options) objCacheOptKey() string {
+	k := o.effectiveOptLevel()
+	if o.Native {
+		k += "+native"
+	}
+	if o.StrictFP {
+		k += "+strictfp"
+	}
+	return k
 }
 
 func (o Options) warnOut() io.Writer {
@@ -463,6 +503,7 @@ func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
 	}
@@ -488,6 +529,7 @@ func EmitLLVM(opts Options) (string, *sema.CheckedProgram, error) {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
 	}
@@ -608,6 +650,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 	}
 
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
 	}
@@ -730,6 +773,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 	}
 
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
 	}
@@ -830,7 +874,9 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 	} else {
 		cmd.Stderr = os.Stderr
 	}
-	cmd.Stdin = os.Stdin
+	if !opts.noStdin {
+		cmd.Stdin = os.Stdin
+	}
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}
@@ -1006,42 +1052,50 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 
 	reSummary := regexp.MustCompile(`Test results: (\d+) passed, (\d+) failed \(total (\d+)\)`)
 
+	var runnable []testCandidate
 	for _, cand := range candidates {
-		if !cand.isDir && !fileMayHaveTests(cand.path) {
-			continue
+		if cand.isDir || fileMayHaveTests(cand.path) {
+			runnable = append(runnable, cand)
 		}
-
+	}
+	jobs := maxParallelCompiles()
+	type unitResult struct {
+		code    int
+		err     error
+		summary string
+	}
+	results := make([]unitResult, len(runnable))
+	// Package test binaries build and run in parallel; each one's output is buffered and
+	// replayed in candidate order, so text output matches a serial run.
+	runOrdered(len(runnable), jobs, stdout, stderr, func(i int, out *unitOutput) {
+		cand := runnable[i]
 		unitOpts := opts
 		unitOpts.EntryPath = cand.path
 		unitOpts.Targets = nil
 		unitOpts.Package = ""
 		unitOpts.Workspace = false
 		unitOpts.ManifestCtx = nil
-
-		var buf bytes.Buffer
-		var outWriter io.Writer = &buf
-		if stdout != nil {
-			outWriter = io.MultiWriter(stdout, &buf)
+		unitOpts.WarnWriter = nil
+		unitOpts.noStdin = len(runnable) > 1 && jobs > 1
+		code, err := runSingleTest(unitOpts, &out.stdout, &out.stderr)
+		if err != nil && !errors.Is(err, ErrNoTests) {
+			fmt.Fprintf(&out.stderr, "error testing %s: %v\n", cand.path, err)
 		}
-
-		code, err := runSingleTest(unitOpts, outWriter, stderr)
-		if err != nil {
-			if errors.Is(err, ErrNoTests) {
-				continue
+		results[i] = unitResult{code: code, err: err, summary: out.stdout.String()}
+	}, func(i int) {
+		r := results[i]
+		results[i].summary = ""
+		if r.err != nil {
+			if !errors.Is(r.err, ErrNoTests) {
+				anyFailed = true
 			}
-			anyFailed = true
-			if stderr != nil {
-				fmt.Fprintf(stderr, "error testing %s: %v\n", cand.path, err)
-			}
-			continue
+			return
 		}
-
 		totalTargetsTested++
-		if code != 0 {
+		if r.code != 0 {
 			anyFailed = true
 		}
-
-		m := reSummary.FindStringSubmatch(buf.String())
+		m := reSummary.FindStringSubmatch(r.summary)
 		if len(m) == 4 {
 			p, _ := strconv.Atoi(m[1])
 			f, _ := strconv.Atoi(m[2])
@@ -1050,7 +1104,7 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 			totalFailed += f
 			totalTests += t
 		}
-	}
+	})
 
 	if totalTargetsTested == 0 {
 		if anyFailed {

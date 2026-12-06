@@ -1183,7 +1183,13 @@ bind test_net_socketpair_bidirectional = fn(): {
 
 @test("net TcpListener ephemeral port binding and teardown")
 bind test_net_listener_bind_and_port = fn(): {
-	let l = TcpListener.listen("127.0.0.1", 0): default panic
+	// A sandbox that forbids binding sockets reports EPERM: nothing below can run there.
+	let l = TcpListener.listen("127.0.0.1", 0):
+		when err(e): {
+			if(e.has_code("EPERM")): func <-
+			panic(e.message())
+		}
+		default panic
 
 	let bound_p = l.port()
 	assert(bound_p > 0, "ephemeral port is positive integer")

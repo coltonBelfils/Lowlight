@@ -273,7 +273,7 @@ bind main = fn(): {
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			got := runInlineStrictBackend(t, "phase8_e2e", src, release, backend)
 			if got != "PHASE8_E2E_OK\n" {
 				t.Fatalf("backend=%s release=%v unexpected stdout: %q", backend, release, got)
