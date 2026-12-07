@@ -9,7 +9,7 @@ import (
 
 const CurrentLockVersion = 1
 
-// LockPackage represents one `[[package]]` entry in `lowlight.lock` (`SPECIFICATION.md §12.3`).
+// LockPackage represents one `[[package]]` entry in `lowlight.lock` (`SPECIFICATION.md §14.4`).
 type LockPackage struct {
 	Name         string
 	Version      string
@@ -67,6 +67,14 @@ func ParseLockfile(path, raw string) (*Lockfile, error) {
 			if lp.Name == "" {
 				return nil, fmt.Errorf("%s: [[package]] entry missing `name`", path)
 			}
+			if !IsValidPackageName(lp.Name) || lp.Name == "std" {
+				return nil, fmt.Errorf("%s: locked package has invalid name %q", path, lp.Name)
+			}
+			for _, dep := range lp.Dependencies {
+				if !IsValidPackageName(dep) || dep == "std" {
+					return nil, fmt.Errorf("%s: locked package %q has invalid dependency name %q", path, lp.Name, dep)
+				}
+			}
 			if lp.URL != "" && !IsValidSHA256Hash(lp.Hash) {
 				return nil, fmt.Errorf("%s: locked package %q missing valid sha256 `hash`", path, lp.Name)
 			}
@@ -108,7 +116,7 @@ func (lf *Lockfile) FindByName(name string) (LockPackage, bool) {
 	return LockPackage{}, false
 }
 
-// Format renders `lowlight.lock` in deterministic TOML format (`SPECIFICATION.md §12.3`).
+// Format renders `lowlight.lock` in deterministic TOML format (`SPECIFICATION.md §14.4`).
 func (lf *Lockfile) Format() string {
 	lf.Sort()
 	var sb strings.Builder
@@ -150,7 +158,7 @@ func WriteLockfile(path string, lf *Lockfile) error {
 	return os.WriteFile(path, []byte(lf.Format()), 0o644)
 }
 
-// IndexVersion represents one `[versions."<semver>"]` release entry in a decentralized static index (`SPECIFICATION.md §12.4`).
+// IndexVersion represents one `[versions."<semver>"]` release entry in a decentralized static index (`SPECIFICATION.md §14.5`).
 type IndexVersion struct {
 	Version      SemVer
 	URL          string
@@ -171,7 +179,7 @@ type StaticIndex struct {
 	Versions    map[string]IndexVersion
 }
 
-// ParseStaticIndex parses and validates a static TOML package index (`SPECIFICATION.md §12.4`).
+// ParseStaticIndex parses and validates a static TOML package index (`SPECIFICATION.md §14.5`).
 func ParseStaticIndex(source, raw string) (*StaticIndex, error) {
 	tbl, err := ParseTOML(raw)
 	if err != nil {
@@ -272,7 +280,7 @@ func (iv IndexVersion) EffectiveDeps(target TargetInfo) map[string]DepSpec {
 }
 
 // SelectMinimalVersion performs Minimal Version Selection (MVS) across all constraints:
-// picks the smallest non-yanked version satisfying every constraint (`SPECIFICATION.md §12.5`).
+// picks the smallest non-yanked version satisfying every constraint (`SPECIFICATION.md §14.6`).
 func (idx *StaticIndex) SelectMinimalVersion(constraints []VersionConstraint, allowYankedVersion string) (IndexVersion, bool) {
 	var cands []IndexVersion
 	for _, iv := range idx.Versions {

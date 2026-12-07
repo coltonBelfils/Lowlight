@@ -273,12 +273,13 @@ bind _exec_result = fn(out: own string, status: int) ExecResult:
 // Fails if the shell can't be started at all (for example, no processes or file descriptors
 // are left), with the OS's description.
 bind exec = fn(cmd: string) Result[ExecResult]: {
+	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
 		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let stream = unsafe _os_popen(cmd.c_str(), "r".c_str())
+		let stream = unsafe _os_popen(cmd_z.c_str(), "r".c_str())
 		if(unsafe (stream == null_ptr[u8]())):
 			func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		let out_str = ""
@@ -326,12 +327,13 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 // # Errors
 // Fails if the shell can't be started, with the OS's description.
 bind system_run = fn(cmd: string) Result[int]: {
+	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
 		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let status = _decode_wait_status(int(unsafe _os_system(cmd.c_str())))
+		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
 		if(status < 0): func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		value(if(status >= 256): -1 else: status)
 	} else: {
@@ -346,12 +348,13 @@ bind system_run = fn(cmd: string) Result[int]: {
 // # Errors
 // Fails if the shell can't be started, with the OS's description.
 bind system_run_status = fn(cmd: string) Result[ExecResult]: {
+	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
 		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let status = _decode_wait_status(int(unsafe _os_system(cmd.c_str())))
+		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
 		if(status < 0): func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		value(_exec_result("", status))
 	} else: {
@@ -364,14 +367,16 @@ bind system_run_status = fn(cmd: string) Result[ExecResult]: {
 // Files and directories
 // -----------------------------------------------------------------------------
 
-// Reports whether a file or directory exists at `path`.
+// Deprecated: use `fs.exists` from `std/fs`.
+@deprecated("use fs.exists")
 bind file_exists = fn(path: string) bool: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_faccessat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 48 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 269 else: comp.compile_error("std/os: unsupported Linux architecture for faccessat")
-		unsafe syscall(sys_faccessat, -100, int(ptr_addr(path.c_str())), 0, 0, 0, 0) == 0
+		unsafe syscall(sys_faccessat, -100, int(ptr_addr(path_z.c_str())), 0, 0, 0, 0) == 0
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe _os_access(path.c_str(), i32(0)) == i32(0)
+		unsafe _os_access(path_z.c_str(), i32(0)) == i32(0)
 	} else: false
 }
 
@@ -393,6 +398,7 @@ define MkdirResult result [
 // [`MkdirResult.exists`] if anything already exists at `path`; [`MkdirResult.err`] for any other
 // failure, with the OS's description.
 bind mkdir = fn(path: string) MkdirResult: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		set_last_errno(22)
 		func <- err(error_from_errno(22, "failed to create directory \"$path\""))
@@ -400,13 +406,13 @@ bind mkdir = fn(path: string) MkdirResult: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_mkdirat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 34 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 258 else: comp.compile_error("std/os: unsupported Linux architecture for mkdirat")
-			let rc = unsafe syscall(sys_mkdirat, -100, int(ptr_addr(path.c_str())), 493, 0, 0, 0)
+			let rc = unsafe syscall(sys_mkdirat, -100, int(ptr_addr(path_z.c_str())), 493, 0, 0, 0)
 			if(rc == 0): func <- value
 			let c = -rc
 			set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _os_mkdir(path.c_str(), i32(493)) == i32(0)): func <- value
+			if(unsafe _os_mkdir(path_z.c_str(), i32(493)) == i32(0)): func <- value
 			last_errno()
 		}
 		let e = error_from_errno(code, "failed to create directory \"$path\"")
@@ -415,13 +421,14 @@ bind mkdir = fn(path: string) MkdirResult: {
 }
 
 bind _is_dir = fn(path: string) bool: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_newfstatat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 79 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 262 else: comp.compile_error("std/os: unsupported Linux architecture for newfstatat")
 		let mode_off = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 16 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 24 else: comp.compile_error("std/os: unsupported Linux architecture for stat layout")
 		unsafe {
 			let st = alloc_raw[u8](160)
-			let rc = syscall(sys_newfstatat, -100, int(ptr_addr(path.c_str())), int(ptr_addr(st)), 0, 0, 0)
+			let rc = syscall(sys_newfstatat, -100, int(ptr_addr(path_z.c_str())), int(ptr_addr(st)), 0, 0, 0)
 			let ok = rc == 0 and (int(ptr_read(ptr_cast[u32](ptr_add(st, mode_off)))) & 61440) == 16384
 			free_raw(st)
 			ok
@@ -429,7 +436,7 @@ bind _is_dir = fn(path: string) bool: {
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
 			let st = alloc_raw[u8](144)
-			let rc = _os_stat(path.c_str(), st)
+			let rc = _os_stat(path_z.c_str(), st)
 			let ok = rc == i32(0) and (int(ptr_read(ptr_cast[u16](ptr_add(st, 4)))) & 61440) == 16384
 			free_raw(st)
 			ok
@@ -845,15 +852,17 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 
 @test_only
 bind _test_symlink = fn(target: string, linkpath: string) bool: {
+	let target_z = target._nul_terminated()
+	let linkpath_z = linkpath._nul_terminated()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe (_os_test_symlink(target.c_str(), linkpath.c_str()) == i32(0))
+		unsafe (_os_test_symlink(target_z.c_str(), linkpath_z.c_str()) == i32(0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_symlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 36 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 266 else: comp.compile_error("std/os: unsupported Linux architecture for symlinkat")
 		unsafe syscall(
 			sys_symlinkat,
-			int(ptr_addr(target.c_str())),
+			int(ptr_addr(target_z.c_str())),
 			-100,
-			int(ptr_addr(linkpath.c_str())),
+			int(ptr_addr(linkpath_z.c_str())),
 			0,
 			0,
 			0,
@@ -930,11 +939,12 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 
 @test_only
 bind _test_chmod = fn(path: string, mode: int) bool: {
+	let path_z = path._nul_terminated()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe (_os_test_chmod(path.c_str(), i32(mode)) == i32(0))
+		unsafe (_os_test_chmod(path_z.c_str(), i32(mode)) == i32(0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_fchmodat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 53 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 268 else: comp.compile_error("std/os: unsupported Linux architecture for fchmodat")
-		unsafe syscall(sys_fchmodat, -100, int(ptr_addr(path.c_str())), mode, 0, 0, 0) == 0
+		unsafe syscall(sys_fchmodat, -100, int(ptr_addr(path_z.c_str())), mode, 0, 0, 0) == 0
 	} else: {
 		let _ = path.len() + mode
 		false

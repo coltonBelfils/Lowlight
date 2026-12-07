@@ -97,8 +97,8 @@ bind test_core_string_buffer = fn(): {
 	nul.push("c")
 	assert(nul.contains_byte(u8(0)), "contains_byte detects interior NUL")
 	assert(not "abc".contains_byte(u8(0)), "contains_byte is false when absent")
-	assert(core_read_file(nul) == none, "core_read_file rejects interior NUL path")
-	assert(not core_write_file(nul, "x"), "core_write_file rejects interior NUL path")
+	assert(_core_read_file(nul) == none, "core_read_file rejects interior NUL path")
+	assert(not _core_write_file(nul, "x"), "core_write_file rejects interior NUL path")
 }
 
 @test("core str_utf8_next validation and decoding")
@@ -211,43 +211,43 @@ bind test_core_sqrt = fn(): {
 	let nan_val = pos_inf - pos_inf
 
 	// Standard positive values
-	assert(core_sqrt(1.0) == 1.0, "core_sqrt(1.0)")
-	assert(core_sqrt(4.0) == 2.0, "core_sqrt(4.0)")
-	assert(core_sqrt(9.0) == 3.0, "core_sqrt(9.0)")
-	assert(core_sqrt(0.25) == 0.5, "core_sqrt(0.25)")
-	let d2 = core_sqrt(2.0) - 1.4142135623730951
+	assert(_core_sqrt(1.0) == 1.0, "core_sqrt(1.0)")
+	assert(_core_sqrt(4.0) == 2.0, "core_sqrt(4.0)")
+	assert(_core_sqrt(9.0) == 3.0, "core_sqrt(9.0)")
+	assert(_core_sqrt(0.25) == 0.5, "core_sqrt(0.25)")
+	let d2 = _core_sqrt(2.0) - 1.4142135623730951
 	assert(d2 > -1.0e-12 and d2 < 1.0e-12, "core_sqrt(2.0)")
 
 	// Extreme finite values
-	let r_big = core_sqrt(1.0e300)
+	let r_big = _core_sqrt(1.0e300)
 	let d_big = r_big - 1.0e150
 	assert(d_big > -1.0e138 and d_big < 1.0e138, "core_sqrt(1e300)")
-	let r_max = core_sqrt(1.7976931348623157e308)
+	let r_max = _core_sqrt(1.7976931348623157e308)
 	assert(r_max == r_max and r_max < pos_inf and r_max > 1.3e154, "core_sqrt(DBL_MAX)")
-	let r_sub = core_sqrt(5.0e-324)
+	let r_sub = _core_sqrt(5.0e-324)
 	assert(r_sub > 0.0 and r_sub < 1.0e-160, "core_sqrt(subnormal)")
 
 	// Signed zero preservation
 	let z = 0.0
 	let nz = -z
-	let r_pz = core_sqrt(z)
+	let r_pz = _core_sqrt(z)
 	assert(r_pz == 0.0 and 1.0 / r_pz == pos_inf, "core_sqrt(+0.0) preserves +0.0")
-	let r_nz = core_sqrt(nz)
+	let r_nz = _core_sqrt(nz)
 	assert(r_nz == 0.0 and 1.0 / r_nz == neg_inf, "core_sqrt(-0.0) preserves -0.0")
 
 	// +Inf
-	assert(core_sqrt(pos_inf) == pos_inf, "core_sqrt(+Inf) == +Inf")
+	assert(_core_sqrt(pos_inf) == pos_inf, "core_sqrt(+Inf) == +Inf")
 
 	// Negative inputs and NaN return NaN
-	let r_n1 = core_sqrt(-1.0)
+	let r_n1 = _core_sqrt(-1.0)
 	assert(not (r_n1 == r_n1), "core_sqrt(-1.0) is NaN")
-	let r_nsmall = core_sqrt(-1.0e-300)
+	let r_nsmall = _core_sqrt(-1.0e-300)
 	assert(not (r_nsmall == r_nsmall), "core_sqrt(-1e-300) is NaN")
-	let r_nbig = core_sqrt(-1.0e300)
+	let r_nbig = _core_sqrt(-1.0e300)
 	assert(not (r_nbig == r_nbig), "core_sqrt(-1e300) is NaN")
-	let r_ninf = core_sqrt(neg_inf)
+	let r_ninf = _core_sqrt(neg_inf)
 	assert(not (r_ninf == r_ninf), "core_sqrt(-Inf) is NaN")
-	let r_nan = core_sqrt(nan_val)
+	let r_nan = _core_sqrt(nan_val)
 	assert(not (r_nan == r_nan), "core_sqrt(NaN) is NaN")
 }
 

@@ -929,11 +929,21 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 }
 
 func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, file string, line int) Expr {
+	saveColPtr := func(ptrTy types.Type) Expr {
+		if _, isLoc := colPtr.(*ExprLocal); isLoc {
+			return colPtr
+		}
+		slot := fl.allocSlot("_ll_colp", ptrTy)
+		fl.assignLocal(slot, EnsureExpr(colPtr, ptrTy))
+		return NewLocalExpr(slot)
+	}
 	switch c := colTy.(type) {
 	case *types.Vector:
-		lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+		ptrTy := &types.Ptr{Elem: c}
+		cp := saveColPtr(ptrTy)
+		lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 		checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-		dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: c.Elem}, IsPtr: true}
+		dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: c.Elem}, IsPtr: true}
 		return &ExprAddrOf{
 			Place: &ExprIndex{
 				Base:  dataPtr,
@@ -957,9 +967,11 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 	case *types.Struct:
 		if c.Lang == "list" && len(c.TypeArgs) == 1 {
 			elem := c.TypeArgs[0]
-			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+			ptrTy := &types.Ptr{Elem: c}
+			cp := saveColPtr(ptrTy)
+			lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-			dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
+			dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
 			return &ExprAddrOf{
 				Place: &ExprIndex{
 					Base:  dataPtr,
@@ -971,9 +983,11 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 		}
 		if c.Lang == "array" && len(c.TypeArgs) >= 1 {
 			elem := c.TypeArgs[len(c.TypeArgs)-1]
-			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+			ptrTy := &types.Ptr{Elem: c}
+			cp := saveColPtr(ptrTy)
+			lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-			dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
+			dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
 			return &ExprAddrOf{
 				Place: &ExprIndex{
 					Base:  dataPtr,
@@ -1209,6 +1223,11 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 
 	inf := fl.info(ie)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
+	// Set when the condition borrows from a statement temporary (`if(make().opt as s)`):
+	// that temporary then lives until the whole `if` is done.
+	condBorrowsTemp := false
+	finishCondTemps := func() {}
+	defer func() { finishCondTemps() }()
 
 	if fl.bm != nil {
 		if branch, ok := fl.bm.ComptimeIfBranch[ie]; ok {
@@ -1359,6 +1378,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 				}
 			} else {
 				isBorrowedPacked := fl.isAddressable(ie.Cond) && fl.involvesPackedStruct(ie.Cond)
+				condBorrowsTemp = !isBorrowedPacked && fl.isTempProjection(ie.Cond)
 				slot := fl.allocSlot("_ll_ifbind", optTy)
 				valStr := fl.lowerRawExpr(ie.Cond, optTy, !isBorrowedPacked)
 				fl.assignLocal(slot, valStr)
@@ -1375,7 +1395,11 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 			}
 		}
 	}
-	fl.flushStmtTemps()
+	if condBorrowsTemp {
+		finishCondTemps = fl.keepStmtTempsAlive()
+	} else {
+		fl.flushStmtTemps()
+	}
 
 	fl.pushScope(inf.TargetID, exitLbl, "", resSlot, nil, false)
 	if bindHoldSlot != nil && !bindHoldSlot.Type.IsPlain() {

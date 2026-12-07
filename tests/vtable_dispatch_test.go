@@ -44,7 +44,10 @@ bind main = fn(): {
 	println("array index: ${ai.len()} ${ai.must_get(2)} ${ai.get(9) ?? -1}")
 	let ac: Containable[int] = arr
 	println("array contains: ${ac.contains(2)}")
-	// Stack arrays as Iterable are left out: [N: T].iter dangles (see ptm, filed with LOW-45).
+	let ait: Iterable[int] = arr
+	println("array iter: ${sum(ait)}")
+	let direct = arr.iter()
+	println("array direct iter: ${direct.next() ?? -1} ${direct.next() ?? -1} ${direct.next() ?? -1} ${direct.next() ?? -1}")
 
 	let l: Iterable[int] = [4, 5]
 	println("list iter: ${sum(l)}")
@@ -62,6 +65,8 @@ bind main = fn(): {
 		"string hash: true",
 		"array index: 3 3 -1",
 		"array contains: true",
+		"array iter: 6",
+		"array direct iter: 1 2 3 -1",
 		"list iter: 9",
 		"set iter: 6",
 		"map index: 1",

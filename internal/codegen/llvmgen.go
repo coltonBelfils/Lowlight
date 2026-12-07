@@ -65,6 +65,7 @@ type llvmEmitter struct {
 	entryAllocas    []string
 	declaredFns     map[string]bool
 	declaredSigs    map[string]string
+	externSigs      map[string]*types.Func // user `extern` functions, for C ABI extension attributes
 	declaredTyps    map[string]bool
 	funcSet         map[string]bool
 	helperDecls     []helperDecl
@@ -109,6 +110,7 @@ func newLLVMEmitter(prog *ir.Program) *llvmEmitter {
 		movedSlots:   make(map[string]string),
 		declaredFns:  make(map[string]bool),
 		declaredSigs: make(map[string]string),
+		externSigs:   make(map[string]*types.Func),
 		declaredTyps: make(map[string]bool),
 		funcSet:      funcSet,
 		structMap:    structMap,
@@ -374,17 +376,7 @@ func (g *llvmEmitter) emitTypeDefs() {
 		switch v := t.(type) {
 		case *types.Enum:
 			if v.IsTagged {
-				// Compute max payload size in 64-bit words (minimum 2 words = 16 bytes for pointer/int pairs)
-				maxPayloadWords := 2
-				for _, vr := range v.Variants {
-					if vr.Kind == types.VariantTuple {
-						w := (g.typeSize(vr.Payload) + 7) / 8
-						if w > maxPayloadWords {
-							maxPayloadWords = w
-						}
-					}
-				}
-				g.line("%%struct.%s = type { i32, [%d x i64] }", v.CName, maxPayloadWords)
+				g.line("%%struct.%s = type { i32, %s }", v.CName, g.taggedEnumPayloadLLVMType(v))
 			}
 		case *types.Struct:
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
@@ -498,7 +490,8 @@ func (g *llvmEmitter) typeAlign(t types.Type) int {
 			}
 			return 8
 		}
-		return 8
+		pa, _ := g.taggedEnumPayloadLayout(v)
+		return max(4, pa)
 	case *types.Struct:
 		if v.Packed {
 			return 1
@@ -648,16 +641,9 @@ func (g *llvmEmitter) typeSize(t types.Type) int {
 			}
 			return 8
 		}
-		maxPayloadWords := 2
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple {
-				w := (g.typeSize(vr.Payload) + 7) / 8
-				if w > maxPayloadWords {
-					maxPayloadWords = w
-				}
-			}
-		}
-		return 8 + maxPayloadWords*8
+		pa, ps := g.taggedEnumPayloadLayout(v)
+		al := max(4, pa)
+		return alignUp(alignUp(4, pa)+ps, al)
 	case *types.Struct:
 		if len(v.Fields) == 0 {
 			if realSt, ok := g.structMap[v.CName]; ok && len(realSt.Fields) > 0 {
@@ -1328,34 +1314,30 @@ func (g *llvmEmitter) buildLLVMStaticVal(sv *ir.StaticVal, backingDefs *[]string
 		if !en.IsTagged {
 			return nomTy, fmt.Sprintf("%d", sv.VariantVal)
 		}
-		maxPayloadWords := 2
 		var vrPayloadTy types.Type
 		for _, vr := range en.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil {
-				w := (g.typeSize(vr.Payload) + 7) / 8
-				if w > maxPayloadWords {
-					maxPayloadWords = w
-				}
-				if vr.Value == sv.VariantVal {
-					vrPayloadTy = vr.Payload
-				}
+			if vr.Kind == types.VariantTuple && vr.Payload != nil && vr.Value == sv.VariantVal {
+				vrPayloadTy = vr.Payload
 			}
 		}
+		payloadTy := g.taggedEnumPayloadLLVMType(en)
 		if sv.Payload == nil || vrPayloadTy == nil {
-			return nomTy, fmt.Sprintf("{ i32 %d, [%d x i64] zeroinitializer }", sv.VariantVal, maxPayloadWords)
+			return nomTy, fmt.Sprintf("{ i32 %d, %s zeroinitializer }", sv.VariantVal, payloadTy)
 		}
+		// Same bytes as the named type: tag, padding to the payload's offset, this variant's
+		// payload, tail padding. The [0 x iA] member keeps the global's alignment.
+		pa, _ := g.taggedEnumPayloadLayout(en)
+		off := alignUp(4, pa)
 		pTy, pVal := g.buildLLVMStaticVal(sv.Payload, backingDefs)
-		pSz := g.typeSize(vrPayloadTy)
-		maxPayloadBytes := maxPayloadWords * 8
-		rem := maxPayloadBytes - pSz
+		rem := g.typeSize(en) - off - g.typeSize(vrPayloadTy)
+		alignTy := fmt.Sprintf("[0 x i%d]", pa*8)
+		anonTy := fmt.Sprintf("{ i32, [%d x i8], %s, %s", off-4, alignTy, pTy)
+		anonVal := fmt.Sprintf("{ i32 %d, [%d x i8] zeroinitializer, %s zeroinitializer, %s %s", sv.VariantVal, off-4, alignTy, pTy, pVal)
 		if rem > 0 {
-			anonTy := fmt.Sprintf("{ i32, [4 x i8], [0 x i64], %s, [%d x i8] }", pTy, rem)
-			anonVal := fmt.Sprintf("{ i32 %d, [4 x i8] zeroinitializer, [0 x i64] zeroinitializer, %s %s, [%d x i8] zeroinitializer }", sv.VariantVal, pTy, pVal, rem)
-			return anonTy, anonVal
+			anonTy += fmt.Sprintf(", [%d x i8]", rem)
+			anonVal += fmt.Sprintf(", [%d x i8] zeroinitializer", rem)
 		}
-		anonTy := fmt.Sprintf("{ i32, [4 x i8], [0 x i64], %s }", pTy)
-		anonVal := fmt.Sprintf("{ i32 %d, [4 x i8] zeroinitializer, [0 x i64] zeroinitializer, %s %s }", sv.VariantVal, pTy, pVal)
-		return anonTy, anonVal
+		return anonTy + " }", anonVal + " }"
 	case sema.StaticOpt:
 		opt := effTy.(*types.Optional)
 		if opt.IsBoxed() {
@@ -1422,7 +1404,13 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	if funcIsUnitLocal(fn, g.unitMode, g.crossUnitRefs) {
 		linkage = "internal "
 	}
-	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s) {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", ")))
+	attrs := ""
+	if fn.IsAlwaysInline {
+		attrs = " alwaysinline"
+	} else if fn.IsNoInline {
+		attrs = " noinline"
+	}
+	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s)%s {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", "), attrs))
 	headerSB.WriteString("entry:\n")
 
 	var paramInitSB strings.Builder
@@ -2323,9 +2311,9 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 
 	case *ir.ExprDeref:
 		ptrVal := g.emitExpr(v.Ptr)
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Typ), ptrVal, g.lvalueAlign(v))
-		return r
+		// emitLoadAligned reads bool as a byte and tests != 0, so a pointer to a
+		// C-written bool (any nonzero byte) never yields an out-of-range i1.
+		return g.emitLoadAligned(ptrVal, v.Typ, g.lvalueAlign(v))
 
 	case *ir.ExprAddrOf:
 		return g.emitLValueAddr(v.Place)
@@ -2685,7 +2673,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.Count != nil {
 			cntVal := g.emitExpr(v.Count)
 			mulReg := g.newReg()
-			g.indentLine(1, "%s = mul i64 %s, %d", mulReg, cntVal, sz)
+			g.indentLine(1, "%s = call i64 @ll_alloc_size(i64 %s, i64 %d)", mulReg, cntVal, sz)
 			totBytes = mulReg
 		}
 		fnName := "ll_alloc"
@@ -2708,7 +2696,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.Count != nil {
 			cntVal := g.emitExpr(v.Count)
 			mulReg := g.newReg()
-			g.indentLine(1, "%s = mul i64 %s, %d", mulReg, cntVal, sz)
+			g.indentLine(1, "%s = call i64 @ll_alloc_size(i64 %s, i64 %d)", mulReg, cntVal, sz)
 			totBytes = mulReg
 		}
 		r := g.newReg()
@@ -2838,6 +2826,40 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 // Operation Emitters (Binary, Unary, Cast, Call)
 // -----------------------------------------------------------------------------
 
+// taggedEnumPayloadLayout returns the alignment and size of a tagged enum's payload union,
+// laid out like the C11 backend's `struct { int32_t tag; union { ... } data; }`: the
+// largest payload alignment (capped at 8) and the largest payload size rounded up to it.
+func (g *llvmEmitter) taggedEnumPayloadLayout(en *types.Enum) (align, size int) {
+	align = 1
+	for _, vr := range en.Variants {
+		if vr.Kind != types.VariantTuple || vr.Payload == nil {
+			continue
+		}
+		align = max(align, g.typeAlign(vr.Payload))
+		size = max(size, g.typeSize(vr.Payload))
+	}
+	align = min(align, 8)
+	return align, alignUp(size, align)
+}
+
+// taggedEnumPayloadLLVMType is the payload field of a tagged enum's struct type: an array of
+// payload-aligned integers covering the union (empty when no variant carries a payload, so
+// field 1 still exists for GEPs).
+func (g *llvmEmitter) taggedEnumPayloadLLVMType(en *types.Enum) string {
+	align, size := g.taggedEnumPayloadLayout(en)
+	if size == 0 {
+		return "[0 x i8]"
+	}
+	return fmt.Sprintf("[%d x i%d]", size/align, align*8)
+}
+
+func alignUp(n, a int) int {
+	if a <= 1 {
+		return n
+	}
+	return (n + a - 1) / a * a
+}
+
 func (g *llvmEmitter) isFloat(t types.Type) bool {
 	if prim := types.UnderlyingPrimitive(t); prim != nil {
 		return prim.Kind == types.PrimF32 || prim.Kind == types.PrimF64
@@ -2846,6 +2868,12 @@ func (g *llvmEmitter) isFloat(t types.Type) bool {
 }
 
 func (g *llvmEmitter) isUnsigned(t types.Type) bool {
+	// An untagged enum takes its signedness from its declared underlying
+	// integer type (`enum u8 [...]`), so ordering and widening casts on
+	// it must use unsigned predicates and zext.
+	if en, ok := types.UnwrapDistinct(t).(*types.Enum); ok && !en.IsTagged {
+		return en.Underlying != nil && g.isUnsigned(en.Underlying)
+	}
 	if prim := types.UnderlyingPrimitive(t); prim != nil {
 		return prim.IsUnsignedInt() || prim.Kind == types.PrimBool || prim.Kind == types.PrimChar
 	}
@@ -3461,13 +3489,29 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 	retTyStr := g.llvmType(call.Typ)
 	var argTys []string
 	var typedArgs []string
-	for _, a := range call.Args {
+	// A C callee expects narrow integer and bool arguments (and returns) extended to 32 bits
+	// by the C ABI: mark them zeroext/signext like the extern's declaration.
+	var externSig *types.Func
+	if fnRef, ok := call.Callee.(*ir.ExprFuncRef); ok {
+		externSig = g.externSigs[fnRef.Name]
+	}
+	for i, a := range call.Args {
 		aTy := g.exprLLVMType(a)
 		aVal := g.emitExpr(a)
 		argTys = append(argTys, aTy)
-		typedArgs = append(typedArgs, fmt.Sprintf("%s %s", aTy, aVal))
+		attr := ""
+		if externSig != nil && i < len(externSig.Params) && externSig.Params[i].Mode != types.ModeMut {
+			attr = cExtAttr(externSig.Params[i].Type)
+		}
+		typedArgs = append(typedArgs, fmt.Sprintf("%s%s %s", aTy, attr, aVal))
 	}
 	callSig := retTyStr + "(" + strings.Join(argTys, ", ") + ")"
+	retAttr := ""
+	if externSig != nil {
+		if a := cExtAttr(externSig.Ret); a != "" {
+			retAttr = a[1:] + " "
+		}
+	}
 
 	calleeSymbol := ""
 	variadicSigParams := ""
@@ -3501,11 +3545,34 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 	}
 	r := g.newReg()
 	if variadicSigParams != "" {
-		g.indentLine(1, "%s = call %s %s %s(%s)", r, retTyStr, variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
+		g.indentLine(1, "%s = call %s%s %s %s(%s)", r, retAttr, retTyStr, variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
 	} else {
-		g.indentLine(1, "%s = call %s %s(%s)", r, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
+		g.indentLine(1, "%s = call %s%s %s(%s)", r, retAttr, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
 	}
 	return r
+}
+
+// cExtAttr is the C ABI extension attribute (with a leading space) for a narrow integer or
+// bool parameter or return of an extern C function: clang extends them to 32 bits at the
+// call boundary, so LLVM must know which way.
+func cExtAttr(t types.Type) string {
+	prim := types.UnderlyingPrimitive(t)
+	if en, ok := types.UnwrapDistinct(t).(*types.Enum); ok && !en.IsTagged && en.Underlying != nil {
+		prim = types.UnderlyingPrimitive(en.Underlying)
+	}
+	if prim == nil {
+		return ""
+	}
+	if prim.Kind == types.PrimBool {
+		return " zeroext"
+	}
+	if prim.IsInteger() && prim.BitWidth() < 32 {
+		if prim.IsUnsignedInt() {
+			return " zeroext"
+		}
+		return " signext"
+	}
+	return ""
 }
 
 func (g *llvmEmitter) emitStaticThunks() {
@@ -3621,7 +3688,9 @@ func (g *llvmEmitter) emitVTables() {
 			g.emitValueCopyInline("%nb", "%_data.param", vt.Concrete)
 			g.indentRaw(1, "ret ptr %nb")
 		} else {
-			g.indentLine(1, "call void @ll_panic_cstr(ptr null, ptr null, i32 0)")
+			msg := g.internString("boxed interface concrete value does not support .copy()").symbol
+			file := g.internString("<vtable>").symbol
+			g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr %s, i32 0)", msg, file)
 			g.indentLine(1, "unreachable")
 		}
 		g.line("}")

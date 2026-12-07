@@ -1276,6 +1276,14 @@ func (g *cEmitter) emitFunction(fn *ir.Function) {
 	g.line("")
 }
 
+// emitPlace emits e as an lvalue, for assigning to it or taking its address.
+func (g *cEmitter) emitPlace(e ir.Expr) string {
+	if d, ok := e.(*ir.ExprDeref); ok {
+		return fmt.Sprintf("(*(%s))", g.emitExpr(d.Ptr))
+	}
+	return g.emitExpr(e)
+}
+
 func (g *cEmitter) emitExpr(e ir.Expr) string {
 	if e == nil {
 		return ""
@@ -1342,10 +1350,13 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 		idxCode := g.emitExpr(v.Index)
 		return fmt.Sprintf("(%s)[%s]", baseCode, idxCode)
 	case *ir.ExprDeref:
-		ptrCode := g.emitExpr(v.Ptr)
-		return fmt.Sprintf("(*(%s))", ptrCode)
+		if v.Typ != nil && CType(v.Typ) == "bool" {
+			// C code may have stored any nonzero byte; reading one other than 1 as a bool is UB.
+			return fmt.Sprintf("((bool)(*(const unsigned char*)(%s) != 0))", g.emitExpr(v.Ptr))
+		}
+		return g.emitPlace(v)
 	case *ir.ExprAddrOf:
-		placeCode := g.emitExpr(v.Place)
+		placeCode := g.emitPlace(v.Place)
 		return fmt.Sprintf("(&(%s))", placeCode)
 	case *ir.ExprBinary:
 		return g.emitBinaryExpr(v)
@@ -1478,11 +1489,11 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 			fn = "ll_alloc_uninit"
 		}
 		if v.Count != nil {
-			return fmt.Sprintf("((%s*)%s((%s) * (int64_t)sizeof(%s)))", CType(v.AllocType), fn, g.emitExpr(v.Count), CType(v.AllocType))
+			return fmt.Sprintf("((%s*)%s(ll_alloc_size((%s), (int64_t)sizeof(%s))))", CType(v.AllocType), fn, g.emitExpr(v.Count), CType(v.AllocType))
 		}
 		return fmt.Sprintf("((%s*)%s((int64_t)sizeof(%s)))", CType(v.AllocType), fn, CType(v.AllocType))
 	case *ir.ExprRealloc:
-		return fmt.Sprintf("((%s*)ll_realloc((void*)(%s), (%s) * (int64_t)sizeof(%s)))",
+		return fmt.Sprintf("((%s*)ll_realloc((void*)(%s), ll_alloc_size((%s), (int64_t)sizeof(%s))))",
 			CType(v.AllocType), g.emitExpr(v.Ptr), g.emitExpr(v.Count), CType(v.AllocType))
 	case *ir.ExprFree:
 		return fmt.Sprintf("ll_free(%s)", g.emitExpr(v.Ptr))
@@ -1656,7 +1667,7 @@ func (g *cEmitter) emitUnaryExpr(u *ir.ExprUnary) string {
 	case token.Star:
 		return fmt.Sprintf("(*(%s))", operand)
 	case token.Amp:
-		return fmt.Sprintf("(&(%s))", operand)
+		return fmt.Sprintf("(&(%s))", g.emitPlace(u.Operand))
 	default:
 		return fmt.Sprintf("(%s(%s))", u.Op.String(), operand)
 	}
@@ -1737,17 +1748,15 @@ func CType(t types.Type) string {
 	}
 }
 
+// unsignedCTypeForWidth returns the unsigned C type for wrapping arithmetic on a bits-wide
+// integer. Narrow widths use uint32_t: C promotes uint8_t and uint16_t operands to (signed) int,
+// so `(uint16_t)a * (uint16_t)b` could overflow int, which is undefined behaviour. Truncating
+// the uint32_t result back to the operand type keeps the right low bits.
 func unsignedCTypeForWidth(bits int) string {
-	switch bits {
-	case 8:
-		return "uint8_t"
-	case 16:
-		return "uint16_t"
-	case 32:
+	if bits <= 32 {
 		return "uint32_t"
-	default:
-		return "uint64_t"
 	}
+	return "uint64_t"
 }
 
 func formatCIntLit(val uint64, negated bool, ty types.Type) string {
@@ -1829,10 +1838,10 @@ func (g *cEmitter) emitInstrList(indent int, ins []ir.Instr) {
 	for _, in := range ins {
 		switch v := in.(type) {
 		case *ir.InstrAssign:
-			g.indentLine(indent, "%s = %s;", g.emitExpr(v.Dst), g.emitExpr(v.Expr))
+			g.indentLine(indent, "%s = %s;", g.emitPlace(v.Dst), g.emitExpr(v.Expr))
 
 		case *ir.InstrCompoundAssign:
-			g.indentLine(indent, "%s = %s;", g.emitExpr(v.Dst), g.emitExpr(v.Expr))
+			g.indentLine(indent, "%s = %s;", g.emitPlace(v.Dst), g.emitExpr(v.Expr))
 
 		case *ir.InstrExpr:
 			if v.Expr != nil {

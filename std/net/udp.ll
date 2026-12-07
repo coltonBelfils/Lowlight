@@ -40,6 +40,7 @@ bind _sockaddr_family = fn(sa: ptr[u8]) int:
 // is rejected. Returns `none` (with the
 // errno set to `EINVAL`) when nothing matches.
 bind _udp_sockaddr = fn(host: string, port: int, family: int, passive: bool) ?[u8]: {
+	let host_z = host._nul_terminated()
 	if(host.contains_byte(u8(0)) or port < 0 or port > 65535 or (host.len() == 0 and not passive)): {
 		os.set_last_errno(22)
 		func <- none
@@ -56,7 +57,7 @@ bind _udp_sockaddr = fn(host: string, port: int, family: int, passive: bool) ?[u
 		}
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host.c_str()
+		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host_z.c_str()
 		let gai_rc = unsafe _net_getaddrinfo(node_ptr, port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)

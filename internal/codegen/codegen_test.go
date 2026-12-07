@@ -260,9 +260,12 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 				"declare ptr @memmove(ptr, ptr, i32)",
 				"declare i32 @snprintf(ptr, i32, ptr, ...)",
 				"@ll_drop__vec_u8",
+				// LOW-386: string eq/cmp pass memcmp a size_t-width length.
+				"call i32 @memcmp(ptr %da, ptr %db, i32 %la_sz)",
+				"call i32 @memcmp(ptr %da, ptr %db, i32 %min_sz)",
 			},
 			llvmForbidden: []string{
-				"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64",
+				"@dlopen(", "@clock_gettime(", "@setsockopt(", "declare ptr @malloc(i64)", "declare i32 @snprintf(ptr, i64", "@memcmp(ptr %da, ptr %db, i64",
 				"@ll_vec_reserve__vec_u8", "@ll_vec_push__vec_u8", "@ll_vec_pop__vec_u8",
 				"@ll_vec_get__vec_u8", "@ll_vec_clear__vec_u8", "@ll_vec_contains__vec_u8",
 				"@ll_vec_remove__vec_u8", "@ll_vec_swap_remove__vec_u8",

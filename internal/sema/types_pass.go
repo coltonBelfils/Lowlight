@@ -376,6 +376,7 @@ func isCompNamespaceOnlyType(t types.Type) bool {
 func (a *Analyzer) lookupTypeInModule(mod *Module, moduleAlias, name string) types.Type {
 	if moduleAlias == "comp" {
 		if target, hasUserMod := mod.Aliased[moduleAlias]; hasUserMod && target != nil {
+			mod.markImportUsed(moduleAlias)
 			if !a.SamePackage(mod, target) && !IsExported(name) {
 				return nil
 			}
@@ -388,6 +389,7 @@ func (a *Analyzer) lookupTypeInModule(mod *Module, moduleAlias, name string) typ
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -426,6 +428,7 @@ func (a *Analyzer) lookupGenStructInModule(mod *Module, moduleAlias, name string
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -451,6 +454,7 @@ func (a *Analyzer) lookupGenEnumInModule(mod *Module, moduleAlias, name string) 
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -476,6 +480,7 @@ func (a *Analyzer) lookupGenInterfaceInModule(mod *Module, moduleAlias, name str
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -501,6 +506,7 @@ func (a *Analyzer) lookupTopSymbol(mod *Module, moduleAlias, name string) *Symbo
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -526,6 +532,7 @@ func (a *Analyzer) lookupGenFunc(mod *Module, moduleAlias, name string) *Generic
 		if !ok {
 			return nil
 		}
+		mod.markImportUsed(moduleAlias)
 		if !a.SamePackage(mod, target) && !IsExported(name) {
 			return nil
 		}
@@ -984,10 +991,10 @@ func (a *Analyzer) runTypeAndSymbolRegistration() {
 
 	// Pass 1B: Register nominal type headers across all modules (order-independent!).
 	for _, mod := range a.Prog.Modules {
-		a.collectGenericDropReceivers(mod)
+		a.registerModuleTypeHeaders(mod)
 	}
 	for _, mod := range a.Prog.Modules {
-		a.registerModuleTypeHeaders(mod)
+		a.collectGenericDropReceivers(mod)
 	}
 	if a.Rep.HasErrors() && !a.ideMode {
 		return
@@ -1031,7 +1038,7 @@ func (a *Analyzer) runTypeAndSymbolRegistration() {
 func (a *Analyzer) collectGenericDropReceivers(mod *Module) {
 	for _, d := range mod.ActiveDecls() {
 		if md, ok := d.(*ast.MethodDecl); ok && md.Name == "drop" && len(md.RecvTypeParams) > 0 {
-			a.genDropRecv[md.RecvType] = true
+			a.genDropRecv[a.genericMethodKeyForDecl(mod, md.RecvModule, md.RecvType)] = true
 		}
 	}
 }
@@ -1042,15 +1049,12 @@ func (a *Analyzer) instantiatePendingDrops() {
 	pending := a.pendingDrops
 	a.pendingDrops = nil
 	for _, t := range pending {
-		switch inst := t.(type) {
-		case *types.Struct:
-			if gm, ok := a.genMethods[inst.Name]["drop"]; ok {
-				_ = a.instantiateMethod(gm, inst, nil, a.Prog.TypeSpans[inst])
-			}
-		case *types.Enum:
-			if gm, ok := a.genMethods[inst.Name]["drop"]; ok {
-				_ = a.instantiateMethod(gm, inst, nil, a.Prog.TypeSpans[inst])
-			}
+		key := a.Prog.GenericMethodKey(t)
+		if key == "" {
+			continue
+		}
+		if gm, ok := a.genMethods[key]["drop"]; ok {
+			_ = a.instantiateMethod(gm, t, nil, a.Prog.TypeSpans[t])
 		}
 	}
 }
@@ -2060,7 +2064,7 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 	a.populatedStructs[st] = true
 }
 
-// checkOptionalIdentRule enforces Spec §7.1:
+// checkOptionalIdentRule enforces Spec §3.5:
 // An identifier has type `?T` IF AND ONLY IF its name ends with `?`.
 func (a *Analyzer) checkOptionalIdentRule(name string, isOptName bool, ty types.Type, span diag.Span, kind string) {
 	if name == "" || ty == nil || ty == types.TypeInvalid {
@@ -2689,6 +2693,13 @@ func (a *Analyzer) typeContainsStructByValue(t types.Type, target *types.Struct,
 		return false
 	case *types.Distinct:
 		return a.typeContainsStructByValue(v.Base, target, visited)
+	case *types.Optional:
+		// Only `?S` with S directly a struct can be heap-boxed (Optional.IsBoxed); any other
+		// optional (`?+[A, i64]`, `?[2: A]`, `?D` for a distinct D) stores its element inline.
+		if _, ok := v.Elem.(*types.Struct); ok {
+			return false
+		}
+		return a.typeContainsStructByValue(v.Elem, target, visited)
 	default:
 		return false
 	}
@@ -3210,9 +3221,9 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 	if tmpl.Mod != nil {
 		a.populateStructFields(tmpl.Mod, inst, tmpl.Decl, subst)
 	}
+	a.Prog.StructDecls[inst] = tmpl.Decl
+	a.Prog.StructMods[inst] = tmpl.Mod
 	if !hasTypeParam {
-		a.Prog.StructDecls[inst] = tmpl.Decl
-		a.Prog.StructMods[inst] = tmpl.Mod
 		a.Prog.TypeSpans[inst] = tmpl.Decl.Span
 		a.Prog.Structs = append(a.Prog.Structs, inst)
 		a.checkSingleStructRecursion(inst)
@@ -3222,6 +3233,19 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 				continue
 			}
 			for _, bName := range tp.Bounds {
+				if bName == "Plain" {
+					if !a.inBodyPass {
+						a.deferredIfaceChecks = append(a.deferredIfaceChecks, deferredIfaceCheck{
+							Concrete:     typeArgs[i],
+							RequirePlain: true,
+							Span:         span,
+							Context:      fmt.Sprintf("required by %s", tmpl.Decl.Name),
+						})
+					} else if typeArgs[i] != nil && typeArgs[i] != types.TypeInvalid && !typeArgs[i].IsPlain() {
+						a.Rep.Errorf(span, "type %s is not Plain (required by %s)", typeArgs[i].String(), tmpl.Decl.Name)
+					}
+					continue
+				}
 				bTy := a.lookupTypeInModule(tmpl.Mod, "", bName)
 				ifc, ok := bTy.(*types.Interface)
 				if !ok {
@@ -3241,10 +3265,11 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 			}
 		}
 		// Check if generic Drop method exists on this template
-		if gm, ok := a.genMethods[tmpl.Decl.Name]["drop"]; ok {
+		gKey := GenericMethodKeyForMod(tmpl.Mod, tmpl.Decl.Name)
+		if gm, ok := a.genMethods[gKey]["drop"]; ok {
 			_ = a.instantiateMethod(gm, inst, nil, span)
 			inst.HasCustomDrop = true
-		} else if a.genDropRecv[tmpl.Decl.Name] {
+		} else if a.genDropRecv[gKey] {
 			inst.HasCustomDrop = true
 			a.pendingDrops = append(a.pendingDrops, inst)
 		}
@@ -3726,6 +3751,26 @@ func (a *Analyzer) isStdStructTemplate(st *types.Struct, tmpl *GenericStructTemp
 	return a.Prog.StructMods[st] == tmpl.Mod && (st.Name == tmpl.Decl.Name || strings.HasPrefix(st.Name, tmpl.Decl.Name+"["))
 }
 
+func (a *Analyzer) structMatchesTemplate(st *types.Struct, tmpl *GenericStructTemplate) bool {
+	if st == nil || tmpl == nil || tmpl.Decl == nil {
+		return false
+	}
+	if decl := a.Prog.StructDecls[st]; decl != nil {
+		return decl == tmpl.Decl
+	}
+	return a.Prog.StructMods[st] == tmpl.Mod && st.Name == tmpl.Decl.Name
+}
+
+func (a *Analyzer) enumMatchesTemplate(en *types.Enum, tmpl *GenericEnumTemplate) bool {
+	if en == nil || tmpl == nil || tmpl.Decl == nil {
+		return false
+	}
+	if decl := a.Prog.EnumDecls[en]; decl != nil {
+		return decl == tmpl.Decl
+	}
+	return a.Prog.EnumMods[en] == tmpl.Mod && en.Name == tmpl.Decl.Name
+}
+
 func (a *Analyzer) isStdPoolStruct(st *types.Struct) bool {
 	if st == nil || a.Prog == nil || len(st.TypeArgs) != 1 {
 		return false
@@ -3890,19 +3935,20 @@ func (a *Analyzer) instantiateEnum(tmpl *GenericEnumTemplate, typeArgs []types.T
 	}
 
 	a.populateEnumVariants(tmpl.Mod, inst, tmpl.Decl, subst)
+	a.Prog.EnumDecls[inst] = tmpl.Decl
+	a.Prog.EnumMods[inst] = tmpl.Mod
 	if !hasTypeParam {
-		a.Prog.EnumDecls[inst] = tmpl.Decl
-		a.Prog.EnumMods[inst] = tmpl.Mod
 		a.Prog.TypeSpans[inst] = tmpl.Decl.Span
 		a.Prog.Enums = append(a.Prog.Enums, inst)
 		a.checkSingleEnumRecursion(inst)
 		for i, tp := range tmpl.Decl.TypeParams {
 			a.verifyBounds(tmpl.Mod, tp, typeArgs[i], span, tmpl.Decl.Name)
 		}
-		if gm, ok := a.genMethods[tmpl.Decl.Name]["drop"]; ok {
+		gKey := GenericMethodKeyForMod(tmpl.Mod, tmpl.Decl.Name)
+		if gm, ok := a.genMethods[gKey]["drop"]; ok {
 			_ = a.instantiateMethod(gm, inst, nil, span)
 			inst.HasCustomDrop = true
-		} else if a.genDropRecv[tmpl.Decl.Name] {
+		} else if a.genDropRecv[gKey] {
 			inst.HasCustomDrop = true
 			a.pendingDrops = append(a.pendingDrops, inst)
 		}
@@ -4131,20 +4177,36 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 	}
 }
 
+func (a *Analyzer) genericMethodKeyForDecl(mod *Module, recvModAlias, recvType string) string {
+	if g := a.lookupGenStructInModule(mod, recvModAlias, recvType); g != nil {
+		return GenericMethodKeyForMod(g.Mod, g.Decl.Name)
+	}
+	if g := a.lookupGenEnumInModule(mod, recvModAlias, recvType); g != nil {
+		return GenericMethodKeyForMod(g.Mod, g.Decl.Name)
+	}
+	if ty := a.lookupTypeInModule(mod, recvModAlias, recvType); ty != nil {
+		if k := a.Prog.GenericMethodKey(ty); k != "" {
+			return k
+		}
+	}
+	return GenericMethodKeyForMod(mod, recvType)
+}
+
 func (a *Analyzer) registerMethodDecl(mod *Module, decl *ast.MethodDecl) {
 	recvDisplay := decl.RecvType
 	if decl.RecvModule != "" {
 		recvDisplay = decl.RecvModule + "." + decl.RecvType
 	}
 	if len(decl.RecvTypeParams) > 0 || len(decl.TypeParams) > 0 {
-		if a.genMethods[decl.RecvType] == nil {
-			a.genMethods[decl.RecvType] = make(map[string]*GenericFuncTemplate)
+		gKey := a.genericMethodKeyForDecl(mod, decl.RecvModule, decl.RecvType)
+		if a.genMethods[gKey] == nil {
+			a.genMethods[gKey] = make(map[string]*GenericFuncTemplate)
 		}
-		if existing, dup := a.genMethods[decl.RecvType][decl.Name]; dup && existing != nil && existing.MethodDecl != nil {
+		if existing, dup := a.genMethods[gKey][decl.Name]; dup && existing != nil && existing.MethodDecl != nil {
 			a.Rep.Errorf(decl.Span, "duplicate method `%s.%s` (already defined at %s)", recvDisplay, decl.Name, existing.MethodDecl.Span.String())
 			return
 		}
-		a.genMethods[decl.RecvType][decl.Name] = &GenericFuncTemplate{
+		a.genMethods[gKey][decl.Name] = &GenericFuncTemplate{
 			Name:       decl.RecvType + "." + decl.Name,
 			MethodDecl: decl,
 			Mod:        mod,
@@ -4453,23 +4515,14 @@ func typeUsesSelfVisited(t types.Type, seen map[types.Type]bool) bool {
 }
 
 func (a *Analyzer) lookupGenericMethodTemplate(recvTy types.Type, methodName string) *GenericFuncTemplate {
-	baseTypeName := ""
-	switch r := recvTy.(type) {
-	case *types.Struct:
-		baseTypeName = r.Name
-	case *types.Vector:
-		baseTypeName = "List"
-	case *types.StackArray:
-		baseTypeName = "Array"
-	case *types.Primitive:
-		baseTypeName = r.String()
-	case *types.Distinct:
-		baseTypeName = r.Name
-	case *types.Enum:
-		baseTypeName = r.Name
+	// Built-in `#[K: V]` / `#[T]` values have no struct fields, so the bodies of the Map/Set
+	// templates can't be instantiated on them; their methods are compiler built-ins.
+	switch recvTy.(type) {
+	case *types.Map, *types.Set:
+		return nil
 	}
-	if baseTypeName != "" {
-		if gset, ok := a.genMethods[baseTypeName]; ok {
+	if key := a.Prog.GenericMethodKey(recvTy); key != "" {
+		if gset, ok := a.genMethods[key]; ok {
 			return gset[methodName]
 		}
 	}
@@ -4901,6 +4954,12 @@ func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Ty
 		return
 	}
 	for _, bName := range tp.Bounds {
+		if bName == "Plain" {
+			if concrete != nil && concrete != types.TypeInvalid && !concrete.IsPlain() {
+				a.Rep.Errorf(span, "type %s is not Plain (required by %s)", concrete.String(), contextName)
+			}
+			continue
+		}
 		bTy := a.lookupTypeInModule(mod, "", bName)
 		ifc, ok := bTy.(*types.Interface)
 		if !ok {
@@ -4958,11 +5017,28 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 	}
 	if a.Prog.GenIfaceIterable != nil && strings.HasPrefix(ifc.Name, a.Prog.GenIfaceIterable.Decl.Name) {
+		var reqItem types.Type
+		for _, m := range ifc.Methods {
+			if m.Name == "iter" {
+				if iterIfc, ok := m.Ret.(*types.Interface); ok {
+					for _, nm := range iterIfc.Methods {
+						if nm.Name == "next" {
+							if opt, isOpt := nm.Ret.(*types.Optional); isOpt {
+								reqItem = opt.Elem
+							}
+						}
+					}
+				}
+			}
+		}
+		itemTy := a.iterableItemType(concrete)
 		switch c := types.CollView(concrete).(type) {
 		case *types.Vector, *types.StackArray, *types.Set, *types.Map:
-			return true
+			if itemTy != nil && itemTy != types.TypeInvalid && (reqItem == nil || itemTy.Equals(reqItem)) {
+				return true
+			}
 		case *types.Primitive:
-			if c.Kind == types.PrimString {
+			if c.Kind == types.PrimString && itemTy != nil && itemTy != types.TypeInvalid && (reqItem == nil || itemTy.Equals(reqItem)) {
 				return true
 			}
 		}

@@ -1307,8 +1307,11 @@ int main(int argc, char** argv) {
     g_fail_sym = argv[1];
     int64_t avail = test_call_tls_available();
     int expect_avail = (strcmp(g_fail_sym, "NONE") == 0) ? 1 : 0;
-    int expect_close = (expect_avail == 1) ? 0 : 1;
-    if (avail != expect_avail || g_open_count != 1 || g_close_count != expect_close) {
+    /* A library missing a symbol is closed and every remaining candidate path (11 in all,
+     * shared with the C11 runtime) is tried; the stub dlopen succeeds for each. */
+    int expect_open = (expect_avail == 1) ? 1 : 11;
+    int expect_close = (expect_avail == 1) ? 0 : 11;
+    if (avail != expect_avail || g_open_count != expect_open || g_close_count != expect_close) {
         fprintf(stderr, "fail_sym=%s avail=%lld open=%d close=%d\n",
                 g_fail_sym, (long long)avail, g_open_count, g_close_count);
         return 1;

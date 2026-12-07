@@ -1071,8 +1071,9 @@ func (i *Interface) IsPlain() bool { return false } // owned interface values ow
 
 // TypeParamVar represents an uninstantiated generic type parameter `T` during template checking.
 type TypeParamVar struct {
-	Name   string
-	Bounds []*Interface
+	Name      string
+	Bounds    []*Interface
+	PropPlain bool
 }
 
 func (tp *TypeParamVar) String() string  { return tp.Name }
@@ -1081,7 +1082,7 @@ func (tp *TypeParamVar) Equals(other Type) bool {
 	o, ok := other.(*TypeParamVar)
 	return ok && tp.Name == o.Name
 }
-func (tp *TypeParamVar) IsPlain() bool { return false }
+func (tp *TypeParamVar) IsPlain() bool { return tp.PropPlain }
 
 // ConstValueKind classifies compile-time constant arguments in `[N: const Type]`.
 type ConstValueKind int

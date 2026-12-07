@@ -39,7 +39,8 @@ const is_inf = fn(x: float) bool: x == INF or x == -INF
 const abs_float = fn(x: float) float:
 	if(x == 0.0): 0.0 else if(x < 0.0): -x else: x
 
-// Returns the absolute value of `x` (alias for [`abs_float`]).
+// Deprecated: use [`abs_float`] (or `.abs()` once LOW-63 lands).
+@deprecated("use math.abs_float")
 const fabs = fn(x: float) float: abs_float(x)
 
 // Truncates `x` toward zero, discarding any fractional digits.
@@ -745,13 +746,15 @@ const deg_to_rad = fn(deg: float) float: deg * (PI / 180.0)
 // Converts radians to degrees.
 const rad_to_deg = fn(rad: float) float: rad * (180.0 / PI)
 
-// Clamps integer `val` inclusively within `[lo, hi]`.
+// Deprecated: use [`clamp`] from `std/core`.
+@deprecated("use clamp")
 const clamp_int = fn(val: int, lo: int, hi: int) int:
 	if(val < lo): lo
 	else if(val > hi): hi
 	else: val
 
-// Clamps floating-point `val` inclusively within `[lo, hi]`.
+// Deprecated: use [`clamp`] from `std/core`.
+@deprecated("use clamp")
 const clamp_float = fn(val: float, lo: float, hi: float) float:
 	if(val < lo): lo
 	else if(val > hi): hi

@@ -654,10 +654,17 @@ func (s *Server) executeTestCommand(cmd string, rawArgs []json.RawMessage) (any,
 		TestFilter:  testName,
 	}
 
-	var outBuf bytes.Buffer
-	code, err := driver.Test(opts, &outBuf, &outBuf)
+	// Separate buffers: the test driver may write stdout and stderr from different goroutines.
+	var outBuf, errBuf bytes.Buffer
+	code, err := driver.Test(opts, &outBuf, &errBuf)
 
 	output := outBuf.String()
+	if errBuf.Len() > 0 {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += errBuf.String()
+	}
 	success := (code == 0 && err == nil)
 
 	s.conn.logf("Test command %s executed: exit=%d, success=%v\n%s", cmd, code, success, output)

@@ -136,7 +136,7 @@ func (s *Site) addExamplePages(examples []*Example, section string) {
 			}
 			b.WriteString(`<div class="` + cls + `"><div class="ex-doc">`)
 			if seg.doc != "" {
-				b.WriteString(markdown.Render(seg.doc, markdown.Options{Highlight: Highlight}).HTML)
+				b.WriteString(markdown.Render(seg.doc, markdown.Options{Highlight: Highlight, AllowRawHTML: true}).HTML)
 			}
 			b.WriteString(`</div><div class="ex-code">`)
 			if seg.code != "" {
@@ -180,9 +180,9 @@ func examplesIndexBody(examples []*Example) string {
 		fmt.Fprintf(&b, `<h2 class="ex-cat" id="%s">%s</h2><ul class="ex-index">`, markdown.Slug(cat), markdown.Escape(cat))
 		for _, ex := range byCat[cat] {
 			if ex.Summary != "" {
-				fmt.Fprintf(&b, `<li><a href="%s.html">%s</a> — %s</li>`, ex.Slug, markdown.Escape(ex.Title), markdown.Escape(ex.Summary))
+				fmt.Fprintf(&b, `<li><a href="%s.html">%s</a> — %s</li>`, markdown.Escape(ex.Slug), markdown.Escape(ex.Title), markdown.Escape(ex.Summary))
 			} else {
-				fmt.Fprintf(&b, `<li><a href="%s.html">%s</a></li>`, ex.Slug, markdown.Escape(ex.Title))
+				fmt.Fprintf(&b, `<li><a href="%s.html">%s</a></li>`, markdown.Escape(ex.Slug), markdown.Escape(ex.Title))
 			}
 		}
 		b.WriteString(`</ul>`)

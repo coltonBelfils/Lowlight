@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -778,11 +779,20 @@ func firstSentence(doc string) string {
 		}
 		lines = append(lines, t)
 	}
-	s := strings.Join(lines, " ")
-	if len(s) > 160 {
-		return s[:157] + "..."
+	return TruncateSummary(strings.Join(lines, " "), 160)
+}
+
+// TruncateSummary shortens s to at most max bytes, ending in "..." when it cuts, without
+// splitting a UTF-8 character.
+func TruncateSummary(s string, max int) string {
+	if len(s) <= max {
+		return s
 	}
-	return s
+	cut := max - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // SortedEntries returns all indexed entries in deterministic module + line order.

@@ -25,11 +25,12 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 }
 
 // Returns the value of environment variable `key`, or `none` if it is unset.
-// Empty keys or keys containing `'='` always return `none`.
+// Empty keys or keys containing `'='` or a NUL byte always return `none`.
 bind get_env = fn(key: string) ?string: {
-	if(key.len() == 0 or key.contains("=")): func <- none
+	let key_z = key._nul_terminated()
+	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0))): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let p = unsafe _env_getenv(key.c_str())
+		let p = unsafe _env_getenv(key_z.c_str())
 		if(unsafe is_null(p)): func <- none
 		func <- str_from_cstr(p)
 	} else: {
@@ -38,22 +39,27 @@ bind get_env = fn(key: string) ?string: {
 }
 
 // Sets environment variable `key` to `val`, overwriting any existing value.
-// Returns `true` on success, or `false` for invalid keys (`""` or containing `'='`) or OS error.
+// Returns `true` on success, or `false` for invalid keys (`""` or containing `'='`), a key or value
+// containing a NUL byte, or OS error.
 bind set_env = fn(key: string, val: string) bool: {
-	if(key.len() == 0 or key.contains("=")): func <- false
+	let key_z = key._nul_terminated()
+	let val_z = val._nul_terminated()
+	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0)) or val.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_setenv(key.c_str(), val.c_str(), i32(1)) == i32(0)
+		func <- unsafe _env_setenv(key_z.c_str(), val_z.c_str(), i32(1)) == i32(0)
 	} else: {
 		func <- false
 	}
 }
 
 // Removes environment variable `key` from the current process environment.
-// Returns `true` on success, or `false` for invalid keys (`""` or containing `'='`) or OS error.
+// Returns `true` on success, or `false` for invalid keys (`""` or containing `'='` or a NUL byte) or
+// OS error.
 bind unset_env = fn(key: string) bool: {
-	if(key.len() == 0 or key.contains("=")): func <- false
+	let key_z = key._nul_terminated()
+	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_unsetenv(key.c_str()) == i32(0)
+		func <- unsafe _env_unsetenv(key_z.c_str()) == i32(0)
 	} else: {
 		func <- false
 	}
@@ -126,9 +132,10 @@ bind current_dir = fn() Result[string]: {
 // Changes the current working directory of the calling process to `path`.
 // Returns `true` on success, or `false` if `path` is invalid or `chdir` fails.
 bind set_current_dir = fn(path: string) bool: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_chdir(path.c_str()) == i32(0)
+		func <- unsafe _env_chdir(path_z.c_str()) == i32(0)
 	} else: {
 		let _ = path.len()
 		func <- false
@@ -260,6 +267,28 @@ bind test_env_get_set_unset = fn(): {
 	assert(not set_env("A=B", "x"), "key with '=' rejected by set_env")
 	assert(get_env("") == none, "empty key returns none")
 	assert(get_env("A=B") == none, "key with '=' returns none")
+}
+
+@test("env: keys and values with a NUL byte are rejected")
+bind test_env_rejects_nul = fn(): {
+	assert(not set_env("LOWLIGHT_NUL\0KEY", "x"), "key with NUL rejected by set_env")
+	assert(not set_env("LOWLIGHT_NUL_VAL", "a\0b"), "value with NUL rejected by set_env")
+	assert(get_env("LOWLIGHT_NUL_VAL") == none, "rejected set_env stored nothing")
+	assert(get_env("PATH\0X") == none, "key with NUL returns none")
+	assert(not unset_env("PATH\0X"), "key with NUL rejected by unset_env")
+}
+
+@test("env: a borrowed slice key names only its own bytes")
+bind test_env_slice_key = fn(): {
+	let full = "LOWLIGHT_SLICE_KEY_EXTRA"
+	let key = "LOWLIGHT_SLICE_KEY"
+	let _ = unset_env(full)
+	let _ = unset_env(key)
+	assert(set_env(full[0..18], "sliced"), "set_env with a slice key")
+	assert(get_env(key) == "sliced", "the slice key set exactly LOWLIGHT_SLICE_KEY")
+	assert(get_env(full) == none, "the bytes after the slice were not part of the key")
+	assert(unset_env(full[0..18]), "unset_env with a slice key")
+	assert(get_env(key) == none, "unset_env removed the sliced key")
 }
 
 @test("env: list_env reflects live process environment")

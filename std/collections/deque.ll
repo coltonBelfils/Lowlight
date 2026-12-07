@@ -38,6 +38,7 @@ bind Deque[T]._slot = fn(self, i: int) int: (self._head + i) % self._cap
 
 // Doubles the capacity (at least 8), moving the elements to the start of the new buffer.
 bind Deque[T]._grow = fn(&self): {
+	if(self._cap > 4611686018427387903): panic("deque capacity overflow")
 	let ncap = if(self._cap < 4): 8 else: self._cap * 2
 	unsafe {
 		let nd = alloc_raw[T](ncap)

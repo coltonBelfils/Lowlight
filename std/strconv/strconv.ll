@@ -130,7 +130,8 @@ const string.is_int = fn(self) bool: {
 	if(n?): true else: false
 }
 
-// Reports whether this string parses cleanly as a float (alias for [`string.is_numeric`]).
+// Deprecated: alias for [`string.is_numeric`].
+@deprecated("use string.is_numeric")
 const string.is_float = fn(self) bool: {
 	let f? = parse_float(self)
 	if(f?): true else: false

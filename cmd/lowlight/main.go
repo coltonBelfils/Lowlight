@@ -493,7 +493,7 @@ flagLoop:
 	}
 
 	if opts.EntryPath == "" && opts.Package == "" && !opts.Workspace {
-		// Allow zero-arg invocation inside a `lowlight.toml` project or workspace (§12.6).
+		// Allow zero-arg invocation inside a `lowlight.toml` project or workspace (§14.7).
 		if cwd, err := os.Getwd(); err == nil {
 			if ctx, derr := manifest.DiscoverProject(cwd); derr == nil && ctx != nil {
 				return opts, progArgs, nil

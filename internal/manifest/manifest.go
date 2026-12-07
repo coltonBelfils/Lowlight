@@ -16,7 +16,7 @@ const (
 	VendorDirName    = "vendor"
 )
 
-// DepKind distinguishes the three mutually exclusive dependency source forms in SPECIFICATION.md §12.2.
+// DepKind distinguishes the three mutually exclusive dependency source forms in SPECIFICATION.md §14.2.
 type DepKind int
 
 const (
@@ -36,7 +36,7 @@ type DepSpec struct {
 	Version string // DepIndex (SemVer constraint)
 }
 
-// InlineTOML formats d in canonical single-line inline-table syntax (`SPECIFICATION.md §12.2`).
+// InlineTOML formats d in canonical single-line inline-table syntax (`SPECIFICATION.md §14.2`).
 func (d DepSpec) InlineTOML() string {
 	switch d.Kind {
 	case DepPath:
@@ -168,7 +168,7 @@ func (pc *ProjectContext) VendorDir() string {
 }
 
 // NormalizeQualifier converts a directory basename or package slug into a valid Lowlight
-// import qualifier identifier (`SPECIFICATION.md §4.3`: runs of non-identifier chars become `_`).
+// import qualifier identifier (`SPECIFICATION.md §4.6`: runs of non-identifier chars become `_`).
 func NormalizeQualifier(name string) string {
 	var sb strings.Builder
 	prevUnderscore := false
@@ -196,7 +196,7 @@ func NormalizeQualifier(name string) string {
 	return out
 }
 
-// IsValidPackageName checks SPECIFICATION.md §12.2 `[package].name` rules.
+// IsValidPackageName checks SPECIFICATION.md §14.2 `[package].name` rules.
 func IsValidPackageName(name string) bool {
 	if name == "" {
 		return false
@@ -574,7 +574,7 @@ func (m *Manifest) ExpandWorkspaceMembers() ([]string, error) {
 }
 
 // DiscoverProject walks upward from startPath (file or directory) to locate the nearest
-// `lowlight.toml` and any enclosing `[workspace]` root (`SPECIFICATION.md §12.1`).
+// `lowlight.toml` and any enclosing `[workspace]` root (`SPECIFICATION.md §14.1`).
 // Returns `(nil, nil)` for standalone manifest-free scripts/directories.
 func DiscoverProject(startPath string) (*ProjectContext, error) {
 	if startPath == "" {
@@ -707,7 +707,7 @@ const (
 )
 
 // FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
-// (`SPECIFICATION.md §12.1`). A std/ on disk always wins (LOWLIGHT_STD, LOWLIGHT_ROOT, the
+// (`SPECIFICATION.md §14.1`). A std/ on disk always wins (LOWLIGHT_STD, LOWLIGHT_ROOT, the
 // explicit root, then searching up from startDir, the working directory and the executable),
 // so editing std in a checkout is never shadowed; only when none exists does it fall back to
 // the std embedded in this binary, extracted under DefaultCacheRoot().

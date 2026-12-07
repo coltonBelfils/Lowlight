@@ -134,6 +134,7 @@ bind BitSet.eq = fn(self, other: BitSet) bool: self._count == other._count and s
 bind BitSet.to_string = fn(self) string: "BitSet" + self.to_list().to_string()
 
 // Adds `i` (satisfies [`Collectable`], for comprehensions).
+@track_caller
 bind BitSet.push = fn(&self, item: own int): {
 	let _ = self.insert(item)
 }

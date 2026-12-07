@@ -22,6 +22,7 @@ import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
 import dev.lowlight.intellij.LowlightFileType
 import dev.lowlight.intellij.lsp.LowlightCommandHandler
 import dev.lowlight.intellij.lsp.LowlightLspBackendBridge
+import dev.lowlight.intellij.lsp.parseExpandDocumentResult
 import dev.lowlight.intellij.settings.LowlightSettingsState
 import dev.lowlight.intellij.syntax.LowlightTextAttributes
 import dev.lowlight.intellij.util.LowlightPaths
@@ -152,20 +153,7 @@ class LowlightNativeBackendBridge : LowlightLspBackendBridge {
                     ExecuteCommandParams("lowlight.expandDocument", listOf(fileUri))
                 )
             }
-            when (result) {
-                is Map<*, *> -> {
-                    val text = result["text"] as? String
-                    val target = (result["target"] as? String).orEmpty()
-                    if (text != null) return text to target
-                }
-                is com.google.gson.JsonObject -> {
-                    if (result.has("text")) {
-                        val text = result.get("text").asString
-                        val target = if (result.has("target")) result.get("target").asString else ""
-                        return text to target
-                    }
-                }
-            }
+            parseExpandDocumentResult(result)?.let { return it }
         }
         return null
     }

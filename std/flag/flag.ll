@@ -186,12 +186,13 @@ bind FlagSet.parse = fn(self, args: [string]) Result[Flags]: {
 			idx = self._find(name, true)
 			if(idx < 0): idx = self._find(name, false)
 
-			// `-ovalue`: a value flag's short name followed directly by its value.
-			if(idx < 0 and eq < 0 and name.len() > 1): {
-				let first = name[0..1].copy()
+			// `-ovalue`: a value flag's short name followed directly by its value, which may itself
+			// contain `=` (`-oa=b` is `a=b`); `-o=b` was split above.
+			if(idx < 0 and eq != 1 and body.len() > 1): {
+				let first = body[0..1].copy()
 				let j = self._find(first, true)
 				if(j >= 0 and self._specs[j].takes_value): {
-					out._add(self._specs[j].key(), name[1..name.len()].copy())
+					out._add(self._specs[j].key(), body[1..body.len()].copy())
 					next <-
 				}
 			}
@@ -289,6 +290,11 @@ bind test_flag_parse_forms = fn(): {
 	assert(g.value("backend") == "")
 	assert(join_strings(g.positionals, "|") == "-")
 	assert(g.values("verbose").len() == 0)
+
+	// An attached short value may contain `=`.
+	let k = _parse_ok(fs, ["-oa=b", "-o=c=d"])
+	assert(join_strings(k.values("output"), "|") == "a=b|c=d")
+	assert(_parse_err(fs, ["-vx=1"]) == "unknown flag `-vx=1`")
 
 	// A value that looks like a flag is still taken as the value.
 	let h = _parse_ok(fs, ["--output", "--release"])

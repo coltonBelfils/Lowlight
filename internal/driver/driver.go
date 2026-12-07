@@ -214,7 +214,7 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 		}
 	}
 
-	// Zero-arg entry path resolution inside a `lowlight.toml` project/workspace (§12.6).
+	// Zero-arg entry path resolution inside a `lowlight.toml` project/workspace (§14.7).
 	if opts.EntryPath == "" && len(opts.Targets) == 0 && ctx != nil {
 		if ctx.ActiveManifest != nil && ctx.ActiveManifest.HasPackage {
 			opts.EntryPath = defaultPackageEntryDir(ctx.ActiveManifest.Dir)
@@ -241,6 +241,11 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 
 	// Apply [build] defaults from active manifest (falling back to workspace root manifest).
 	applyBuildManifestDefaults(&opts, ctx)
+	// The CLI checks --native against --target, but a manifest [build].target only shows up
+	// here (LOW-411).
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, ctx, fmt.Errorf("--native tunes for the build machine's CPU and cannot be combined with target %q from lowlight.toml [build].target", opts.TargetTriple)
+	}
 	if opts.ProjectRoot == "" && ctx != nil && ctx.RootDir() != "" {
 		opts.ProjectRoot = ctx.RootDir()
 	}
@@ -349,8 +354,11 @@ func applyBuildManifestDefaults(opts *Options, ctx *manifest.ProjectContext) {
 				opts.Backend = BackendC11
 			}
 		}
+		// The first manifest that sets release wins: a member's `release = false` must not be
+		// overridden by the workspace root's `release = true` (LOW-410).
 		if !opts.ReleaseSet && !opts.Release && m.Build.Release != nil {
 			opts.Release = *m.Build.Release
+			opts.ReleaseSet = true
 		}
 		if opts.TargetTriple == "" && m.Build.Target != "" {
 			opts.TargetTriple = m.Build.Target
@@ -886,7 +894,7 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 		if errors.As(runErr, &exitErr) {
 			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 				sig := ws.Signal()
-				fmt.Fprintf(stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				fmt.Fprintf(cmd.Stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
 				return 128 + int(sig), nil
 			}
 			return exitErr.ExitCode(), nil
@@ -1160,7 +1168,10 @@ func runSingleTest(opts Options, stdout, stderr io.Writer) (int, error) {
 	} else {
 		cmd.Stderr = os.Stderr
 	}
-	cmd.Stdin = os.Stdin
+	// Parallel test binaries share no terminal input (LOW-409).
+	if !opts.noStdin {
+		cmd.Stdin = os.Stdin
+	}
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}
@@ -1170,7 +1181,7 @@ func runSingleTest(opts Options, stdout, stderr io.Writer) (int, error) {
 		if errors.As(runErr, &exitErr) {
 			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 				sig := ws.Signal()
-				fmt.Fprintf(stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				fmt.Fprintf(cmd.Stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
 				return 128 + int(sig), nil
 			}
 			return exitErr.ExitCode(), nil

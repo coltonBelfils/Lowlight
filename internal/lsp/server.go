@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -86,6 +87,12 @@ type Server struct {
 	embedWatchRegID       string
 	nextServerReqID       int64
 	shutdownReq     bool
+	docsGen         uint64 // bumped whenever a document, watched file, or the target changes
+
+	analysis  *analysisQueue
+	debounce  time.Duration
+	checkMu   sync.Mutex // one semantic check at a time, held until its result is published
+	publishMu sync.Mutex // orders diagnostics and watcher registrations sent to the client
 }
 
 // NewServer creates a new Lowlight LSP server bound to `r` and `w` (typically stdin/stdout).
@@ -104,6 +111,8 @@ func NewServer(r io.Reader, w io.Writer, logW io.Writer) *Server {
 		latestDiags:     make(map[string][]Diagnostic),
 		publishedImport: make(map[string]map[string]bool),
 		nextServerReqID: 1,
+		analysis:        newAnalysisQueue(),
+		debounce:        analysisDebounce,
 	}
 }
 
@@ -114,6 +123,9 @@ func isLowlightSourcePath(path string) bool {
 // Serve runs the main JSON-RPC message loop until `exit` or EOF.
 // Returns process exit code (0 on clean shutdown+exit or EOF, 1 if `exit` received without `shutdown`).
 func (s *Server) Serve() int {
+	stop := make(chan struct{})
+	defer close(stop)
+	go s.runAnalysisWorker(stop)
 	for {
 		msg, err := s.conn.ReadMessage()
 		if err != nil {
@@ -242,7 +254,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 			}
 			s.mu.Unlock()
 			if targetChanged && len(openPaths) > 0 {
-				s.reanalyzeOpenPaths(openPaths, "")
+				s.reanalyzeOpenPaths(openPaths, "", 0)
 			}
 		}
 
@@ -280,7 +292,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 				}
 			}
 			s.mu.Unlock()
-			s.reanalyzeOpenPaths(openDeps, "")
+			s.reanalyzeOpenPaths(openDeps, "", 0)
 		}
 
 	case "shutdown":
@@ -302,10 +314,8 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		s.docURIs[path] = params.TextDocument.URI
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, params.TextDocument.Text)
-		}
+		s.reanalyzeOpenPaths(deps, path, 0)
+		s.scheduleAnalysis(path, 0)
 
 	case "textDocument/didChange":
 		var params DidChangeTextDocumentParams
@@ -329,10 +339,8 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		s.docURIs[path] = params.TextDocument.URI
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, curText)
-		}
+		s.reanalyzeOpenPaths(deps, path, s.debounce)
+		s.scheduleAnalysis(path, s.debounce)
 
 	case "textDocument/didSave":
 		var params DidSaveTextDocumentParams
@@ -344,16 +352,10 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		if params.Text != nil {
 			s.docs[path] = *params.Text
 		}
-		curText, ok := s.docs[path]
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		if !ok {
-			curText = s.readSourceForPath(path)
-		}
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, curText)
-		}
+		s.reanalyzeOpenPaths(deps, path, 0)
+		s.scheduleAnalysis(path, 0)
 
 	case "textDocument/didClose":
 		var params DidCloseTextDocumentParams
@@ -375,8 +377,14 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		delete(s.publishedImport, path)
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		// Reanalyze open dependents and clear unopened imports BEFORE clearing closed document
-		s.reanalyzeOpenPaths(deps, path)
+		s.analysis.remove(path)
+		// A result the worker is publishing for this document goes out before the clearing
+		// message; a later one sees the new docsGen and is dropped.
+		s.publishMu.Lock()
+		defer s.publishMu.Unlock()
+		// Dependents run after the clearing messages, so what they report about this file's
+		// saved contents stays visible.
+		defer s.reanalyzeOpenPaths(deps, path, 0)
 		s.syncEmbeddedFileWatchers()
 		if isLowlightSourcePath(path) || hadDiags {
 			for imp := range prevImports {
@@ -820,14 +828,24 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 	}
 }
 
-func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string) {
-	absFile, err := filepath.Abs(filePath)
-	if err != nil {
-		absFile = filePath
+// analyzeAndPublish checks the open document absFile and publishes the result. It reports
+// false, publishing nothing, if a document closed or anything the check may have read changed
+// in the meantime. The caller holds checkMu.
+func (s *Server) analyzeAndPublish(absFile string) bool {
+	// Off the queue before the snapshot: an edit after this point queues it again.
+	s.analysis.remove(absFile)
+	s.mu.RLock()
+	gen := s.docsGen
+	src, open := s.docs[absFile]
+	clientURI := s.docURIs[absFile]
+	overlays := make(map[string]string, len(s.docs))
+	for k, v := range s.docs {
+		overlays[k] = v
 	}
-
-	overlays := s.snapshotOverlays()
-	overlays[absFile] = src
+	s.mu.RUnlock()
+	if !open {
+		return false
+	}
 
 	rep := diag.NewReporter()
 	prog := s.checkForIDE(absFile, overlays, rep)
@@ -948,12 +966,15 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		diags []Diagnostic
 	}
 
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	s.mu.Lock()
+	if s.docsGen != gen {
+		s.mu.Unlock()
+		return false
+	}
 	s.storeCachedProgLocked(absFile, src, prog)
 	s.latestDiags[absFile] = entryDiags
-	if clientURI == "" {
-		clientURI = s.docURIs[absFile]
-	}
 	prevImports := s.publishedImport[absFile]
 	s.publishedImport[absFile] = newImports
 
@@ -1004,6 +1025,7 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		URI:         clientURI,
 		Diagnostics: entryDiags,
 	})
+	return true
 }
 
 func (s *Server) dropProgCachesLocked(prog *sema.CheckedProgram) {
@@ -1074,6 +1096,7 @@ func (s *Server) registerBaseFileWatchers() {
 	})
 }
 
+// syncEmbeddedFileWatchers registers watchers for embedded files. The caller holds publishMu.
 func (s *Server) syncEmbeddedFileWatchers() {
 	s.mu.Lock()
 	if !s.dynamicWatchSupported {
@@ -1160,6 +1183,7 @@ func (s *Server) syncEmbeddedFileWatchers() {
 }
 
 func (s *Server) invalidateDependentsLocked(changedPath string) []string {
+	s.docsGen++
 	absChanged, err := filepath.Abs(changedPath)
 	if err != nil {
 		absChanged = changedPath
@@ -1280,7 +1304,8 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 	return openDependents
 }
 
-func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string) {
+// reanalyzeOpenPaths queues the open documents among paths for background analysis.
+func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string, delay time.Duration) {
 	absSkip := skipPath
 	if skipPath != "" {
 		if a, err := filepath.Abs(skipPath); err == nil {
@@ -1294,14 +1319,9 @@ func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string) {
 		if absSkip != "" && sameFilePath(p, absSkip) {
 			continue
 		}
-		s.mu.RLock()
-		src, ok := s.docs[p]
-		uri := s.docURIs[p]
-		s.mu.RUnlock()
-		if !ok {
-			continue
+		if s.isDocOpen(p) {
+			s.scheduleAnalysis(p, delay)
 		}
-		s.analyzeAndPublish(p, uri, src)
 	}
 }
 
@@ -1368,14 +1388,27 @@ func (s *Server) getOrCheckProgram(filePath string, src string) *sema.CheckedPro
 	if err != nil {
 		abs = filePath
 	}
-	s.mu.RLock()
-	cached := s.cachedProgs[abs]
-	cachedSrc, hasSrc := s.cachedProgSrc[abs]
-	s.mu.RUnlock()
-	if cached != nil && hasSrc && cachedSrc == src {
+	lookup := func() *sema.CheckedProgram {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if cachedSrc, ok := s.cachedProgSrc[abs]; ok && cachedSrc == src {
+			return s.cachedProgs[abs]
+		}
+		return nil
+	}
+	if cached := lookup(); cached != nil {
 		return cached
 	}
+	if s.openDocHasText(abs, src) {
+		// Run the pending analysis now rather than checking the same text twice.
+		s.ensureAnalyzed(abs)
+		if cached := lookup(); cached != nil {
+			return cached
+		}
+	}
 
+	s.checkMu.Lock()
+	defer s.checkMu.Unlock()
 	overlays := s.snapshotOverlays()
 	overlays[abs] = src
 	rep := diag.NewReporter()
@@ -1383,6 +1416,8 @@ func (s *Server) getOrCheckProgram(filePath string, src string) *sema.CheckedPro
 	s.mu.Lock()
 	s.storeCachedProgLocked(abs, src, prog)
 	s.mu.Unlock()
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	s.syncEmbeddedFileWatchers()
 	return prog
 }
@@ -1576,6 +1611,7 @@ func (s *Server) openDocPathsLocked() []string {
 }
 
 func (s *Server) clearAllCachedProgsLocked() []string {
+	s.docsGen++
 	for _, p := range s.cachedProgs {
 		s.dropProgCachesLocked(p)
 	}
@@ -1597,7 +1633,7 @@ func (s *Server) setTargetConfig(triple string) (string, string, bool) {
 	}
 	s.mu.Unlock()
 	if changed && len(openPaths) > 0 {
-		s.reanalyzeOpenPaths(openPaths, "")
+		s.reanalyzeOpenPaths(openPaths, "", 0)
 	}
 	return prev, next, changed
 }
@@ -1609,6 +1645,14 @@ func (s *Server) checkForIDE(filePath string, overlays map[string]string, rep *d
 		ProjectRoot:  s.projectRootFor(filePath),
 		TargetTriple: s.getTargetConfig(),
 		TestMode:     manifest.IsTestFile(filePath),
+		OnPanic: func(recovered any, stack []byte) {
+			msg := fmt.Sprintf("CheckForIDE panic (%s): %v\n%s", filePath, recovered, string(stack))
+			s.conn.logf("%s", msg)
+			_ = s.conn.SendNotification("window/logMessage", LogMessageParams{
+				Type:    1,
+				Message: msg,
+			})
+		},
 	}, rep)
 }
 

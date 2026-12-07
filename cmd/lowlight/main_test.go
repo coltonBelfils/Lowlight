@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -309,5 +310,21 @@ func TestNativeFlagParsing(t *testing.T) {
 	}
 	if topts, err := parseTestFlags([]string{"--native", "."}); err != nil || !topts.Native {
 		t.Fatalf("test --native: opts=%+v err=%v", topts, err)
+	}
+}
+
+// LOW-413: `std` is reserved, so scaffolding must refuse it instead of writing a manifest that
+// fails to parse; a directory named std gets a usable default name.
+func TestScaffoldRejectsReservedStd(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	dir := filepath.Join(t.TempDir(), "std")
+	if code := scaffoldProject(dir, "std", false, true, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "reserved") {
+		t.Fatalf("scaffoldProject std: code=%d stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "lowlight.toml")); err == nil {
+		t.Fatal("scaffoldProject wrote lowlight.toml for the reserved name")
+	}
+	if got := sanitizeStarterName("std"); got == "std" {
+		t.Fatalf("sanitizeStarterName(std) = %q", got)
 	}
 }

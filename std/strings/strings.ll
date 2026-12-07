@@ -2,9 +2,7 @@
 //
 // Builds on the core prelude methods (`is_empty`, `starts_with`, `ends_with`, `index_of`,
 // `contains`, `trim`, `to_upper`, `to_lower`, `replace`, `split`, `chars`, `bytes`,
-// `join_strings`) from [`std/core/primitives`] and [`std/chars`].
-
-import "std/chars"
+// `join_strings`) from [`std/core/primitives`].
 
 // -----------------------------------------------------------------------------
 // Inspection & Predicates
@@ -70,6 +68,7 @@ const string.count = fn(self, sub: string) int: {
 // -----------------------------------------------------------------------------
 
 // Returns a copy with the first ASCII byte uppercased and all subsequent ASCII letters lowercased.
+// (For per-word Title Case, use `strfmt`'s `string.to_title`.)
 const string.capitalize = fn(self) string: {
 	if(self.len() == 0): func <- ""
 	let out = ""
@@ -197,13 +196,16 @@ const string.lines = fn(self) [string]: {
 	}
 }
 
-// Concatenates `list` elements separated by `sep` (convenience wrapper around [`join_strings`]).
+// Deprecated: use [`join_strings`] from `std/core`.
+@deprecated("use join_strings")
 const join = fn(list: [string], sep: string) string: join_strings(list, sep)
 
-// Returns all decoded Unicode [`char`] codepoints in this string (alias for [`string.chars`]).
+// Deprecated: use [`string.chars`].
+@deprecated("use string.chars")
 const string.chars_list = fn(self) [char]: self.chars()
 
-// Returns all raw UTF-8 bytes in this string (alias for [`string.bytes`]).
+// Deprecated: use [`string.bytes`].
+@deprecated("use string.bytes")
 const string.bytes_list = fn(self) [u8]: self.bytes()
 
 // -----------------------------------------------------------------------------

@@ -13,6 +13,17 @@ data class LowlightTargetValidationResult(
     val errorMessage: String? = null
 )
 
+/**
+ * Reads a `lowlight.expandDocument` reply as (expanded text, resolved target). LSP clients
+ * hand back untyped command results as either Gson objects or plain maps.
+ */
+internal fun parseExpandDocumentResult(result: Any?): Pair<String, String>? = when (result) {
+    is Map<*, *> -> (result["text"] as? String)?.let { it to (result["target"] as? String).orEmpty() }
+    is com.google.gson.JsonObject ->
+        result.get("text")?.asString?.let { it to result.get("target")?.asString.orEmpty() }
+    else -> null
+}
+
 interface LowlightLspBackendBridge {
     val backendId: String
     fun isActive(project: Project): Boolean

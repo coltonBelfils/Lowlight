@@ -180,6 +180,9 @@ func (a *Analyzer) resolveDerivableTargetFn(mod *Module, fnRef string, span diag
 			return nil
 		}
 		targetMod := mod.Aliased[pkgAlias]
+		if targetMod != nil {
+			mod.markImportUsed(pkgAlias)
+		}
 		if targetMod == nil && mod.Pkg != nil && mod.Pkg.IsCore && pkgAlias == "derive" && a.derivePkg != nil {
 			targetMod = a.derivePkg.PrimaryMod
 		}
@@ -259,14 +262,19 @@ func (a *Analyzer) validateDerivableHandlerSig(ifc *types.Interface, im types.In
 
 	tp := decl.TypeParams[0]
 	var bounds []*types.Interface
+	propPlain := false
 	for _, bName := range tp.Bounds {
+		if bName == "Plain" {
+			propPlain = true
+			continue
+		}
 		if bTy := a.lookupTypeInModule(tmpl.Mod, "", bName); bTy != nil {
 			if bIfc, ok := bTy.(*types.Interface); ok {
 				bounds = append(bounds, bIfc)
 			}
 		}
 	}
-	tpVar := &types.TypeParamVar{Name: tp.Name, Bounds: bounds}
+	tpVar := &types.TypeParamVar{Name: tp.Name, Bounds: bounds, PropPlain: propPlain}
 	subst := map[string]types.Type{tp.Name: tpVar}
 
 	p0Mode, p0Ty := a.resolveParamType(tmpl.Mod, fl.Params[0].Type, subst, false)
@@ -558,6 +566,9 @@ func (a *Analyzer) resolveDeriveInterfaceArg(mod *Module, arg string, span diag.
 			return nil
 		}
 		targetMod := mod.Aliased[alias]
+		if targetMod != nil {
+			mod.markImportUsed(alias)
+		}
 		if targetMod == nil {
 			a.Rep.Errorf(span, "unknown module %q in @derive(%s)", alias, arg)
 			return nil

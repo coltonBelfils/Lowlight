@@ -1258,6 +1258,12 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 	let no_body = is_response and (request_method.to_upper() == "HEAD" or (status >= 100 and status < 200) or status == 204 or status == 304)
 	let te_vals = fields.values("transfer-encoding")
 	let chunked = not te_vals.is_empty() and _is_chunked(te_vals.join(","))
+	if(not is_response and not te_vals.is_empty()): {
+		// RFC 9112 §6.3: a request whose last coding is not chunked has no reliable length, and
+		// one with both Transfer-Encoding and Content-Length is a smuggling attempt. Reject both.
+		if(not chunked): func <- err(Error.coded("malformed", "request Transfer-Encoding does not end with chunked"))
+		if(not fields.values("content-length").is_empty()): func <- err(Error.coded("malformed", "request has both Transfer-Encoding and Content-Length"))
+	}
 	let body = ""
 	let consumed = body_start
 	if(no_body): {}
@@ -1503,7 +1509,7 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 		else: cur.method.copy()
 		let keep_body = (code == 307 or code == 308)
 		let next = Request.new(method, next_url, if(keep_body): cur.body.copy() else: "")
-		let same_host = header_name_eq(base.host, next_base.host)
+		let same_host = _redirect_keeps_credentials(base, next_base)
 		for(f in cur.headers.fields()): {
 			if(header_name_eq(f.name, "host") or header_name_eq(f.name, "content-length")): next <-
 			if(not same_host and (header_name_eq(f.name, "authorization") or header_name_eq(f.name, "cookie"))): next <-
@@ -1514,6 +1520,14 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 		hops += 1
 	}
 	err(Error.new("redirect loop ended unexpectedly"))
+}
+
+// Reports whether `Authorization` and `Cookie` headers may follow a redirect from `from` to `to`:
+// only to the same host, and never from https down to http, where they would cross the network
+// in plain text.
+bind _redirect_keeps_credentials = fn(from: Url, to: Url) bool: {
+	let downgrade = header_name_eq(from.scheme, "https") and not header_name_eq(to.scheme, "https")
+	header_name_eq(from.host, to.host) and not downgrade
 }
 
 // Reports whether `code` is a redirect that [`Client.do`] follows.
@@ -1823,6 +1837,8 @@ bind Server.listen = fn(&self) ListenResult: {
 		}
 	}
 
+	// Listening again replaces the old listener instead of leaking its socket.
+	self.close()
 	let sfd = net.raw_tcp_listen(host, port, 128)
 	if(sfd < 0): {
 		let code = os.last_errno()
@@ -2792,6 +2808,32 @@ bind test_http_malformed_input_never_panics = fn(): {
 	}
 }
 
+@test("http redirects drop credentials on a host change or an https-to-http downgrade")
+bind test_http_redirect_credentials = fn(): {
+	let u = fn(s: string) Url: parse_url(s): default panic
+	assert(_redirect_keeps_credentials(u("https://a.test/x"), u("https://a.test/y")), "same https host keeps them")
+	assert(_redirect_keeps_credentials(u("http://a.test/x"), u("https://a.test/y")), "an upgrade to https keeps them")
+	assert(not _redirect_keeps_credentials(u("https://a.test/x"), u("http://a.test/y")), "a downgrade to http drops them")
+	assert(not _redirect_keeps_credentials(u("https://a.test/x"), u("https://b.test/y")), "another host drops them")
+}
+
+@test("http Server.listen twice closes the first listener")
+bind test_http_listen_twice_closes_old = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	let p1 = srv.listen() ?? -1
+	if(p1 <= 0): func <- // no loopback networking available here
+	let first_fd = srv.listener_fd
+	let p2 = srv.listen() ?? -1
+	assert(p2 > 0, "second listen succeeds")
+	let refused = match(net.TcpStream.connect("127.0.0.1", p1, 500)):
+		when value(_): false
+		default: true
+	assert(refused or p1 == p2, "the first listener no longer accepts")
+	assert(srv.listener_fd >= 0, "listening on the new socket")
+	let _ = first_fd
+	srv.close()
+}
+
 @test("http Server answers malformed requests with 400 and keeps serving")
 bind test_http_server_rejects_malformed = fn(): {
 	let srv = Server.new("127.0.0.1:0")
@@ -2801,6 +2843,8 @@ bind test_http_server_rejects_malformed = fn(): {
 		"garbage\r\n\r\n",
 		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
 		"GET / HTTP/1.1\r\nBad Name: v\r\n\r\n",
+		"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello",
+		"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
 	]): {
 		let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
 			default: func <-

@@ -15,6 +15,17 @@ func (fl *funcLowerer) callMethod(recvTy types.Type, name string, args ...Expr) 
 	return fl.callMethodAt(nil, recvTy, name, args...)
 }
 
+// appendTrackCallerArgs appends the caller-location arguments (`file, line, col`)
+// for a `@track_caller` call at `at`, forwarding the enclosing `@track_caller`
+// function's caller location when available.
+func (fl *funcLowerer) appendTrackCallerArgs(args []Expr, at ast.Expr) []Expr {
+	if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
+		return append(args, NewLocalExpr(fl.callerFileLoc), NewLocalExpr(fl.callerLineLoc), NewLocalExpr(fl.callerColLoc))
+	}
+	file, line, col := formatSpanPos(at)
+	return append(args, NewLitString(file), NewLitInt(uint64(line), false, types.TypeInt), NewLitInt(uint64(col), false, types.TypeInt))
+}
+
 // callMethodAt is callMethod for a method that may be `@track_caller`: it
 // passes the location of `at` (or this function's own caller, if it tracks
 // its caller too) as the caller location.
@@ -28,12 +39,7 @@ func (fl *funcLowerer) callMethodAt(at ast.Expr, recvTy types.Type, name string,
 		ret = types.TypeVoid
 	}
 	if fi.TrackCaller {
-		if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
-			args = append(args, NewLocalExpr(fl.callerFileLoc), NewLocalExpr(fl.callerLineLoc), NewLocalExpr(fl.callerColLoc))
-		} else {
-			file, line, col := formatSpanPos(at)
-			args = append(args, NewLitString(file), NewLitInt(uint64(line), false, types.TypeInt), NewLitInt(uint64(col), false, types.TypeInt))
-		}
+		args = fl.appendTrackCallerArgs(args, at)
 	}
 	return &ExprCall{
 		Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},

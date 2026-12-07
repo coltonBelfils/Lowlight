@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// DefaultCacheRoot returns `$LOWLIGHT_CACHE` or `~/.lowlight/cache` (`SPECIFICATION.md §12.5`).
+// DefaultCacheRoot returns `$LOWLIGHT_CACHE` or `~/.lowlight/cache` (`SPECIFICATION.md §14.6`).
 func DefaultCacheRoot() string {
 	if env := strings.TrimSpace(os.Getenv("LOWLIGHT_CACHE")); env != "" {
 		return env
@@ -41,7 +41,7 @@ func CachePackageDir(cacheRoot, hash string) (string, error) {
 	return filepath.Join(cacheRoot, "sha256", hexPart), nil
 }
 
-// ValidateRemoteURL enforces HTTPS for remote endpoints while allowing loopback HTTP for local testing (`SPECIFICATION.md §12.4`).
+// ValidateRemoteURL enforces HTTPS for remote endpoints while allowing loopback HTTP for local testing (`SPECIFICATION.md §14.5`).
 func ValidateRemoteURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -92,9 +92,26 @@ func (f *Fetcher) FetchBytes(rawURL string) ([]byte, error) {
 	if err := ValidateRemoteURL(rawURL); err != nil {
 		return nil, err
 	}
-	client := f.Client
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+	base := f.Client
+	if base == nil {
+		base = &http.Client{Timeout: 30 * time.Second}
+	}
+	// Every redirect hop must pass the same HTTPS rules as the first URL, so an https index
+	// can't bounce a download to plaintext http (LOW-405). Copy the client to leave the
+	// caller's redirect policy alone.
+	client := *base
+	userCheck := base.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := ValidateRemoteURL(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect from %s refused: %w", rawURL, err)
+		}
+		if userCheck != nil {
+			return userCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
 	}
 	resp, err := client.Get(rawURL)
 	if err != nil {
@@ -117,7 +134,7 @@ func (f *Fetcher) FetchBytes(rawURL string) ([]byte, error) {
 	return data, nil
 }
 
-// FetchIndex downloads and parses a decentralized static TOML index (`SPECIFICATION.md §12.4`).
+// FetchIndex downloads and parses a decentralized static TOML index (`SPECIFICATION.md §14.5`).
 func (f *Fetcher) FetchIndex(indexURL string) (*StaticIndex, error) {
 	data, err := f.FetchBytes(indexURL)
 	if err != nil {
@@ -185,7 +202,7 @@ func (f *Fetcher) EnsureArchiveCached(archiveURL, expectedHash string) (string, 
 }
 
 // ExtractArchiveSafe extracts a `.tar.gz`, `.tgz`, or `.zip` archive into `destDir`,
-// enforcing `SPECIFICATION.md §12.4` safety checks (no `..` traversal, no absolute paths,
+// enforcing `SPECIFICATION.md §14.5` safety checks (no `..` traversal, no absolute paths,
 // no symlinks/device nodes) and unwrapping a uniform single top-level wrapper directory.
 func ExtractArchiveSafe(archiveName string, data []byte, destDir string) error {
 	lower := strings.ToLower(archiveName)

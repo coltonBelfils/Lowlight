@@ -592,4 +592,30 @@ Lowlight's benchmark suite (`benchmarks/`) compares native Lowlight against nati
 *Note: In `sieve_10m` and `matmul_400`, Lowlight actively preserves runtime bounds safety checks in `--release`, resulting in a modest ~1.16x–1.46x difference compared to raw unchecked C pointers while delivering memory safety and substantially outperforming Go.*
 
 ---
+
+## 13. Concurrency Architecture & Runtime Design
+
+This section is the compiler and runtime design for Lowlight's concurrency model, which `SPECIFICATION.md §21` defines normatively. As of 2026-12-06 only the `Plain` bound is implemented: the runtime is single-threaded, and the files named below show where each piece is meant to go, not code that exists.
+
+### 13.1 Type Properties & Static Checks (`internal/types`, `internal/sema`)
+
+- **Type properties (`Plain`, `Sendable`, `Shareable`):** `Plain` is implemented as `PropPlain` on `TypeParamVar`; `Sendable` and `Shareable` will follow the same pattern. Stored as structural queries / `TypeParamVar` flags separate from `Interface` vtables. `ptr[T]` and `ref[T]` are neither `Sendable` nor `Shareable`; `Arena` is `Sendable` only; `RawCell[T]` is non-`Plain` (move-only resource) and non-`Shareable`. `Plain` uses `types.Type.IsPlain()`; `Sendable` and `Shareable` need new structural queries alongside it.
+- **LLVM parameter attributes:** Any read-only parameter whose type transitively contains `RawCell[T]` must suppress LLVM `readonly` and `noalias` attributes so interior mutation through `RawCell[T]` cannot be misoptimized.
+- **`Lockable[T]` / `SharedLockable[T]` & `lock` blocks:** `sema` will verify `@unsafe_guarantee(Lockable)` on the container, restricts direct calls to `acquire`/`release`/`acquire_shared`/`release_shared` to `lock` desugaring and the implementing package, and enforces branch-scoped borrowing and same-thread double-lock checks.
+
+### 13.2 MIR & Backend Lowering (`internal/ir`, `internal/codegen`)
+
+- **`lock` lowering:** Will lower `lock(&v in m): body` to `acquire` -> bind `&T` -> `body` -> `release`, using the LIFO unwind infrastructure (`§5.4`) so `release` runs on normal completion and every `<-` early exit.
+- **Atomics and TLS:** MIR will represent atomic `load`/`store`/`RMW`/`cmpxchg`/`fence` with explicit `Ordering` and thread-local globals. `llvmgen.go` will lower these to LLVM `load/store atomic`, `atomicrmw`, `cmpxchg`, `fence`, and `thread_local`; `cgen.go` to C11 `<stdatomic.h>` and `_Thread_local`.
+
+### 13.3 Runtime Contract & Synchronization (`runtime_h.go`, `llvmgen_runtime.go`)
+
+- **Threads & primitives:** Both runtimes will expose a unified 1:1 thread, mutex, rwlock, and condvar abstraction over POSIX `pthreads` and Win32 threads/SRWLOCK/CONDITION_VARIABLE.
+- **Shared waiter / parking mechanism:** MPMC + rendezvous channels, `select`, `CancelToken`, timeouts, and `lock ... when` should share one waiter-registration and thread-parking mechanism rather than duplicating ad-hoc condition-variable loops. A blocking thread registers its parker with each waker source, then parks. A waker only unparks registered parkers and never acquires another primitive's lock while holding its own; the woken thread re-acquires and re-checks for itself. This rules out lock-order deadlocks between `CancelToken` and `Mutex`.
+- **Thread-safe allocator & leak checking:** `ll_rt_live_allocs` is a plain `int64_t` today and must become atomic (relaxed increments suffice; coordinate with LOW-176, which skips these updates in `--release` unless leak checking is on, so the atomic cost is paid only when checking); lazy background threads (default `ThreadPool`, reactor) are tracked and shut down cleanly before exit leak checks.
+- **Detached-thread exit counter:** The runtime will maintain an atomic count of live detached threads (decremented as each detached thread's final action after all Lowlight code finishes). At normal exit, top-level resource binds and `process.keep` values are destroyed only when this count is `0`; otherwise exit drops are skipped (while still flushing stdout/stderr) and excluded from `LOWLIGHT_CHECK_LEAKS=1`.
+- **Startup, panics, and process spawning:** `Once` serializes `dlopen`/OpenSSL initialization. Panics (today `ll_panic_cstr` and friends: `fflush`, `fprintf`, `exit(1)`) must take an output lock, print one thread-named message, and end the process with `_exit(1)` rather than `exit(1)`, so `atexit` handlers and stdio teardown cannot race other threads. The test runner's `longjmp` recovery only works on the test's own thread; a panic on another thread must end the run; process-spawning paths prefer `posix_spawn` or re-exec over raw `fork()` once threads are live.
+- **Verification:** Threaded suites should run under ASan/UBSan and `--tsan` (`ThreadSanitizer`) on both backends.
+
+---
 *End of Lowlight Implementation Guide.*

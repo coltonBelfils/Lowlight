@@ -6,10 +6,18 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.lowlight.intellij.editor.LowlightBraceMatcher
 import dev.lowlight.intellij.editor.LowlightCommenter
 import dev.lowlight.intellij.editor.LowlightIndenter
+import dev.lowlight.intellij.lsp.lsp4ij.LowlightLsp4ijBackendBridge
+import dev.lowlight.intellij.lsp.lsp4ij.requestExpandDocument
 import dev.lowlight.intellij.settings.LowlightSettingsState
 import dev.lowlight.intellij.syntax.LowlightLexer
 import dev.lowlight.intellij.syntax.LowlightTokenTypes
 import dev.lowlight.intellij.util.LowlightPaths
+import com.google.gson.JsonObject
+import org.eclipse.lsp4j.DidChangeConfigurationParams
+import org.eclipse.lsp4j.DidChangeWatchedFilesParams
+import org.eclipse.lsp4j.ExecuteCommandParams
+import org.eclipse.lsp4j.services.WorkspaceService
+import java.util.concurrent.CompletableFuture
 
 class LowlightPluginTest : BasePlatformTestCase() {
 
@@ -349,5 +357,36 @@ class LowlightPluginTest : BasePlatformTestCase() {
             val want = line.takeWhile { it == '\t' }.length
             assertEquals("line ${i + 1}: $line", want, indenter.levelFor(i))
         }
+    }
+
+    private class FakeWorkspaceService(private val reply: Any?) : WorkspaceService {
+        var lastCommand: ExecuteCommandParams? = null
+
+        override fun didChangeConfiguration(params: DidChangeConfigurationParams) {}
+        override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {}
+        override fun executeCommand(params: ExecuteCommandParams): CompletableFuture<Any> {
+            lastCommand = params
+            @Suppress("UNCHECKED_CAST")
+            return CompletableFuture.completedFuture(reply) as CompletableFuture<Any>
+        }
+    }
+
+    fun testLsp4ijExpandsThroughLanguageServer() {
+        val json = JsonObject().apply {
+            addProperty("uri", "file:///a.ll")
+            addProperty("target", "arm64-apple-macosx")
+            addProperty("text", "expanded")
+        }
+        for (reply in listOf(json, mapOf("text" to "expanded", "target" to "arm64-apple-macosx"))) {
+            val service = FakeWorkspaceService(reply)
+            assertEquals("expanded" to "arm64-apple-macosx", requestExpandDocument(service, "file:///a.ll"))
+            assertEquals("lowlight.expandDocument", service.lastCommand?.command)
+            assertEquals(listOf<Any>("file:///a.ll"), service.lastCommand?.arguments)
+        }
+        assertNull(requestExpandDocument(FakeWorkspaceService(null), "file:///a.ll"))
+    }
+
+    fun testLsp4ijExpandWithoutRunningServerFallsBack() {
+        assertNull(LowlightLsp4ijBackendBridge().expandDocument(project, "file:///a.ll"))
     }
 }

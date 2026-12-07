@@ -480,8 +480,7 @@ const str_from_cstr = fn(s: ptr[u8]) string: {
 // Core Math & File I/O Universe Primitives
 // -----------------------------------------------------------------------------
 
-// Computes the IEEE-754 square root of `x` (`NaN` for `x < 0.0` or `NaN`, `+Inf` for `+Inf`, preserving `±0.0`).
-const core_sqrt = fn(x: float) float: {
+const _core_sqrt = fn(x: float) float: {
 	let inf = 1.0e308 * 10.0
 	if(not (x == x)): func <- x
 	if(x < 0.0): func <- inf - inf
@@ -505,6 +504,10 @@ const core_sqrt = fn(x: float) float: {
 	g * scale
 }
 
+// Deprecated: use `math.sqrt` (from `std/math`).
+@deprecated("use math.sqrt")
+const core_sqrt = fn(x: float) float: _core_sqrt(x)
+
 // Formats a `@track_caller` source location (`file:line:col` or `file:line`) without fixed-size truncation.
 @lang("format_loc")
 const _format_loc = fn(file: string, line: int, col: int) string: {
@@ -527,8 +530,8 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern ll_rt_fcntl as _core_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 }
 
-// Reads the entire contents of file or stream `path` as a [`string`], or returns `none` on I/O failure.
-bind core_read_file = fn(path: string) ?string: {
+bind _core_read_file = fn(path: string) ?string: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/core: unsupported Linux architecture for openat")
@@ -536,9 +539,9 @@ bind core_read_file = fn(path: string) ?string: {
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/core: unsupported Linux architecture for close")
 		unsafe {
 			// O_RDONLY | O_CLOEXEC (524288)
-			let fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), 524288, 0, 0, 0)
+			let fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524288, 0, 0, 0)
 			while(fd == -4): {
-				fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), 524288, 0, 0, 0)
+				fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524288, 0, 0, 0)
 			}
 			if(fd < 0): func <- none
 			let chunk_size = 8192
@@ -565,7 +568,7 @@ bind core_read_file = fn(path: string) ?string: {
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let fp = _core_fopen(path.c_str(), "rb".c_str())
+			let fp = _core_fopen(path_z.c_str(), "rb".c_str())
 			if(fp != null_ptr[u8]()): {
 				let cfd = _core_fileno(fp)
 				if(cfd >= i32(0)): {
@@ -593,8 +596,12 @@ bind core_read_file = fn(path: string) ?string: {
 	}
 }
 
-// Writes `content` to `path` (truncating/creating the file) and returns `true` on success.
-bind core_write_file = fn(path: string, content: string) bool: {
+// Deprecated: use `std/fs` (`fs.read_file`).
+@deprecated("use std/fs")
+bind core_read_file = fn(path: string) ?string: _core_read_file(path)
+
+bind _core_write_file = fn(path: string, content: string) bool: {
+	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/core: unsupported Linux architecture for openat")
@@ -602,9 +609,9 @@ bind core_write_file = fn(path: string, content: string) bool: {
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/core: unsupported Linux architecture for close")
 		unsafe {
 			// O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC (577 | 524288 = 524865)
-			let fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), 524865, 420, 0, 0)
+			let fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524865, 420, 0, 0)
 			while(fd == -4): {
-				fd = syscall(sys_openat, -100, int(ptr_addr(path.c_str())), 524865, 420, 0, 0)
+				fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524865, 420, 0, 0)
 			}
 			if(fd < 0): func <- false
 			let total = content.len()
@@ -628,7 +635,7 @@ bind core_write_file = fn(path: string, content: string) bool: {
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let fp = _core_fopen(path.c_str(), "wb".c_str())
+			let fp = _core_fopen(path_z.c_str(), "wb".c_str())
 			if(fp != null_ptr[u8]()): {
 				let cfd = _core_fileno(fp)
 				if(cfd >= i32(0)): {
@@ -647,6 +654,10 @@ bind core_write_file = fn(path: string, content: string) bool: {
 		false
 	}
 }
+
+// Deprecated: use `std/fs` (`fs.write_file`).
+@deprecated("use std/fs")
+bind core_write_file = fn(path: string, content: string) bool: _core_write_file(path, content)
 
 // Returns the process command-line arguments (`argv`) as a list of owned strings.
 bind core_cli_args = fn() [string]: {
@@ -1076,10 +1087,14 @@ const string.push_byte = fn(&self, b: u8): unsafe {
 }
 
 // Appends `count` raw bytes read from `bytes`.
+//
+// # Panics
+// If the new length would not fit in an `int`.
 const string.push_bytes = fn(&self, bytes: ptr[u8], count: int): unsafe {
 	if(count <= 0): func <-
 	let r = ptr_cast[_StringRaw](addr_of(self))
 	let len = (*r).len
+	if(count > 9223372036854775806 - len): panic("string length overflow")
 	if((*r).cap < len + count + 1): *r = _string_push_grow(*r, bytes, count)
 	else: copy_bytes(ptr_add((*r).data, len), bytes, count)
 	(*r).len = len + count
@@ -1129,9 +1144,14 @@ const string.clear = fn(&self): unsafe {
 
 // Makes room for at least `additional` more bytes, so appending that many does not reallocate.
 // Also turns a borrowed literal or view into an owned buffer.
+//
+// # Panics
+// If the needed capacity would not fit in an `int`.
 const string.reserve = fn(&self, additional: int): unsafe {
 	let r = ptr_cast[_StringRaw](addr_of(self))
-	let needed = (*r).len + (if(additional > 0): additional else: 0) + 1
+	let extra = if(additional > 0): additional else: 0
+	if(extra > 9223372036854775806 - (*r).len): panic("string capacity overflow")
+	let needed = (*r).len + extra + 1
 	if((*r).cap < needed): *r = _string_grow(*r, needed)
 }
 
@@ -1206,6 +1226,21 @@ const string._slice = fn(self, lo: int, hi: int) string: unsafe {
 	ptr_write(ptr_add(buf, n), u8(0))
 	let out = _StringRaw[data: buf, len: n, cap: n + 1]
 	ptr_read(ptr_cast[string](addr_of(out)))
+}
+
+// Returns the string with a NUL byte right after its last byte, so `c_str()` of the result can
+// go to C as a path or name: a borrowed view of the same bytes when a NUL is already there (owned
+// strings and literals always have one), else an owned copy. A borrowed slice `s[lo..hi]` usually
+// needs the copy, since the byte after it is the rest of `s`. Keep the result alive while C uses
+// the pointer.
+const string._nul_terminated = fn(self) string: unsafe {
+	let r = *ptr_cast[_StringRaw](addr_of(self))
+	if(r.len == 0): func <- ""
+	if(r.cap > 0 or ptr_read(ptr_add(r.data, r.len)) == u8(0)): {
+		let out = _StringRaw[data: r.data, len: r.len, cap: 0]
+		func <- ptr_read(ptr_cast[string](addr_of(out)))
+	}
+	self._slice(0, r.len)
 }
 
 // Returns the byte at zero-based offset `idx`, or `none` if out of bounds.

@@ -20,7 +20,7 @@ import (
 	"lowlight/internal/sema"
 )
 
-// BuildStats reports two-phase incremental package compilation metrics (`SPECIFICATION.md §12.6`).
+// BuildStats reports two-phase incremental package compilation metrics (`SPECIFICATION.md §14.7`).
 type BuildStats struct {
 	TwoPhase       bool
 	ObjectCacheDir string

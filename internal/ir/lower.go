@@ -188,7 +188,10 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		if fi.ComptimeOnly || types.FindComptimeOnlyType(fi.Sig) != nil {
 			continue
 		}
-		if (fi.IsTest || fi.IsTestOnly) && !testMode {
+		// Test bodies are checked in every build, so generic instances over `@test_only` types
+		// (and their drop glue) are emitted here too. They call those types' methods, which
+		// therefore have to exist.
+		if (fi.IsTest || (fi.IsTestOnly && !fi.IsTestOnlyTypeMethod())) && !testMode {
 			continue
 		}
 		if fi.IsTest && prog.EntryPkg != nil && !prog.IsEntryPackageMod(fi.Mod) {
@@ -624,6 +627,67 @@ func (fl *funcLowerer) holdLocal(loc *Local) (release func()) {
 	}
 }
 
+// keepStmtTempsAlive takes the current statement temporaries out of fl.stmtTemps for a
+// construct whose header borrows from one of them (`for(x in make().xs)`, `match(make().f)`):
+// they stay parked on the innermost scope, so an unwind out of the body frees them, until the
+// returned func runs at the end of the construct and drops them.
+func (fl *funcLowerer) keepStmtTempsAlive() (finish func()) {
+	temps := fl.stmtTemps
+	fl.stmtTemps = nil
+	releases := make([]func(), 0, len(temps))
+	for _, t := range temps {
+		releases = append(releases, fl.holdLocal(t))
+	}
+	return func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+		for i := len(temps) - 1; i >= 0; i-- {
+			t := temps[i]
+			fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
+		}
+	}
+}
+
+// isTempProjection reports whether e reads a non-plain value in place out of a temporary
+// (`make_holder().xs`, `make().items[0]`): a field or element of something that is neither
+// addressable nor freshly produced by e itself. Its storage belongs to a statement
+// temporary, so a construct that keeps using it must borrow it and keep the temporary alive.
+func (fl *funcLowerer) isTempProjection(e ast.Expr) bool {
+	e = fl.unwrapASTWrappers(e)
+	inf := fl.info(e)
+	if inf == nil || inf.Type == nil || inf.Type.IsPlain() || inf.WrapOptional {
+		return false
+	}
+	switch e.(type) {
+	case *ast.MemberExpr, *ast.IndexExpr:
+	default:
+		return false
+	}
+	return !fl.isAddressable(e) && !fl.isFreshResourceRValue(e, inf)
+}
+
+// irPlaceAddr returns the address of an IR value expression that names storage (a local, a
+// field of one, an element, a deref), or nil when it is a computed value.
+func irPlaceAddr(e Expr, ty types.Type) Expr {
+	var isPlace func(Expr) bool
+	isPlace = func(x Expr) bool {
+		switch v := x.(type) {
+		case *ExprLocal:
+			return v.Local != nil && !v.Local.IsMutPtr
+		case *ExprField:
+			return v.IsPtr || isPlace(v.Base)
+		case *ExprIndex, *ExprDeref:
+			return true
+		}
+		return false
+	}
+	if !isPlace(e) {
+		return nil
+	}
+	return &ExprAddrOf{Place: e, Typ: &types.Ptr{Elem: ty}}
+}
+
 func (fl *funcLowerer) flushStmtTemps() {
 	if len(fl.stmtTemps) == 0 {
 		return
@@ -1035,7 +1099,10 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		unwrappedTmp := fl.allocSlot("_ll_asgn_val", elemTy)
 		fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_asgn_opt", unwrappedTmp)
 		rhsExpr := fl.coerceUnpackedElem(NewLocalExpr(unwrappedTmp), elemTy, targetTy)
+		release := fl.holdLocal(unwrappedTmp)
 		fl.assignToTargetLValue(s.Target, targetTy, rhsExpr)
+		release()
+		fl.flushStmtTemps()
 		return
 	}
 
@@ -1048,7 +1115,12 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		rhsTmp.NoZeroInit = targetTy.IsPlain()
 		fl.assignLocal(rhsTmp, valExpr)
 		fl.flushStmtTemps()
+		// The value is owned by rhsTmp until the store: an unwind while the target's
+		// address is evaluated (`xs[if(c): func <- else: i] = v`) must free it.
+		release := fl.holdLocal(rhsTmp)
 		fl.assignToTargetLValue(s.Target, targetTy, NewLocalExpr(rhsTmp))
+		release()
+		fl.flushStmtTemps()
 		return
 	}
 
@@ -1091,6 +1163,12 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		}
 	}
 	lhsPtr := fl.lowerLValueAddrMut(s.Target)
+	ptrTy := &types.Ptr{Elem: targetTy}
+	if _, isLoc := lhsPtr.(*ExprLocal); !isLoc {
+		dst := fl.allocSlot("_ll_cadst", ptrTy)
+		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
+		lhsPtr = NewLocalExpr(dst)
+	}
 	rhsExpr := fl.lowerExprRead(s.Value)
 	if fi != nil {
 		fl.emitOperatorAssign(fi, targetTy, lhsPtr, rhsExpr)
@@ -1180,7 +1258,10 @@ func (fl *funcLowerer) lowerUnpackAssignStmt(s *ast.AssignStmt) {
 		coerced := fl.coerceUnpackedElem(fieldExpr, elemTy, tgtTy)
 		elemTmp := fl.allocSlot("_ll_unpack_el", tgtTy)
 		fl.assignLocal(elemTmp, coerced)
+		release := fl.holdLocal(elemTmp)
 		fl.assignToTargetLValue(tgt, tgtTy, NewLocalExpr(elemTmp))
+		release()
+		fl.flushStmtTemps()
 	}
 }
 
@@ -1583,6 +1664,12 @@ func (fl *funcLowerer) assignToTargetLValue(target ast.Expr, targetTy types.Type
 	}
 	lhsPtr := fl.lowerLValueAddrMut(target)
 	if !targetTy.IsPlain() && !isRawDeref {
+		// The address is used twice (drop the old value, store the new one): evaluate it
+		// once so side effects in the place (`xs[next()] = v`) run once.
+		ptrTy := &types.Ptr{Elem: targetTy}
+		ptrSlot := fl.allocSlot("_ll_lhsp", ptrTy)
+		fl.assignLocal(ptrSlot, EnsureExpr(lhsPtr, ptrTy))
+		lhsPtr = NewLocalExpr(ptrSlot)
 		fl.emit(&InstrExpr{Expr: &ExprDrop{Ptr: EnsureExpr(lhsPtr, targetTy), ValType: targetTy}})
 	}
 	fl.emit(&InstrAssign{Dst: &ExprDeref{Ptr: EnsureExpr(lhsPtr, targetTy), Typ: targetTy}, Expr: EnsureExpr(newValExpr, targetTy)})
@@ -1616,13 +1703,21 @@ func compoundAssignBinOp(op token.Kind) token.Kind {
 }
 
 func (fl *funcLowerer) emitCompoundAssign(op token.Kind, ty types.Type, lhsPtr Expr, rhsExpr Expr, file string, line int) {
+	ptrTy := &types.Ptr{Elem: ty}
+	var ptrExpr Expr
+	if _, isLoc := lhsPtr.(*ExprLocal); isLoc {
+		ptrExpr = lhsPtr
+	} else {
+		dst := fl.allocSlot("_ll_cadst", ptrTy)
+		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
+		ptrExpr = NewLocalExpr(dst)
+	}
 	binOp := compoundAssignBinOp(op)
-	lhsDeref := &ExprDeref{Ptr: EnsureExpr(lhsPtr, ty), Typ: ty}
 	fl.emit(&InstrAssign{
-		Dst: lhsDeref,
+		Dst: &ExprDeref{Ptr: ptrExpr, Typ: ty},
 		Expr: &ExprBinary{
 			Op:    binOp,
-			Left:  lhsDeref,
+			Left:  &ExprDeref{Ptr: ptrExpr, Typ: ty},
 			Right: EnsureExpr(rhsExpr, ty),
 			Typ:   ty,
 			File:  file,
@@ -1683,7 +1778,7 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 				valTmp := fl.allocSlot("_ll_nextval", elemTy)
 				fl.assignLocal(valTmp, fl.lowerExprOwned(u.Value, elemTy))
 				fl.flushStmtTemps()
-				fl.emitPushToCol(tgt.resultVar, NewLocalExpr(valTmp), elemTy)
+				fl.emitPushToCol(tgt.resultVar, NewLocalExpr(valTmp), elemTy, u.Value)
 			} else if !uinf.IsContinue && tgt.isCollecting && !tgt.isFixedCollect {
 				destTy := tgt.resultVar.Type
 				valExpr := fl.lowerExprOwned(u.Value, destTy)

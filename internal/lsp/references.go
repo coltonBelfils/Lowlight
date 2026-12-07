@@ -875,7 +875,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				if li != nil && li.Lit == v {
 					lbm = li.BodyMaps
 					for i, p := range v.Params {
-						if spanContainsOffset(p.Type.GetSpan(), offset) {
+						if p.Type != nil && spanContainsOffset(p.Type.GetSpan(), offset) {
 							if r := inTypeExpr(p.Type); r != nil {
 								return r
 							}
@@ -1211,7 +1211,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 		case *ast.InterfaceDecl:
 			for _, m := range decl.Methods {
 				for _, p := range m.Params {
-					if spanContainsOffset(p.Type.GetSpan(), offset) {
+					if p.Type != nil && spanContainsOffset(p.Type.GetSpan(), offset) {
 						if r := inTypeExpr(p.Type); r != nil {
 							return r
 						}
@@ -1261,7 +1261,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				}
 			}
 			for _, p := range decl.Params {
-				if spanContainsOffset(p.Type.GetSpan(), offset) {
+				if p.Type != nil && spanContainsOffset(p.Type.GetSpan(), offset) {
 					if r := inTypeExpr(p.Type); r != nil {
 						return r
 					}
@@ -1309,7 +1309,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				if fi != nil {
 					bm = fi.BodyMaps
 					for i, p := range fl.Params {
-						if spanContainsOffset(p.Type.GetSpan(), offset) {
+						if p.Type != nil && spanContainsOffset(p.Type.GetSpan(), offset) {
 							if r := inTypeExpr(p.Type); r != nil {
 								return r
 							}

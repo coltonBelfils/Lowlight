@@ -34,7 +34,14 @@ func (fc *funcChecker) checkExternFnCall(sym *Symbol, call *ast.CallExpr, inf *E
 func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span diag.Span) {
 	inf.TargetFunc = fi
 	if fi != nil {
-		if fi.Deprecated {
+		if fi.Mod != nil && fc.mod != nil {
+			for qual, targetMod := range fc.mod.Aliased {
+				if targetMod != nil && targetMod.Pkg == fi.Mod.Pkg {
+					fc.mod.markImportUsed(qual)
+				}
+			}
+		}
+		if fi.Deprecated && fc.warnsDeprecated() {
 			msg := ""
 			if fi.DeprecatedMsg != "" {
 				msg = ": " + fi.DeprecatedMsg
@@ -543,6 +550,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 	// 1. Check module-qualified calls (`mod.fn(...)`, `mod.GenericFn[T](...)`, `mod.Type(x)`)
 	if baseId, isId := mBase.(*ast.IdentExpr); isId && !baseId.IsOpt && !mem.QuestDot && !hasBaseTypeArgs && fc.lookupVar(baseId.Name) == nil {
 		if targetMod, isMod := fc.mod.Aliased[baseId.Name]; isMod {
+			fc.mod.markImportUsed(baseId.Name)
 			if fc.mod.DevAliased[baseId.Name] && !fc.isTestContext() {
 				fc.a.Rep.Errorf(mem.Span, "cannot reference [dev-dependencies] package %q from non-test code", baseId.Name)
 				inf.Type = types.TypeInvalid
@@ -643,6 +651,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 		}
 		if modId, isId := baseMem.Base.(*ast.IdentExpr); isId && !modId.IsOpt && fc.lookupVar(modId.Name) == nil {
 			if targetMod, isMod := fc.mod.Aliased[modId.Name]; isMod {
+				fc.mod.markImportUsed(modId.Name)
 				if fc.mod.DevAliased[modId.Name] && !fc.isTestContext() {
 					fc.a.Rep.Errorf(baseMem.Span, "cannot reference [dev-dependencies] package %q from non-test code", modId.Name)
 					inf.Type = types.TypeInvalid
@@ -1091,7 +1100,9 @@ func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.Memb
 			}
 		}
 		fc.applyPin(fc.a.resolvedMemberBase(mem), call.Span, fmt.Sprintf("`pin` method `%s`", mem.Member))
-		fc.holdScopedTasks(sym, mem.Member, true)
+		uses := fc.pendingScopedLits
+		fc.pendingScopedLits = nil
+		fc.holdScopedTasks(sym, uses, mem.Member, true)
 		return
 	}
 	fc.pendingScopedLits = nil
@@ -1223,7 +1234,7 @@ func (fc *funcChecker) checkEnumMemberCall(en *types.Enum, genEn *GenericEnumTem
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
-		if en.Deprecated {
+		if en.Deprecated && fc.warnsDeprecated() {
 			msg := ""
 			if en.DeprecatedMsg != "" {
 				msg = ": " + en.DeprecatedMsg
@@ -1324,7 +1335,7 @@ func (fc *funcChecker) checkGenericTypeAssocCall(genSt *GenericStructTemplate, r
 		if len(args) == 0 {
 			return nil, true
 		}
-		if gset, ok := fc.a.genMethods[genSt.Decl.Name]; ok {
+		if gset, ok := fc.a.genMethods[GenericMethodKeyForMod(genSt.Mod, genSt.Decl.Name)]; ok {
 			if gtmpl, ok2 := gset[method]; ok2 && gtmpl != nil && gtmpl.MethodDecl != nil && len(gtmpl.MethodDecl.TypeParams) > 0 {
 				return fc.a.resolveGenericArgs(fc.mod, gtmpl.Mod, gtmpl.MethodDecl.TypeParams, args, fc.subst, call.Span, "method", method)
 			}
@@ -1352,7 +1363,7 @@ func (fc *funcChecker) checkGenericTypeAssocCall(genSt *GenericStructTemplate, r
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
-	} else if expSt, ok := expTarget.(*types.Struct); ok && expSt.Name == genSt.Decl.Name && len(expSt.TypeArgs) == len(genSt.Decl.TypeParams) {
+	} else if expSt, ok := expTarget.(*types.Struct); ok && fc.a.structMatchesTemplate(expSt, genSt) && len(expSt.TypeArgs) == len(genSt.Decl.TypeParams) {
 		targs = expSt.TypeArgs
 		var okM bool
 		mTypeArgs, okM = resolveMethodArgs(call.TypeArgs)
@@ -1662,13 +1673,12 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	var pinArgAnchors []*Symbol
 	var pinArgNames []string
 	defer func() {
-		fc.pendingScopedLits = scopedUses
+		// Every `pin` anchor of the call holds the scoped closures; a `pin` receiver, checked after
+		// the arguments (checkPinReceiverRules), takes them from pendingScopedLits and clears it.
 		for i, anchor := range pinArgAnchors {
-			fc.holdScopedTasks(anchor, pinArgNames[i], false)
+			fc.holdScopedTasks(anchor, scopedUses, pinArgNames[i], false)
 		}
-		if len(pinArgAnchors) > 0 {
-			fc.pendingScopedLits = nil
-		}
+		fc.pendingScopedLits = scopedUses
 	}()
 	addScopedLit := func(arg ast.Expr) {
 		lit, ok := arg.(*ast.FuncLit)
@@ -1701,7 +1711,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		}
 		switch param.Mode {
 		case types.ModeMut:
-			// Mandatory `&` prefix at direct call sites (Spec §5.2 / §6.3)!
+			// Mandatory `&` prefix at direct call sites (Spec §7.3)!
 			u, isAmp := arg.(*ast.UnaryExpr)
 			if !isAmp || u.Op != token.Amp {
 				fc.a.Rep.ErrorWithHint(
@@ -1911,7 +1921,9 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 
 	if fc.unsafeDepth == 0 {
 		for i, p := range params {
-			if !paramHasInteriorRefSlot(p.Type) {
+			// A `scoped` parameter can't be kept past the call (or, on a `pin` call, the anchor's
+			// block) in safe code, so nothing passed alongside it can be stored through it.
+			if p.Scoped || !paramHasInteriorRefSlot(p.Type) {
 				continue
 			}
 			if _, isNone := args[i].(*ast.NoneLit); isNone {
@@ -2830,7 +2842,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 
 	case "panic":
 		// `panic(msg: string)` or `panic(err: Error)`: a panic is a fatal `Error`, so both
-		// channels share one error type and one formatted trace (see SPECIFICATION.md §9.6).
+		// channels share one error type and one formatted trace (see SPECIFICATION.md §9.2 / §9.3).
 		inf.CallKind = CallBuiltinFunc
 		inf.BuiltinName = "panic"
 		inf.Type = types.TypeNever
@@ -3843,9 +3855,7 @@ func (fc *funcChecker) reportAnchorEscape(value ast.Expr, span diag.Span, dest s
 	fc.a.Rep.Errorf(span, "%s", msg)
 }
 
-func (fc *funcChecker) holdScopedTasks(anchor *Symbol, what string, method bool) {
-	uses := fc.pendingScopedLits
-	fc.pendingScopedLits = nil
+func (fc *funcChecker) holdScopedTasks(anchor *Symbol, uses []scopedLitUse, what string, method bool) {
 	if anchor == nil || len(uses) == 0 {
 		return
 	}
@@ -3859,6 +3869,14 @@ func (fc *funcChecker) holdScopedTasks(anchor *Symbol, what string, method bool)
 	fc.pinPlace(anchor, nil, anchorDepth)
 	declaredBefore := func(sym *Symbol) bool {
 		if sym == anchor {
+			return false
+		}
+		if sym.IsTopLevel {
+			return true
+		}
+		// A `pin` parameter is the caller's anchor and outlives this whole call, so no other
+		// parameter (all sit at depth 0, whatever their order) or local is declared before it.
+		if anchorDepth == 0 {
 			return false
 		}
 		if sym.ScopeDepth != anchorDepth {

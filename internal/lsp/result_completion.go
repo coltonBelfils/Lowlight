@@ -11,7 +11,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// Completion support for result declarations (SPECIFICATION.md §3.8.3, §7.6.5):
+// Completion support for result declarations (SPECIFICATION.md §3.9, §6.6):
 //   - inside a result chain's arms, the subject's failure names (`when missing(why):`);
 //   - where a result is the expected value, the result's bare members (`value(...)`, `err(...)`);
 //   - after `define Name`, the declaration kinds including `result`.

@@ -53,6 +53,7 @@ Everything about *how* a compiler realizes the rules (parsing strategy, analysis
 18. [Lowering and Runtime Representation](#18-lowering-and-runtime-representation)
 19. [The Runtime Contract](#19-the-runtime-contract)
 20. [Conformance Checklist](#20-conformance-checklist)
+21. [Concurrency](#21-concurrency)
 
 **[Appendices](#appendices)**
 - [A. Grammar](#appendix-a-grammar) · [B. Keywords and Contextual Words](#appendix-b-keywords-and-contextual-words) · [C. Operator Precedence](#appendix-c-operator-precedence) · [D. Runtime Traps](#appendix-d-runtime-traps) · [E. Glossary](#appendix-e-glossary)
@@ -443,6 +444,7 @@ Moving an existing resource variable always needs `own`: `let b = own a`, `[own 
 | `@test_only` | any declaration | usable only from tests |
 | `@track_caller` | function | panics and `caller_*()` report the caller's location |
 | `@must_use` · `@nodiscard` | function, type | discarding the value is an error |
+| `@guarantee(P, ...)` · `@unsafe_guarantee(P, ...)` | type | a checked, or trusted, claim that the type has the listed properties ([§3.17](#317-type-properties)) |
 | `@deprecated` · `@deprecated("msg")` | declaration | warns at each use |
 | `@inline` · `@noinline` | function | inlining hint |
 | `@packed` (or `define packed T struct`) | struct | no padding between fields |
@@ -656,6 +658,8 @@ These words are **contextual**: they have special meaning only in the positions 
 | `packed` | between `define` and a struct name | `define packed Header struct [...]` |
 | `pin` | before a parameter's mode and type, or before `self` | `arena: pin &Arena`, `fn(pin &self)` |
 | `scoped` | before a function's return type or a closure parameter's type, or after a type's name in `define` | `fn(pin &self, v: own T) scoped ref[T]`, `f: scoped cl()`, `define View scoped struct [...]` |
+| `lock` | followed by `(`, an optional `&`, a name, and `in` | `lock(&v in m): v.push(1)` |
+| `timeout` | after the `when(...)` clause of a `lock` expression | `lock(&q in m) when(q.len() > 0) timeout(d): ...` |
 
 `void` and `never` are type names, not keywords. `void` is accepted only as a return type ([§3.15](#315-void-and-never)).
 
@@ -722,7 +726,7 @@ bind main = fn(): {
 
 Every type belongs to exactly one of two categories.
 
-**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `ptr[T]`, `ref[T]`, `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
+**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `ptr[T]`, `ref[T]`, `view[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)), `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
 
 **Resource types** own something that must be released: heap memory (`string`, `[T]`, `#[T]`, `#[K: V]`), an arena, a closure environment, an interface box, or an operating-system resource. A struct, array, tuple, enum, or distinct type that contains a resource is a resource, and so is any type with a `Drop` implementation. A resource has exactly one owner. Assigning or passing it **moves** it, and when its owner's scope ends without moving it, it is destroyed ([§7.5](#75-destruction)).
 
@@ -1008,6 +1012,23 @@ The language performs only these implicit conversions:
 
 Everything else, including integer widening, needs an explicit conversion.
 
+### 3.17 Type properties
+
+Lowlight has three built-in structural **type properties**, separate from interfaces:
+
+- **`Plain`** ([§3.1](#31-plain-values-and-resources)): values are copied bitwise without moving and have no destructor. Every `Plain` type satisfies `Copyable`; `[T: Plain]` additionally allows implicit copies, where `[T: Copyable]` allows only `.copy()`.
+- **`Sendable`** ([§21.3](#213-sendable-and-shareable)): values are safe to move to another thread.
+- **`Shareable`** ([§21.3](#213-sendable-and-shareable)): values are safe for multiple threads to read concurrently through read-only borrows.
+
+Type properties are computed by the compiler from a type's parts, after substituting its type arguments, never from its methods. Programs cannot declare new ones. They may be used wherever a bound is (`[T: Plain]`, `[T: Sendable + Shareable]`).
+
+**On types.** `Sendable` and `Shareable` can be added to a `cl` type or an interface value type with a `+` suffix: `cl() + Sendable`, `Reader + Sendable + Shareable`. The suffix binds loosest, so `cl() Shape + Sendable` is a `Sendable` closure that returns `Shape`; a property on the return type needs parentheses, `cl() (Shape + Sendable)`. Converting a closure literal or concrete value to `T + P` checks its captures or contents. `T + P` converts implicitly to `T`, never the reverse.
+
+**Promises.** Two attributes state a type's properties:
+
+- `@guarantee(P, ...)` is checked: the declaration is an error if the type does not have the property. It accepts `Plain`, `Sendable`, and `Shareable`. On a generic type it holds whenever the type arguments have the property.
+- `@unsafe_guarantee(P, ...)` is trusted, not checked. It accepts `Sendable`, `Shareable`, and the `Lockable` interface ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)); `@unsafe_guarantee(Plain)` is an error. On a generic type the claim holds when every type argument has the property, unless a condition replaces that rule: `@unsafe_guarantee(Sendable when T: Sendable + Shareable)`.
+
 ---
 
 ## 4. Declarations and Program Structure
@@ -1204,6 +1225,7 @@ An attribute is `@name` or `@name(args)` written before a declaration (or a stru
 | `@test_only` | any declaration | may be used only from tests; stripped from normal builds |
 | `@track_caller` | function, method | panics, `Error.new`, and `caller_*()` inside report the **caller's** location; chains through nested `@track_caller` functions |
 | `@must_use`, `@nodiscard` | function, method, type | discarding the returned value (or any value of the type) is an error; bind it or write `let _ = ...` |
+| `@guarantee(P, ...)`, `@unsafe_guarantee(P, ... [when T: Bounds])` | type | claims type properties: checked by the compiler, or trusted ([§3.17](#317-type-properties)) |
 | `@deprecated`, `@deprecated("message")` | declaration | each use produces a warning (with the message, if given) |
 | `@inline`, `@noinline` | function, method | request or forbid inlining; no semantic effect |
 | `@packed` | struct | lay fields out without padding (same as `define packed`) |
@@ -1869,7 +1891,7 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 - A value that has been moved is not destroyed by its old owner.
 - When a `match` arm moves one payload out with `own`, the rest of the subject is destroyed at that point.
 - Temporaries are destroyed at the end of the statement that created them.
-- Resource constants are destroyed at program exit, in reverse order of initialization.
+- Resource constants are destroyed at program exit, in reverse order of initialization, unless a detached thread is still running ([§19](#19-the-runtime-contract)).
 - A panic ends the process **without** running destruction ([§9.3](#93-panics)).
 
 ### 7.6 Anchors and references
@@ -1929,7 +1951,7 @@ define View scoped struct [
 define Pick[T] scoped result [...]
 ```
 
-A type is **borrowing** if it is `ref[T]`, a type declared `scoped`, or a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count as borrowing too, since they may hold one. Only borrowing values carry a tether: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
+A type is **borrowing** if it is `ref[T]`, `view[T]`, a type declared `scoped`, or a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count as borrowing too, since they may hold one. Only borrowing values carry a tether: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
 
 **Scoped results.** A `scoped` result is **tethered** to its anchors: the `pin` receiver and `pin` arguments of the call, or the lent receiver. Its type must be borrowing: `fn(self) scoped int` is an error, since an `int` could not carry the tether into the next call. Any other call or constructor whose result type is borrowing carries the tethers of its arguments: if `v` is tethered, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. A tethered value cannot leave the block its anchor is pinned or lent in. It cannot be yielded out of that block, returned, stored into a variable, collection or field declared outside it, or captured by a closure that escapes it.
 
@@ -2074,10 +2096,11 @@ bind main = fn(): {
 
 ### 8.2 Bounds
 
-`[T: A + B]` requires every type argument for `T` to implement interfaces `A` and `B`. Inside the generic code, values of type `T` may use exactly the operations the bounds provide, plus those available for every type (moving, borrowing, and passing to other generic code with compatible bounds):
+`[T: A + B]` requires every type argument for `T` to satisfy interfaces or built-in type properties ([§3.17](#317-type-properties)) `A` and `B`. Inside the generic code, values of type `T` may use exactly the operations the bounds provide, plus those available for every type (moving, borrowing, and passing to other generic code with compatible bounds):
 
 | To use | The bound must include |
 |---|---|
+| implicit bitwise copy (no move) | `Plain` ([§3.17](#317-type-properties)) |
 | `==`, `!=` | `Equatable` (or `Comparable`) |
 | `<`, `<=`, `>`, `>=` | `Comparable` |
 | `+` | `Addable` |
@@ -2997,16 +3020,22 @@ The LLVM backend emits textual LLVM IR, which `clang` compiles and links with th
 These behaviors are observable and **Required**.
 
 1. **Program start.** Before `main` runs, top-level constants are initialized in dependency order. `args()` returns the arguments as given to the process.
-2. **Program end.** When `main` returns, resource constants are destroyed in reverse initialization order, standard output is flushed, and the process exits with `0` (or the `int` `main` returned). `exit(code)` flushes standard output and exits immediately with `code`, without destruction.
+2. **Program end.** When `main` returns, the runtime checks its count of live detached threads ([§21.1](#211-layered-model)). A detached thread leaves the count as its very last action, after all Lowlight code in it has finished.
+   - If the count is zero, which it always is in programs that never detach a thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
+   - Otherwise those destructors are skipped, because a detached thread may still be using the values, and the values are excluded from leak checking. Exit does not wait for detached threads; they end with the process.
+
+   In both cases standard output is flushed and the process exits with `0` (or the `int` `main` returned). `exit(code)` flushes standard output and exits immediately with `code`, without destruction.
 3. **Panics and traps.** A panic, from `panic`, `assert`, a failed `unwrap`/`expect`, `default panic`, or a runtime trap ([Appendix D](#appendix-d-runtime-traps)):
-   - flushes standard output;
-   - writes `lowlight panic at FILE:LINE:COL: MESSAGE` to standard error, followed by a newline (traps raised by generated code report only `FILE:LINE`);
+   - flushes standard output, under its lock so that lines from other threads are not torn;
+   - writes `lowlight panic at FILE:LINE:COL: MESSAGE` to standard error, naming the panicking thread if the program has started any, followed by a newline (traps raised by generated code report only `FILE:LINE`);
    - for a panic with an `Error`, writes the error's summary as the message, then `trace:` and one line per frame, `  at FILE:LINE:COL — note`;
-   - exits with status `1`, without running any destruction.
+   - ends the whole process with status `1`, whichever thread panicked, without running any destruction. If several threads panic at once, exactly one message is written: the first.
+
    `FILE` is the source path as given to the compiler when it is relative; an absolute path is shown relative to the working directory when the file is inside it, and otherwise as its base name.
-4. **Under `lowlight test`**, a panic inside a test ends that test only: the runner records it as a failure with the panic message and location, and continues with the next test. Resources owned by the failed test are leaked, not destroyed.
+4. **Under `lowlight test`**, a panic inside a test ends that test only: the runner records it as a failure with the panic message and location, and continues with the next test. Resources owned by the failed test are leaked, not destroyed. A panic on another thread that the test started ends the whole test run.
 5. **Standard streams.** `print` and `println` write to standard output, which is buffered; `eprint` and `eprintln` write to standard error, unbuffered. Output written before a panic is never lost.
 6. **Memory exhaustion.** If an allocation fails, the program flushes standard output, writes `lowlight panic: out of memory (requested N bytes)` to standard error, and aborts. This cannot be intercepted, even by the test runner.
+7. **Threads.** The allocator and leak accounting are thread-safe. Background threads owned by the runtime or standard library (the default thread pool, the I/O reactor) are shut down before leak checking. Loading dynamic libraries and initializing OpenSSL happen once, however many threads ask. Once threads are live, child processes are started with `posix_spawn` or re-exec where possible, not a raw `fork()`.
 
 ## 20. Conformance Checklist
 
@@ -3050,9 +3079,118 @@ An implementation is conforming when it does all of the following. Each item lin
 - [ ] Requires `unsafe` for the operations of [§10](#10-unsafe-code-and-foreign-functions) and follows the C ABI for `extern`.
 - [ ] Discovers and runs tests as in [§11](#11-testing).
 
+**Concurrency**
+- [ ] Computes `Plain`, `Sendable`, and `Shareable`, and checks `@guarantee` and `+` suffixes ([§3.17](#317-type-properties), [§21.3](#213-sendable-and-shareable)).
+- [ ] Rejects safe programs that could data-race, and implements the memory model ([§21.2](#212-memory-model-and-data-race-freedom)).
+- [ ] Joins every task of a `Scope` before the variables it borrows are destroyed ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)).
+- [ ] Releases a `lock` exactly once on every exit path ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)).
+- [ ] Follows the thread rules for program end and panics ([§19](#19-the-runtime-contract)).
+
 **Library and tooling**
 - [ ] Provides the prelude of [§12](#12-the-prelude) with the `@lang` hooks.
 - [ ] Resolves imports and dependencies as in [§14](#14-packages-manifests-and-dependencies), with no network access during builds.
+
+---
+
+## 21. Concurrency
+
+This chapter is normative (**Required**).
+
+Lowlight enforces compile-time data-race freedom in safe code through ownership, structural thread-safety properties (`Sendable` and `Shareable`), and structured borrowing scopes.
+
+### 21.1 Layered model
+
+Lowlight's concurrency model is layered:
+
+1. **OS threads and structured scopes (primary safe layer).** Threads are 1:1 OS threads (`pthreads` on POSIX, Win32 threads on Windows). The primary safe primitive is a structured `Scope`, whose spawned tasks may borrow stack data and are always joined before the scope's block ends. Detached threads are allowed only when every captured value is owned and `Sendable`. A detached thread still running when the process exits is terminated with it; its pending destructors do not run.
+2. **Stackless `async`/`await` (future I/O layer).** Nonblocking I/O is designed around a shared kernel reactor (`epoll` / `kqueue`, with `poll` fallback and future IOCP support) so stackless `async`/`await` state machines can later migrate tasks across executor threads without changing `Reader`/`Writer` or socket abstractions or requiring lifetime annotations across suspension points.
+
+### 21.2 Memory model and data-race freedom
+
+Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model:
+
+- Safe code cannot data-race; this is enforced statically by the `Sendable` and `Shareable` rules ([§21.3](#213-sendable-and-shareable)).
+- Data races are possible only through `unsafe` code (`ptr[T]` or misuse of `RawCell[T]`), and any data race is undefined behavior.
+- Atomic operations ([§21.6](#216-atomics-and-memory-orderings)) synchronize as their `Ordering` specifies; `seq_cst` operations take part in a single total order.
+- The following establish *happens-before* edges, so non-atomic writes before the first operation are visible after the second:
+  - releasing a lock (`Lockable.release` / `SharedLockable.release_shared`) and the next acquisition of the same lock (`acquire` / `acquire_shared`);
+  - spawning a thread or task and the first action of its body;
+  - the last action of a thread or task and the return of the operation that joins it (including a `Scope` ending);
+  - sending a value on a channel and receiving that value;
+  - a `Once`, `OnceCell[T]`, or `Lazy[T]` initializer finishing and every later access that observes it initialized;
+  - arriving at a `Barrier`, or counting down a `Latch`, and the return of every `wait()` that this arrival or count helps release.
+
+### 21.3 Sendable and Shareable
+
+`Sendable` and `Shareable` are built-in structural type properties ([§3.17](#317-type-properties)), separate from interfaces:
+
+- **`Sendable`**: safe to move to another thread.
+- **`Shareable`**: safe for multiple threads to read concurrently through read-only borrows.
+
+**Structural derivation:**
+- Primitive value types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, and `Range[T]` of such types are `Sendable` and `Shareable`.
+- `fn` function types (which capture nothing) are `Sendable` and `Shareable`.
+- Composite types (structs, enums, result declarations, tuples, fixed arrays, distinct types, `List`, `Set`, `Map`, `?T`, `Result[T]`) derive `Sendable` / `Shareable` structurally when all of their parts have the property.
+- A type parameter `T` has a property only through its bound (`[T: Sendable]`).
+- `ptr[T]` is **neither** `Sendable` nor `Shareable`. Any type with a `ptr[T]` field (including standard library containers) must explicitly opt in with `@unsafe_guarantee(...)`.
+- `ref[T]` is **neither** `Sendable` nor `Shareable` (it is confined to its creating thread).
+- `Arena` is `Sendable` only (not `Shareable`).
+- `RawCell[T]` is **neither** `Plain` nor `Shareable`, and is `Sendable` when `T` is; real interior-mutability types wrap it and assert `@unsafe_guarantee(Shareable ...)` when their synchronization makes that safe.
+- A closure literal derives its properties from its captures ([§7.7](#77-closures-and-captures)):
+  - it is `Sendable` (may run on another thread) when every capture moved or copied in is `Sendable`, every capture borrowed read-only is `Shareable`, and every capture borrowed with `&` is `Sendable`. A `&` borrow gives the task exclusive access, so it could swap the value out, which moves it to another thread;
+  - it is `Shareable` (may be called by several threads at once) when every capture is `Shareable` and none is borrowed with `&`.
+- `cl` types and interface value types have only the properties written in their `+` suffix ([§3.17](#317-type-properties)).
+- Top-level `bind` constants must be `Shareable`, because any thread may read them. This makes a top-level constant holding a `ptr[T]` or `ref[T]` an error unless it is wrapped in a type that asserts `Shareable`.
+- `view[T]` is `Sendable` and `Shareable` when `T` is `Shareable`.
+- `Mutex[T]` is `Sendable` and `Shareable` when `T` is `Sendable`. `RwLock[T]` is `Sendable` when `T` is, and `Shareable` when `T` is both, since several readers see the value at once.
+
+A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.17](#317-type-properties)).
+
+### 21.4 Structured scopes, borrowing, and process-lifetime values
+
+- **Structured `Scope`.** A `Scope` value is an anchor ([§7.6](#76-anchors-and-references)). Spawning a task (`scope.spawn(...)`) pins the `Scope` until the enclosing block ends, and the scope's destructor joins every spawned task. Because variables are destroyed in reverse declaration order, any local declared before the `Scope` outlives all spawned tasks.
+- **Borrowing in scoped tasks.** A spawned closure is a `scoped` closure parameter ([§7.7](#77-closures-and-captures)). Read-only borrows freeze the borrowed place for the duration of the scope (`Shareable` required); `&`-marked mutable borrows grant exclusive access to that single task (`Sendable` required). Dynamic spawn counts (spawning inside loops) are allowed.
+- **Closures that run on other threads.** A function that may run a closure on another thread says so in the parameter's type, with the `+` suffix ([§3.17](#317-type-properties)): `+ Sendable` if one thread runs it, `+ Shareable` if several threads may call it at once. The argument's captures are checked at the call ([§21.3](#213-sendable-and-shareable)). A closure parameter without the suffix stays on the calling thread: its captures need neither property, and it cannot be passed on to a parameter that has the suffix.
+
+  ```lowlight fragment
+  bind Scope.spawn = fn(pin &self, task: scoped own cl(CancelToken) + Sendable): ...
+  bind join[A: Sendable, B: Sendable] = fn(a: scoped cl() A + Sendable, b: scoped cl() B + Sendable) +[A, B]: ...
+  ```
+
+- **Disjoint mutable access.** Collections provide `split_at_mut` and `chunks_mut` returning tethered mutable views (`§7.6`), allowing different tasks to mutably borrow disjoint parts of one collection without runtime range checks.
+- **No user-visible `Arc[T]` / `Shared[T]`.** Lowlight does not expose shared-ownership handles. Cross-thread sharing uses moves (`Sendable`), scoped borrows (`Shareable`), `Mutex[T]`/`Atomic[T]` declared before a scope, channels, join results, or the actor pattern. Standard library concurrency types (such as channel endpoints and `Thread` handles) may use atomic reference counts internally without exposing user-visible shared ownership.
+- **Read-only references (`view[T]`).** `view[T]` is a built-in, non-owning, read-only reference: it allows field reads and `self` methods, but no assignment and no `&self` methods, and it never destroys the value. It is plain, and it is a borrowing type ([§7.6](#76-anchors-and-references)), so functions return it as a `scoped` result tied to its source.
+- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Shareable` value into storage that lives until the process exits and returns an untethered `view[T]`, usable from any thread, detached ones included. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
+
+### 21.5 Interior mutability, RawCell, and lock blocks
+
+- **`RawCell[T]`.** `RawCell[T]` is a non-`Plain` (move-only resource) primitive and is the **only** legal way to mutate memory reached through a read-only borrow; safe code cannot do it at all, and `unsafe` code that mutates through a read-only borrow outside `RawCell[T]` has undefined behavior. Because `RawCell[T]` is not `Plain` and suppresses LLVM `readonly`/`noalias` parameter attributes on any read-only parameter transitively containing it, compiler optimizations remain sound.
+- **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. Their hook methods may only be called by `lock` expressions and inside the implementing type's own package.
+- **`lock` blocks.** `lock(&v in m): body` acquires an exclusive lock and binds `v` as `&T` for the block; `lock(v in rw): body` acquires a shared read lock when `rw` implements `SharedLockable[T]` (or an exclusive read-only lock otherwise). The compiler guarantees `release` runs exactly once on every exit path (including `<-` unwinds). `v` is a branch-scoped borrow that cannot be returned, stored, captured, or moved. Same-thread double locking is a compile error when visible within one function. Otherwise debug builds panic ([Appendix D](#appendix-d-runtime-traps)) and release builds do not check. The value of the `lock` expression is the value of its body.
+- **Condition waits.** `lock(&v in m) when(cond): body` waits until `cond` is true, then runs `body` with the lock held. There is no notify call: releasing an exclusive lock wakes the waiters, and each one re-acquires the lock and evaluates its own `cond` on its own thread, sleeping again if it is false. Releasing a shared lock wakes no one.
+  - `cond` may depend only on the locked value and captured constants. Calling a clock, atomic, other lock, channel, or `CancelToken` directly in `cond` is a warning, since such state can change without a release. Breaking this rule can delay or miss a wake-up, but is never memory-unsafe.
+  - `lock(&v in m) when(cond) timeout(d): body` evaluates to `?T`, which is `none` if `d` passes first. A token-aware form also stops waiting on cancellation.
+  - An `unsafe` `Condvar` (`wait`, `wait_timeout`, `notify_one`, `notify_all`) is available to library authors.
+
+### 21.6 Atomics and memory orderings
+
+- **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `ptr[T]`. It is built on `RawCell[T]` and is both `Sendable` and `Shareable`.
+- **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `and`, `or`, `xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. `unsafe` atomic load/store operations are also provided for raw `ptr[T]`.
+
+### 21.7 Channels, select, synchronization, and thread-locals
+
+- **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none` and `for(x in rx)` ends. If every receiver is gone, `send` fails and hands the value back. `send` and `recv` also have `try_` and `_timeout` forms.
+- **`select`.** `select.recv2`, `recv3`, and `recv4` wait on that many channels and return an enum to `match` on, with `try_` and `_timeout` forms. When several channels are ready, one is picked at random. There is no `select` syntax.
+- **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` returns a `scoped view[T]` (optional for `OnceCell[T]`, which may be empty).
+- **Thread-locals.** Safe code has no ambient thread-local globals; `unsafe` `ThreadLocal[T]` is provided for library and runtime internals.
+
+### 21.8 Parallelism, cancellation, networking, and panics
+
+- **Parallelism.** The `par` package provides `par.join`, `for_each`, `map`, `filter`, `reduce`, and `sort`, run on a process-wide pool that starts on first use; an explicit `ThreadPool` has the same operations as methods. `par.join` takes `+ Sendable` closures, which may change captures they mark with `&`. The others call one closure from several threads, so they take `+ Shareable` closures, which only read their captures. Results must be `Sendable`. `for_each` runs in an unspecified order; `map` and `filter` keep input order. `reduce` needs an associative operation, and its grouping never depends on timing. A worker waiting on a join runs other queued tasks, so nested joins cannot deadlock the pool. Blocking work belongs on real threads, not the pool.
+- **SIMD.** `Simd[T, N]` provides portable vectors of integers, floats, and `bool` masks.
+- **Panics.** A panic on any thread ends the whole process ([§19](#19-the-runtime-contract)); there is no unwinding or lock poisoning.
+- **Cancellation.** Cancellation is cooperative. Every scope owns a `CancelToken` and passes it to each task as an ordinary parameter; `CancelSource` makes standalone tokens. A nested scope's token is a child of its parent's, and cancelling a token cancels its descendants. Work checks `is_cancelled()`, or uses the token-aware forms of blocking operations, which wake up and report cancellation; code that does neither runs to completion. A fail-fast scope, which is opt-in, cancels its other tasks when one returns an error. `process.interrupt_token()` is cancelled on SIGINT and SIGTERM.
+- **Networking.** Blocking-style networking APIs run over nonblocking sockets backed by the shared reactor (`epoll`/`kqueue`, `poll` fallback) with connection limits, default timeouts, and `CancelToken` integration.
 
 ---
 
@@ -3089,7 +3227,7 @@ File        = { TopDecl ";" } ;
 TopDecl     = { Attribute } ( ImportDecl | ExternDecl | TypeDecl | VarDecl | FuncDecl | MethodDecl ) ;
 
 Attribute   = "@" Ident [ "(" [ AttrArg { "," AttrArg } ] ")" ] ;
-AttrArg     = StringLit | Ident ;
+AttrArg     = StringLit | Ident [ "when" Ident ":" Ident { "+" Ident } ] ;   (* "when" in @unsafe_guarantee only *)
 
 ImportDecl  = "import" StringLit [ "as" Ident ] ;
 
@@ -3113,7 +3251,7 @@ TypeBody    = "struct" "[" [ Field { "," Field } ] "]"
 Field       = { Attribute } Name ":" Type [ "=" Expr ] ;
 Variant     = { Attribute } Ident [ "=" Expr ]                  (* unit variant, optional tag value *)
             | { Attribute } Ident ":" Type ;                    (* payload variant *)
-MethodSig   = { Attribute } Ident ":" "fn" "(" [ Params ] ")" [ Type ] ;
+MethodSig   = { Attribute } Ident ":" "fn" "(" [ Params ] ")" [ TypeCore ] ;
 
 TypeParams  = "[" TypeParam { "," TypeParam } "]" ;
 TypeParam   = Ident [ ":" Ident { "+" Ident } ] ;
@@ -3122,14 +3260,16 @@ TypeParam   = Ident [ ":" Ident { "+" Ident } ] ;
 ### A.3 Types
 
 ```ebnf
-Type        = PrimitiveType | "string" | "void" | "never"
-            | "?" Type                                          (* optional *)
+Type        = TypeCore { "+" ( "Sendable" | "Shareable" ) } ;    (* suffix on closure and interface types only *)
+TypeCore    = PrimitiveType | "string" | "void" | "never"
+            | "(" Type ")"
+            | "?" TypeCore                                      (* optional *)
             | "[" Type "]"                                      (* list *)
             | "[" Expr ":" Type "]"                             (* array; constant size *)
             | "#[" Type "]"                                     (* set *)
             | "#[" Type ":" Type "]"                            (* map *)
             | "+[" [ Type { "," Type } ] "]"                    (* tuple *)
-            | ( "fn" | "cl" ) "(" [ ParamType { "," ParamType } ] ")" [ [ "scoped" ] Type ]  (* function, closure *)
+            | ( "fn" | "cl" ) "(" [ ParamType { "," ParamType } ] ")" [ [ "scoped" ] TypeCore ]  (* function, closure *)
             | "ref" "[" Type "]" | "ptr" "[" Type "]"
             | "Self"
             | [ Ident "." ] Ident [ TypeArgs ] ;                (* named, possibly from a package *)
@@ -3187,13 +3327,13 @@ Primary     = Literal | Name | "self" | "Self"
             | "#[" [ Expr { "," Expr } | Expr ":" Expr { "," Expr ":" Expr } ] "]"   (* set or map *)
             | "+[" [ Expr { "," Expr } ] "]"                                    (* tuple *)
             | FuncLit | Block | "unsafe" Block | "comptime" Block | Labeled
-            | IfExpr | ForExpr | WhileExpr | MatchExpr
+            | IfExpr | ForExpr | WhileExpr | MatchExpr | LockExpr
             | PrimitiveType "(" Expr ")"                                        (* conversion *)
             | "cl" "(" Expr ")"                                                 (* fn to closure *)
             | "(" Expr ")" ;
 TypeName    = [ Ident "." ] Ident ;                                             (* begins with an uppercase letter *)
 FieldInit   = Name ":" Expr ;
-FuncLit     = ( "fn" | "cl" ) "(" [ Params ] ")" [ [ "scoped" ] Type ] ":" Body ;
+FuncLit     = ( "fn" | "cl" ) "(" [ Params ] ")" [ [ "scoped" ] TypeCore ] ":" Body ;
 Params      = Param { "," Param } ;
 Param       = ( Name ":" [ "pin" | "scoped" ] [ "&" | "own" ] Type ) | [ "pin" ] [ "&" | "own" ] "self" [ ":" Type ] ;
 Labeled     = Ident ":" ( Block | ForExpr | WhileExpr ) ;
@@ -3222,6 +3362,9 @@ Pattern     = Literal | "_" | "in" Expr
             | Expr ;                                                (* in `match:` arms: a bool condition *)
 PayloadBind = "_" | [ "&" | "own" ] Name ;
 
+LockExpr    = "lock" "(" [ "&" ] Name "in" Expr ")"
+              [ "when" "(" Expr ")" [ "timeout" "(" Expr ")" ] ] ":" Body ;
+
 ResultChain = ":" { "when" FailureCases ":" Body } ChainEnd ;
 FailureCases = FailurePat { "," FailurePat } ;
 FailurePat  = Ident [ "(" PayloadBind ")" ] ;
@@ -3244,8 +3387,10 @@ ChainEnd    = "default" [ FailureCases ] ":" Body
 | `packed` | `define packed Name struct [...]` |
 | `pin` | `x: pin &T`, `pin &self` |
 | `scoped` | `fn(...) scoped T`, `f: scoped cl()`, `define Name scoped struct [...]` |
+| `lock` | `lock(&v in m): ...`, `lock(v in m): ...` |
+| `timeout` | `lock(...) when(...) timeout(d): ...` |
 
-**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `ref`, `ptr`, the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
+**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `ref`, `ptr`, `view`, the built-in type properties (`Plain`, `Sendable`, `Shareable`), the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
 
 ## Appendix C: Operator Precedence
 
@@ -3273,7 +3418,7 @@ A result chain's `:` applies to a postfix expression, so `a.b(c): default panic`
 
 ## Appendix D: Runtime Traps
 
-A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract)). Every trap below is checked in every build mode.
+A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract)). Every trap in the table is checked in every build mode.
 
 | Trap | Message | Raised by |
 |---|---|---|
@@ -3291,6 +3436,8 @@ A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract
 | List index | `List.must_insert: index I out of bounds for length L` (also `List.must_get`, `List.must_set`, `List.must_remove`, `List.must_swap_remove`, `Array.must_get`, `string.must_get`) | `must_get`, `must_set`, `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller (`<interface call>` when reached through `Indexable`) |
 | Missing key | `Map.must_get: key not found` (also `Pool.must_get: handle N is out of bounds or stale`) | `Map.must_get`, `Pool.must_get`, attributed to the caller |
 | Out of memory | `out of memory (requested N bytes)` | any allocation; aborts the process ([§19](#19-the-runtime-contract)) |
+
+Locking a lock the same thread already holds also panics, but only debug builds check for it ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)).
 
 Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-arithmetic)).
 

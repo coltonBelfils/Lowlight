@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -32,6 +33,18 @@ type CheckIDEOptions struct {
 	TestMode           bool
 	StdDir             string
 	IDEComptimeTimeout time.Duration // 0 => defaultIDEComptimeWallTimeout; < 0 => disable wall-clock timeout
+	OnPanic            func(recovered any, stack []byte)
+}
+
+var testCheckForIDEPanicHook atomic.Pointer[func()]
+
+// SetTestIDEPanicHookForTest installs a hook invoked at the start of CheckForIDEWithOptions
+// to deterministically test panic recovery, and returns a restore function.
+func SetTestIDEPanicHookForTest(fn func()) func() {
+	prev := testCheckForIDEPanicHook.Swap(&fn)
+	return func() {
+		testCheckForIDEPanicHook.Store(prev)
+	}
 }
 
 // IDECacheStats reports hit/miss counters for whole-program IDE checks and per-package const memoization.
@@ -292,25 +305,33 @@ func collectManifestFilePaths(ctx *manifest.ProjectContext) []string {
 // CheckForIDEWithOptions runs tolerant, memoized semantic analysis for LSP / IDE tooling.
 func CheckForIDEWithOptions(opts CheckIDEOptions, rep *diag.Reporter) (prog *CheckedProgram) {
 	defer func() {
-		if r := recover(); r != nil && prog == nil {
-			prog = &CheckedProgram{
-				PackageByID:    make(map[string]*Package),
-				StructDecls:    make(map[*types.Struct]*ast.StructDecl),
-				StructMods:     make(map[*types.Struct]*Module),
-				EnumDecls:      make(map[*types.Enum]*ast.EnumDecl),
-				EnumMods:       make(map[*types.Enum]*Module),
-				InterfaceMods:  make(map[*types.Interface]*Module),
-				DistinctMods:   make(map[*types.Distinct]*Module),
-				VTables:        make(map[string]*VTableImpl),
-				TopBodyMaps:    NewBodyMaps(),
-				StructBodyMaps: make(map[*types.Struct]*BodyMaps),
-				EnumBodyMaps:   make(map[*types.Enum]*BodyMaps),
-				MethodTable:    make(map[string]map[string]*FuncInstance),
-				GenMethods:     make(map[string]map[string]*GenericFuncTemplate),
-				TypeSpans:      make(map[types.Type]diag.Span),
+		if r := recover(); r != nil {
+			if opts.OnPanic != nil {
+				opts.OnPanic(r, debug.Stack())
+			}
+			if prog == nil {
+				prog = &CheckedProgram{
+					PackageByID:    make(map[string]*Package),
+					StructDecls:    make(map[*types.Struct]*ast.StructDecl),
+					StructMods:     make(map[*types.Struct]*Module),
+					EnumDecls:      make(map[*types.Enum]*ast.EnumDecl),
+					EnumMods:       make(map[*types.Enum]*Module),
+					InterfaceMods:  make(map[*types.Interface]*Module),
+					DistinctMods:   make(map[*types.Distinct]*Module),
+					VTables:        make(map[string]*VTableImpl),
+					TopBodyMaps:    NewBodyMaps(),
+					StructBodyMaps: make(map[*types.Struct]*BodyMaps),
+					EnumBodyMaps:   make(map[*types.Enum]*BodyMaps),
+					MethodTable:    make(map[string]map[string]*FuncInstance),
+					GenMethods:     make(map[string]map[string]*GenericFuncTemplate),
+					TypeSpans:      make(map[types.Type]diag.Span),
+				}
 			}
 		}
 	}()
+	if hook := testCheckForIDEPanicHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
 	if rep == nil {
 		rep = diag.NewReporter()
 	}

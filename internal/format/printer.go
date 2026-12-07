@@ -338,6 +338,7 @@ func (p *printer) hadBlankLineBetween(prevEndLine, currStartLine int) bool {
 
 type importItem struct {
 	decl     *ast.ImportDecl
+	floating []int // comments between the previous import and this one, set off by a blank line
 	leading  []int
 	trailing int // -1 if none
 	stdGroup bool
@@ -459,6 +460,7 @@ func (p *printer) hasCommentsBetweenOffsets(minOffset, maxOffset int) bool {
 func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEmittedLine *int) {
 	items := make([]importItem, 0, len(decls))
 	// Associate comments tightly attached above each import (no blank line) and same-line inline comments.
+	prevImpEnd := -1
 	for _, d := range decls {
 		imp := d.(*ast.ImportDecl)
 		impStartOff := declStartPos(imp).Offset
@@ -492,6 +494,18 @@ func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEm
 		for _, ci := range leading {
 			p.used[ci] = true
 		}
+		// Comments between two imports that are set off by a blank line travel with the next
+		// import instead of being dumped after the import block.
+		var floating []int
+		if prevImpEnd >= 0 {
+			for i, c := range p.comments {
+				if !p.used[i] && !c.OnSameLineAsPrev && c.Span.Start.Offset > prevImpEnd && c.Span.End.Offset <= impStartOff {
+					floating = append(floating, i)
+					p.used[i] = true
+				}
+			}
+		}
+		prevImpEnd = imp.Span.End.Offset
 
 		trailing := -1
 		for i, c := range p.comments {
@@ -504,6 +518,7 @@ func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEm
 
 		items = append(items, importItem{
 			decl:     imp,
+			floating: floating,
 			leading:  leading,
 			trailing: trailing,
 			stdGroup: strings.HasPrefix(imp.Path, "std/") || imp.Path == "std",
@@ -564,6 +579,17 @@ func (p *printer) emitImportBlock(decls []ast.Decl, wroteSomething *bool, lastEm
 
 	emitGroup := func(group []importItem) {
 		for _, it := range group {
+			if len(it.floating) > 0 {
+				if *wroteSomething {
+					p.newline()
+				}
+				for _, ci := range it.floating {
+					p.writeIndent()
+					p.emitCommentText(p.comments[ci], p.indent)
+					p.newline()
+				}
+				p.newline()
+			}
 			for _, ci := range it.leading {
 				p.writeIndent()
 				p.emitCommentText(p.comments[ci], p.indent)
@@ -1378,6 +1404,17 @@ func endsWithDanglingElseTarget(e ast.Expr) bool {
 		return endsWithDanglingElseTarget(v.Expr)
 	case *ast.ComptimeExpr:
 		return endsWithDanglingElseTarget(v.Expr)
+	case *ast.StmtBodyExpr:
+		switch st := v.Stmt.(type) {
+		case *ast.AssignStmt:
+			if st.FallbackUnwind != nil {
+				return st.FallbackUnwind.Value != nil && endsWithDanglingElseTarget(st.FallbackUnwind.Value)
+			}
+			return st.Value != nil && endsWithDanglingElseTarget(st.Value)
+		case *ast.UnwindStmt:
+			return st.Value != nil && endsWithDanglingElseTarget(st.Value)
+		}
+		return false
 	default:
 		return false
 	}
@@ -1439,18 +1476,20 @@ func preferNextLineExpr(e ast.Expr) bool {
 }
 
 func (p *printer) printBlockExpr(blk *ast.BlockExpr) {
-	if blk.Label != "" {
-		p.write(blk.Label)
-		p.write(": ")
-	}
 	if blk.Unsafe {
 		// Safety guard: unwrap `unsafe { expr }` only if inner expr is unary/postfix/primary with no internal comments.
-		if len(blk.Stmts) == 0 && blk.Tail != nil && !p.hasCommentsStrictlyInsideBlock(blk) && isUnaryOrTighterExpr(blk.Tail) {
+		// A labeled block keeps its braces: `unsafe foo: x` is not valid syntax.
+		if blk.Label == "" && len(blk.Stmts) == 0 && blk.Tail != nil && !p.hasCommentsStrictlyInsideBlock(blk) && isUnaryOrTighterExpr(blk.Tail) {
 			p.write("unsafe ")
 			p.printExpr(blk.Tail)
 			return
 		}
+		// `unsafe` comes before the label: only `unsafe foo: { ... }` parses.
 		p.write("unsafe ")
+	}
+	if blk.Label != "" {
+		p.write(blk.Label)
+		p.write(": ")
 	}
 	p.write("{")
 	hasComments := p.hasCommentsStrictlyInsideBlock(blk)
@@ -1752,7 +1791,8 @@ func (p *printer) printExpr(e ast.Expr) {
 	case *ast.SetLit:
 		p.printDelimExprList("#[", "]", v.Elems, v.Span)
 	case *ast.EmptyHashLit:
-		p.write("#[]")
+		p.write("#[")
+		p.closeEmptyContainer("]", v.Span.Start.Offset, v.Span.End.Offset)
 	case *ast.MapLit:
 		p.printMapLit(v)
 	case *ast.TupleLit:
@@ -2054,7 +2094,7 @@ func needsBinaryChildParens(parentOp token.Kind, child ast.Expr, isRight bool, h
 			}
 		}
 		return true
-	case *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr:
+	case *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr, *ast.FuncLit:
 		return true
 	}
 	return false
@@ -2238,6 +2278,10 @@ type chainLink struct {
 
 func (p *printer) printMemberOrCallChain(e ast.Expr) {
 	root, links := extractMethodChain(e)
+	if len(links) >= 2 && p.chainHasCommentsBetweenLinks(root, links) {
+		p.printWrappedChain(root, links)
+		return
+	}
 	if len(links) >= 2 && p.opts.LineWidth > 0 {
 		if p.wasChainMultiline(root, links) {
 			p.printWrappedChain(root, links)
@@ -2289,6 +2333,23 @@ func (p *printer) printChainHeaderForWrapCheck(root ast.Expr, links []chainLink)
 			}
 		}
 	}
+}
+
+// chainHasCommentsBetweenLinks reports whether a comment sits between the root and a link, or
+// between two links (not inside a call's arguments).
+func (p *printer) chainHasCommentsBetweenLinks(root ast.Expr, links []chainLink) bool {
+	prev := root.GetSpan().End.Offset
+	for _, lk := range links {
+		if p.hasCommentsInRange(prev, lk.member.Span.End.Offset) {
+			return true
+		}
+		if lk.call != nil {
+			prev = lk.call.Span.End.Offset
+		} else {
+			prev = lk.member.Span.End.Offset
+		}
+	}
+	return false
 }
 
 func extractMethodChain(e ast.Expr) (ast.Expr, []chainLink) {
@@ -2353,9 +2414,14 @@ func (p *printer) printWrappedChain(root ast.Expr, links []chainLink) {
 	if len(links[0].member.BaseTypeArgs) > 0 {
 		p.printTypeArgList(links[0].member.BaseTypeArgs)
 	}
+	p.emitInlineCommentOnLine(root.GetSpan().End.Line)
 	p.indent++
 	for i, lk := range links {
 		p.newline()
+		if off := lk.member.Span.End.Offset; off > 0 && p.hasCommentsBeforeOffset(off) {
+			// Own-line comments between the previous link and this one.
+			_ = p.emitCommentsBefore(off, lk.member.Span.End.Line, false)
+		}
 		p.writeIndent()
 		if lk.member.QuestDot {
 			p.write("?.")
@@ -2369,6 +2435,13 @@ func (p *printer) printWrappedChain(root ast.Expr, links []chainLink) {
 		}
 		if i+1 < len(links) && len(links[i+1].member.BaseTypeArgs) > 0 {
 			p.printTypeArgList(links[i+1].member.BaseTypeArgs)
+		}
+		if i+1 < len(links) {
+			end := lk.member.Span.End.Line
+			if lk.call != nil {
+				end = lk.call.Span.End.Line
+			}
+			p.emitInlineCommentOnLine(end)
 		}
 	}
 	p.indent--
@@ -2458,10 +2531,33 @@ func (p *printer) writeCommaListParts(parts []string, trailingOnSingle bool, clo
 	p.writeIndentLevel(closeIndent)
 }
 
+// closeEmptyContainer writes closeDelim for a container with no items, first emitting any
+// comments written inside it (between startOff and endOff) on their own lines.
+func (p *printer) closeEmptyContainer(closeDelim string, startOff, endOff int) {
+	if endOff <= startOff || !p.hasCommentsInRange(startOff, endOff) {
+		p.write(closeDelim)
+		return
+	}
+	p.newline()
+	p.indent++
+	for i, c := range p.comments {
+		if p.used[i] || c.Span.Start.Offset < startOff || c.Span.End.Offset > endOff {
+			continue
+		}
+		p.used[i] = true
+		p.writeIndent()
+		p.emitCommentText(c, p.indent)
+		p.newline()
+	}
+	p.indent--
+	p.writeIndent()
+	p.write(closeDelim)
+}
+
 func (p *printer) printDelimExprList(openDelim, closeDelim string, elems []ast.Expr, containerSpan diag.Span) {
 	p.write(openDelim)
 	if len(elems) == 0 {
-		p.write(closeDelim)
+		p.closeEmptyContainer(closeDelim, containerSpan.Start.Offset, containerSpan.End.Offset)
 		return
 	}
 	hasComments := containerSpan.End.Offset > containerSpan.Start.Offset && p.hasCommentsInRange(containerSpan.Start.Offset, containerSpan.End.Offset)
@@ -2552,7 +2648,7 @@ func (p *printer) printArrayLit(v *ast.ArrayLit) {
 	p.printExpr(v.Count)
 	p.write(": ")
 	if len(v.Elems) == 0 {
-		p.write("]")
+		p.closeEmptyContainer("]", v.Count.GetSpan().End.Offset, v.Span.End.Offset)
 		return
 	}
 	hasComments := p.hasCommentsInRange(v.Span.Start.Offset, v.Span.End.Offset)
@@ -2603,7 +2699,7 @@ func (p *printer) printArrayLit(v *ast.ArrayLit) {
 func (p *printer) printMapLit(v *ast.MapLit) {
 	p.write("#[")
 	if len(v.Entries) == 0 {
-		p.write("]")
+		p.closeEmptyContainer("]", v.Span.Start.Offset, v.Span.End.Offset)
 		return
 	}
 	hasComments := p.hasCommentsInRange(v.Span.Start.Offset, v.Span.End.Offset)
@@ -2667,7 +2763,11 @@ func (p *printer) printStructLit(v *ast.StructLit) {
 	p.printTypeArgList(v.TypeArgs)
 	p.write("[")
 	if len(v.Fields) == 0 {
-		p.write("]")
+		start := v.Span.Start.Offset
+		if n := len(v.TypeArgs); n > 0 {
+			start = v.TypeArgs[n-1].GetSpan().End.Offset
+		}
+		p.closeEmptyContainer("]", start, v.Span.End.Offset)
 		return
 	}
 	hasComments := p.hasCommentsInRange(v.Span.Start.Offset, v.Span.End.Offset)
@@ -2956,10 +3056,12 @@ func (p *printer) printResultChain(v *ast.MatchExpr) {
 	p.printPostfixBase(v.Scrutinees[0])
 	p.write(":")
 	arms := sourceArms(v)
-	if len(arms) == 0 && v.DefaultPanic {
+	if len(arms) == 0 && v.DefaultPanic && (v.DefaultPanicSpan.Start.Offset <= 0 ||
+		!p.hasCommentsInRange(v.Scrutinees[0].GetSpan().End.Offset, v.DefaultPanicSpan.Start.Offset)) {
 		p.write(" default panic")
 		return
 	}
+	p.emitInlineCommentOnLine(v.Scrutinees[0].GetSpan().End.Line)
 	p.indent++
 	for _, arm := range arms {
 		p.newline()

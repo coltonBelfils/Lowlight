@@ -2735,9 +2735,9 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 							return s.makeSigHelpFromFuncInst(sProg, sMod, fi, true, activeParam)
 						}
 					}
-					baseName, recvArgs := baseTypeNameAndArgs(recvTy)
-					if baseName != "" {
-						if gset, ok := sProg.GenMethods[baseName]; ok {
+					if gkey := sProg.GenericMethodKey(recvTy); gkey != "" {
+						if gset, ok := sProg.GenMethods[gkey]; ok {
+							_, recvArgs := baseTypeNameAndArgs(recvTy)
 							if gtmpl := gset[calleeName]; gtmpl != nil && gtmpl.MethodDecl != nil {
 								return s.makeSigHelpFromGenericMethod(sProg, sMod, recvTy.String(), gtmpl.MethodDecl, recvArgs, true, activeParam)
 							}

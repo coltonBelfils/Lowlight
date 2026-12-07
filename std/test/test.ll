@@ -294,19 +294,19 @@ bind _format_cmp_detail[T: Printable] = fn(actual: T, expected: T, op: string) s
 
 @test_only
 bind _check_gt[T: Comparable + Printable] = fn(actual: T, expected: T) ?string:
-	if(actual <= expected): _format_cmp_detail(actual, expected, ">") else: none
+	if(not (actual > expected)): _format_cmp_detail(actual, expected, ">") else: none
 
 @test_only
 bind _check_lt[T: Comparable + Printable] = fn(actual: T, expected: T) ?string:
-	if(actual >= expected): _format_cmp_detail(actual, expected, "<") else: none
+	if(not (actual < expected)): _format_cmp_detail(actual, expected, "<") else: none
 
 @test_only
 bind _check_ge[T: Comparable + Printable] = fn(actual: T, expected: T) ?string:
-	if(actual < expected): _format_cmp_detail(actual, expected, ">=") else: none
+	if(not (actual >= expected)): _format_cmp_detail(actual, expected, ">=") else: none
 
 @test_only
 bind _check_le[T: Comparable + Printable] = fn(actual: T, expected: T) ?string:
-	if(actual > expected): _format_cmp_detail(actual, expected, "<=") else: none
+	if(not (actual <= expected)): _format_cmp_detail(actual, expected, "<=") else: none
 
 @test_only
 bind _check_contains = fn(actual: string, substring: string) ?string:
@@ -454,7 +454,7 @@ bind _panic_cmp[T: Printable] = fn(actual: T, expected: T, op: string, msg: stri
 @test_only
 @track_caller
 bind assert_gt[T: Comparable + Printable] = fn(actual: T, expected: T):
-	if(actual <= expected): _panic_cmp(actual, expected, ">", "")
+	if(not (actual > expected)): _panic_cmp(actual, expected, ">", "")
 
 // Asserts that `actual` is strictly greater than `expected`, prefixing failures with `msg`.
 //
@@ -463,7 +463,7 @@ bind assert_gt[T: Comparable + Printable] = fn(actual: T, expected: T):
 @test_only
 @track_caller
 bind assert_gt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
-	if(actual <= expected): _panic_cmp(actual, expected, ">", msg)
+	if(not (actual > expected)): _panic_cmp(actual, expected, ">", msg)
 
 // Asserts that `actual` is strictly less than `expected` (`actual < expected`).
 //
@@ -472,7 +472,7 @@ bind assert_gt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 @test_only
 @track_caller
 bind assert_lt[T: Comparable + Printable] = fn(actual: T, expected: T):
-	if(actual >= expected): _panic_cmp(actual, expected, "<", "")
+	if(not (actual < expected)): _panic_cmp(actual, expected, "<", "")
 
 // Asserts that `actual` is strictly less than `expected`, prefixing failures with `msg`.
 //
@@ -481,7 +481,7 @@ bind assert_lt[T: Comparable + Printable] = fn(actual: T, expected: T):
 @test_only
 @track_caller
 bind assert_lt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
-	if(actual >= expected): _panic_cmp(actual, expected, "<", msg)
+	if(not (actual < expected)): _panic_cmp(actual, expected, "<", msg)
 
 // Asserts that `actual` is greater than or equal to `expected` (`actual >= expected`).
 //
@@ -490,7 +490,7 @@ bind assert_lt_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 @test_only
 @track_caller
 bind assert_ge[T: Comparable + Printable] = fn(actual: T, expected: T):
-	if(actual < expected): _panic_cmp(actual, expected, ">=", "")
+	if(not (actual >= expected)): _panic_cmp(actual, expected, ">=", "")
 
 // Asserts that `actual` is greater than or equal to `expected`, prefixing failures with `msg`.
 //
@@ -499,7 +499,7 @@ bind assert_ge[T: Comparable + Printable] = fn(actual: T, expected: T):
 @test_only
 @track_caller
 bind assert_ge_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
-	if(actual < expected): _panic_cmp(actual, expected, ">=", msg)
+	if(not (actual >= expected)): _panic_cmp(actual, expected, ">=", msg)
 
 // Asserts that `actual` is less than or equal to `expected` (`actual <= expected`).
 //
@@ -508,7 +508,7 @@ bind assert_ge_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: 
 @test_only
 @track_caller
 bind assert_le[T: Comparable + Printable] = fn(actual: T, expected: T):
-	if(actual > expected): _panic_cmp(actual, expected, "<=", "")
+	if(not (actual <= expected)): _panic_cmp(actual, expected, "<=", "")
 
 // Asserts that `actual` is less than or equal to `expected`, prefixing failures with `msg`.
 //
@@ -517,7 +517,7 @@ bind assert_le[T: Comparable + Printable] = fn(actual: T, expected: T):
 @test_only
 @track_caller
 bind assert_le_msg[T: Comparable + Printable] = fn(actual: T, expected: T, msg: string):
-	if(actual > expected): _panic_cmp(actual, expected, "<=", msg)
+	if(not (actual <= expected)): _panic_cmp(actual, expected, "<=", msg)
 
 // Asserts that `actual` contains `substring`.
 //
@@ -1916,6 +1916,15 @@ bind test_comparison_assertions = fn(): {
 	assert_ge(11, 10)
 	assert_le(10, 10)
 	assert_le(9, 10)
+
+	// NaN is unordered: every comparison check fails.
+	let inf = 1e308 * 10.0
+	let nan = inf - inf
+	assert(_check_gt(nan, 5.0) != none and _check_gt(5.0, nan) != none, "gt rejects NaN")
+	assert(_check_lt(nan, 5.0) != none and _check_lt(5.0, nan) != none, "lt rejects NaN")
+	assert(_check_ge(nan, 5.0) != none and _check_ge(nan, nan) != none, "ge rejects NaN")
+	assert(_check_le(nan, 5.0) != none and _check_le(nan, nan) != none, "le rejects NaN")
+	assert(_check_gt(6.0, 5.0) == none and _check_le(5.0, 5.0) == none, "ordinary floats still pass")
 }
 
 @test("assert_is_ok and assert_is_err result assertions")

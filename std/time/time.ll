@@ -640,7 +640,7 @@ const DateTime.format = fn(self, pattern: string) string: {
 				out.push(strfmt.pad_int_zeros(self.year, 4))
 				i += 2
 			} else if(spec == "y"): {
-				out.push(strfmt.pad_int_zeros(self.year % 100, 2))
+				out.push(strfmt.pad_int_zeros(abs(self.year) % 100, 2))
 				i += 2
 			} else if(spec == "m"): {
 				out.push(strfmt.pad_int_zeros(self.month, 2))
@@ -1011,7 +1011,8 @@ const DateTime.to_rfc3339 = fn(self) string: {
 	"${d}T$tm$tz"
 }
 
-// Alias for [`DateTime.to_rfc3339`].
+// Deprecated: use [`DateTime.to_rfc3339`].
+@deprecated("use DateTime.to_rfc3339")
 const DateTime.to_iso = fn(self) string: self.to_rfc3339()
 
 // Formats this [`DateTime`] in [`RFC3339_NANO`] layout, with up to 9 fractional digits and
@@ -1109,7 +1110,8 @@ const DateTime.to_date_only = fn(self) string: "${strfmt.pad_int_zeros(self.year
 	2,
 )}-${strfmt.pad_int_zeros(self.day, 2)}"
 
-// Alias for [`DateTime.to_date_only`].
+// Deprecated: use [`DateTime.to_date_only`].
+@deprecated("use DateTime.to_date_only")
 const DateTime.to_date_string = fn(self) string: self.to_date_only()
 
 // Formats only the wall-clock time portion as `"HH:MM:SS"`.
@@ -1118,10 +1120,12 @@ const DateTime.to_time_only = fn(self) string: "${strfmt.pad_int_zeros(self.hour
 	2,
 )}:${strfmt.pad_int_zeros(self.second, 2)}"
 
-// Alias for [`DateTime.to_time_only`].
+// Deprecated: use [`DateTime.to_time_only`].
+@deprecated("use DateTime.to_time_only")
 const DateTime.to_time_string = fn(self) string: self.to_time_only()
 
-// Formats this [`DateTime`] in [`RFC2822`] email layout (`"Mon, 02 Jan 2006 15:04:05 -0700"`).
+// Deprecated: use [`DateTime.to_rfc1123z`].
+@deprecated("use DateTime.to_rfc1123z")
 const DateTime.to_rfc2822 = fn(self) string: self.to_rfc1123z()
 
 // Reports whether `self` and `other` are the same instant (satisfies [`Equatable`]). The zone is

@@ -860,6 +860,12 @@ func OffsetToLSP(src string, offset int) Position {
 	return Position{Line: line, Character: utf16Col}
 }
 
+// LogMessageParams represents LSP `window/logMessage` notification parameters.
+type LogMessageParams struct {
+	Type    int    `json:"type"`
+	Message string `json:"message"`
+}
+
 func utf16Len(s string) int {
 	n := 0
 	for _, r := range s {

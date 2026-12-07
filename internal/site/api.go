@@ -182,9 +182,7 @@ func firstSentence(doc string) string {
 	if i := strings.Index(d, ". "); i >= 0 {
 		d = d[:i+1]
 	}
-	if len(d) > 180 {
-		d = d[:177] + "..."
-	}
+	d = docgen.TruncateSummary(d, 180)
 	return markdown.PlainText(markdown.RenderInline(d, markdown.Options{}))
 }
 

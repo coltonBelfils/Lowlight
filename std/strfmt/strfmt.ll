@@ -127,10 +127,12 @@ const float.format_currency = fn(self, symbol: string, precision: int) string: {
 	"$symbol$formatted"
 }
 
-// Function form of [`float.format_float`].
+// Deprecated: use `strconv.float_to_str`.
+@deprecated("use strconv.float_to_str")
 const format_float = fn(v: float, precision: int) string: v.format_float(precision)
 
-// Function form of [`int.format_int`].
+// Deprecated: use `strconv.int_to_str`.
+@deprecated("use strconv.int_to_str")
 const format_int = fn(v: int) string: v.format_int()
 
 // Function form of [`int.format_commas`].
@@ -204,53 +206,62 @@ const _strfmt_first_char = fn(fill: string) char: {
 	str_utf8_next(fill, 0, &next_i)
 }
 
-// Left-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-const string.pad_left_fill = fn(self, width: int, fill: string) string: {
-	let count = _strfmt_char_count(self)
-	if(width <= count): func <- self.copy()
+const _pad_left_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
 	let diff = width - count
 	let fill_unit = _strfmt_first_char(fill).to_string()
-	let out = string.with_capacity(self.len() + diff * fill_unit.len())
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
 	for(i in 0..diff): out.push(fill_unit)
-	out.push(self)
+	out.push(s)
 	out
 }
+
+// Deprecated: use `strings`'s [`string.pad_left_char`] (or [`string.pad_left`] for spaces).
+@deprecated("use strings.pad_left_char")
+const string.pad_left_fill = fn(self, width: int, fill: string) string: _pad_left_fill(self, width, fill)
 
 // Left-pads the string with spaces to at least `width` Unicode codepoints.
-const string.pad_left = fn(self, width: int) string: self.pad_left_fill(width, " ")
+const string.pad_left = fn(self, width: int) string: _pad_left_fill(self, width, " ")
 
-// Right-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-const string.pad_right_fill = fn(self, width: int, fill: string) string: {
-	let count = _strfmt_char_count(self)
-	if(width <= count): func <- self.copy()
+const _pad_right_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
 	let diff = width - count
 	let fill_unit = _strfmt_first_char(fill).to_string()
-	let out = string.with_capacity(self.len() + diff * fill_unit.len())
-	out.push(self)
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
+	out.push(s)
 	for(i in 0..diff): out.push(fill_unit)
 	out
 }
 
-// Right-pads the string with spaces to at least `width` Unicode codepoints.
-const string.pad_right = fn(self, width: int) string: self.pad_right_fill(width, " ")
+// Deprecated: use `strings`'s [`string.pad_right_char`] (or [`string.pad_right`] for spaces).
+@deprecated("use strings.pad_right_char")
+const string.pad_right_fill = fn(self, width: int, fill: string) string: _pad_right_fill(self, width, fill)
 
-// Centers the string within `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-const string.center_fill = fn(self, width: int, fill: string) string: {
-	let count = _strfmt_char_count(self)
-	if(width <= count): func <- self.copy()
+// Right-pads the string with spaces to at least `width` Unicode codepoints.
+const string.pad_right = fn(self, width: int) string: _pad_right_fill(self, width, " ")
+
+const _center_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
 	let diff = width - count
 	let left_pad = diff / 2
 	let right_pad = diff - left_pad
 	let fill_unit = _strfmt_first_char(fill).to_string()
-	let out = string.with_capacity(self.len() + diff * fill_unit.len())
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
 	for(i in 0..left_pad): out.push(fill_unit)
-	out.push(self)
+	out.push(s)
 	for(i in 0..right_pad): out.push(fill_unit)
 	out
 }
 
+// Deprecated: use `strings`'s [`string.center_char`] (or [`string.center`] for spaces).
+@deprecated("use strings.center_char")
+const string.center_fill = fn(self, width: int, fill: string) string: _center_fill(self, width, fill)
+
 // Centers the string with spaces within `width` Unicode codepoints.
-const string.center = fn(self, width: int) string: self.center_fill(width, " ")
+const string.center = fn(self, width: int) string: _center_fill(self, width, " ")
 
 const _utf8_floor_boundary = fn(s: string, idx: int) int: {
 	if(idx <= 0): func <- 0
@@ -276,6 +287,7 @@ const string.truncate_with = fn(self, max_len: int, ellipsis: string) string:
 const string.truncate = fn(self, max_len: int) string: self.truncate_with(max_len, "...")
 
 // Converts words delimited by whitespace, `'_'`, or `'-'` to Title Case.
+// (For sentence case on the first byte only, use `strings`'s [`string.capitalize`].)
 const string.to_title = fn(self) string: {
 	let out = ""
 	let capitalize_next = true
@@ -456,7 +468,8 @@ const _str_matches_at = fn(s: string, pos: int, sub: string) bool: {
 	true
 }
 
-// Counts non-overlapping occurrences of `sub` in the string (`0` if `sub` is empty).
+// Deprecated: use `strings`'s [`string.count`].
+@deprecated("use strings.count")
 const string.count_occurrences = fn(self, sub: string) int: {
 	let sub_len = sub.len()
 	if(sub_len == 0 or self.len() < sub_len): func <- 0

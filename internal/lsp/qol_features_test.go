@@ -55,7 +55,7 @@ func TestLSPNewQuickFixes(t *testing.T) {
 		},
 		{
 			name:  "strip_ll_import",
-			src:   "import \"std/math.ll\"\nbind main = fn(): println(math.clamp_int(5, 0, 10))\n",
+			src:   "import \"std/math.ll\"\nbind main = fn(): println(math.sqrt(4.0))\n",
 			title: "Change import to \"std/math\"",
 			want:  "import \"std/math\"",
 		},

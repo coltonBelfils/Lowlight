@@ -167,14 +167,20 @@ bind stdout = fn() Stdout: Stdout[]
 // Returns a handle to the process's standard error.
 bind stderr = fn() Stderr: Stderr[]
 
-// Reads at most `max` bytes from file descriptor `fd` into `buf`, retrying on `EINTR`.
+// The most bytes one `_fd_read` asks the OS for, whatever `max` the caller passes.
+const _MAX_READ_CHUNK = 16777216
+
+// Reads at most `max` bytes (and at most 16 MiB) from file descriptor `fd` into `buf`, retrying
+// on `EINTR`.
 bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
 	if(max <= 0): func <- value(0)
+	let want = if(max > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max
+	if(buf.len > 9223372036854775807 - want): func <- err(Error.new("failed to read $what: buffer is too large"))
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
 		unsafe {
-			buf.reserve(buf.len + max)
+			buf.reserve(buf.len + want)
 			for(true): {
-				let n = _io_read(fd, ptr_add(buf.data, buf.len), max)
+				let n = _io_read(fd, ptr_add(buf.data, buf.len), want)
 				if(n < 0): {
 					let e = os.last_errno()
 					if(e == 4): next <-
@@ -290,8 +296,8 @@ bind Stderr.flush = fn(&self) Status: _stdio_flush("standard error")
 // Tests
 // -----------------------------------------------------------------------------
 
-// A reader over fixed bytes that hands out at most `step` bytes per call. Not `@test_only`:
-// generic helpers instantiated with a test-only type can't call its methods yet.
+// A reader over fixed bytes that hands out at most `step` bytes per call.
+@test_only
 define _TestReader struct [
 	data: [u8],
 	pos: int,
@@ -299,6 +305,7 @@ define _TestReader struct [
 	fail_at: int = -1,
 ]
 
+@test_only
 bind _TestReader.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 	if(self.fail_at >= 0 and self.pos >= self.fail_at): func <- err(Error.new("reader broke"))
 	let n = self.data.len() - self.pos
@@ -310,6 +317,7 @@ bind _TestReader.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 }
 
 // A writer that accepts at most `step` bytes per call, and none once `cap` is reached.
+@test_only
 define _TestWriter struct [
 	got: [u8],
 	step: int,
@@ -317,6 +325,7 @@ define _TestWriter struct [
 	broken: bool = false,
 ]
 
+@test_only
 bind _TestWriter.write = fn(&self, data: [u8]) Result[int]: {
 	if(self.broken): func <- err(Error.new("writer broke"))
 	let n = if(data.len() > self.step): self.step else: data.len()
@@ -422,6 +431,22 @@ extern pipe as _test_pipe: fn(fds: ptr[i32]) i32
 
 @test_only
 extern close as _test_close: fn(fd: i32) i32
+
+@test("io Stdin.read with a huge max into a non-empty buffer stays in bounds")
+bind test_io_read_huge_max = fn(): unsafe {
+	let fds = alloc_raw[i32](2)
+	assert(_test_pipe(fds) == i32(0), "pipe() succeeds")
+	let out = Stdout[_fd: fds[1]]
+	write_all(&out, _bytes(_long_text(5000))): default panic
+	let _ = _test_close(fds[1])
+	let input = Stdin[_fd: fds[0]]
+	let buf: [u8] = [u8(33)]
+	let n = input.read(&buf, 9223372036854775807): default panic
+	assert(n == 5000, "read everything that was written")
+	assert(buf.len() == 5001 and buf[0] == u8(33) and buf[1] == u8(97), "appended after the first byte")
+	let _ = _test_close(fds[0])
+	free_raw(fds)
+}
 
 @test("io stdin, stdout, and stderr handles read and write their descriptors")
 bind test_io_std_handles = fn(): {

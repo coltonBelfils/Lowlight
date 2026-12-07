@@ -65,7 +65,24 @@ func (idx *SymbolIndex) LintPanics(targetMods map[string]bool) []MissingPanicsDo
 				decls = f.Decls
 			}
 		}
-		for _, d := range decls {
+		// The fallback path walks every branch of a top-level `comptime if`, as ValidateLinks does.
+		var flat []ast.Decl
+		var flatten func([]ast.Decl)
+		flatten = func(ds []ast.Decl) {
+			for _, d := range ds {
+				if ci, ok := d.(*ast.TopComptimeIfDecl); ok {
+					flatten(ci.ThenDecls)
+					if ci.ElseIf != nil {
+						flatten([]ast.Decl{ci.ElseIf})
+					}
+					flatten(ci.ElseDecls)
+					continue
+				}
+				flat = append(flat, d)
+			}
+		}
+		flatten(decls)
+		for _, d := range flat {
 			switch v := d.(type) {
 			case *ast.MethodDecl:
 				if isPrivateOrTestOnly(v.Name, v.Attributes) || strings.HasPrefix(v.RecvType, "_") ||

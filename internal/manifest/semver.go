@@ -199,7 +199,7 @@ func ParseVersionConstraint(raw string) (VersionConstraint, error) {
 			tok = tokens[i]
 		}
 		if op == "" {
-			// Bare version e.g. "1.2.3" acts as exact match (or caret? Spec §12.2 lists `^`, `~`, `=`; bare exact/prefix matches).
+			// Bare version e.g. "1.2.3" acts as exact match (or caret? Spec §14.2 lists `^`, `~`, `=`; bare exact/prefix matches).
 			op = "="
 		}
 		core := strings.TrimPrefix(tok, "v")
@@ -231,7 +231,7 @@ func (cl versionClause) matches(cand SemVer) bool {
 		return cand.Pre == ""
 	}
 	// Do not match pre-release versions unless the comparator explicitly references the same major.minor.patch with a prerelease.
-	if cand.Pre != "" && cl.ver.Pre == "" {
+	if cand.Pre != "" && (cl.ver.Pre == "" || cand.Major != cl.ver.Major || cand.Minor != cl.ver.Minor || cand.Patch != cl.ver.Patch) {
 		return false
 	}
 	cmp := cand.Compare(cl.ver)

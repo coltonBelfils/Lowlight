@@ -446,7 +446,14 @@ bind _binary_search_ptr[T] = fn(data: ptr[T], len: int, target: T) ?int: {
 				target < data[mid]
 			}
 			if(greater): hi = mid - 1
-			else: func <- mid
+			else: {
+				// Neither less nor greater is only a match if the two compare equal: a NaN is
+				// unordered with everything, so it matches nothing.
+				let same = unsafe {
+					data[mid] <= target
+				}
+				func <- if(same): mid else: none
+			}
 		}
 	}
 	none
@@ -709,6 +716,16 @@ bind _NonCopyRecord.cmp = fn(self, other: _NonCopyRecord) int:
 	if(self.id < other.id): -1
 	else if(self.id > other.id): 1
 	else: 0
+
+@test("sort binary_search finds nothing for NaN")
+bind test_sort_binary_search_nan = fn(): {
+	let inf = 1e308 * 10.0
+	let nan = inf - inf
+	let xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+	assert(binary_search(xs, nan) == none, "NaN is not in the list")
+	assert(binary_search(xs, 3.0) == 2, "ordinary search still works")
+	assert(binary_search(xs, 3.5) == none, "absent value")
+}
 
 @test("sort list in-place and verify is_sorted, reverse, and large introsort")
 bind test_sort_list_comparable = fn(): {

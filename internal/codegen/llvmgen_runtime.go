@@ -223,16 +223,25 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 			if strings.HasPrefix(ef.Name, "ll_rt_") || g.declaredFns[ef.Name] || g.funcSet[ef.Name] {
 				continue
 			}
-			var paramTypes []string
+			var paramTypes, paramDecls []string
 			for _, p := range ef.Sig.Params {
 				if p.Mode == types.ModeMut {
 					paramTypes = append(paramTypes, "ptr")
+					paramDecls = append(paramDecls, "ptr")
 				} else {
 					paramTypes = append(paramTypes, g.llvmType(p.Type))
+					paramDecls = append(paramDecls, g.llvmType(p.Type)+cExtAttr(p.Type))
 				}
 			}
 			retTy := g.llvmType(ef.Sig.Ret)
-			g.declareBuiltin(ef.Name, fmt.Sprintf("declare %s %s(%s)", retTy, llvmGlobalRef(ef.Name), strings.Join(paramTypes, ", ")))
+			retAttr := cExtAttr(ef.Sig.Ret)
+			if retAttr != "" {
+				retAttr = retAttr[1:] + " "
+			}
+			g.externSigs[ef.Name] = ef.Sig
+			g.declareBuiltin(ef.Name, fmt.Sprintf("declare %s%s %s(%s)", retAttr, retTy, llvmGlobalRef(ef.Name), strings.Join(paramDecls, ", ")))
+			// declaredSigs compares against call sites' plain types, so record those.
+			g.declaredSigs[ef.Name] = retTy + "(" + strings.Join(paramTypes, ", ") + ")"
 		}
 		g.line("")
 	}
@@ -405,8 +414,12 @@ entry:
 	panicCstrErrFmt := g.internString("lowlight panic at %s:%d: %s\n").symbol
 	boundsJmpFmt := g.internString("%s:%lld: index %lld out of bounds for length %lld").symbol
 	boundsFmt := g.internString("lowlight panic at %s:%lld: index %lld out of bounds for length %lld\n").symbol
+	allocNegSym := g.internString("allocation size is negative").symbol
+	allocCountNegSym := g.internString("allocation count is negative").symbol
+	allocOverflowSym := g.internString("allocation size overflow").symbol
 
 	g.funcSet["ll_alloc"] = true
+	g.funcSet["ll_alloc_size"] = true
 	g.funcSet["ll_alloc_uninit"] = true
 	g.funcSet["ll_realloc"] = true
 	g.funcSet["ll_free"] = true
@@ -421,8 +434,39 @@ entry:
 	g.funcSet["ll_hash_mix64"] = true
 	g.funcSet["ll_hash_combine"] = true
 
+	// ll_alloc_size: byte size of count elements of elem bytes, panicking instead of
+	// passing the allocator a negative or wrapped size.
+	g.line(`define internal i64 @ll_alloc_size(i64 %%count, i64 %%elem) {
+entry:
+    %%neg = icmp slt i64 %%count, 0
+    br i1 %%neg, label %%bad_count, label %%chk
+chk:
+    %%elem_pos = icmp sgt i64 %%elem, 0
+    br i1 %%elem_pos, label %%chk_ov, label %%ok
+chk_ov:
+    %%max = sdiv i64 9223372036854775807, %%elem
+    %%ov = icmp sgt i64 %%count, %%max
+    br i1 %%ov, label %%bad_ov, label %%ok
+ok:
+    %%r = mul i64 %%count, %%elem
+    ret i64 %%r
+bad_count:
+    call void @ll_panic_cstr(ptr ` + allocCountNegSym + `, ptr null, i32 0)
+    unreachable
+bad_ov:
+    call void @ll_panic_cstr(ptr ` + allocOverflowSym + `, ptr null, i32 0)
+    unreachable
+}
+`)
+
 	g.line(`define internal ptr @ll_alloc(i64 %%size) {
 entry:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @calloc("+g.cSizeType()+" 1, ", "n", ")") + `
@@ -450,6 +494,12 @@ do_alloc:
     %%p0 = call ptr @ll_alloc(i64 %%size)
     ret ptr %%p0
 do_realloc:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @realloc(ptr %%ptr, ", "n", ")") + `
@@ -648,6 +698,12 @@ ok:
 
 	g.line(`define internal ptr @ll_alloc_uninit(i64 %%size) {
 entry:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @malloc(", "n", ")") + `
@@ -850,6 +906,7 @@ func (g *llvmEmitter) emitStringAndAssertRuntime() {
 	panicNoColJmpFmt := g.internString("%.*s:%lld: %.*s").symbol
 	panicColErrFmt := g.internString("lowlight panic at %.*s:%lld:%lld: %.*s\n").symbol
 	panicNoColErrFmt := g.internString("lowlight panic at %.*s:%lld: %.*s\n").symbol
+	strOverflowSym := g.internString("out of memory: string length overflow").symbol
 
 	fns := []string{
 		"ll_drop__string", "ll_str_free_p", "ll_copy__string", "ll_copy_p__string",
@@ -1031,6 +1088,13 @@ do_push:
     %%in_range = and i1 %%in_lo, %%in_hi
     %%aliased = and i1 %%old_nn, %%in_range
     %%alias_off = sub i64 %%s_int, %%old_int
+    %%room = sub i64 9223372036854775806, %%len
+    %%too_long = icmp sgt i64 %%slen, %%room
+    br i1 %%too_long, label %%len_overflow, label %%grow
+len_overflow:
+    call void @ll_panic_cstr(ptr ` + strOverflowSym + `, ptr null, i32 0)
+    unreachable
+grow:
     %%new_len = add i64 %%len, %%slen
     %%needed = add i64 %%new_len, 1
     call void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed)
@@ -1071,6 +1135,13 @@ do_push:
     %%in_range = and i1 %%in_lo, %%in_hi
     %%aliased = and i1 %%old_nn, %%in_range
     %%alias_off = sub i64 %%b_int, %%old_int
+    %%room = sub i64 9223372036854775806, %%len
+    %%too_long = icmp sgt i64 %%count, %%room
+    br i1 %%too_long, label %%len_overflow, label %%grow
+len_overflow:
+    call void @ll_panic_cstr(ptr ` + strOverflowSym + `, ptr null, i32 0)
+    unreachable
+grow:
     %%new_len = add i64 %%len, %%count
     %%needed = add i64 %%new_len, 1
     call void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed)
@@ -1103,7 +1174,7 @@ do_cmp:
     %%pb_data = getelementptr inbounds %%struct.ll_string, ptr %%b, i32 0, i32 0
     %%da = load ptr, ptr %%pa_data, align 8
     %%db = load ptr, ptr %%pb_data, align 8
-    %%c = call i32 @memcmp(ptr %%da, ptr %%db, i64 %%la)
+` + g.cCallWithSize("%%c = call i32 @memcmp(ptr %%da, ptr %%db, ", "la", ")") + `
     %%eq = icmp eq i32 %%c, 0
     ret i1 %%eq
 ret_true:
@@ -1127,7 +1198,7 @@ entry:
     %%has_min = icmp sgt i64 %%min, 0
     br i1 %%has_min, label %%do_cmp, label %%chk_len
 do_cmp:
-    %%c = call i32 @memcmp(ptr %%da, ptr %%db, i64 %%min)
+` + g.cCallWithSize("%%c = call i32 @memcmp(ptr %%da, ptr %%db, ", "min", ")") + `
     %%nz = icmp ne i32 %%c, 0
     br i1 %%nz, label %%ret_cmp, label %%chk_len
 ret_cmp:
@@ -1232,7 +1303,8 @@ load_f:
     %%fl0 = load i64, ptr %%pf_l, align 8
     %%fd_null = icmp eq ptr %%fd0, null
     %%fd1 = select i1 %%fd_null, ptr %s, ptr %%fd0
-    %%fl1 = trunc i64 %%fl0 to i32
+    %%fl0t = trunc i64 %%fl0 to i32
+    %%fl1 = select i1 %%fd_null, i32 9, i32 %%fl0t
     br label %%dispatch
 def_f:
     br label %%dispatch
@@ -1386,12 +1458,26 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	g.declareBuiltin("poll", "declare i32 @poll(ptr, i32, i32)")
 	g.declareBuiltin(errnoFn, fmt.Sprintf("declare ptr @%s()", errnoFn))
 
-	sLib1 := g.internString("/opt/homebrew/opt/openssl@3/lib/libssl.dylib").symbol
-	sLib2 := g.internString("/opt/homebrew/opt/openssl/lib/libssl.dylib").symbol
-	sLib3 := g.internString("/usr/local/opt/openssl@3/lib/libssl.dylib").symbol
-	sLib4 := g.internString("libssl.3.dylib").symbol
-	sLib5 := g.internString("libssl.so.3").symbol
-	sLib6 := g.internString("libssl.so").symbol
+	// Same candidates, in the same order, as the C11 runtime's ll_tls_init.
+	libPaths := []string{
+		"/opt/homebrew/opt/openssl@3/lib/libssl.dylib",
+		"/opt/homebrew/opt/openssl/lib/libssl.dylib",
+		"/usr/local/opt/openssl@3/lib/libssl.dylib",
+		"/usr/local/opt/openssl/lib/libssl.dylib",
+		"libssl.3.dylib",
+		"libssl.dylib",
+		"libssl.so.3",
+		"libssl.so",
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3",
+		"/usr/lib/aarch64-linux-gnu/libssl.so.3",
+		"/usr/lib/libssl.so",
+	}
+	var candStores strings.Builder
+	fmt.Fprintf(&candStores, "    %%%%cands = alloca [%d x ptr], align 8\n", len(libPaths))
+	for i, lp := range libPaths {
+		fmt.Fprintf(&candStores, "    %%%%cp%d = getelementptr inbounds ptr, ptr %%%%cands, i64 %d\n", i, i)
+		fmt.Fprintf(&candStores, "    store ptr %s, ptr %%%%cp%d, align 8\n", g.internString(lp).symbol, i)
+	}
 
 	symInitSsl := g.internString("OPENSSL_init_ssl").symbol
 	symTlsClient := g.internString("TLS_client_method").symbol
@@ -1511,10 +1597,35 @@ entry:
     %%p_rev = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 2
     store i32 %%fd, ptr %%p_fd, align 4
     store i16 %%events, ptr %%p_ev, align 4
+    ; A negative timeout blocks; larger than INT_MAX is clamped instead of truncated.
+    %%neg = icmp slt i64 %%timeout_ms, 0
+    %%big = icmp sgt i64 %%timeout_ms, 2147483647
+    %%t_c = select i1 %%big, i64 2147483647, i64 %%timeout_ms
+    %%t_n = select i1 %%neg, i64 -1, i64 %%t_c
+    %%t32 = trunc i64 %%t_n to i32
+    br label %%again
+again:
     store i16 0, ptr %%p_rev, align 2
-    %%t32 = trunc i64 %%timeout_ms to i32
     %%rc = call i32 @poll(ptr %%pfd, i32 1, i32 %%t32)
+    %%rc_neg = icmp slt i32 %%rc, 0
+    br i1 %%rc_neg, label %%chk_intr, label %%chk_rev
+chk_intr:
+    %%en = call i32 @ll_tls_errno()
+    %%intr = icmp eq i32 %%en, 4
+    br i1 %%intr, label %%again, label %%fail
+chk_rev:
+    %%rc_pos = icmp sgt i32 %%rc, 0
+    br i1 %%rc_pos, label %%rev, label %%done
+rev:
+    ; POLLERR (0x8) or POLLNVAL (0x20) on the socket is an error, not readiness.
+    %%rv = load i16, ptr %%p_rev, align 2
+    %%rv_bad = and i16 %%rv, 40
+    %%is_bad = icmp ne i16 %%rv_bad, 0
+    br i1 %%is_bad, label %%fail, label %%done
+done:
     ret i32 %%rc
+fail:
+    ret i32 -1
 }
 
 define internal i32 @ll_tls_errno() {
@@ -1533,43 +1644,21 @@ ret:
     ret void
 start:
     store i32 1, ptr @ll_tls_init_done, align 4
-    %%cands = alloca [6 x ptr], align 8
-    %%p0 = getelementptr inbounds ptr, ptr %%cands, i64 0
-    %%p1 = getelementptr inbounds ptr, ptr %%cands, i64 1
-    %%p2 = getelementptr inbounds ptr, ptr %%cands, i64 2
-    %%p3 = getelementptr inbounds ptr, ptr %%cands, i64 3
-    %%p4 = getelementptr inbounds ptr, ptr %%cands, i64 4
-    %%p5 = getelementptr inbounds ptr, ptr %%cands, i64 5
-    store ptr %s, ptr %%p0, align 8
-    store ptr %s, ptr %%p1, align 8
-    store ptr %s, ptr %%p2, align 8
-    store ptr %s, ptr %%p3, align 8
-    store ptr %s, ptr %%p4, align 8
-    store ptr %s, ptr %%p5, align 8
-    %%idx = alloca i64, align 8
-    %%ssl_h = alloca ptr, align 8
+` + candStores.String() + `    %%idx = alloca i64, align 8
     store i64 0, ptr %%idx, align 8
-    store ptr null, ptr %%ssl_h, align 8
     br label %%loop
 loop:
     %%i = load i64, ptr %%idx, align 8
-    %%h_cur = load ptr, ptr %%ssl_h, align 8
-    %%c1 = icmp slt i64 %%i, 6
-    %%c2 = icmp eq ptr %%h_cur, null
-    %%cont = and i1 %%c1, %%c2
-    br i1 %%cont, label %%try_dl, label %%after_loop
+    %%more = icmp slt i64 %%i, ` + fmt.Sprint(len(libPaths)) + `
+    br i1 %%more, label %%try_dl, label %%ret
 try_dl:
     %%cp = getelementptr inbounds ptr, ptr %%cands, i64 %%i
     %%cname = load ptr, ptr %%cp, align 8
-    %%h = call ptr @dlopen(ptr %%cname, i32 2)
-    store ptr %%h, ptr %%ssl_h, align 8
+    %%lib = call ptr @dlopen(ptr %%cname, i32 2)
     %%ni = add i64 %%i, 1
     store i64 %%ni, ptr %%idx, align 8
-    br label %%loop
-after_loop:
-    %%lib = load ptr, ptr %%ssl_h, align 8
     %%lib_null = icmp eq ptr %%lib, null
-    br i1 %%lib_null, label %%ret, label %%load_syms
+    br i1 %%lib_null, label %%loop, label %%load_syms
 load_syms:
     %%f_init = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cm1 = call ptr @dlsym(ptr %%lib, ptr %s)
@@ -1628,8 +1717,9 @@ load_syms:
     %%all_ok = and i1 %%a11, %%a12
     br i1 %%all_ok, label %%mark_avail, label %%fail_close
 fail_close:
+    ; An older libssl missing a symbol: try the next candidate.
     call i32 @dlclose(ptr %%lib)
-    br label %%ret
+    br label %%loop
 mark_avail:
     store ptr %%f_init, ptr @ll_fn_OPENSSL_init_ssl, align 8
     store ptr %%f_cm, ptr @ll_fn_TLS_client_method, align 8
@@ -1719,7 +1809,10 @@ free_ctx_err:
 set_fd:
     %%fd32 = trunc i64 %%fd to i32
     %%fn_sfd = load ptr, ptr @ll_fn_SSL_set_fd, align 8
-    call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_rc = call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_ok = icmp eq i32 %%sfd_rc, 1
+    br i1 %%sfd_ok, label %%after_sfd, label %%conn_err
+after_sfd:
     %%fn_sc = load ptr, ptr @ll_fn_SSL_ctrl, align 8
     %%has_sc = icmp ne ptr %%fn_sc, null
     %%has_host = icmp ne ptr %%hostname, null
@@ -1818,9 +1911,11 @@ chk_err:
     %%retry = or i1 %%w_rd, %%w_wr
     br i1 %%retry, label %%wait, label %%ret_err
 wait:
+    ; No progress for 5s, or a poll error, fails the send instead of spinning.
     %%ev = select i1 %%w_rd, i16 1, i16 4
-    call i32 @ll_tls_poll(i32 %%fd32, i16 %%ev, i64 5000)
-    br label %%loop_cond
+    %%pr = call i32 @ll_tls_poll(i32 %%fd32, i16 %%ev, i64 5000)
+    %%pr_ok = icmp sgt i32 %%pr, 0
+    br i1 %%pr_ok, label %%loop_cond, label %%ret_err
 advance:
     %%n64 = sext i32 %%n32 to i64
     %%ns = add i64 %%s, %%n64
@@ -1885,12 +1980,15 @@ chk_err:
     %%eof = or i1 %%is_zr, %%sys_eof
     br i1 %%eof, label %%ret_eof, label %%chk_want
 chk_want:
+    ; WANT_READ waits for input, WANT_WRITE (renegotiation) for output; a negative
+    ; timeout blocks in poll rather than spinning on SSL_read.
     %%is_wr = icmp eq i32 %%err, 2
-    br i1 %%is_wr, label %%want_read, label %%chk_intr
-want_read:
-    br i1 %%has_tmo, label %%wait1, label %%do_read
+    %%is_ww = icmp eq i32 %%err, 3
+    %%is_want = or i1 %%is_wr, %%is_ww
+    br i1 %%is_want, label %%wait1, label %%chk_intr
 wait1:
-    %%w1 = call i32 @ll_tls_poll(i32 %%fd32, i16 1, i64 %%timeout_ms)
+    %%w1_ev = select i1 %%is_wr, i16 1, i16 4
+    %%w1 = call i32 @ll_tls_poll(i32 %%fd32, i16 %%w1_ev, i64 %%timeout_ms)
     %%w1_to = icmp eq i32 %%w1, 0
     br i1 %%w1_to, label %%ret_tmo, label %%w1_chk
 w1_chk:
@@ -2028,7 +2126,10 @@ do_acc:
     %%fd32 = trunc i64 %%client_fd to i32
     call void @ll_tls_set_nosigpipe(i32 %%fd32)
     %%fn_sfd = load ptr, ptr @ll_fn_SSL_set_fd, align 8
-    call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_rc = call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_ok = icmp eq i32 %%sfd_rc, 1
+    br i1 %%sfd_ok, label %%call_acc, label %%err_ssl
+call_acc:
     %%rc = call i32 %%fn_acc(ptr %%ssl)
     %%ok = icmp eq i32 %%rc, 1
     br i1 %%ok, label %%alloc_sess, label %%err_ssl
@@ -2046,7 +2147,7 @@ alloc_sess:
     store i32 %%fd32, ptr %%p_fd, align 8
     ret ptr %%sess
 }
-`, sLib1, sLib2, sLib3, sLib4, sLib5, sLib6,
+`,
 		symInitSsl, symTlsClient, symSsl23Client, symTlsServer, symSsl23Server,
 		symCtxNew, symCtxFree, symCtxDefVerify, symCtxSetVerify, symSslSet1Host, symSslGetVerifyRes, symCtxCert, symCtxKey,
 		symSslNew, symSslFree, symSslSetFd, symSslCtrl, symSslConnect,
@@ -2341,7 +2442,8 @@ func (g *llvmEmitter) emitValueCmpInline(ptrA, ptrB string, t types.Type) string
 		if p.IsFloat() {
 			g.indentLine(1, "%s = fcmp olt %s %s, %s", lt, tyStr, a, b)
 			g.indentLine(1, "%s = fcmp ogt %s %s, %s", gt, tyStr, a, b)
-		} else if p.IsUnsignedInt() {
+		} else if g.isUnsigned(p) {
+			// bool and char compare unsigned too: as a signed i1, true is -1 and sorts below false.
 			g.indentLine(1, "%s = icmp ult %s %s, %s", lt, tyStr, a, b)
 			g.indentLine(1, "%s = icmp ugt %s %s, %s", gt, tyStr, a, b)
 		} else {
@@ -2368,8 +2470,12 @@ func (g *llvmEmitter) emitValueCmpInline(ptrA, ptrB string, t types.Type) string
 		diff := g.newReg()
 		g.indentLine(1, "%s = load %s, ptr %s, align %d", a, tyStr, ptrA, al)
 		g.indentLine(1, "%s = load %s, ptr %s, align %d", b, tyStr, ptrB, al)
-		g.indentLine(1, "%s = icmp slt %s %s, %s", lt, tyStr, a, b)
-		g.indentLine(1, "%s = icmp sgt %s %s, %s", gt, tyStr, a, b)
+		pred := "s"
+		if en.Underlying != nil && g.isUnsigned(en.Underlying) {
+			pred = "u"
+		}
+		g.indentLine(1, "%s = icmp %slt %s %s, %s", lt, pred, tyStr, a, b)
+		g.indentLine(1, "%s = icmp %sgt %s %s, %s", gt, pred, tyStr, a, b)
 		g.indentLine(1, "%s = zext i1 %s to i64", extLt, lt)
 		g.indentLine(1, "%s = zext i1 %s to i64", extGt, gt)
 		g.indentLine(1, "%s = sub i64 %s, %s", diff, extGt, extLt)
@@ -2691,15 +2797,13 @@ entry:
 }`, p.mangled, p.llvmTy, p.align, p.llvmTy, p.align)
 
 		if p.isFloat {
+			// IEEE equality (NaN != NaN), matching a direct `==` on floats
+			// and the C11 backend's `((a) == (b))`.
 			g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
 entry:
     %%eq = fcmp oeq %s %%a, %%b
-    %%na = fcmp uno %s %%a, %%a
-    %%nb = fcmp uno %s %%b, %%b
-    %%both_nan = and i1 %%na, %%nb
-    %%res = or i1 %%eq, %%both_nan
-    ret i1 %%res
-}`, p.mangled, p.llvmTy, p.llvmTy, p.llvmTy, p.llvmTy, p.llvmTy)
+    ret i1 %%eq
+}`, p.mangled, p.llvmTy, p.llvmTy, p.llvmTy)
 		} else {
 			g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
 entry:

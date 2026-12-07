@@ -3038,3 +3038,297 @@ bind main = fn(): println("${arg()}")
 		t.Fatalf("unreachable warnings on lines %v, want %v", got, want)
 	}
 }
+
+// TestRecursiveStructThroughUnboxedOptional checks that only `?S` (S a struct) gets heap-boxed:
+// a struct that reaches itself through any other optional has infinite size (LOW-374).
+func TestRecursiveStructThroughUnboxedOptional(t *testing.T) {
+	bad := map[string]string{
+		"tuple":  "define A struct [ x?: ?+[A, i64] ]\nbind main = fn() int: { 0 }\n",
+		"array":  "define A struct [ x?: ?[2: A] ]\nbind main = fn() int: { 0 }\n",
+		"mutual": "define A struct [ b: B ]\ndefine B struct [ x?: ?+[i64, A] ]\nbind main = fn() int: { 0 }\n",
+	}
+	for name, src := range bad {
+		t.Run(name, func(t *testing.T) {
+			rep := checkSrc(src)
+			if !strings.Contains(rep.Format(), "contains itself by value (infinite size)") {
+				t.Fatalf("expected infinite-size error, got:\n%s", rep.Format())
+			}
+		})
+	}
+	ok := "define A struct [ next?: ?A, v: i64 ]\ndefine B struct [ c?: ?C ]\ndefine C struct [ b: B ]\nbind main = fn() int: { 0 }\n"
+	if rep := checkSrc(ok); rep.HasErrors() {
+		t.Fatalf("boxed `?S` recursion should be accepted:\n%s", rep.Format())
+	}
+}
+
+// TestClosureCallCarriesDeepestArgTether checks that calling a closure that captures an outer
+// arena ref still folds in the arguments' tethers: an inner-arena ref passed through it can't
+// escape the inner block (LOW-370).
+func TestClosureCallCarriesDeepestArgTether(t *testing.T) {
+	rep := checkSrc(`
+define Node struct [v: int]
+bind main = fn(): {
+	let a1 = Arena.new()
+	let outer = a1.alloc(Node[v: 1])
+	let pick = cl(x: pin ref[Node]) scoped ref[Node]: { let _ = outer; x }
+	let escaped = {
+		let a2 = Arena.new()
+		let inner = a2.alloc(Node[v: 2])
+		pick(inner)
+	}
+	let _ = escaped
+}
+`)
+	if !rep.HasErrors() || !strings.Contains(rep.Format(), "cannot escape") {
+		t.Fatalf("expected inner-arena ref through a capturing closure to fail escape check, got:\n%s", rep.Format())
+	}
+}
+
+// TestWhileLoopMovesSeeContinuePaths covers LOW-371. A move before a `next <-` inside a `while`
+// body still counts as a loop move. Values a value-producing `while` body or `else` yields are
+// consumed before the scopes merge.
+func TestWhileLoopMovesSeeContinuePaths(t *testing.T) {
+	cases := []struct{ name, src, want string }{
+		{"move_before_next", `
+bind take = fn(s: own string): println(s)
+bind main = fn(): {
+	let s = "x"
+	let i = 0
+	while(i < 3): {
+		i += 1
+		if(i == 1): {
+			take(own s)
+			next <-
+		}
+	}
+}
+`, `variable "s" is moved inside a loop body`},
+		{"body_value_moves", `
+bind main = fn(): {
+	let s = "x"
+	let i = 0
+	let r = while(i < 1) string: {
+		i += 1
+		s
+	} else: "none"
+	println(r)
+	println(s)
+}
+`, `"s"`},
+		{"else_value_moves", `
+bind main = fn(): {
+	let s = "x"
+	let i = 0
+	let r = while(i < 1): {
+		i += 1
+		while <- "f"
+	} else: s
+	println(r)
+	println(s)
+}
+`, `use of variable "s" which may have been moved`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !strings.Contains(rep.Format(), tc.want) {
+				t.Fatalf("expected error containing %q, got:\n%s", tc.want, rep.Format())
+			}
+		})
+	}
+}
+
+func TestIterableBoxingElementTypeMatch_LOW429(t *testing.T) {
+	t.Run("string_as_Iterable_u8_fails", func(t *testing.T) {
+		rep := checkSrc(`
+bind main = fn(): {
+	let v: Iterable[u8] = "hi"
+	let _ = v
+}
+`)
+		if !rep.HasErrors() {
+			t.Fatalf("expected type error boxing string as Iterable[u8], got none")
+		}
+	})
+	t.Run("string_as_Iterable_char_succeeds", func(t *testing.T) {
+		rep := checkSrc(`
+bind main = fn(): {
+	let v: Iterable[char] = "hi"
+	let _ = v
+}
+`)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors boxing string as Iterable[char]:\n%s", rep.Format())
+		}
+	})
+	t.Run("list_int_as_Iterable_string_fails", func(t *testing.T) {
+		rep := checkSrc(`
+bind main = fn(): {
+	let v: Iterable[string] = [1, 2]
+	let _ = v
+}
+`)
+		if !rep.HasErrors() {
+			t.Fatalf("expected type error boxing [int] as Iterable[string], got none")
+		}
+	})
+	t.Run("list_int_as_Iterable_int_succeeds", func(t *testing.T) {
+		rep := checkSrc(`
+bind main = fn(): {
+	let v: Iterable[int] = [1, 2]
+	let _ = v
+}
+`)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors boxing [int] as Iterable[int]:\n%s", rep.Format())
+		}
+	})
+}
+
+func TestGenericWithTestOnlyTypeArgCallsTestOnlyMethod_LOW274(t *testing.T) {
+	t.Run("generic_instantiated_from_test_succeeds", func(t *testing.T) {
+		rep := diag.NewReporter()
+		_ = sema.CheckWithOptions(sema.CheckOptions{
+			EntryPath: "test.ll",
+			SrcOverride: `
+@test_only
+define _Fake struct [v: int]
+
+@test_only
+bind _Fake.ping = fn(self) int: self.v
+
+define _Pinger interface [
+	ping: fn(self) int,
+]
+
+bind run_ping[T: _Pinger] = fn(x: T) int: x.ping()
+
+@test("generic calls test_only method on test_only type arg")
+bind t1 = fn(): {
+	let f = _Fake[v: 42]
+	let _ = run_ping(f)
+}
+`,
+			TestMode: true,
+		}, rep)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors:\n%s", rep.Format())
+		}
+	})
+	t.Run("non_test_still_cannot_call_test_only", func(t *testing.T) {
+		rep := checkSrc(`
+@test_only
+bind helper = fn() int: 1
+
+bind main = fn(): {
+	let _ = helper()
+}
+`)
+		if !rep.HasErrors() {
+			t.Fatalf("expected error calling @test_only from non-test context")
+		}
+	})
+}
+
+func TestCheckForIDERecover(t *testing.T) {
+	restore := sema.SetTestIDEPanicHookForTest(func() {
+		panic("forced ide panic")
+	})
+	defer restore()
+
+	var gotRecovered any
+	var gotStack string
+	rep := diag.NewReporter()
+	prog := sema.CheckForIDEWithOptions(sema.CheckIDEOptions{
+		EntryPath: "test.ll",
+		Overlays:  map[string]string{"test.ll": "bind main = fn(): {}\n"},
+		OnPanic: func(recovered any, stack []byte) {
+			gotRecovered = recovered
+			gotStack = string(stack)
+		},
+	}, rep)
+	if prog == nil {
+		t.Fatalf("expected non-nil CheckedProgram on recovered panic")
+	}
+	if gotRecovered != "forced ide panic" {
+		t.Fatalf("expected recovered value %q, got %v", "forced ide panic", gotRecovered)
+	}
+	if !strings.Contains(gotStack, "CheckForIDEWithOptions") {
+		t.Fatalf("expected stack trace containing CheckForIDEWithOptions, got:\n%s", gotStack)
+	}
+}
+
+func TestPlainBound_LOW321(t *testing.T) {
+	t.Run("accepts_plain_types_and_copies_implicitly", func(t *testing.T) {
+		rep := checkSrc(`
+define Pt struct [x: int, y: int]
+
+define Pair[T: Plain] struct [a: T, b: T]
+
+bind dup[T: Plain] = fn(v: T) Pair[T]: Pair[T][a: v, b: v]
+
+bind main = fn(): {
+	let p1 = dup(42)
+	let p2 = dup(3.14)
+	let p3 = dup(true)
+	let p4 = dup(Pt[x: 1, y: 2])
+	let arr: [2: int] = [10, 20]
+	let p5 = dup(arr)
+	let _ = +[p1, p2, p3, p4, p5]
+}
+`)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors:\n%s", rep.Format())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "rejects_string",
+			src: `
+bind dup[T: Plain] = fn(v: T) int: 0
+bind main = fn(): { let _ = dup("hi") }
+`,
+		},
+		{
+			name: "rejects_list",
+			src: `
+bind dup[T: Plain] = fn(v: T) int: 0
+bind main = fn(): { let _ = dup([1, 2]) }
+`,
+		},
+		{
+			name: "rejects_resource_struct",
+			src: `
+define Named struct [name: string]
+define Box[T: Plain] struct [v: T]
+bind main = fn(): {
+	let b = Box[Named][v: Named[name: "a"]]
+	let _ = b
+}
+`,
+		},
+		{
+			name: "rejects_custom_drop",
+			src: `
+define Guard struct [id: int]
+bind Guard.drop = fn(&self): {}
+bind dup[T: Plain] = fn(v: T) int: 0
+bind main = fn(): {
+	let g = Guard[id: 1]
+	let _ = dup(own g)
+}
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := checkSrc(tc.src)
+			if !strings.Contains(rep.Format(), "is not Plain") {
+				t.Fatalf("expected 'is not Plain' error, got:\n%s", rep.Format())
+			}
+		})
+	}
+}

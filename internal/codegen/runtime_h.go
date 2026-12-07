@@ -111,7 +111,18 @@ LL_RT_FN uint32_t ll_f32_to_bits(float v) {
     return u;
 }
 
+LL_RT_FN _Noreturn void ll_panic_cstr(const char* msg, const char* file, int line);
+
+/* Byte size of count elements of elem bytes; panics instead of handing the allocator a
+ * negative or wrapped size (which would allocate an undersized buffer). */
+LL_RT_FN int64_t ll_alloc_size(int64_t count, int64_t elem) {
+    if (count < 0) ll_panic_cstr("allocation count is negative", NULL, 0);
+    if (elem > 0 && count > INT64_MAX / elem) ll_panic_cstr("allocation size overflow", NULL, 0);
+    return count * elem;
+}
+
 LL_RT_FN void* ll_alloc(int64_t size) {
+    if (size < 0) ll_panic_cstr("allocation size is negative", NULL, 0);
     size_t n = (size > 0) ? (size_t)size : 1u;
     void* p = calloc(1u, n);
     if (!p) {
@@ -124,6 +135,7 @@ LL_RT_FN void* ll_alloc(int64_t size) {
 }
 
 LL_RT_FN void* ll_alloc_uninit(int64_t size) {
+    if (size < 0) ll_panic_cstr("allocation size is negative", NULL, 0);
     size_t n = (size > 0) ? (size_t)size : 1u;
     void* p = malloc(n);
     if (!p) {
@@ -139,6 +151,7 @@ LL_RT_FN void* ll_realloc(void* ptr, int64_t size) {
     if (!ptr) {
         return ll_alloc(size);
     }
+    if (size < 0) ll_panic_cstr("allocation size is negative", NULL, 0);
     size_t n = (size > 0) ? (size_t)size : 1u;
     void* p = realloc(ptr, n);
     if (!p) {
@@ -372,12 +385,12 @@ static inline _Noreturn void ll_panic_str(ll_string msg, ll_string file, int64_t
     if (ll_test_current_jmp != NULL) {
         if (col > 0) {
             snprintf(ll_test_last_panic, sizeof(ll_test_last_panic), "%.*s:%lld:%lld: %.*s",
-                     (int)file.len, file.data ? (const char*)file.data : "<unknown>",
+                     file.data ? (int)file.len : 9, file.data ? (const char*)file.data : "<unknown>",
                      (long long)line, (long long)col,
                      (int)msg.len, msg.data ? (const char*)msg.data : "");
         } else {
             snprintf(ll_test_last_panic, sizeof(ll_test_last_panic), "%.*s:%lld: %.*s",
-                     (int)file.len, file.data ? (const char*)file.data : "<unknown>",
+                     file.data ? (int)file.len : 9, file.data ? (const char*)file.data : "<unknown>",
                      (long long)line,
                      (int)msg.len, msg.data ? (const char*)msg.data : "");
         }
@@ -386,13 +399,13 @@ static inline _Noreturn void ll_panic_str(ll_string msg, ll_string file, int64_t
     if (col > 0) {
         fflush(stdout);
         fprintf(stderr, "lowlight panic at %.*s:%lld:%lld: %.*s\n",
-                (int)file.len, file.data ? (const char*)file.data : "<unknown>",
+                file.data ? (int)file.len : 9, file.data ? (const char*)file.data : "<unknown>",
                 (long long)line, (long long)col,
                 (int)msg.len, msg.data ? (const char*)msg.data : "");
     } else {
         fflush(stdout);
         fprintf(stderr, "lowlight panic at %.*s:%lld: %.*s\n",
-                (int)file.len, file.data ? (const char*)file.data : "<unknown>",
+                file.data ? (int)file.len : 9, file.data ? (const char*)file.data : "<unknown>",
                 (long long)line,
                 (int)msg.len, msg.data ? (const char*)msg.data : "");
     }
@@ -444,6 +457,7 @@ static inline void ll_str_push(ll_string* s, ll_string suffix) {
     /* Track offset before realloc in case suffix aliases s->data (e.g. s.push(s) or a slice of s). */
     const uint8_t* sdata = suffix.data;
     int64_t slen = suffix.len;
+    if (slen > INT64_MAX - 1 - s->len) ll_panic_cstr("out of memory: string length overflow", NULL, 0);
     uintptr_t old_base = (uintptr_t)s->data;
     int64_t span = (s->cap > 0) ? s->cap : s->len;
     int aliased = (s->data != NULL && span > 0 && (uintptr_t)sdata >= old_base && (uintptr_t)sdata < old_base + (uintptr_t)span);
@@ -638,23 +652,16 @@ static inline int ll_tls_init(void) {
         "/usr/lib/libssl.so",
         NULL
     };
+    /* A library that opens but lacks a symbol (an older libssl) is closed and the next
+     * path is tried, rather than giving up on TLS altogether. */
     void* handle = NULL;
     for (int i = 0; paths[i]; i++) {
         handle = dlopen(paths[i], RTLD_LAZY | RTLD_GLOBAL);
-        if (handle) break;
-    }
-    if (!handle) {
-        ll_ssl_loaded = 0;
-        return 0;
-    }
+        if (!handle) continue;
 
     #define LL_LOAD_SYM(name) do { \
         ll_ssl_d.name = (ll_fn_##name)dlsym(handle, #name); \
-        if (!ll_ssl_d.name) { \
-            dlclose(handle); \
-            ll_ssl_loaded = 0; \
-            return 0; \
-        } \
+        if (!ll_ssl_d.name) goto ll_tls_next_path; \
     } while (0)
 
     LL_LOAD_SYM(TLS_client_method);
@@ -680,9 +687,35 @@ static inline int ll_tls_init(void) {
     LL_LOAD_SYM(SSL_pending);
     #undef LL_LOAD_SYM
 
-    ll_ssl_d.handle = handle;
-    ll_ssl_loaded = 1;
-    return 1;
+        ll_ssl_d.handle = handle;
+        ll_ssl_loaded = 1;
+        return 1;
+    ll_tls_next_path:
+        dlclose(handle);
+        handle = NULL;
+    }
+    ll_ssl_loaded = 0;
+    return 0;
+}
+
+/* Waits for fd to become readable (want_read) or writable for up to timeout_ms (< 0 blocks).
+ * Returns 1 when ready, 0 on timeout, -1 on error (EINTR is retried). */
+static inline int ll_tls_wait(int fd, int want_read, int64_t timeout_ms) {
+    int wait_ms = timeout_ms < 0 ? -1 : (timeout_ms > 0x7fffffff ? 0x7fffffff : (int)timeout_ms);
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = want_read ? POLLIN : POLLOUT;
+        pfd.revents = 0;
+        int ret = poll(&pfd, 1, wait_ms);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ret == 0) return 0;
+        if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+        return 1;
+    }
 }
 
 typedef struct {
@@ -741,17 +774,18 @@ static inline int64_t ll_tls_send_all(uint8_t* session_ptr, const uint8_t* data,
     if (!sess->ssl) return -1LL;
     int64_t sent = 0;
     while (sent < len) {
-        int n = ll_ssl_d.SSL_write(sess->ssl, data + sent, (int)(len - sent));
+        /* SSL_write takes an int length: send anything larger in 2^31-1 byte chunks. */
+        int64_t left = len - sent;
+        int chunk = left > 0x7fffffff ? 0x7fffffff : (int)left;
+        int n = ll_ssl_d.SSL_write(sess->ssl, data + sent, chunk);
         if (n <= 0) {
             int err = ll_ssl_d.SSL_get_error(sess->ssl, n);
             if (err == LL_SSL_ERROR_WANT_WRITE || err == LL_SSL_ERROR_WANT_READ) {
-                struct pollfd pfd;
-                pfd.fd = sess->fd;
-                pfd.events = (err == LL_SSL_ERROR_WANT_READ) ? POLLIN : POLLOUT;
-                pfd.revents = 0;
-                poll(&pfd, 1, 5000);
+                /* No progress for 5s, or a poll error, fails the send instead of spinning. */
+                if (ll_tls_wait(sess->fd, err == LL_SSL_ERROR_WANT_READ, 5000) <= 0) return -1LL;
                 continue;
             }
+            if (err == LL_SSL_ERROR_SYSCALL && errno == EINTR) continue;
             return -1LL;
         }
         sent += (int64_t)n;
@@ -763,32 +797,25 @@ static inline int64_t ll_tls_recv(uint8_t* session_ptr, uint8_t* buf, int64_t ma
     if (!session_ptr || !buf || max_len <= 0) return -1LL;
     ll_tls_session_t* sess = (ll_tls_session_t*)session_ptr;
     if (!sess->ssl) return -1LL;
+    int want = max_len > 0x7fffffff ? 0x7fffffff : (int)max_len;
     if (ll_ssl_d.SSL_pending(sess->ssl) == 0 && timeout_ms >= 0) {
-        struct pollfd pfd;
-        pfd.fd = sess->fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int ret = poll(&pfd, 1, (int)timeout_ms);
+        int ret = ll_tls_wait(sess->fd, 1, timeout_ms);
         if (ret == 0) return -2LL; /* timeout */
         if (ret < 0) return -1LL;
     }
     for (;;) {
-        int n = ll_ssl_d.SSL_read(sess->ssl, buf, (int)max_len);
+        int n = ll_ssl_d.SSL_read(sess->ssl, buf, want);
         if (n <= 0) {
             int err = ll_ssl_d.SSL_get_error(sess->ssl, n);
             if (err == LL_SSL_ERROR_ZERO_RETURN || (err == LL_SSL_ERROR_SYSCALL && n == 0)) {
                 return 0LL;
             }
-            if (err == LL_SSL_ERROR_WANT_READ) {
-                if (timeout_ms >= 0) {
-                    struct pollfd pfd;
-                    pfd.fd = sess->fd;
-                    pfd.events = POLLIN;
-                    pfd.revents = 0;
-                    int ret = poll(&pfd, 1, (int)timeout_ms);
-                    if (ret == 0) return -2LL;
-                    if (ret < 0) return -1LL;
-                }
+            if (err == LL_SSL_ERROR_WANT_READ || err == LL_SSL_ERROR_WANT_WRITE) {
+                /* Renegotiation can need a write; a negative timeout blocks in poll
+                 * rather than spinning on SSL_read. */
+                int ret = ll_tls_wait(sess->fd, err == LL_SSL_ERROR_WANT_READ, timeout_ms);
+                if (ret == 0) return -2LL;
+                if (ret < 0) return -1LL;
                 continue;
             }
             if (err == LL_SSL_ERROR_SYSCALL && errno == EINTR) {

@@ -1,7 +1,7 @@
 // Package manifest implements Lowlight's zero-dependency TOML parser/serializer,
 // `lowlight.toml` manifest loader, `lowlight.lock` lockfile, decentralized static
 // package index protocol, SemVer/MVS dependency resolution, caching, and vendoring
-// as specified in SPECIFICATION.md §12.
+// as specified in SPECIFICATION.md §14.
 package manifest
 
 import (
@@ -573,7 +573,7 @@ func FormatTOMLStringArray(items []string) string {
 }
 
 // UpsertTableEntry performs a comment-preserving surgical update of `key = valueExpr`
-// inside `[section]` of `raw` TOML text (SPECIFICATION.md §12.6).
+// inside `[section]` of `raw` TOML text (SPECIFICATION.md §14.7).
 // If `[section]` does not exist, it is appended cleanly at the end of the file.
 func UpsertTableEntry(raw, section, key, valueExpr string) string {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")

@@ -711,9 +711,8 @@ func (s *Server) completeValueMembers(
 		}
 
 		// 4. Uninstantiated generic methods (`bind Pair[A, B].swap = ...`, `bind Pool[T].alloc = ...`)
-		baseName, recvTypeArgs := baseTypeNameAndArgs(recvTy)
-		if baseName != "" {
-			if gset, ok := prog.GenMethods[baseName]; ok {
+		if gkey := prog.GenericMethodKey(recvTy); gkey != "" {
+			if gset, ok := prog.GenMethods[gkey]; ok {
 				for mName, gtmpl := range gset {
 					if curMod != nil && !sema.IsExported(mName) && !prog.SamePackage(curMod, gtmpl.Mod) {
 						continue
@@ -729,6 +728,7 @@ func (s *Server) completeValueMembers(
 						continue
 					}
 					seen[mName] = true
+					_, recvTypeArgs := baseTypeNameAndArgs(recvTy)
 					sigStr := formatGenericMethodDeclSig(decl, recvTypeArgs, isOptChain)
 					snip := mName + "()"
 					if len(decl.Params) > 0 {
@@ -948,7 +948,7 @@ func (s *Server) completeTypeNamespace(
 			}
 		}
 	}
-	if gset, ok := prog.GenMethods[typeName]; ok {
+	if gset := prog.GenericMethodsForType(curMod, nomTy, typeName); gset != nil {
 		for mName, gtmpl := range gset {
 			if curMod != nil && !sema.IsExported(mName) && !prog.SamePackage(curMod, gtmpl.Mod) {
 				continue

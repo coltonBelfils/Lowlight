@@ -50,6 +50,12 @@ func (fl *funcLowerer) lowerEnumVariantCall(call *ast.CallExpr, inf *sema.ExprIn
 
 func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) []Expr {
 	out := make([]Expr, len(args))
+	var releaseArgs []func()
+	defer func() {
+		for _, r := range releaseArgs {
+			r()
+		}
+	}()
 	for i, arg := range args {
 		p := params[i]
 		fl.tc.visit(p.Type)
@@ -81,6 +87,13 @@ func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) 
 			out[i] = addr
 		case types.ModeOwn:
 			out[i] = fl.lowerExprOwned(arg, p.Type)
+			// Owned until the call: if a later argument unwinds, free it.
+			if !p.Type.IsPlain() && i < len(args)-1 {
+				tmp := fl.allocSlot("_ll_oarg", p.Type)
+				fl.assignLocal(tmp, out[i])
+				releaseArgs = append(releaseArgs, fl.holdLocal(tmp))
+				out[i] = NewLocalExpr(tmp)
+			}
 		case types.ModeRead:
 			argInf := fl.info(arg)
 			if arrTy, isArr := argInf.Type.(*types.StackArray); isArr {

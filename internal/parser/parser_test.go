@@ -1384,3 +1384,42 @@ func TestParseLabeledComptimeForAndSpanStart(t *testing.T) {
 		t.Fatalf("expected unlabeled `comptime for` Span.Start.Col=%d (start of `comptime`), got %d", wantCol, feB.Span.Start.Col)
 	}
 }
+
+// TestDeepNestingReportsCleanError checks that pathologically nested input gets one clean
+// "nested too deeply" error instead of overflowing the stack (LOW-375).
+func TestDeepNestingReportsCleanError(t *testing.T) {
+	const n = 200000
+	cases := map[string]string{
+		"parens":   "bind main = fn() int: { let x = " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) + "; return 0; }",
+		"unary":    "bind main = fn() int: { let x = " + strings.Repeat("-", n) + "1; return 0; }",
+		"optional": "bind main = fn() int: { let x: " + strings.Repeat("? ", n) + "int = none; return 0; }",
+		"blocks":   "bind main = fn() int: " + strings.Repeat("{ ", n) + "0" + strings.Repeat(" }", n),
+		"lists":    "bind main = fn() int: { let x = " + strings.Repeat("[", n) + strings.Repeat("]", n) + "; return 0; }",
+		"unclosed": "bind main = fn() int: { let x = " + strings.Repeat("(", n),
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			rep := diag.NewReporter()
+			parser.ParseFile("deep.ll", src, rep)
+			deep := 0
+			for _, d := range rep.Diagnostics() {
+				if strings.Contains(d.Message, "nested too deeply") {
+					deep++
+				}
+			}
+			if deep != 1 {
+				t.Fatalf("want exactly one nesting error, got %d:\n%s", deep, rep.Format())
+			}
+			if rep.Len() > 3 {
+				t.Fatalf("nesting error cascaded into %d diagnostics:\n%s", rep.Len(), rep.Format())
+			}
+		})
+	}
+
+	// Ordinary nesting well under the limit still parses cleanly.
+	rep := diag.NewReporter()
+	parser.ParseFile("ok.ll", "bind main = fn() int: { let x = "+strings.Repeat("(", 100)+"1"+strings.Repeat(")", 100)+"; return 0; }", rep)
+	if rep.HasErrors() {
+		t.Fatalf("100 levels should parse:\n%s", rep.Format())
+	}
+}

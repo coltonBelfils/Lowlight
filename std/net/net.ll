@@ -263,7 +263,9 @@ bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: i
 	if(length <= 0): func <- 0
 	if(unsafe is_null(buf)): func <- -1
 	if(timeout_ms < 0): func <- raw_send_all(fd, buf, length)
-	let deadline_ms = (time.now_nanos() / 1000000) + timeout_ms
+	// Saturate: a huge timeout_ms must not wrap the deadline negative.
+	let start_ms = time.now_nanos() / 1000000
+	let deadline_ms = if(timeout_ms > 9223372036854775807 - start_ms): 9223372036854775807 else: start_ms + timeout_ms
 	let etimedout = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 60 else: 110
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44 else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
@@ -381,6 +383,7 @@ bind raw_tcp_port = fn(fd: int) int: {
 // Low-level POSIX socket primitive: binds and listens on `host:port`, returning listener fd or `-1` on failure.
 // Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.listen`] in application code.
 bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
+	let host_z = host._nul_terminated()
 	if(host.contains_byte(u8(0)) or port < 0 or port > 65535): {
 		os.set_last_errno(22)
 		func <- -1
@@ -397,7 +400,7 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 			ptr_write(ptr_cast[i32](ptr_add(hints, 4)), if(use_any): i32(2) else: i32(0))
 			ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
 		}
-		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host.c_str()
+		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host_z.c_str()
 		let gai_rc = unsafe _net_getaddrinfo(node_ptr, port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
@@ -515,6 +518,7 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 }
 
 bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
+	let host_z = host._nul_terminated()
 	if(host.len() == 0 or host.contains_byte(u8(0)) or port <= 0 or port > 65535): {
 		os.set_last_errno(22)
 		func <- -2
@@ -526,7 +530,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
 		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
-		let gai_rc = unsafe _net_getaddrinfo(host.c_str(), port_str.c_str(), hints, res_slot)
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
 		unsafe free_raw(hints)
@@ -1174,6 +1178,7 @@ bind listen_tcp = fn(host: string, port: int) ListenResult: TcpListener.listen(h
 // Fails with code `invalid_host` when `host` is empty or contains a NUL byte, `lookup_failed`
 // when the resolver cannot resolve it, and on targets without `getaddrinfo`.
 bind lookup_host = fn(host: string) Result[[string]]: {
+	let host_z = host._nul_terminated()
 	if(host.len() == 0 or host.contains_byte(u8(0))):
 		func <- err(Error.coded("invalid_host", "invalid host name \"$host\""))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
@@ -1184,7 +1189,7 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let gai_rc = unsafe _net_getaddrinfo(host.c_str(), null_ptr[u8](), hints, res_slot)
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), null_ptr[u8](), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
 		unsafe free_raw(hints)
@@ -1236,6 +1241,18 @@ bind test_net_socketpair_bidirectional = fn(): {
 	pair.second.close()
 	assert(not pair.first.is_open(), "first is closed")
 	assert(not pair.second.is_open(), "second is closed")
+}
+
+@test("net raw_send_all_timeout with a huge timeout does not time out at once")
+bind test_net_send_huge_timeout = fn(): {
+	let pair = socketpair(): default panic
+	let msg = "deadline"
+	let rc = unsafe raw_send_all_timeout(pair.first.raw_fd(), msg.c_str(), msg.len(), 9223372036854775807)
+	assert(rc == 0, "sent instead of reporting a timeout")
+	let got = pair.second.recv(1024, 1000): default panic
+	assert(got == "deadline", "the peer received the bytes")
+	pair.first.close()
+	pair.second.close()
 }
 
 @test("net TcpListener ephemeral port binding and teardown")

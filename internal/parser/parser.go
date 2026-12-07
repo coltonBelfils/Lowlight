@@ -21,7 +21,35 @@ type Parser struct {
 	inMatchArm            int   // > 0 when parsing the body of a `match` arm (for contextual `default:` detection)
 	matchStack            []int // stack of scrutinee counts for enclosing match expressions
 	suppressTopLabelColon bool  // true at top level of `[...]`/`#[...]`, map keys, or match patterns/conditions before `:`
+	depth                 int   // current nesting of expressions, types, blocks, and patterns
+	tooDeep               bool  // the nesting limit was hit; parsing has skipped to EOF
 }
+
+// maxNestDepth bounds how deeply expressions, types, blocks, and patterns may nest. Deeper input
+// gets one clean error instead of overflowing the stack here or in later recursive passes.
+const maxNestDepth = 512
+
+// enterNest counts one level of nesting and reports whether the limit has been passed. On the
+// first overrun it reports the error and skips to EOF so the unwinding callers add no cascade.
+// Callers always `defer p.leaveNest()`.
+func (p *Parser) enterNest() bool {
+	p.depth++
+	if p.depth <= maxNestDepth && !p.tooDeep {
+		return false
+	}
+	if !p.tooDeep {
+		p.tooDeep = true
+		p.rep.ErrorWithHint(p.cur().Span, fmt.Sprintf("nested too deeply (more than %d levels)", maxNestDepth),
+			"split the expression, type, or block into smaller named pieces")
+		p.pos = len(p.toks) - 1
+		// Every caller still unwinding would now report its own missing closer at EOF; send
+		// those to a reporter nobody reads so the nesting error stands alone.
+		p.rep = diag.NewReporter()
+	}
+	return true
+}
+
+func (p *Parser) leaveNest() { p.depth-- }
 
 // funcKeyword consumes `fn` or `cl` before a function literal's or type's parameter list and
 // reports whether it was `cl`. Without either, it reports the error and parses on as a closure.
@@ -1234,6 +1262,10 @@ func (p *Parser) typeModifierAt(off int, word string) bool {
 
 func (p *Parser) parseTypeExpr() ast.TypeExpr {
 	start := p.cur().Span.Start
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.NamedType{Name: "<error>", Span: p.cur().Span}
+	}
 	if p.typeModifierAt(0, "pin") {
 		p.advance()
 		elem := p.parseTypeExpr()
@@ -1433,6 +1465,10 @@ func (p *Parser) parseTypeExpr() ast.TypeExpr {
 // -----------------------------------------------------------------------------
 
 func (p *Parser) parseBlockExpr(label string, isUnsafe bool, startPos diag.Pos) *ast.BlockExpr {
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.BlockExpr{Label: label, Unsafe: isUnsafe, Span: p.cur().Span}
+	}
 	openBrace := p.expect(token.LBrace, "opening block `{`")
 	if startPos.Line == 0 {
 		startPos = openBrace.Span.Start
@@ -1673,7 +1709,7 @@ func (p *Parser) tryParseAssignStmt(expr ast.Expr, inStmtContext bool) *ast.Assi
 				unpackTargets = []ast.Expr{expr}
 			}
 		}
-		// Support `target = opt_expr ?? <UnwindStmt>` (Spec §7.2.4 / §10.4)
+		// Support `target = opt_expr ?? <UnwindStmt>` (Spec §5.8 / §6.7)
 		val, fbUnwind := p.parseExprWithOptionalTopFallbackUnwind(op == token.Assign)
 		endPos := val.GetSpan().End
 		if fbUnwind != nil {
@@ -1951,6 +1987,10 @@ func (p *Parser) parseBinaryExpr(minPrec int, allowRange bool) ast.Expr {
 
 func (p *Parser) parseUnaryExpr() ast.Expr {
 	start := p.cur().Span.Start
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.IntLit{Raw: "0", Val: 0, Span: p.cur().Span}
+	}
 	switch p.cur().Kind {
 	case token.KwComptime:
 		if n := p.peekAt(1).Kind; n == token.KwIf || n == token.KwFor || n == token.KwMatch {
@@ -3485,6 +3525,10 @@ func (p *Parser) parseMatchArmCases(numScrut int) []ast.MatchCase {
 }
 
 func (p *Parser) parseSinglePattern() ast.Pattern {
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.WildcardPattern{Span: p.cur().Span}
+	}
 	if p.cur().Kind == token.KwIn {
 		inTok := p.advance()
 		container := p.parseExprNoTopLabelColon()

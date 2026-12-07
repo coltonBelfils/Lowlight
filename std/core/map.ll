@@ -56,8 +56,13 @@ const Map[K, V].new = fn() Map[K, V]:
 	]
 
 // Constructs an empty [`Map`] pre-sized for at least `cap` key-value entries.
+//
+// # Panics
+// If `cap` is more than 2^58, too many entries to allocate buckets for.
 const Map[K, V].with_capacity = fn(cap: int) Map[K, V]: {
 	if(cap <= 0): func <- Map[K, V].new()
+	// 2^58 entries need 2^59 buckets of 8 bytes, the most whose byte size still fits an int.
+	if(cap > 288230376151711744): panic("capacity $cap is too large")
 	let bcap = 8
 	for(bcap < cap * 2): bcap *= 2
 	let b = unsafe alloc_raw[int](bcap)
@@ -472,37 +477,42 @@ const Map[K, V].to_string = fn(self) string: {
 
 // Stateful forward iterator yielding copied [`MapEntry`] pairs from a [`Map`].
 define MapIterator[K: Hashable, V] struct [
-	// Pointer to the backing map slot array.
-	entries: ptr[_MapSlot[K, V]],
-	// Number of entry slots to scan.
-	ent_len: int,
-	// Next slot index to inspect.
+	// Owned snapshot of the live entries, taken when the iterator was created, so the iterator
+	// stays valid when the map changes or is dropped.
+	items: List[MapEntry[K, V]],
+	// Next index to yield.
 	idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next live [`MapEntry`], or `none` when finished.
 const MapIterator[K, V].next = fn(&self) ?MapEntry[K, V]: {
-	for(self.idx < self.ent_len): {
-		let i = self.idx
-		self.idx += 1
-		unsafe {
-			if(self.entries[i].alive):
-				func <- MapEntry[K, V][
-					key: self.entries[i].key.copy(),
-					value: self.entries[i].val.copy(),
-				]
-		}
-	}
-	none
+	if(self.idx >= self.items.len): func <- none
+	let i = self.idx
+	self.idx += 1
+	unsafe MapEntry[K, V][
+		key: self.items.data[i].key.copy(),
+		value: self.items.data[i].value.copy(),
+	]
 }
 
-// Returns a forward [`Iterator`] yielding [`MapEntry`] copies in insertion order.
-const Map[K, V].iter = fn(self) Iterator[MapEntry[K, V]]:
-	MapIterator[K, V][
-		entries: self.entries,
-		ent_len: self.ent_len,
-		idx: 0,
-	]
+// Returns a forward [`Iterator`] yielding [`MapEntry`] copies in insertion order, over a snapshot
+// taken now: later changes to the map do not show up in it.
+const Map[K, V].iter = fn(self) Iterator[MapEntry[K, V]]: {
+	let items: List[MapEntry[K, V]] = List[MapEntry[K, V]].with_capacity(self.len)
+	let i = 0
+	for(i < self.ent_len): {
+		unsafe {
+			if(self.entries[i].alive): items.push(
+				MapEntry[K, V][
+					key: self.entries[i].key.copy(),
+					value: self.entries[i].val.copy(),
+				],
+			)
+		}
+		i += 1
+	}
+	MapIterator[K, V][items: own items, idx: 0]
+}
 
 // Drops all remaining keys/values and frees the entry and bucket tables.
 const Map[K, V].drop = fn(&self): {

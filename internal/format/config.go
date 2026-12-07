@@ -88,7 +88,7 @@ func LoadConfig(dir string) Options {
 // LoadConfigFound searches from dir upward for `.lowlightfmt` or `[format]` in `lowlight.toml`,
 // returning the loaded Options and whether an explicit configuration was found.
 // A `.lowlightfmt` file in the same or nearer directory overrides `[format]` in `lowlight.toml`
-// (`SPECIFICATION.md §12.2`).
+// (`SPECIFICATION.md §14.2`).
 func LoadConfigFound(dir string) (Options, bool) {
 	opts := DefaultOptions()
 	if dir == "" {

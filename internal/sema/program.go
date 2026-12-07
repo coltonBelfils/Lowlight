@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -464,6 +465,8 @@ type Module struct {
 	Imports           []*Module          // implicit `std/core` prelude only (zero open user imports)
 	Aliased           map[string]*Module // file-scoped qualified `import "pkg" [as alias]` -> childPkg.PrimaryMod
 	DevAliased        map[string]bool    // true for qualifiers originating from `[dev-dependencies]`
+	ImportSpans       map[string]diag.Span
+	UsedImports       map[string]bool
 	Types             map[string]types.Type
 	GenericStructs    map[string]*GenericStructTemplate
 	GenericEnums      map[string]*GenericEnumTemplate
@@ -487,6 +490,19 @@ func (m *Module) ActiveDecls() []ast.Decl {
 		return m.File.Decls
 	}
 	return nil
+}
+
+func (m *Module) markImportUsed(qual string) {
+	if m == nil || qual == "" {
+		return
+	}
+	if _, ok := m.Aliased[qual]; !ok {
+		return
+	}
+	if m.UsedImports == nil {
+		m.UsedImports = make(map[string]bool)
+	}
+	m.UsedImports[qual] = true
 }
 
 // TopVarInit represents a non-function top-level `bind` constant to be emitted in C.
@@ -601,7 +617,7 @@ type CheckedProgram struct {
 	instantiateIfcFn    func(tmpl *GenericInterfaceTemplate, typeArgs []types.Type, span diag.Span) *types.Interface
 }
 
-// CheckOptions configures package-aware semantic analysis (`SPECIFICATION.md §4, §12`).
+// CheckOptions configures package-aware semantic analysis (`SPECIFICATION.md §4, §14`).
 type CheckOptions struct {
 	EntryPath    string
 	SrcOverride  string
@@ -779,10 +795,11 @@ type constGenericDep struct {
 }
 
 type deferredIfaceCheck struct {
-	Concrete types.Type
-	Iface    *types.Interface
-	Span     diag.Span
-	Context  string
+	Concrete     types.Type
+	Iface        *types.Interface
+	RequirePlain bool
+	Span         diag.Span
+	Context      string
 }
 
 // Check parses and semantically validates `entryPath` (file or package directory) and all transitive imports.
@@ -890,7 +907,7 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 		stdDir = absStd
 	}
 
-	// Resolve manifest dependencies offline (zero implicit network during compilation per §12.5).
+	// Resolve manifest dependencies offline (zero implicit network during compilation per §14.6).
 	resolvedDeps := opts.ResolvedDeps
 	if mCtx != nil && resolvedDeps == nil {
 		var resErr error
@@ -1078,6 +1095,9 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 	}
 
 	a.runBodyChecking()
+	if !rep.HasErrors() && !a.hasUnresolvedImport {
+		a.reportUnusedImports()
+	}
 	if prog.EntryPkg != nil {
 		var entryTests []*FuncInstance
 		for _, fi := range prog.TestFuncs {
@@ -1546,6 +1566,8 @@ func (a *Analyzer) newModuleInPkg(pkg *Package, absPath string, astFile *ast.Fil
 		Doc:               doc,
 		Aliased:           make(map[string]*Module),
 		DevAliased:        make(map[string]bool),
+		ImportSpans:       make(map[string]diag.Span),
+		UsedImports:       make(map[string]bool),
 		Types:             pkg.Types,
 		GenericStructs:    pkg.GenericStructs,
 		GenericEnums:      pkg.GenericEnums,
@@ -1799,7 +1821,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 			if !ok {
 				continue
 			}
-			// Reject legacy `.ll` file suffixes with an actionable migration diagnostic (`SPECIFICATION.md §4.3`).
+			// Reject legacy `.ll` file suffixes with an actionable migration diagnostic (`SPECIFICATION.md §4.6`).
 			if strings.HasSuffix(imp.Path, ".ll") {
 				suggested := strings.TrimSuffix(imp.Path, ".ll")
 				qual := manifest.NormalizeQualifier(path.Base(suggested))
@@ -1823,7 +1845,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 
-			// Inside a `lowlight.toml` project or workspace, disallow relative `./` / `../` imports (`SPECIFICATION.md §4.3`).
+			// Inside a `lowlight.toml` project or workspace, disallow relative `./` / `../` imports (`SPECIFICATION.md §4.6`).
 			isRel := imp.Path == "." || imp.Path == ".." || strings.HasPrefix(imp.Path, "./") || strings.HasPrefix(imp.Path, "../")
 			if isRel && a.manifestCtx != nil {
 				projHint := "<project>/<subpkg>"
@@ -1864,7 +1886,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 
-			// Executable `main` packages cannot be imported (`SPECIFICATION.md §4.5`).
+			// Executable `main` packages cannot be imported (`SPECIFICATION.md §4.9`).
 			if childPkg.HasMain && !childPkg.IsEntry {
 				a.Rep.Errorf(imp.Span, "cannot import executable package %q (defines `main`)", imp.Path)
 				continue
@@ -1883,8 +1905,130 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 			mod.Aliased[qual] = childPkg.PrimaryMod
+			if mod.ImportSpans == nil {
+				mod.ImportSpans = make(map[string]diag.Span)
+			}
+			mod.ImportSpans[qual] = imp.Span
 			if target.isDevDep {
 				mod.DevAliased[qual] = true
+			}
+		}
+	}
+}
+
+func declHasTestAttr(d ast.Decl) bool {
+	var attrs []ast.Attribute
+	switch n := d.(type) {
+	case *ast.VarDecl:
+		attrs = n.Attributes
+	case *ast.MethodDecl:
+		attrs = n.Attributes
+	case *ast.StructDecl:
+		attrs = n.Attributes
+	case *ast.EnumDecl:
+		attrs = n.Attributes
+	case *ast.InterfaceDecl:
+		attrs = n.Attributes
+	case *ast.DistinctTypeDecl:
+		attrs = n.Attributes
+	case *ast.ExternFnDecl:
+		attrs = n.Attributes
+	}
+	for _, at := range attrs {
+		if at.Name == "test" || at.Name == "test_only" {
+			return true
+		}
+	}
+	return false
+}
+
+func markASTQualifierRefs(root any, mod *Module) {
+	if root == nil || mod == nil {
+		return
+	}
+	seen := make(map[uintptr]bool)
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		if !v.IsValid() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Ptr:
+			if v.IsNil() {
+				return
+			}
+			ptr := v.Pointer()
+			if seen[ptr] {
+				return
+			}
+			seen[ptr] = true
+			switch n := v.Interface().(type) {
+			case *ast.IdentExpr:
+				mod.markImportUsed(n.Name)
+			case *ast.NamedType:
+				mod.markImportUsed(n.Module)
+			case *ast.StructLit:
+				mod.markImportUsed(n.Module)
+			case *ast.MethodDecl:
+				mod.markImportUsed(n.RecvModule)
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			t := v.Type()
+			if t == reflect.TypeOf(diag.Span{}) {
+				return
+			}
+			for i := 0; i < v.NumField(); i++ {
+				walk(v.Field(i))
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(root))
+}
+
+func (a *Analyzer) reportUnusedImports() {
+	for _, mod := range a.Prog.Modules {
+		if mod == nil || mod.File == nil || len(mod.ImportSpans) == 0 {
+			continue
+		}
+		// Mark imports referenced inside skipped @test/@test_only decls (in non-test builds)
+		// or pruned top-level `comptime if` branches so they don't produce false positives.
+		for _, d := range mod.File.Decls {
+			if (!a.testMode && declHasTestAttr(d)) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
+				markASTQualifierRefs(d, mod)
+			}
+		}
+		for _, d := range mod.File.Decls {
+			imp, ok := d.(*ast.ImportDecl)
+			if !ok {
+				continue
+			}
+			qual := imp.Alias
+			if qual == "" {
+				qual = path.Base(strings.TrimSuffix(strings.TrimSpace(imp.Path), "/"))
+				if target, ok := mod.Aliased[qual]; !ok || target == nil {
+					// Fallback: find matching qualifier by span.
+					for k, sp := range mod.ImportSpans {
+						if sp == imp.Span {
+							qual = k
+							break
+						}
+					}
+				}
+			}
+			if _, ok := mod.ImportSpans[qual]; !ok {
+				continue
+			}
+			if !mod.UsedImports[qual] {
+				a.Rep.Warnf(imp.Span, "unused import %q", qual)
 			}
 		}
 	}
@@ -2110,6 +2254,120 @@ func TypeMethodKey(t types.Type) string {
 	}
 }
 
+// GenericMethodKeyForPkg returns the lookup key used in `CheckedProgram.GenMethods`
+// for a nominal or built-in generic type declared in `pkgDir`.
+func GenericMethodKeyForPkg(pkgDir, typeName string) string {
+	if typeName == "" {
+		return ""
+	}
+	if pkgDir == "" {
+		return typeName
+	}
+	return pkgDir + "\x00" + typeName
+}
+
+// GenericMethodKeyForMod returns the lookup key used in `CheckedProgram.GenMethods`
+// for a generic type declared in `mod`.
+func GenericMethodKeyForMod(mod *Module, typeName string) string {
+	if mod == nil {
+		return typeName
+	}
+	return GenericMethodKeyForPkg(mod.Dir, typeName)
+}
+
+// GenericMethodKey returns the lookup key used in `CheckedProgram.GenMethods` for `recvTy`.
+func (p *CheckedProgram) GenericMethodKey(recvTy types.Type) string {
+	switch v := recvTy.(type) {
+	case *types.Struct:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.StructMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Enum:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.EnumMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Distinct:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.DistinctMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Vector:
+		if p != nil && p.GenStructList != nil && p.GenStructList.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructList.Mod, "List")
+		}
+		return "List"
+	case *types.StackArray:
+		if p != nil && p.GenStructArray != nil && p.GenStructArray.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructArray.Mod, "Array")
+		}
+		return "Array"
+	case *types.Map:
+		if p != nil && p.GenStructMap != nil && p.GenStructMap.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructMap.Mod, "Map")
+		}
+		return "Map"
+	case *types.Set:
+		if p != nil && p.GenStructSet != nil && p.GenStructSet.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructSet.Mod, "Set")
+		}
+		return "Set"
+	case *types.Primitive:
+		return v.String()
+	}
+	return ""
+}
+
+// GenericMethodsForType resolves uninstantiated generic methods for a type namespace in LSP completion.
+func (p *CheckedProgram) GenericMethodsForType(curMod *Module, nomTy types.Type, typeName string) map[string]*GenericFuncTemplate {
+	if p == nil {
+		return nil
+	}
+	if nomTy != nil {
+		if gset, ok := p.GenMethods[p.GenericMethodKey(nomTy)]; ok {
+			return gset
+		}
+	}
+	checkMod := func(m *Module) map[string]*GenericFuncTemplate {
+		if m == nil {
+			return nil
+		}
+		if g, ok := m.GenericStructs[typeName]; ok && g != nil {
+			return p.GenMethods[GenericMethodKeyForMod(g.Mod, g.Decl.Name)]
+		}
+		if g, ok := m.GenericEnums[typeName]; ok && g != nil {
+			return p.GenMethods[GenericMethodKeyForMod(g.Mod, g.Decl.Name)]
+		}
+		return nil
+	}
+	if gset := checkMod(curMod); gset != nil {
+		return gset
+	}
+	if curMod != nil {
+		for _, imp := range curMod.Imports {
+			if gset := checkMod(imp); gset != nil {
+				return gset
+			}
+		}
+	}
+	for _, m := range p.Modules {
+		if gset := checkMod(m); gset != nil {
+			return gset
+		}
+	}
+	return p.GenMethods[typeName]
+}
+
 // IsEntryPackageMod reports whether `mod` belongs to the entry package (`SPECIFICATION.md §4.1`).
 func (prog *CheckedProgram) IsEntryPackageMod(mod *Module) bool {
 	if prog == nil || mod == nil {
@@ -2121,7 +2379,7 @@ func (prog *CheckedProgram) IsEntryPackageMod(mod *Module) bool {
 	return mod == prog.EntryMod
 }
 
-// SamePackage reports whether two modules belong to the same directory package (`SPECIFICATION.md §4.4.2`).
+// SamePackage reports whether two modules belong to the same directory package (`SPECIFICATION.md §4.6`).
 func (prog *CheckedProgram) SamePackage(modA, modB *Module) bool {
 	if modA == nil || modB == nil {
 		return true
@@ -2456,7 +2714,7 @@ func (p *CheckedProgram) GenericStructImplementedInterfaces(gst *GenericStructTe
 		}
 	}
 
-	gMethods := p.GenMethods[gst.Decl.Name]
+	gMethods := p.GenMethods[GenericMethodKeyForMod(gst.Mod, gst.Decl.Name)]
 
 	// 1. Check Indexable[T]
 	if p.GenIfaceIndexable != nil {

@@ -8,7 +8,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// UnitMode selects standalone vs two-phase split compilation emission (`SPECIFICATION.md §12.6`).
+// UnitMode selects standalone vs two-phase split compilation emission (`SPECIFICATION.md §14.7`).
 type UnitMode int
 
 const (

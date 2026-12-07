@@ -19,6 +19,7 @@
 // ```
 
 import "std/env"
+import "std/fs"
 import "std/os"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
@@ -156,14 +157,15 @@ bind Command.child_env = fn(self) #[string: string]: {
 }
 
 // Finds the executable to pass to `execve`: `program` itself when it contains `/`, otherwise the
-// first executable match in the directories of `path_var`.
+// first executable regular file (after following symlinks) in the directories of `path_var`. A
+// directory with the program's name is skipped, as shells do.
 bind _resolve_program = fn(program: string, path_var: string) ?string: {
 	if(program.contains("/")): func <- program.copy()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		for(dir in path_var.split(":")): {
 			let base = if(dir.len() == 0): "." else: dir.copy()
 			let candidate = base + "/" + program
-			if(unsafe _proc_access(candidate.c_str(), i32(1)) == i32(0)): func <- own candidate
+			if(unsafe _proc_access(candidate.c_str(), i32(1)) == i32(0) and fs.is_file(candidate)): func <- own candidate
 		}
 	} else: {
 		let _ = path_var.len()
@@ -300,6 +302,19 @@ bind Command.status = fn(self) Result[ExitStatus]: {
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+@test("process PATH lookup skips a directory named like the program")
+bind test_process_resolve_skips_dirs = fn(): {
+	let root = "${os.temp_dir()}/lowlight_proc_path_${os.pid()}"
+	let _ = os.remove_all(root)
+	os.mkdir_p("$root/first/lowlight_fake_tool"): default panic
+	os.mkdir_p("$root/second"): default panic
+	let tool = "$root/second/lowlight_fake_tool"
+	fs.symlink("/bin/sh", tool): default panic
+	let found = _resolve_program("lowlight_fake_tool", "$root/first:$root/second") ?? ""
+	assert(found == tool, "found the executable after the directory, got `$found`")
+	let _ = os.remove_all(root)
+}
 
 @test("process Command builder records program, args, cwd, and environment edits")
 bind test_process_command_builder = fn(): {

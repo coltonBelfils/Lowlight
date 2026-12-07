@@ -59,12 +59,12 @@ func (s *Site) renderShell(p *Page) string {
 <script>(function(){var t=localStorage.getItem("ll-theme");if(t)document.documentElement.dataset.theme=t;})();</script>
 </head>
 <body class="layout-%s" data-root="%s">
-`, esc(title), esc(desc), rel("assets/style.css"), p.Layout, esc(rel("index.html")[:len(rel("index.html"))-len("index.html")]))
+`, esc(title), esc(desc), esc(rel("assets/style.css")), esc(p.Layout), esc(rel("index.html")[:len(rel("index.html"))-len("index.html")]))
 
 	// Header.
 	b.WriteString(`<header class="site-header"><div class="header-inner">`)
 	b.WriteString(`<button class="menu-toggle" aria-label="Open navigation" data-toggle="sidebar">☰</button>`)
-	fmt.Fprintf(&b, `<a class="brand" href="%s">%s<span>%s</span></a>`, rel("index.html"), logoSVG, esc(s.Title))
+	fmt.Fprintf(&b, `<a class="brand" href="%s">%s<span>%s</span></a>`, markdown.Escape(rel("index.html")), logoSVG, esc(s.Title))
 	b.WriteString(`<nav class="top-nav">`)
 	for _, sec := range s.Sections {
 		if !sec.InNav {
@@ -74,7 +74,7 @@ func (s *Site) renderShell(p *Page) string {
 		if sec.ID == p.Section {
 			cls = ` class="active"`
 		}
-		fmt.Fprintf(&b, `<a%s href="%s">%s</a>`, cls, rel(sec.Index), esc(sec.Title))
+		fmt.Fprintf(&b, `<a%s href="%s">%s</a>`, cls, markdown.Escape(rel(sec.Index)), esc(sec.Title))
 	}
 	b.WriteString(`</nav><div class="header-tools">`)
 	b.WriteString(`<button class="search-button" data-open-search aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search</span><kbd>/</kbd></button>`)
@@ -102,7 +102,7 @@ func (s *Site) renderShell(p *Page) string {
 
 	fmt.Fprintf(&b, `<footer class="site-footer"><div class="footer-inner">%s</div></footer>`, s.renderFooter(p))
 	b.WriteString(`<div class="search-overlay" hidden><div class="search-dialog" role="dialog" aria-label="Search the documentation"><div class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input type="search" placeholder="Search guides, the spec, and packages…" autocomplete="off" spellcheck="false"><kbd>esc</kbd></div><ul class="search-results"></ul><div class="search-hint">↑↓ to move · ↵ to open</div></div></div>`)
-	fmt.Fprintf(&b, "\n<script src=\"%s\"></script>\n<script src=\"%s\"></script>\n</body>\n</html>\n", rel("search-index.js"), rel("assets/site.js"))
+	fmt.Fprintf(&b, "\n<script src=\"%s\"></script>\n<script src=\"%s\"></script>\n</body>\n</html>\n", markdown.Escape(rel("search-index.js")), markdown.Escape(rel("assets/site.js")))
 	return b.String()
 }
 
@@ -121,7 +121,7 @@ func (s *Site) breadcrumbs(p *Page) string {
 		return ""
 	}
 	var parts []string
-	parts = append(parts, fmt.Sprintf(`<a href="%s">%s</a>`, relURL(p.Path, sec.Index), markdown.Escape(sec.Title)))
+	parts = append(parts, fmt.Sprintf(`<a href="%s">%s</a>`, markdown.Escape(relURL(p.Path, sec.Index)), markdown.Escape(sec.Title)))
 	if p.Group != "" {
 		parts = append(parts, `<span>`+markdown.Escape(p.Group)+`</span>`)
 	}
@@ -137,7 +137,7 @@ func (s *Site) renderSidebar(p *Page) string {
 	b.WriteString(`<aside class="sidebar"><nav>`)
 	sec := s.sectionByID(p.Section)
 	if sec != nil {
-		fmt.Fprintf(&b, `<div class="sidebar-title"><a href="%s">%s</a></div>`, relURL(p.Path, sec.Index), markdown.Escape(sec.Title))
+		fmt.Fprintf(&b, `<div class="sidebar-title"><a href="%s">%s</a></div>`, markdown.Escape(relURL(p.Path, sec.Index)), markdown.Escape(sec.Title))
 	}
 	group := "\x00"
 	open := false
@@ -164,7 +164,7 @@ func (s *Site) renderSidebar(p *Page) string {
 		if q == p {
 			cls = ` class="active"`
 		}
-		fmt.Fprintf(&b, `<li><a%s href="%s">%s</a></li>`, cls, relURL(p.Path, q.Path), markdown.Escape(label))
+		fmt.Fprintf(&b, `<li><a%s href="%s">%s</a></li>`, cls, markdown.Escape(relURL(p.Path, q.Path)), markdown.Escape(label))
 	}
 	if open {
 		b.WriteString(`</ul>`)
@@ -173,7 +173,7 @@ func (s *Site) renderSidebar(p *Page) string {
 	b.WriteString(`<div class="sidebar-sections"><div class="sidebar-group">Sections</div><ul>`)
 	for _, sec := range s.Sections {
 		if sec.InNav {
-			fmt.Fprintf(&b, `<li><a href="%s">%s</a></li>`, relURL(p.Path, sec.Index), markdown.Escape(sec.Title))
+			fmt.Fprintf(&b, `<li><a href="%s">%s</a></li>`, markdown.Escape(relURL(p.Path, sec.Index)), markdown.Escape(sec.Title))
 		}
 	}
 	b.WriteString(`</ul></div>`)
@@ -221,12 +221,12 @@ func (s *Site) renderPrevNext(p *Page) string {
 	var b strings.Builder
 	b.WriteString(`<nav class="prev-next">`)
 	if p.prev != nil {
-		fmt.Fprintf(&b, `<a class="prev" href="%s"><span>Previous</span>%s</a>`, relURL(p.Path, p.prev.Path), markdown.Escape(p.prev.Title))
+		fmt.Fprintf(&b, `<a class="prev" href="%s"><span>Previous</span>%s</a>`, markdown.Escape(relURL(p.Path, p.prev.Path)), markdown.Escape(p.prev.Title))
 	} else {
 		b.WriteString(`<span></span>`)
 	}
 	if p.next != nil {
-		fmt.Fprintf(&b, `<a class="next" href="%s"><span>Next</span>%s</a>`, relURL(p.Path, p.next.Path), markdown.Escape(p.next.Title))
+		fmt.Fprintf(&b, `<a class="next" href="%s"><span>Next</span>%s</a>`, markdown.Escape(relURL(p.Path, p.next.Path)), markdown.Escape(p.next.Title))
 	}
 	b.WriteString(`</nav>`)
 	return b.String()
@@ -240,7 +240,7 @@ func (s *Site) renderFooter(p *Page) string {
 			continue
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, `<div class="footer-col"><a class="footer-head" href="%s">%s</a>`, relURL(p.Path, sec.Index), markdown.Escape(sec.Title))
+		fmt.Fprintf(&b, `<div class="footer-col"><a class="footer-head" href="%s">%s</a>`, markdown.Escape(relURL(p.Path, sec.Index)), markdown.Escape(sec.Title))
 		n := 0
 		for _, q := range pages {
 			if q.Path == sec.Index || n >= 5 {
@@ -250,7 +250,7 @@ func (s *Site) renderFooter(p *Page) string {
 			if label == "" {
 				label = q.Title
 			}
-			fmt.Fprintf(&b, `<a href="%s">%s</a>`, relURL(p.Path, q.Path), markdown.Escape(label))
+			fmt.Fprintf(&b, `<a href="%s">%s</a>`, markdown.Escape(relURL(p.Path, q.Path)), markdown.Escape(label))
 			n++
 		}
 		b.WriteString(`</div>`)

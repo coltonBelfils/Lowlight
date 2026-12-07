@@ -511,7 +511,7 @@ bind Counter.add = fn(&self, delta: int, scale: int): {
 bind main = fn(): {
 	let c = Counter[value: 10]
 	c.add(5, 2)
-	let clamped = math.clamp_int(15, 0, 10)
+	let clamped = int(math.sqrt(100.0))
 	println(clamped)
 }
 `
@@ -533,8 +533,8 @@ bind main = fn(): {
 		t.Errorf("unexpected hover for `clamped`: %q", hov.Contents.Value)
 	}
 
-	// 2. Cross-file Go-to-Definition on `math.clamp_int` -> jumps into `std/math.ll`!
-	clampCallIdx := strings.Index(src, "math.clamp_int") + len("math.cl")
+	// 2. Cross-file Go-to-Definition on `math.sqrt` -> jumps into `std/math.ll`!
+	clampCallIdx := strings.Index(src, "math.sqrt") + len("math.sq")
 	var defLoc lsp.Location
 	h.request("textDocument/definition", lsp.TextDocumentPositionParams{
 		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
@@ -1789,7 +1789,7 @@ func TestLSPIncrementalSyncConfigAndCrossFileDeps(t *testing.T) {
 	appURI := lsp.PathToURI(appPath)
 
 	helperSrc := "bind double_it = fn(x: int) int: x * 2\n"
-	appSrc := "import \"./helper\"\nimport \"std/math\"\n\nbind main = fn(): {\n\tlet v = helper.double_it(math.clamp_int(-5, 0, 10))\n\tprintln(v)\n}\n"
+	appSrc := "import \"./helper\"\nimport \"std/math\"\n\nbind main = fn(): {\n\tlet v = helper.double_it(int(math.sqrt(4.0)))\n\tprintln(v)\n}\n"
 
 	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
 		TextDocument: lsp.TextDocumentItem{URI: helperURI, LanguageID: "lowlight", Version: 1, Text: helperSrc},

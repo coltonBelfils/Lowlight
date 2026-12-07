@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ResolveOptions controls dependency resolution behavior (`SPECIFICATION.md §12.5`).
+// ResolveOptions controls dependency resolution behavior (`SPECIFICATION.md §14.6`).
 type ResolveOptions struct {
 	Target       TargetInfo
 	IncludeDev   bool
@@ -41,7 +41,7 @@ type ResolvedGraph struct {
 	Lockfile *Lockfile                   // resulting deterministic lockfile snapshot
 }
 
-// Resolve computes the unified dependency graph for `ctx` following `SPECIFICATION.md §12.5`:
+// Resolve computes the unified dependency graph for `ctx` following `SPECIFICATION.md §14.6`:
 //  1. Root `[overrides]` (`path` or pinned `url`+`hash`)
 //  2. Matching `[workspace]` member packages
 //  3. `./vendor/<dep>/` (authoritative when `./vendor/` exists at project/workspace root)
@@ -120,6 +120,7 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 		isDev   bool
 	}
 	var initialReqs []depReq
+	rootLabels := make(map[string]bool) // fromPkg of requirements written in the root manifests
 	addManifestReqs := func(m *Manifest, includeDev bool) {
 		if m == nil {
 			return
@@ -128,6 +129,7 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 		if label == "" {
 			label = filepath.Base(m.Dir)
 		}
+		rootLabels[label] = true
 		deps, devDeps := m.EffectiveDeps(opts.Target, includeDev)
 		for _, k := range sortedDepKeys(deps) {
 			initialReqs = append(initialReqs, depReq{fromPkg: label, fromDir: m.Dir, name: k, spec: deps[k], isDev: false})
@@ -155,12 +157,13 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 
 	// Track per-dep accumulated constraints / exact pins for MVS + conflict detection.
 	type depState struct {
-		name        string
-		nonDevReach bool
-		reqs        []depReq
-		resolved    *ResolvedPackage
-		expanded    bool
-		indexCache  *StaticIndex
+		name         string
+		nonDevReach  bool
+		reqs         []depReq
+		resolved     *ResolvedPackage
+		expanded     bool
+		everExpanded bool // transitive requirements from an earlier resolution are in other states' reqs
+		indexCache   *StaticIndex
 	}
 	states := make(map[string]*depState)
 	indexMemo := make(map[string]*StaticIndex)
@@ -275,6 +278,24 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 		// Expand transitive dependencies from the resolved package's manifest (or index version entry).
 		if st.resolved != nil && !st.expanded {
 			st.expanded = true
+			// MVS bumped this package: drop the requirements its previous version added and
+			// re-resolve the packages they constrained (LOW-407).
+			if st.everExpanded {
+				for _, other := range states {
+					kept := other.reqs[:0]
+					for _, r := range other.reqs {
+						if r.fromPkg == name && !rootLabels[name] {
+							continue
+						}
+						kept = append(kept, r)
+					}
+					if len(kept) != len(other.reqs) {
+						other.reqs = kept
+						queue = append(queue, other.name)
+					}
+				}
+			}
+			st.everExpanded = true
 			var subM *Manifest
 			var transDeps map[string]DepSpec
 			var transFromDir string
@@ -334,6 +355,35 @@ func Resolve(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 			}
 			sort.Strings(depNames)
 			st.resolved.Dependencies = depNames
+		}
+	}
+
+	// Drop packages no longer reachable from the root requirements, for example the transitive
+	// dependencies of a version MVS replaced (LOW-407).
+	reachable := make(map[string]bool, len(states))
+	var walk []string
+	for _, r := range initialReqs {
+		walk = append(walk, r.name)
+	}
+	for n, st := range states {
+		if st.resolved != nil && st.resolved.Source == "workspace" {
+			walk = append(walk, n)
+		}
+	}
+	for len(walk) > 0 {
+		n := walk[len(walk)-1]
+		walk = walk[:len(walk)-1]
+		if reachable[n] {
+			continue
+		}
+		reachable[n] = true
+		if st := states[n]; st != nil && st.resolved != nil {
+			walk = append(walk, st.resolved.Dependencies...)
+		}
+	}
+	for n := range states {
+		if !reachable[n] {
+			delete(states, n)
 		}
 	}
 
@@ -676,7 +726,7 @@ func SyncLockfile(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, err
 }
 
 // VendorDependencies materializes all resolved external dependencies into `./vendor/<name>/`
-// at the project/workspace root (`SPECIFICATION.md §12.5–§12.6`).
+// at the project/workspace root (`SPECIFICATION.md §14.6–§14.7`).
 func VendorDependencies(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGraph, error) {
 	if ctx == nil || ctx.RootDir() == "" {
 		return nil, fmt.Errorf("cannot run vendor outside a lowlight.toml project or workspace")
@@ -692,11 +742,17 @@ func VendorDependencies(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGrap
 	// Temporarily move existing vendor aside if present so SyncLockfile reads canonical cache/lock/network.
 	backupVendor := ""
 	if st, err := os.Stat(vendorDir); err == nil && st.IsDir() {
-		backupVendor = vendorDir + ".bak-tmp"
-		_ = os.RemoveAll(backupVendor)
-		if err := os.Rename(vendorDir, backupVendor); err != nil {
+		// A fresh, unique name: never remove a directory this run did not create (LOW-412).
+		backupParent, err := os.MkdirTemp(ctx.RootDir(), ".vendor-bak-*")
+		if err != nil {
 			return nil, err
 		}
+		backupVendor = filepath.Join(backupParent, "vendor")
+		if err := os.Rename(vendorDir, backupVendor); err != nil {
+			_ = os.Remove(backupParent)
+			return nil, err
+		}
+		defer os.RemoveAll(backupParent)
 	}
 	restoreBackup := func() {
 		if backupVendor != "" {
@@ -721,7 +777,17 @@ func VendorDependencies(ctx *ProjectContext, opts ResolveOptions) (*ResolvedGrap
 		if rp.Source == "workspace" {
 			continue
 		}
+		// Package names come from the lockfile and network indexes: keep every copy inside
+		// tmpVendor even if a malformed name slipped past validation (LOW-404).
+		if !IsValidPackageName(name) || name == "std" {
+			restoreBackup()
+			return nil, fmt.Errorf("refusing to vendor package with invalid name %q", name)
+		}
 		dst := filepath.Join(tmpVendor, name)
+		if rel, err := filepath.Rel(tmpVendor, dst); err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			restoreBackup()
+			return nil, fmt.Errorf("refusing to vendor package %q outside the vendor directory", name)
+		}
 		if err := copyDirTree(rp.Dir, dst); err != nil {
 			restoreBackup()
 			return nil, fmt.Errorf("vendoring %q: %w", name, err)

@@ -181,6 +181,7 @@ func applyEditsToSource(src string, edits []TextEdit) string {
 
 func (s *Server) computeCodeActions(filePath string, src string, params CodeActionParams) []CodeAction {
 	uri := PathToURI(filePath)
+	prog := s.getOrCheckProgram(filePath, src) // also brings latestDiags up to date
 	diags := params.Context.Diagnostics
 	latest := s.latestDiagnosticsFor(filePath)
 	if len(diags) == 0 {
@@ -203,7 +204,6 @@ func (s *Server) computeCodeActions(filePath string, src string, params CodeActi
 		}
 	}
 
-	prog := s.getOrCheckProgram(filePath, src)
 	mod := findModuleForPath(prog, filePath)
 	ind := detectFileIndent(filePath, src)
 
@@ -1729,7 +1729,22 @@ func (s *Server) buildPopulateStructLitAction(
 			parts = append(parts, fn+": panic(\"todo\")")
 		}
 		insPos = closePos
-		inner := strings.TrimSpace(src[litStart+strings.IndexByte(litText, '[')+1 : litEnd-1])
+		// The field list's `[` follows any type arguments: in `Box[int][]` the first `[` opens
+		// the type-argument list.
+		openOff := -1
+		if n := len(foundLit.TypeArgs); n > 0 {
+			if end := foundLit.TypeArgs[n-1].GetSpan().End.Offset - litStart; end >= 0 && end <= len(litText) {
+				if i := strings.IndexByte(litText[end:], '['); i >= 0 {
+					openOff = end + i
+				}
+			}
+		} else {
+			openOff = strings.IndexByte(litText, '[')
+		}
+		if openOff < 0 || litStart+openOff+1 > litEnd-1 {
+			return CodeAction{}, false
+		}
+		inner := strings.TrimSpace(src[litStart+openOff+1 : litEnd-1])
 		if inner == "" {
 			newText = strings.Join(parts, ", ")
 		} else if strings.HasSuffix(inner, ",") {
@@ -2504,6 +2519,11 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 		return
 	}
 
+	// A binary condition's span starts and ends at its operands, so for `if((a == 1) and (b == 2))`
+	// it covers `a == 1) and (b == 2`. Take the text between the `if(` parentheses instead.
+	if inner, ok := ifConditionSpan(src, found.Span.Start.Offset, csp); ok {
+		csp = inner
+	}
 	newCond := invertConditionText(found.Cond, src, src[csp.Start.Offset:csp.End.Offset])
 	thenTxt := src[tsp.Start.Offset:tsp.End.Offset]
 	elseTxt := src[esp.Start.Offset:esp.End.Offset]
@@ -2518,6 +2538,50 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 		Kind:  "refactor.rewrite",
 		Edit:  &WorkspaceEdit{Changes: map[string][]TextEdit{uri: edits}},
 	})
+}
+
+// ifConditionSpan returns the span strictly inside the parentheses of the `if(...)` starting at
+// ifStart, provided it contains the parsed condition span csp.
+func ifConditionSpan(src string, ifStart int, csp diag.Span) (diag.Span, bool) {
+	if ifStart < 0 || ifStart > len(src) || csp.Start.Offset < ifStart {
+		return csp, false
+	}
+	open := strings.IndexByte(src[ifStart:csp.Start.Offset], '(')
+	if open < 0 {
+		return csp, false
+	}
+	open += ifStart
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				if i < csp.End.Offset {
+					return csp, false
+				}
+				inner := csp
+				inner.Start = offsetToDiagPos(src, csp.Start.File, open+1)
+				inner.End = offsetToDiagPos(src, csp.Start.File, i)
+				return inner, true
+			}
+		case '"', '\'':
+			q := src[i]
+			for i++; i < len(src) && src[i] != q; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return csp, false
+}
+
+func offsetToDiagPos(src, file string, off int) diag.Pos {
+	lineStart := strings.LastIndexByte(src[:off], '\n') + 1
+	return diag.Pos{File: file, Offset: off, Line: strings.Count(src[:off], "\n") + 1, Col: off - lineStart + 1}
 }
 
 func invertConditionText(cond ast.Expr, src, rawCond string) string {
@@ -2551,10 +2615,39 @@ func invertConditionText(cond ast.Expr, src, rawCond string) string {
 			}
 		}
 	}
-	if strings.ContainsAny(rawCond, " ") && !strings.HasPrefix(rawCond, "(") {
+	if strings.ContainsAny(rawCond, " ") && !wrappedInParens(rawCond) {
 		return "not (" + rawCond + ")"
 	}
 	return "not " + rawCond
+}
+
+// wrappedInParens reports whether s is a single parenthesized group: `(a == 1)` is, but
+// `(a == 1) and (b == 2)` is not.
+func wrappedInParens(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+		case '"', '\'':
+			q := s[i]
+			for i++; i < len(s) && s[i] != q; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return depth == 0
 }
 
 func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selStart, selEnd int, addAction func(CodeAction)) {

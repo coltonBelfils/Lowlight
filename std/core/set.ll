@@ -53,8 +53,13 @@ const Set[T].new = fn() Set[T]:
 	]
 
 // Constructs an empty [`Set`] pre-sized for at least `cap` distinct elements.
+//
+// # Panics
+// If `cap` is more than 2^58, too many elements to allocate buckets for.
 const Set[T].with_capacity = fn(cap: int) Set[T]: {
 	if(cap <= 0): func <- Set[T].new()
+	// 2^58 entries need 2^59 buckets of 8 bytes, the most whose byte size still fits an int.
+	if(cap > 288230376151711744): panic("capacity $cap is too large")
 	let bcap = 8
 	for(bcap < cap * 2): bcap *= 2
 	let b = unsafe alloc_raw[int](bcap)
@@ -409,33 +414,34 @@ const Set[T].to_string = fn(self) string: {
 
 // Stateful forward iterator yielding copies of live elements from a [`Set`].
 define SetIterator[T: Hashable] struct [
-	// Pointer to the backing set entry array.
-	entries: ptr[_SetEntry[T]],
-	// Number of entry slots to scan.
-	ent_len: int,
-	// Next slot index to check.
+	// Owned snapshot of the live elements, taken when the iterator was created, so the iterator
+	// stays valid when the set changes or is dropped.
+	items: List[T],
+	// Next index to yield.
 	idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next live element, or `none` when finished.
 const SetIterator[T].next = fn(&self) ?T: {
-	for(self.idx < self.ent_len): {
-		let i = self.idx
-		self.idx += 1
-		unsafe {
-			if(self.entries[i].alive): func <- self.entries[i].key.copy()
-		}
-	}
-	none
+	if(self.idx >= self.items.len): func <- none
+	let i = self.idx
+	self.idx += 1
+	unsafe self.items.data[i].copy()
 }
 
-// Returns a forward [`Iterator`] yielding copies of all live elements in the set.
-const Set[T].iter = fn(self) Iterator[T]:
-	SetIterator[T][
-		entries: self.entries,
-		ent_len: self.ent_len,
-		idx: 0,
-	]
+// Returns a forward [`Iterator`] yielding copies of all live elements in the set, over a snapshot
+// taken now: later changes to the set do not show up in it.
+const Set[T].iter = fn(self) Iterator[T]: {
+	let items: List[T] = List[T].with_capacity(self.len)
+	let i = 0
+	for(i < self.ent_len): {
+		unsafe {
+			if(self.entries[i].alive): items.push(self.entries[i].key.copy())
+		}
+		i += 1
+	}
+	SetIterator[T][items: own items, idx: 0]
+}
 
 // Drops all remaining live elements and frees the entry and bucket tables.
 const Set[T].drop = fn(&self): {
