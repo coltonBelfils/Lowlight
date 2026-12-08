@@ -36,6 +36,9 @@ bind _bit = fn(i: int) u64: u64(1) << u64(i % 64)
 bind BitSet.contains = fn(self, i: int) bool:
 	if(i < 0 or i / 64 >= self._words.len()): false else: (self._words[i / 64] & _bit(i)) != u64(0)
 
+// Same as [`BitSet.contains`], named like the prelude set's `has`.
+bind BitSet.has = fn(self, i: int) bool: self.contains(i)
+
 // Adds `i`, returning `true` if it wasn't already a member.
 //
 // # Panics
@@ -100,9 +103,8 @@ bind BitSet.intersection = fn(self, other: BitSet) BitSet: _from_words(
 )
 
 // A new set holding the numbers in `self` that aren't in `other`.
-bind BitSet.difference = fn(self, other: BitSet) BitSet: _from_words(
-	for(w in 0..self._words.len()) [u64]: self._word(w) & ~other._word(w)
-)
+bind BitSet.difference = fn(self, other: BitSet) BitSet:
+	_from_words(for(w in 0..self._words.len()) [u64]: self._word(w) & ~other._word(w))
 
 // Reports whether every member of `self` is also in `other`.
 bind BitSet.is_subset = fn(self, other: BitSet) bool: {
@@ -159,4 +161,11 @@ bind test_bitset = fn(): {
 	assert(a == a.copy() and a != b, "equality")
 	a.clear()
 	assert(a.is_empty() and not a.contains(70), "clear")
+}
+
+@test("BitSet.has matches contains")
+bind test_bitset_has = fn(): {
+	let s = BitSet.new()
+	s.insert(70)
+	assert(s.has(70) and not s.has(71) and not s.has(-1), "has")
 }

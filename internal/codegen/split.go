@@ -38,7 +38,7 @@ type SplitUnits struct {
 func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 	pkgOrder, pkgFuncs, allPkgFuncs := partitionPackageFunctions(prog)
 	if len(pkgOrder) == 0 {
-		return SplitUnits{LinkUnit: EmitLLVM(prog)}
+		return SplitUnits{LinkUnit: PruneLLVM(EmitLLVM(prog))}
 	}
 
 	var units []PackageUnit
@@ -54,7 +54,7 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 		units = append(units, PackageUnit{
 			PkgID:  pkg.ID,
 			PkgTag: pkg.Tag,
-			Source: g.sb.String(),
+			Source: PruneLLVM(g.sb.String()),
 		})
 	}
 
@@ -72,7 +72,7 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 
 	return SplitUnits{
 		PackageUnits: units,
-		LinkUnit:     lg.sb.String(),
+		LinkUnit:     PruneLLVM(lg.sb.String()),
 	}
 }
 

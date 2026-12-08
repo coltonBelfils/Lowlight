@@ -1102,6 +1102,9 @@ define _MessageReader struct [
 	tls: ptr[u8],
 	buf: string,
 	eof: bool,
+	// Whether any bytes have arrived, and whether a read failed other than by timing out.
+	received: bool = false,
+	failed: bool = false,
 ]
 
 bind _MessageReader.plain = fn(fd: int) _MessageReader:
@@ -1123,8 +1126,11 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 		got
 	}
 	if(n == -2): func <- err(Error.coded("timeout", "timeout waiting for HTTP data"))
-	if(n < 0): func <- err(Error.new("connection error while reading HTTP data"))
-	if(n == 0): self.eof = true
+	if(n < 0): {
+		self.failed = true
+		func <- err(Error.new("connection error while reading HTTP data"))
+	}
+	if(n == 0): self.eof = true else: self.received = true
 	value(n)
 }
 
@@ -1429,7 +1435,47 @@ bind _TlsSession.send = fn(&self, data: string) Result[int]: {
 // 9. HTTP Client
 // ============================================================================
 
+// A connection to one server, kept open between requests. `tls` is closed (null) for plain HTTP.
+define _Conn struct [
+	// `scheme://host:port`, or empty when there is no connection.
+	origin: string,
+	stream?: ?net.TcpStream,
+	tls: _TlsSession,
+]
+
+bind _Conn.closed = fn() _Conn:
+	_Conn[origin: "", stream?: none, tls: _TlsSession[_raw: unsafe null_ptr[u8]()]]
+
+// Says goodbye over TLS before the socket closes.
+bind _Conn.drop = fn(&self): self.tls.close()
+
+// Whether a request to `origin` can go over this connection. Nothing should arrive between
+// requests, so a readable socket means the server closed it, or sent something unexpected.
+bind _Conn.usable_for = fn(&self, origin: string) bool: {
+	if(self.origin != origin): func <- false
+	if(&self.stream? as s): match(s.recv(1, 0)):
+		when timeout(_): true
+		default: false
+	else: false
+}
+
+bind _Conn.send = fn(&self, data: string) Result[int]: {
+	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- self.tls.send(data)
+	if(&self.stream? as s): s.send(data)
+	else: err(Error.new("send on closed connection"))
+}
+
+bind _Conn.reader = fn(self) _MessageReader: {
+	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- _MessageReader.over_tls(self.tls._raw)
+	if(self.stream? as s): _MessageReader.plain(s.raw_fd())
+	else: _MessageReader.plain(-1)
+}
+
 // Configurable HTTP/HTTPS client with default headers, a request timeout, and redirects.
+//
+// A client keeps its last connection open and uses it again when the next request goes to the
+// same server, which saves connecting (and the TLS handshake) each time. Dropping the client
+// closes it. To close after each request instead, set the header `Connection: close`.
 define Client struct [
 	// Socket connect, write, and response-read timeout in milliseconds (default `15000`).
 	timeout_ms: int,
@@ -1437,6 +1483,7 @@ define Client struct [
 	headers: Headers,
 	// How many redirects [`Client.do`] follows before failing; `0` returns redirects as is.
 	max_redirects: int = 10,
+	_conn: _Conn = _Conn.closed(),
 ]
 
 // Creates a [`Client`] with a `15000` ms timeout, no default headers, and up to 10 redirects.
@@ -1444,6 +1491,13 @@ bind Client.new = fn() Client: Client[
 	timeout_ms: 15000,
 	headers: Headers.new(),
 	max_redirects: 10,
+]
+
+// Copies the client's settings. The copy opens its own connections.
+bind Client.copy = fn(self) Client: Client[
+	timeout_ms: self.timeout_ms,
+	headers: self.headers.copy(),
+	max_redirects: self.max_redirects,
 ]
 
 // The result of an HTTP request ([`Client.do`], [`get`], [`post`], ...). A response with an
@@ -1469,12 +1523,16 @@ define RequestResult result [
 
 // Executes `req` over HTTP or HTTPS (`https://`) and returns the parsed [`Response`].
 //
-// Populates `Host`, `User-Agent`, `Accept`, `Connection: close`, `Content-Length` (when the body
-// is non-empty), and any client-level default headers if not already set on `req`.
+// Populates `Host`, `User-Agent`, `Accept`, `Content-Length` (when the body is
+// non-empty), and any client-level default headers if not already set on `req`.
 //
 // Follows `301`, `302`, `303`, `307`, and `308` redirects up to [`Client.max_redirects`]: `303`
 // (and `301`/`302` after a `POST`) continue with a bodiless `GET`, while `307` and `308` repeat the
 // method and body. `Authorization` and `Cookie` headers are not sent to a different host.
+//
+// If a kept connection turns out to be closed, the request is sent again on a new one, but only
+// for methods that are safe to repeat: a `POST` or `PATCH` fails instead, since the server may
+// already have acted on it.
 //
 // # Errors
 // [`RequestResult.unreachable`] if the host doesn't resolve or refuses the connection;
@@ -1483,15 +1541,15 @@ define RequestResult result [
 // or the handshake fails (HTTPS loads OpenSSL `libssl` dynamically), sending fails, the
 // response is malformed, or more than `max_redirects` redirects occur (code
 // `"too_many_redirects"`).
-bind Client.do = fn(self, req: Request) RequestResult: self.do_with(req, _client_round_trip)
+bind Client.do = fn(&self, req: Request) RequestResult: self.do_with(req, _client_round_trip)
 
 // Like [`Client.do`], but sends each request (the original and every redirect) through
 // `transport` instead of the network. Tests use it to exercise redirect handling.
-bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) RequestResult) RequestResult: {
+bind Client.do_with = fn(&self, req: Request, transport: cl(&Client, Request) RequestResult) RequestResult: {
 	let cur = req.copy()
 	let hops = 0
 	while(true): {
-		let resp = transport(self, cur):
+		let resp = transport(&self, cur):
 			when unreachable(own e): func <- unreachable(e)
 			when timeout(own e): func <- timeout(e)
 			default err(own e): func <- err(e)
@@ -1602,7 +1660,7 @@ const _remove_dot_segments = fn(path: string) string: {
 const _uses_tls = fn(u: Url) bool: u.scheme == "https"
 
 // Sends one request over the network without following redirects.
-bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
+bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 	let u = parse_url(req.url):
 		default err(own e): func <- err(e.wrap("invalid request URL: ${req.url}"))
 	let is_tls = _uses_tls(u)
@@ -1618,7 +1676,6 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 	}
 	if(mut_req.header("user-agent") == none): mut_req.set_header("User-Agent", "Lowlight-HTTP/1.0")
 	if(mut_req.header("accept") == none): mut_req.set_header("Accept", "*/*")
-	if(mut_req.header("connection") == none): mut_req.set_header("Connection", "close")
 	if(not mut_req.body.is_empty() and mut_req.header("content-length") == none): mut_req.set_header(
 		"Content-Length",
 		"${mut_req.body.len()}",
@@ -1626,12 +1683,30 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 	for(f in client.headers.fields()): if(not mut_req.headers.has(f.name)): mut_req.add_header(f.name, f.value)
 
 	let wire = mut_req.format()
+	let origin = "${if(is_tls): "https" else: "http"}://$host:$port"
+	if(client._conn.usable_for(origin)): {
+		let reader = client._conn.reader()
+		let sent = match(client._conn.send(wire)):
+			when value(_): true
+			default: false
+		if(sent): {
+			let result! = _client_read_response(&client, &reader, mut_req)
+			// Nothing came back before the connection ended: the server had given up on it.
+			if(not (reader.eof or reader.failed) or reader.received): func <- result!
+		}
+		client._conn = _Conn.closed()
+		if(not _is_repeatable(mut_req.method)): func <- err(
+			Error.coded("closed", "the server closed the connection before answering")
+		)
+	}
+	client._conn = _Conn.closed()
+
 	let stream = net.TcpStream.connect(host, port, client.timeout_ms):
 		when not_found(own e): func <- unreachable(e.wrap("connection failed"))
 		when refused(own e): func <- unreachable(e.wrap("connection failed"))
 		when timeout(own e): func <- timeout(e.wrap("connection failed"))
 		default err(own e): func <- err(e.wrap("connection failed"))
-
+	let raw_sess = unsafe null_ptr[u8]()
 	if(is_tls): {
 		let avail = unsafe sys_tls_available()
 		if(avail == 0): func <- err(
@@ -1639,61 +1714,79 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 				"HTTPS requires libssl (OpenSSL 1.1 / 3.0), which could not be loaded dynamically"
 			)
 		)
-		let raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
+		raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
 		let is_null = unsafe (raw_sess == null_ptr[u8]())
 		if(is_null): func <- err(
 			Error.new("TLS handshake failed connecting to $host:$port")
 		)
-		let tls_sess = _TlsSession[_raw: raw_sess]
-
-		tls_sess.send(wire):
-			default err(own e): func <- err(e.wrap("failed to send HTTP request over TLS"))
-
-		let reader = _MessageReader.over_tls(tls_sess._raw)
-		let raw_resp = reader.read_message(mut_req.method, client.timeout_ms):
-			default err(own e): func <- _read_failure(own e, "failed to read HTTP response over TLS")
-		let resp = Response.parse(raw_resp):
-			default err(own e): func <- err(e.wrap("failed to parse HTTP response"))
-		value(own resp)
-	} else: {
-		stream.send(wire):
-			default err(own e): func <- err(e.wrap("failed to send HTTP request"))
-
-		let reader = _MessageReader.plain(stream.raw_fd())
-		let raw_resp = reader.read_message(mut_req.method, client.timeout_ms):
-			default err(own e): func <- _read_failure(own e, "failed to read HTTP response")
-		let resp = Response.parse(raw_resp):
-			default err(own e): func <- err(e.wrap("failed to parse HTTP response"))
-		value(own resp)
 	}
+	client._conn = _Conn[origin: own origin, stream?: own stream, tls: _TlsSession[_raw: raw_sess]]
+	client._conn.send(wire):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- err(e.wrap("failed to send HTTP request"))
+		}
+	let reader = client._conn.reader()
+	_client_read_response(&client, &reader, mut_req)
+}
+
+// Methods whose requests can be sent twice with the same effect as once (RFC 9110 §9.2.2).
+const _is_repeatable = fn(method: string) bool:
+	match(method):
+		when "GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE": true
+		default: false
+
+// Whether a `Connection` header value lists the option `close`.
+bind _says_close = fn(h: Headers) bool: {
+	for(v in h.values("connection")):
+		for(opt in v.split(",")): if(opt.trim().to_lower() == "close"): func <- true
+	false
+}
+
+// Reads the response to `req` from the client's connection, and closes the connection unless
+// another request can follow on it.
+bind _client_read_response = fn(client: &Client, reader: &_MessageReader, req: Request) RequestResult: {
+	let raw_resp = reader.read_message(req.method, client.timeout_ms):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- _read_failure(own e, "failed to read HTTP response")
+		}
+	let resp = Response.parse(raw_resp):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- err(e.wrap("failed to parse HTTP response"))
+		}
+	let keep = raw_resp.starts_with("HTTP/1.1 ") and resp.status_code >= 200 and not reader.eof and reader.buf.is_empty()
+	if(not keep or _says_close(req.headers) or _says_close(resp.headers)): client._conn = _Conn.closed()
+	value(own resp)
 }
 
 // A failure reading a response: `timeout` when the reader timed out, otherwise `err`.
 bind _read_failure = fn(e: own Error, context: string) RequestResult:
 	if(e.has_code("timeout")): timeout(e.wrap(context)) else: err(e.wrap(context))
-bind Client._send_method = fn(self, method: string, url: string, content_type?: ?string, body: string) RequestResult: {
+bind Client._send_method = fn(&self, method: string, url: string, content_type?: ?string, body: string) RequestResult: {
 	let req = Request.new(method, url, body)
 	if(content_type? as ct): req.set_header("Content-Type", ct)
 	self.do(req)
 }
 
 // Sends an HTTP `GET` request to `url` using this client's configuration.
-bind Client.get = fn(self, url: string) RequestResult: self._send_method("GET", url, none, "")
+bind Client.get = fn(&self, url: string) RequestResult: self._send_method("GET", url, none, "")
 
 // Sends an HTTP `POST` request with `content_type` and `body` to `url`.
-bind Client.post = fn(self, url: string, content_type: string, body: string) RequestResult:
+bind Client.post = fn(&self, url: string, content_type: string, body: string) RequestResult:
 	self._send_method("POST", url, content_type, body)
 
 // Sends an HTTP `PUT` request with `content_type` and `body` to `url`.
-bind Client.put = fn(self, url: string, content_type: string, body: string) RequestResult:
+bind Client.put = fn(&self, url: string, content_type: string, body: string) RequestResult:
 	self._send_method("PUT", url, content_type, body)
 
 // Sends an HTTP `PATCH` request with `content_type` and `body` to `url`.
-bind Client.patch = fn(self, url: string, content_type: string, body: string) RequestResult:
+bind Client.patch = fn(&self, url: string, content_type: string, body: string) RequestResult:
 	self._send_method("PATCH", url, content_type, body)
 
 // Sends an HTTP `DELETE` request to `url` using this client's configuration.
-bind Client.delete = fn(self, url: string) RequestResult: self._send_method(
+bind Client.delete = fn(&self, url: string) RequestResult: self._send_method(
 	"DELETE",
 	url,
 	none,
@@ -2361,7 +2454,7 @@ bind test_http_resolve_reference = fn(): {
 	assert(_uses_tls(parse_url("https://host:8443/").unwrap()), "https on non-443 uses TLS")
 }
 
-bind _fake_transport = fn(c: Client, r: Request) RequestResult: {
+bind _fake_transport = fn(c: &Client, r: Request) RequestResult: {
 	let resp = match(r.path):
 		when "/start": Response.new(302, "")
 		when "/second": Response.new(301, "")
@@ -2427,6 +2520,70 @@ bind test_http_ipv6 = fn(): {
 	assert(net.format_ipv6([0x2001, 0xdb8, 0, 0, 1, 0, 0, 1]) == "2001:db8::1:0:0:1", "first of equal runs")
 	assert(net.format_ipv6([1, 0, 2, 3, 4, 5, 6, 7]) == "1:0:2:3:4:5:6:7", "a single zero is not shortened")
 	assert(net.format_ipv6([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]) == "::ffff:127.0.0.1", "IPv4-mapped")
+}
+
+comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+	@test_only
+	extern fork as _http_test_fork: fn() i32
+	@test_only
+	extern _exit as _http_test_exit: fn(code: i32)
+	@test_only
+	extern waitpid as _http_test_waitpid: fn(pid: i32, status: ptr[i32], options: i32) i32
+}
+
+// Runs a server in a child process and calls `use` with its port. The server takes one connection
+// per entry of `conns`, answers that many requests on it, and closes it without warning.
+@test_only
+bind _with_keep_alive_server = fn(conns: [int], use: cl(int)):
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let l = net.listen_tcp("127.0.0.1", 0): default: func <- // no loopback networking here
+		let pid = unsafe _http_test_fork()
+		if(pid == i32(0)): {
+			for(c, answers in conns): {
+				let conn = l.accept(5000): default: panic("the server got fewer connections than expected")
+				let reader = _MessageReader.plain(conn.raw_fd())
+				for(_ in 0..answers): {
+					let req = reader.read_message("", 5000) ?? ""
+					let body = "conn $c " + (req.split(" ").get(0) ?? "")
+					let _ = conn.send("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body") ?? 0
+				}
+			}
+			unsafe _http_test_exit(i32(0))
+		}
+		let port = l.port()
+		l.close()
+		use(port)
+		let st = i32(0)
+		let _ = unsafe _http_test_waitpid(pid, addr_of(st), i32(0))
+		assert(st == i32(0), "the server saw exactly the connections it expected")
+	}
+
+@test("http Client reuses one connection, and reconnects when the server closed it")
+bind test_http_client_keep_alive = fn(): {
+	_with_keep_alive_server([3], cl(port: int): {
+		let c = Client.new()
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		let r2 = c.post(url, "text/plain", "x"): default panic
+		let r3 = c.get(url): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 0 POST" and r3.body == "conn 0 GET")
+	})
+	_with_keep_alive_server([1, 1], cl(port: int): {
+		let c = Client.new()
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		time.sleep_ms(50)
+		let r2 = c.post(url, "text/plain", "x"): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 1 POST", "a closed connection is noticed before sending")
+	})
+	_with_keep_alive_server([1, 1], cl(port: int): {
+		let c = Client.new()
+		c.headers.set("Connection", "close")
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		let r2 = c.get(url): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 1 GET", "Connection: close is respected")
+	})
 }
 
 @test("http Server answers pipelined requests and HEAD over a real connection")

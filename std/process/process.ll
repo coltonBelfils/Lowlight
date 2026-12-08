@@ -2,8 +2,9 @@
 //
 // [`Command`] describes one program run: the program, its arguments, its working directory, and
 // its environment. Build one with [`Command.new`] and the setter methods, then run it with
-// [`Command.status`]. Arguments go to the program exactly as given: nothing is split on spaces
-// or expanded by a shell, so untrusted values are safe to pass.
+// [`Command.status`], or start it with [`Command.spawn`] and carry on while it runs. Arguments go
+// to the program exactly as given: nothing is split on spaces or expanded by a shell, so untrusted
+// values are safe to pass.
 //
 // ```lowlight
 // import "std/process"
@@ -33,8 +34,18 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 	extern close as _proc_close: fn(fd: i32) i32
 	extern waitpid as _proc_waitpid: fn(pid: i32, status: ptr[i32], options: i32) i32
 	extern access as _proc_access: fn(path: ptr[u8], mode: i32) i32
+	extern dup2 as _proc_dup2: fn(from: i32, to: i32) i32
+	extern kill as _proc_kill: fn(pid: i32, sig: i32) i32
+	extern poll as _proc_poll: fn(fds: ptr[_PollFd], count: int, timeout_ms: i32) i32
 	extern ll_rt_fcntl as _proc_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 }
+
+// C's `struct pollfd`.
+define _PollFd struct [
+	fd: i32,
+	events: i16,
+	revents: i16,
+]
 
 // -----------------------------------------------------------------------------
 // Exit status
@@ -67,8 +78,9 @@ bind _exit_status_from_wait = fn(st: int) ExitStatus: {
 // A description of a program to run: the program, its arguments, working directory, and
 // environment.
 //
-// The program inherits this process's standard input, output, and error. By default it also
-// inherits this process's working directory and environment; [`Command.cwd`], [`Command.env`],
+// The program inherits this process's standard input, output, and error, unless
+// [`Command.capture_output`] redirects the last two. By default it also inherits this process's
+// working directory and environment; [`Command.cwd`], [`Command.env`],
 // [`Command.env_remove`], and [`Command.clear_env`] change that for the child only.
 //
 // A program name without a `/` is looked up in the directories of `PATH`: the child's `PATH` if
@@ -80,6 +92,7 @@ define Command struct [
 	_env_set: #[string: string],
 	_env_unset: [string],
 	_clear_env: bool,
+	_capture: bool = false,
 ]
 
 // Returns a command that runs `program` with no arguments.
@@ -126,6 +139,12 @@ bind Command.clear_env = fn(&self): {
 	self._env_unset.clear()
 }
 
+// Captures what the program writes to standard output and standard error, instead of letting it
+// write to this process's. Collect it with [`Child.wait_with_output`].
+bind Command.capture_output = fn(&self): {
+	self._capture = true
+}
+
 bind Command._remove_unset = fn(&self, key: string): {
 	let kept: [string] = []
 	for(k in self._env_unset): if(k != key): kept.push(k.copy())
@@ -165,7 +184,8 @@ bind _resolve_program = fn(program: string, path_var: string) ?string: {
 		for(dir in path_var.split(":")): {
 			let base = if(dir.len() == 0): "." else: dir.copy()
 			let candidate = base + "/" + program
-			if(unsafe _proc_access(candidate.c_str(), i32(1)) == i32(0) and fs.is_file(candidate)): func <- own candidate
+			if(unsafe _proc_access(candidate.c_str(), i32(1)) == i32(0) and fs.is_file(candidate)):
+				func <- own candidate
 		}
 	} else: {
 		let _ = path_var.len()
@@ -183,16 +203,76 @@ bind _c_string_array = fn(strs: [string]) ptr[ptr[u8]]:
 		arr
 	}
 
+// A pipe whose ends close when a program starts, as `[read end, write end]`, or `none` on failure
+// (see `os.last_errno`). Both ends are numbered 3 or higher, so redirecting a child's standard
+// streams can't overwrite them.
+bind _cloexec_pipe = fn() ?[i32]:
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let dupfd_cloexec = comptime if(comp.TARGET.os == comp.TargetOs.darwin): i32(67)
+		else: i32(1030)
+		unsafe {
+			let fds = alloc_raw[i32](2)
+			let made = _proc_pipe(fds) == i32(0)
+			let ends = if(made): [ptr_read(fds), ptr_read(ptr_add(fds, 1))] else: []
+			free_raw(fds)
+			if(not made): func <- none
+			for(i in 0..2): {
+				if(ends[i] > i32(2)): {
+					let _ = _proc_fcntl(ends[i], i32(2), i32(1))
+					next <-
+				}
+				let moved = _proc_fcntl(ends[i], dupfd_cloexec, i32(3))
+				let code = os.last_errno()
+				let _ = _proc_close(ends[i])
+				if(moved < i32(0)): {
+					let _ = _proc_close(ends[1 - i])
+					os.set_last_errno(code)
+					func <- none
+				}
+				ends[i] = moved
+			}
+			ends
+		}
+	} else: none
+
+bind _close_fd = fn(fd: i32):
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		if(fd >= i32(0)): {
+			let _ = unsafe _proc_close(fd)
+		}
+	} else: {
+		let _ = fd
+	}
+
+// Waits for process `pid` to end and returns its raw status word, or `-errno`.
+bind _wait_pid = fn(pid: int) int:
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let st = i32(0)
+		while(unsafe _proc_waitpid(i32(pid), addr_of(st), i32(0)) < i32(0)): {
+			let code = os.last_errno()
+			if(code != 4): func <- -code
+		}
+		int(st)
+	} else: -pid
+
 // Runs the command, waits for it to finish, and returns how it ended.
 //
-// The child inherits this process's standard input, output, and error. A program that runs and
-// fails is still a value: check [`ExitStatus.ok`].
+// A program that runs and fails is still a value: check [`ExitStatus.ok`].
+//
+// # Errors
+// Fails if the program can't be started, as for [`Command.spawn`].
+bind Command.status = fn(self) Result[ExitStatus]: {
+	let child = self.spawn(): default err(own e): func <- err(e)
+	child.wait()
+}
+
+// Starts the program and returns without waiting for it to finish.
 //
 // # Errors
 // Fails, with the OS's description and errno name as the error code, if the program can't be
 // started: it isn't found on `PATH` (`ENOENT`), isn't executable (`EACCES`), the working
 // directory doesn't exist, or a value contains a NUL byte (`EINVAL`).
-bind Command.status = fn(self) Result[ExitStatus]: {
+bind Command.spawn = fn(self) Result[Child]: {
 	let argv = self.argv()
 	for(a in argv): if(a.contains_byte(u8(0))):
 		func <- err(os.error_from_errno(22, "invalid argument: interior NUL byte"))
@@ -223,81 +303,198 @@ bind Command.status = fn(self) Result[ExitStatus]: {
 		let env_c: [string] = []
 		for(e in env_strs): env_c.push(e.copy())
 		let has_cwd = cwd.len() > 0
+		let what = if(has_cwd): "failed to run `${self._program}` in `$cwd`"
+		else: "failed to run `${self._program}`"
+
+		// The child reports a failed chdir or execve by writing its errno to `report`; a
+		// successful execve closes it (close-on-exec), so the parent reads end-of-file.
+		let report = _cloexec_pipe() ?? []
+		let out = if(self._capture and report.len() == 2): _cloexec_pipe() ?? []
+		else: [i32(-1), i32(-1)]
+		let errs = if(self._capture and out.len() == 2): _cloexec_pipe() ?? []
+		else: [i32(-1), i32(-1)]
+		if(report.len() == 0 or out.len() == 0 or errs.len() == 0): {
+			let code = os.last_errno()
+			for(p in [own report, own out, own errs]): for(fd in p): _close_fd(fd)
+			func <- err(os.error_from_errno(code, own what))
+		}
+		let report_w = report[1]
+		let out_w = out[1]
+		let errs_w = errs[1]
 		unsafe {
 			let argv_arr = _c_string_array(argv_c)
 			let envp_arr = _c_string_array(env_c)
-
-			// The child reports a failed chdir or execve by writing its errno to this pipe; a
-			// successful execve closes it (close-on-exec), so the parent reads end-of-file.
-			let fds = alloc_raw[i32](2)
-			if(_proc_pipe(fds) != i32(0)): {
-				let code = os.last_errno()
-				free_raw(fds)
-				free_raw(argv_arr)
-				free_raw(envp_arr)
-				func <- err(os.error_from_errno(code, "failed to run `${self._program}`"))
-			}
-			let rfd = ptr_read(fds)
-			let wfd = ptr_read(ptr_add(fds, 1))
-			free_raw(fds)
-			let _ = _proc_fcntl(rfd, i32(2), i32(1))
-			let _ = _proc_fcntl(wfd, i32(2), i32(1))
 			let errbuf = alloc_raw[i32](1)
 			ptr_write(errbuf, i32(0))
 			let pid = _proc_fork()
 			if(pid == i32(0)): {
-				// Child: only async-signal-safe calls from here on.
-				if(has_cwd and _proc_chdir(cwd_c.c_str()) != i32(0)): {
-					ptr_write(errbuf, i32(os.last_errno()))
-					let _ = _proc_write(wfd, ptr_cast[u8](errbuf), 4)
-					_proc_exit(i32(127))
+				// Child: only async-signal-safe calls from here on. dup2 clears close-on-exec.
+				let ready = (out_w < i32(0) or _proc_dup2(out_w, i32(1)) >= i32(0)) and (errs_w < i32(
+					0
+				) or _proc_dup2(errs_w, i32(2)) >= i32(0)) and (not has_cwd or _proc_chdir(
+					cwd_c.c_str()
+				) == i32(0))
+				if(ready): {
+					let _ = _proc_execve(path_c.c_str(), argv_arr, envp_arr)
 				}
-				let _ = _proc_execve(path_c.c_str(), argv_arr, envp_arr)
 				ptr_write(errbuf, i32(os.last_errno()))
-				let _ = _proc_write(wfd, ptr_cast[u8](errbuf), 4)
+				let _ = _proc_write(report_w, ptr_cast[u8](errbuf), 4)
 				_proc_exit(i32(127))
 			}
 			let fork_errno = os.last_errno()
-			let _ = _proc_close(wfd)
 			free_raw(argv_arr)
 			free_raw(envp_arr)
-			if(pid < i32(0)): {
-				let _ = _proc_close(rfd)
-				free_raw(errbuf)
-				func <- err(os.error_from_errno(fork_errno, "failed to run `${self._program}`"))
-			}
+			_close_fd(report_w)
+			_close_fd(out_w)
+			_close_fd(errs_w)
 			let n = 0
-			for(true): {
-				n = _proc_read(rfd, ptr_cast[u8](errbuf), 4)
-				if(n < 0 and os.last_errno() == 4): next <-
-				for <-
-			}
+			if(pid > i32(0)):
+				for(true): {
+					n = _proc_read(report[0], ptr_cast[u8](errbuf), 4)
+					if(n < 0 and os.last_errno() == 4): next <-
+					for <-
+				}
 			let child_errno = int(ptr_read(errbuf))
 			free_raw(errbuf)
-			let _ = _proc_close(rfd)
-			let stbuf = alloc_raw[i32](1)
-			ptr_write(stbuf, i32(0))
-			let waited = i32(-1)
-			for(true): {
-				waited = _proc_waitpid(pid, stbuf, i32(0))
-				if(waited < i32(0) and os.last_errno() == 4): next <-
-				for <-
+			_close_fd(report[0])
+			if(pid < i32(0) or n == 4): {
+				_close_fd(out[0])
+				_close_fd(errs[0])
+				if(pid < i32(0)): func <- err(os.error_from_errno(fork_errno, own what))
+				let _ = _wait_pid(int(pid))
+				func <- err(os.error_from_errno(child_errno, own what))
 			}
-			let wait_errno = os.last_errno()
-			let st = int(ptr_read(stbuf))
-			free_raw(stbuf)
-			if(n == 4): {
-				let what = if(has_cwd): "failed to run `${self._program}` in `$cwd`"
-				else: "failed to run `${self._program}`"
-				func <- err(os.error_from_errno(child_errno, what))
-			}
-			if(waited < i32(0)): func <- err(
-				os.error_from_errno(wait_errno, "failed to wait for `${self._program}`")
+			value(
+				Child[_program: self._program.copy(), _pid: int(pid), _out: out[0], _err: errs[0]]
 			)
-			value(_exit_status_from_wait(st))
 		}
 	} else: err(Error.new("process execution is unsupported on this target"))
 }
+
+// -----------------------------------------------------------------------------
+// Child
+// -----------------------------------------------------------------------------
+
+// A program started by [`Command.spawn`].
+//
+// Dropping a `Child` doesn't stop the program or wait for it. Call [`Child.wait`] or
+// [`Child.wait_with_output`] in a long-running process, so the system can forget the program
+// once it ends.
+define Child struct [
+	_program: string,
+	_pid: int,
+	// Read ends of the captured streams, or `-1`.
+	_out: i32,
+	_err: i32,
+	_status?: ?ExitStatus = none,
+]
+
+// What a finished program wrote, and how it ended.
+define Output struct [
+	status: ExitStatus,
+	// Bytes written to standard output, if [`Command.capture_output`] was set.
+	stdout: string,
+	// Bytes written to standard error, if [`Command.capture_output`] was set.
+	stderr: string,
+]
+
+// The program's process id.
+bind Child.id = fn(self) int: self._pid
+
+// Waits for the program to finish and returns how it ended. Captured output is discarded; use
+// [`Child.wait_with_output`] to keep it. Calling it again returns the same status.
+//
+// # Errors
+// Fails if the system can't report how the program ended, with the OS's description.
+bind Child.wait = fn(&self) Result[ExitStatus]: {
+	let out = self.wait_with_output(): default err(own e): func <- err(e)
+	value(out.status)
+}
+
+// Waits for the program to finish and returns its captured output along with how it ended. The
+// two streams are read together, so a program that writes a lot to both can't get stuck.
+//
+// This returns once the program has ended and its output streams are closed. If it started other
+// programs that still hold them open, that is when those finish. The output is returned once:
+// a second call gives empty strings.
+//
+// # Errors
+// Fails if reading the output or waiting for the program fails, with the OS's description.
+bind Child.wait_with_output = fn(&self) Result[Output]: {
+	let out = ""
+	let errs = ""
+	let read_errno = 0
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
+		unsafe {
+			let size = 32768
+			let buf = alloc_raw[u8](size)
+			let polls = alloc_raw[_PollFd](2)
+			while(read_errno == 0 and (self._out >= i32(0) or self._err >= i32(0))): {
+				// A negative descriptor is skipped by poll.
+				ptr_write(polls, _PollFd[fd: self._out, events: i16(1), revents: i16(0)])
+				ptr_write(
+					ptr_add(polls, 1),
+					_PollFd[fd: self._err, events: i16(1), revents: i16(0)],
+				)
+				if(_proc_poll(polls, 2, i32(-1)) < i32(0)): {
+					let code = os.last_errno()
+					if(code != 4): read_errno = code
+					next <-
+				}
+				for(i in 0..2): {
+					let ready = polls[i]
+					if(ready.revents == i16(0)): next <-
+					let n = _proc_read(ready.fd, buf, size)
+					if(n > 0):
+						if(i == 0): out.push_bytes(buf, n) else: errs.push_bytes(buf, n)
+					else: {
+						let code = if(n < 0): os.last_errno() else: 0
+						if(code == 4): next <-
+						if(code != 0): read_errno = code
+						_close_fd(ready.fd)
+						if(i == 0): self._out = i32(-1) else: self._err = i32(-1)
+					}
+				}
+			}
+			free_raw(polls)
+			free_raw(buf)
+		}
+	self._close_streams()
+	if(self._status? == none): {
+		let st = _wait_pid(self._pid)
+		if(st < 0): func <- err(os.error_from_errno(-st, "failed to wait for `${self._program}`"))
+		self._status? = _exit_status_from_wait(st)
+	}
+	if(read_errno != 0): func <- err(
+		os.error_from_errno(read_errno, "failed reading output from `${self._program}`")
+	)
+	let status = self._status? ?? ExitStatus[exit_code: -1]
+	value(Output[status: status, stdout: own out, stderr: own errs])
+}
+
+// Stops the program immediately (`SIGKILL`). Does nothing if it was already waited for. Call
+// [`Child.wait`] afterwards.
+//
+// # Errors
+// Fails if the system refuses to stop the program, with the OS's description.
+bind Child.kill = fn(&self) Status: {
+	if(self._status? != none): func <- value
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		if(unsafe _proc_kill(i32(self._pid), i32(9)) != i32(0)):
+			func <- err(os.error_from_errno(os.last_errno(), "failed to stop `${self._program}`"))
+		value
+	} else: err(Error.new("process execution is unsupported on this target"))
+}
+
+bind Child._close_streams = fn(&self): {
+	_close_fd(self._out)
+	_close_fd(self._err)
+	self._out = i32(-1)
+	self._err = i32(-1)
+}
+
+// Closes the captured output streams. The program keeps running.
+bind Child.drop = fn(&self): self._close_streams()
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -407,6 +604,46 @@ bind test_process_command_status = fn(): {
 		when value(_): assert(false)
 		default err(e): assert(e.has_code("EINVAL"))
 	match(Command.new("").status()):
+		when value(_): assert(false)
+		default err(e): assert(e.has_code("ENOENT"))
+}
+
+@test("process Command.spawn runs alongside, captures both streams, and reports signals")
+bind test_process_spawn = fn(): {
+	let sh = Command.new("sh")
+	sh.capture_output()
+	sh.args(["-c", "printf out; printf err >&2; exit 3"])
+	let child = sh.spawn() ?? panic("spawn")
+	assert(child.id() > 0)
+	let out = child.wait_with_output() ?? panic("wait_with_output")
+	assert(out.stdout == "out" and out.stderr == "err" and out.status.exit_code == 3)
+	assert((child.wait() ?? panic("wait")).exit_code == 3, "waiting again gives the same status")
+	assert((child.wait_with_output() ?? panic("again")).stdout == "", "output is returned once")
+
+	// Far more than a pipe holds, on both streams.
+	let big = Command.new("sh")
+	big.capture_output()
+	big.args([
+		"-c",
+		"i=0; while [ \$i -lt 3000 ]; do printf %0100d 1; printf %0100d 2 >&2; i=\$((i+1)); done",
+	])
+	let big_child = big.spawn() ?? panic("spawn big")
+	let big_out = big_child.wait_with_output() ?? panic("big output")
+	assert(big_out.stdout.len() == 300000 and big_out.stderr.len() == 300000)
+	let quiet = big.status() ?? panic("status")
+	assert(quiet.ok(), "status discards captured output without getting stuck")
+
+	let sleeper = Command.new("sleep")
+	sleeper.arg("30")
+	let asleep = sleeper.spawn() ?? panic("spawn sleep")
+	asleep.kill(): default panic
+	let ended = asleep.wait() ?? panic("wait sleep")
+	assert(ended.signaled() and ended.signal == 9 and ended.exit_code == -1)
+	asleep.kill(): default panic
+
+	let missing = Command.new("ll-no-such-program-xyz")
+	missing.capture_output()
+	match(missing.spawn()):
 		when value(_): assert(false)
 		default err(e): assert(e.has_code("ENOENT"))
 }

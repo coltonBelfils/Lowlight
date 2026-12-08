@@ -810,7 +810,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		}
 	}
 
-	llvmSource := codegen.EmitLLVM(mirProg)
+	llvmSource := codegen.PruneLLVM(codegen.EmitLLVM(mirProg))
 
 	tmpDir, err := os.MkdirTemp("", "lowlight-llvm-build-*")
 	if err != nil {

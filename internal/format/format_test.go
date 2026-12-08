@@ -935,3 +935,14 @@ bind main = fn(): {
 		t.Fatalf("capture marks mismatch!\n--- got ---\n%s--- want ---\n%s", got, src)
 	}
 }
+
+func TestFormatTopComptimeAssert(t *testing.T) {
+	src := "comptime   assert( N==4 )\ncomptime assert(N > 3,\"big\")\nconst N = 4\n"
+	want := "comptime assert(N == 4)\ncomptime assert(N > 3, \"big\")\n\nconst N = 4\n"
+	for _, in := range []string{src, want} {
+		got, err := format.Format("test.ll", in, format.DefaultOptions())
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v", got, err)
+		}
+	}
+}

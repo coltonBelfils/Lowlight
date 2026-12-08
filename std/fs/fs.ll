@@ -1418,7 +1418,7 @@ bind _test_tmp_path = fn(name: string) string: {
 			n
 		}
 	} else: 1
-	"$base/lowlight_test_${name}_$stamp"
+	"$base/lowlight_test_${name}_${os.pid()}_$stamp"
 }
 
 @test("filesystem paths given as borrowed slices stop at the slice end")

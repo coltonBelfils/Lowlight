@@ -382,6 +382,7 @@ func (a *Analyzer) runBodyChecking() {
 	for _, tv := range a.Prog.TopVars {
 		a.resolveTopVar(tv.Sym)
 	}
+	a.checkTopComptimeAsserts()
 	a.Prog.TopVars = a.orderedTopVars
 
 	// 3. Check all concrete & monomorphized functions
@@ -569,6 +570,45 @@ func (fc *funcChecker) probeArgType(arg ast.Expr) types.Type {
 		return types.TypeInvalid
 	}
 	return ty
+}
+
+// checkTopComptimeAsserts type-checks and evaluates every top-level `comptime assert`.
+func (a *Analyzer) checkTopComptimeAsserts() {
+	prevBM := a.curBM
+	a.curBM = a.Prog.TopBodyMaps
+	defer func() { a.curBM = prevBM }()
+	for _, mod := range a.Prog.Modules {
+		for _, d := range mod.ActiveDecls() {
+			ad, ok := d.(*ast.TopComptimeAssertDecl)
+			if !ok {
+				continue
+			}
+			beforeErrs := a.errorCount()
+			fc := a.newFuncChecker(mod, nil)
+			fc.comptimeExprDepth++
+			fc.pushScope()
+			fc.checkExpr(ad.Call, false)
+			fc.popScope()
+			if a.errorCount() > beforeErrs {
+				continue
+			}
+			st := newCtState(a, mod, 0)
+			st.frames = []ctFrame{{
+				rootName: "comptime assert",
+				mod:      mod,
+				bm:       a.curBM,
+				callSpan: ad.Span,
+				locals:   make(map[*Symbol]*ctSlot),
+				alive:    newFrameAlive(),
+			}}
+			switch _, sig := st.evalExpr(ad.Call); sig.kind {
+			case sigAbort:
+				st.reportAbort(sig, ad.Call.GetSpan())
+			case sigUnwind:
+				a.Rep.Errorf(ad.Span, "unexpected control-flow unwind inside top-level `comptime assert`")
+			}
+		}
+	}
 }
 
 func (a *Analyzer) resolveTopVar(sym *Symbol) {
@@ -7912,6 +7952,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 	if collectFixedTy != nil {
 		var needed int
 		var kindDesc string
+		allFieldInfos := false // every item is a `FieldInfo`, which says which field it fills
 		switch {
 		case collectStruct != nil:
 			if !fc.a.ensureStructFieldsForLayout(collectStruct, fe.Span) {
@@ -7928,6 +7969,16 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 					}
 				}
 			}
+			allFieldInfos = len(items) > 0
+			for _, it := range items {
+				cv := it.itemVal
+				if cv == nil {
+					cv = it.idxVal
+				}
+				if cv == nil || cv.kind != ctStruct || cv.st == nil || cv.st.refl == nil || cv.st.refl.Kind != "field" {
+					allFieldInfos = false
+				}
+			}
 			needed = len(collectStruct.Fields)
 			kindDesc = "struct"
 		case collectTuple != nil:
@@ -7937,7 +7988,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 			needed = int(collectArr.Size)
 			kindDesc = "array"
 		}
-		if len(items) != needed {
+		if len(items) != needed && !(allFieldInfos && len(items) < needed) {
 			fc.a.Rep.Errorf(fe.Span, "%s-collecting `comptime for` over %d iterations does not match %s (%d slots)", kindDesc, len(items), collectFixedTy.String(), needed)
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
@@ -7977,6 +8028,17 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 			}
 			seenIdx[tIdx] = true
 			collectIndices[i] = tIdx
+		}
+		if collectStruct != nil && len(items) < needed {
+			// A filtered loop may leave out fields that a struct literal could omit too.
+			for i, sf := range collectStruct.Fields {
+				if _, isOpt := sf.Type.(*types.Optional); seenIdx[i] || sf.HasDefault || isOpt {
+					continue
+				}
+				fc.a.Rep.Errorf(fe.Span, "struct-collecting `comptime for` leaves out required field %q (type %s) of %s", sf.Name, sf.Type.String(), collectStruct.String())
+				inf.Type = types.TypeInvalid
+				return types.TypeInvalid
+			}
 		}
 		if fe.Else != nil {
 			fc.a.Rep.Errorf(fe.Else.GetSpan(), "`else` branch is not supported on %s-collecting `comptime for`", kindDesc)

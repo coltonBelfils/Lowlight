@@ -36,22 +36,30 @@ bind Deque[T].is_empty = fn(self) bool: self._len == 0
 // The slot holding the element at position `i` (front is `0`).
 bind Deque[T]._slot = fn(self, i: int) int: (self._head + i) % self._cap
 
-// Doubles the capacity (at least 8), moving the elements to the start of the new buffer.
+// Doubles the capacity (at least 8).
 bind Deque[T]._grow = fn(&self): {
 	if(self._cap > 4611686018427387903): panic("deque capacity overflow")
-	let ncap = if(self._cap < 4): 8 else: self._cap * 2
+	self._realloc(if(self._cap < 4): 8 else: self._cap * 2)
+}
+
+// Moves the elements to the start of a new buffer with room for `ncap >= len` elements.
+bind Deque[T]._realloc = fn(&self, ncap: int): {
 	unsafe {
 		let nd = alloc_raw[T](ncap)
-		for(i in 0..self._len): ptr_write(
-			ptr_add(nd, i),
-			ptr_read(ptr_add(self._data, self._slot(i))),
-		)
+		for(i in 0..self._len):
+			ptr_write(ptr_add(nd, i), ptr_read(ptr_add(self._data, self._slot(i))))
 		if(self._cap > 0): free_raw(self._data)
 		self._data = nd
 	}
 	self._cap = ncap
 	self._head = 0
 }
+
+// Returns how many elements the deque can hold before it grows.
+bind Deque[T].cap = fn(self) int: self._cap
+
+// Makes room for at least `min_cap` elements in total, without changing the length.
+bind Deque[T].reserve = fn(&self, min_cap: int): if(min_cap > self._cap): self._realloc(min_cap)
 
 // Adds `item` at the back.
 bind Deque[T].push_back = fn(&self, item: own T): {
@@ -88,6 +96,39 @@ bind Deque[T].pop_back = fn(&self) ?T: {
 // range.
 bind Deque[T].get = fn(self, i: int) ?T:
 	if(i < 0 or i >= self._len): none else: unsafe self._data[self._slot(i)].copy()
+
+// Replaces the element at position `i` (the front is `0`). Fails if `i` is out of range.
+bind Deque[T].set = fn(&self, i: int, val: own T) Status: {
+	if(i < 0 or i >= self._len):
+		func <- err(Error.new("Deque.set: index $i out of bounds for length ${self._len}"))
+	unsafe self._data[self._slot(i)] = own val
+	value
+}
+
+// Replaces the element at position `i` (the front is `0`).
+//
+// # Panics
+// If `i` is out of range (attributed to the caller).
+@track_caller
+bind Deque[T].must_set = fn(&self, i: int, val: own T): {
+	if(i < 0 or i >= self._len):
+		panic("Deque.must_set: index $i out of bounds for length ${self._len}")
+	unsafe self._data[self._slot(i)] = own val
+}
+
+// Reports whether any element equals `item`.
+bind Deque[T].contains = fn(self, item: T) bool: {
+	for(i in 0..self._len): if(unsafe self._data[self._slot(i)] == item): func <- true
+	false
+}
+
+// Reports whether both deques hold equal elements in the same order.
+bind Deque[T].eq = fn(self, other: Deque[T]) bool: {
+	if(self._len != other._len): func <- false
+	for(i in 0..self._len):
+		if(unsafe self._data[self._slot(i)] != unsafe other._data[other._slot(i)]): func <- false
+	true
+}
 
 // Returns a copy of the front element, or `none` if the deque is empty.
 bind Deque[T].front = fn(self) ?T: self.get(0)
@@ -159,6 +200,9 @@ define Queue[T] struct [
 // Constructs an empty [`Queue`].
 bind Queue[T].new = fn() Queue[T]: Queue[T][_items: Deque[T].new()]
 
+// Constructs an empty [`Queue`] with room for `cap` elements before it grows.
+bind Queue[T].with_capacity = fn(cap: int) Queue[T]: Queue[T][_items: Deque[T].with_capacity(cap)]
+
 // Returns the number of queued elements.
 bind Queue[T].len = fn(self) int: self._items.len()
 
@@ -185,6 +229,9 @@ bind Queue[T].iter = fn(self) Iterator[T]: self._items.iter()
 
 // Returns a deep copy of the queue.
 bind Queue[T].copy = fn(self) Queue[T]: Queue[T][_items: self._items.copy()]
+
+// Reports whether both queues hold equal elements in the same order.
+bind Queue[T].eq = fn(self, other: Queue[T]) bool: self._items == other._items
 
 // Formats the queue as `Queue[a, b, ...]`, front to back.
 bind Queue[T].to_string = fn(self) string: "Queue" + self._items.to_string()[5..]
@@ -236,4 +283,39 @@ bind test_queue = fn(): {
 	assert(q.pop() == "build" and q.pop() == "test", "pops in order")
 	assert(q.to_string() == "Queue[ship]", "to_string")
 	assert(q.pop() == "ship" and q.pop() == none and q.is_empty(), "drains")
+}
+
+@test("Deque set, contains, eq, and reserve")
+bind test_deque_conventions = fn(): {
+	let d = Deque[string].with_capacity(2)
+	d.push_back("b" + "")
+	d.push_back("c" + "")
+	d.push_front("a" + "")
+	assert(d.contains("c") and not d.contains("z"), "contains")
+	assert(
+		d.set(2, "x" + "").is_ok() and d.set(3, "y" + "").is_err() and d.set(-1, "y" + "").is_err(),
+		"set",
+	)
+	d.must_set(0, "w" + "")
+	assert(d.to_string() == "Deque[w, b, x]", "set replaces in place")
+	let same = Deque[string].new()
+	for(w in ["w", "b", "x"]): same.push_back(w.copy())
+	assert(d == same, "eq ignores where the ring starts")
+	d.reserve(50)
+	assert(d.cap() == 50 and d == same, "reserve keeps the elements")
+	d.reserve(1)
+	assert(d.cap() == 50, "reserve never shrinks")
+	let _ = same.pop_back()
+	assert(d != same, "different lengths")
+}
+
+@test("Queue with_capacity and eq")
+bind test_queue_conventions = fn(): {
+	let a = Queue[int].with_capacity(4)
+	let b = Queue[int].new()
+	a.push(1)
+	b.push(1)
+	assert(a == b, "equal")
+	b.push(2)
+	assert(a != b, "not equal")
 }

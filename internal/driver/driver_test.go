@@ -1160,7 +1160,8 @@ func TestParallelPackageTestsOutputMatchesSerial(t *testing.T) {
 			t.Fatalf("jobs=%s json=%v: %v", jobs, jsonMode, err)
 		}
 		norm := timing.ReplaceAllString(out.String(), "(Nµs")
-		norm = regexp.MustCompile(`"(durationUs|elapsed[A-Za-z]*)":\d+`).ReplaceAllString(norm, `"$1":0`)
+		// A duration of 0 is left out of the JSON, so drop the field rather than zeroing it.
+		norm = regexp.MustCompile(`,"(durationUs|elapsed[A-Za-z]*)":\d+`).ReplaceAllString(norm, "")
 		return code, norm, errb.String()
 	}
 	for _, jsonMode := range []bool{false, true} {

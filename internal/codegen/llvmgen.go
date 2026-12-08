@@ -26,7 +26,8 @@ func llvmGlobalRef(name string) string {
 	return "@" + name
 }
 
-// EmitLLVM generates a complete, valid, standalone LLVM IR (.ll) translation unit from `prog`.
+// EmitLLVM generates a complete, valid, standalone LLVM IR (.ll) translation unit from `prog`,
+// including every runtime helper. Builds pass the result through PruneLLVM.
 func EmitLLVM(prog *ir.Program) string {
 	g := newLLVMEmitter(prog)
 	g.emitAll()

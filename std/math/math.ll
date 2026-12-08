@@ -46,7 +46,9 @@ const fabs = fn(x: float) float: abs_float(x)
 // Truncates `x` toward zero, discarding any fractional digits.
 const trunc = fn(x: float) float: {
 	if(is_nan(x) or abs_float(x) >= 4503599627370496.0): func <- x
-	float(int(x))
+	let t = float(int(x))
+	// Zero keeps the sign of `x`.
+	if(t == 0.0): x * 0.0 else: t
 }
 
 // Returns the largest integer value (as [`float`]) less than or equal to `x`.
@@ -113,6 +115,17 @@ const fmod = fn(x: float, y: float) float: {
 	if(x < 0.0): -ax else: ax
 }
 
+// `m - g * g` without rounding error, for `g` close to the square root of `m`. Splits `g` into
+// halves whose products are exact (Dekker).
+const _minus_square = fn(m: float, g: float) float: {
+	let c = 134217729.0 * g
+	let hi = c - (c - g)
+	let lo = g - hi
+	let sq = g * g
+	let low = lo * lo - ((sq - hi * hi) - 2.0 * hi * lo)
+	(m - sq) - low
+}
+
 // Computes the non-negative square root of `x` (`NaN` for `x < 0.0` or `NaN`, `+Inf` for `+Inf`, `±0.0` preserved).
 const sqrt = fn(x: float) float: {
 	if(is_nan(x) or x < 0.0): func <- NAN
@@ -135,14 +148,23 @@ const sqrt = fn(x: float) float: {
 		m *= 0.25
 		scale *= 2.0
 	}
-	for(m < 0.25): {
+	for(m < 1.0): {
 		m *= 4.0
 		scale *= 0.5
 	}
 	let g = 0.5 * (1.0 + m)
 	let i = 0
-	for(i < 8): {
+	for(i < 6): {
 		g = 0.5 * (g + m / g)
+		i += 1
+	}
+	// `g` is in `[1, 2]` and at most an ulp or so off. Compare `m` with the exact square of the
+	// points halfway to its neighbors, so the result is correctly rounded like the hardware's.
+	let ulp = 2.220446049250313e-16
+	i = 0
+	for(i < 3): {
+		let rest = _minus_square(m, g)
+		if(rest > g * ulp): g += ulp else if(rest <= -(g * ulp)): g -= ulp
 		i += 1
 	}
 	g * scale

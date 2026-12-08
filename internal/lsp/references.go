@@ -1289,6 +1289,10 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			if r := inExpr(bm, decl.Body, decl.Span); r != nil {
 				return r
 			}
+		case *ast.TopComptimeAssertDecl:
+			if r := inExpr(prog.TopBodyMaps, decl.Call, decl.Span); r != nil {
+				return r
+			}
 		case *ast.VarDecl:
 			if decl.Type != nil && spanContainsOffset(decl.Type.GetSpan(), offset) {
 				if r := inTypeExpr(decl.Type); r != nil {
@@ -2236,6 +2240,8 @@ func collectOccsInModule(
 			if tgt.kind != refLocalVar || canonicalSpanKey(decl.Span) == canonicalSpanKey(tgt.ownerBodySpan) || tgt.ownerBodySpan.Start.Line <= 0 {
 				scanExpr(bm, decl.Body)
 			}
+		case *ast.TopComptimeAssertDecl:
+			scanExpr(prog.TopBodyMaps, decl.Call)
 		case *ast.VarDecl:
 			if tgt.kind == refTopSym && canonicalSpanKey(decl.Span) == tgt.declKey {
 				if tk, ok := findHeaderToken(toks, decl.Span, decl.Name); ok {

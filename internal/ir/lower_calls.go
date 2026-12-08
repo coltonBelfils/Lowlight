@@ -247,11 +247,28 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 			)
 		}
 	}
+	if rt := mathRuntimeFunc(fi); rt != "" {
+		return &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: cArgs, Typ: fi.Sig.Ret}
+	}
 	return &ExprCall{
 		Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
 		Args:   cArgs,
 		Typ:    fi.Sig.Ret,
 	}
+}
+
+// mathRuntimeFunc names the runtime helper that replaces a std/math function with a hardware
+// instruction (or libm), or "". The Lowlight bodies still run at compile time, so they must give
+// bit-identical results.
+func mathRuntimeFunc(fi *sema.FuncInstance) string {
+	if fi.RecvType != nil || fi.Mod == nil || fi.Mod.Pkg == nil || fi.Mod.Pkg.ID != "std/math" {
+		return ""
+	}
+	switch fi.Name {
+	case "sqrt", "floor", "ceil", "trunc", "round":
+		return "ll_math_" + fi.Name
+	}
+	return ""
 }
 
 func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func, args []ast.Expr) Expr {

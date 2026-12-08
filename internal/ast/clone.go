@@ -610,6 +610,10 @@ func CloneDecl(d Decl) Decl {
 		return &cp
 	case *TopComptimeIfDecl:
 		return cloneTopComptimeIfDecl(v)
+	case *TopComptimeAssertDecl:
+		cp := *v
+		cp.Call = CloneExpr(v.Call)
+		return &cp
 	default:
 		return d
 	}

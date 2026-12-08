@@ -513,7 +513,8 @@ bind DateTime.new = fn(
 
 // Constructs a [`DateTime`] from civil date/time components in UTC (`is_local == false`) or local time.
 //
-// Panics if any component is out of range; use [`DateTime.new`] to handle invalid input.
+// # Panics
+// If any component is out of range; use [`DateTime.new`] to handle invalid input.
 bind DateTime.must_new = fn(
 	year: int,
 	month: int,

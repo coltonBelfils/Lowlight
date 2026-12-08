@@ -84,6 +84,9 @@ const List[T].cap = fn(self) int: self.cap
 const List[T].is_empty = fn(self) bool: self.len == 0
 
 // Ensures the list has allocated capacity for at least `min_cap` elements without changing its length.
+//
+// # Panics
+// If the list is a view of constant data (a `const` list, say) whose elements can't be copied.
 const List[T].reserve = fn(&self, min_cap: int): {
 	if(self.cap > 0 and min_cap <= self.cap): func <-
 	if(self.cap <= 0 and self.len <= 0 and min_cap <= 0): func <-
@@ -401,6 +404,9 @@ const List[T].truncate = fn(&self, new_len: int): {
 
 // Moves every element of `other` onto the end of this list, in order, without copying the
 // elements: `other` is consumed.
+//
+// # Panics
+// If either list is a view of constant data (a `const` list, say) whose elements can't be copied.
 const List[T].extend = fn(&self, other: own List[T]): {
 	let src = own other
 	if(src.len == 0): func <-

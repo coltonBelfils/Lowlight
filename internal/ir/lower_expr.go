@@ -566,6 +566,10 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		if v.Op == token.Star {
 			return false // `*p` dereferences in place
 		}
+		if v.Op == token.KwOwn {
+			// `own x` where x is only read (a borrowed parameter) leaves x with its owner.
+			return fl.isFreshResourceRValue(v.Operand, fl.info(v.Operand))
+		}
 		return true
 	case *ast.UnsafeExpr:
 		return fl.isFreshResourceRValue(v.Expr, fl.info(v.Expr))
@@ -633,7 +637,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			return false
 		}
 	case *ast.UnaryExpr:
-		return v.Op == token.Star
+		return v.Op == token.Star || (v.Op == token.KwOwn && fl.isAddressable(v.Operand))
 	case *ast.UnsafeExpr:
 		return fl.isAddressable(v.Expr)
 	case *ast.CallExpr:
@@ -713,7 +717,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		if v.Op == token.Star {
 			return EnsureExpr(fl.lowerExprRead(v.Operand), &types.Ptr{Elem: inf.Type})
 		}
-		if v.Op == token.Amp {
+		if v.Op == token.Amp || v.Op == token.KwOwn {
 			return fl.lowerLValueAddrMode(v.Operand, mutable)
 		}
 
@@ -1062,7 +1066,7 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 		return fl.lowerIdentExpr(v, inf)
 
 	case *ast.UnaryExpr:
-		return fl.lowerUnaryExpr(v, inf)
+		return fl.lowerUnaryExpr(v, inf, forOwned)
 
 	case *ast.BinaryExpr:
 		return fl.lowerBinaryExpr(v, inf, forOwned)

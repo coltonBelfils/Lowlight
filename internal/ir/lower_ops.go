@@ -383,6 +383,29 @@ func (fl *funcLowerer) emitFixedCollectSlotStore(colSlot *Local, uf *sema.Unroll
 	}
 }
 
+// assignStructFieldDefault sets slot to the default of field idx of st, or to `none` for an
+// optional field without one.
+func (fl *funcLowerer) assignStructFieldDefault(slot *Local, st *types.Struct, idx int) {
+	decl := fl.prog.StructDecls[st]
+	sf := st.Fields[idx]
+	fl.pushScope(0, "", "", nil, nil, false)
+	var fExpr Expr
+	if decl != nil && idx < len(decl.Fields) && decl.Fields[idx].Default != nil {
+		prevBM := fl.bm
+		if sbm := fl.prog.StructBodyMaps[st]; sbm != nil {
+			fl.bm = sbm
+		}
+		fExpr = fl.lowerStructDefaultExpr(decl.Fields[idx].Default, sf.Type)
+		fl.bm = prevBM
+	} else if optF, isOpt := sf.Type.(*types.Optional); isOpt {
+		fl.tc.visit(optF)
+		fExpr = optNoneExpr(optF)
+	}
+	fl.assignLocal(slot, fExpr)
+	fl.flushStmtTemps()
+	fl.popScopeEmitDrops()
+}
+
 func (fl *funcLowerer) lowerFixedCollectComptimeFor(inf *sema.ExprInfo, uf *sema.UnrolledFor, exitLbl string, needValue bool, colSlot *Local) {
 	breakDropLbl := fmt.Sprintf("_ll_cf_brkdrop_%d", inf.TargetID)
 	collectScope := fl.pushScope(0, "", "", nil, nil, false)
@@ -457,27 +480,8 @@ func (fl *funcLowerer) lowerFixedCollectComptimeFor(inf *sema.ExprInfo, uf *sema
 		fl.emit(&InstrLabel{Name: iterContLbl})
 
 		if iterDefVar != nil && uf.CollectStruct != nil {
-			st := uf.CollectStruct
-			idx := it.TargetIdx
-			decl := fl.prog.StructDecls[st]
-			sf := st.Fields[idx]
 			fl.pushInstrBuf()
-			fl.pushScope(0, "", "", nil, nil, false)
-			var fExpr Expr
-			if decl != nil && idx < len(decl.Fields) && decl.Fields[idx].Default != nil {
-				prevBM := fl.bm
-				if sbm := fl.prog.StructBodyMaps[st]; sbm != nil {
-					fl.bm = sbm
-				}
-				fExpr = fl.lowerStructDefaultExpr(decl.Fields[idx].Default, sf.Type)
-				fl.bm = prevBM
-			} else if optF, isOpt := sf.Type.(*types.Optional); isOpt {
-				fl.tc.visit(optF)
-				fExpr = optNoneExpr(optF)
-			}
-			fl.assignLocal(elemSlot, fExpr)
-			fl.flushStmtTemps()
-			fl.popScopeEmitDrops()
+			fl.assignStructFieldDefault(elemSlot, uf.CollectStruct, it.TargetIdx)
 			defThen := fl.popInstrBuf()
 			fl.emit(&InstrIf{Cond: NewLocalExpr(iterDefVar), Then: defThen})
 		}
@@ -486,8 +490,34 @@ func (fl *funcLowerer) lowerFixedCollectComptimeFor(inf *sema.ExprInfo, uf *sema
 	}
 
 	if needValue && colSlot != nil {
+		// Fields a filtered loop left out take their defaults. Evaluate those before storing
+		// anything, so a default that unwinds still drops the collected values.
+		omitted := make(map[int]*Local)
+		if st := uf.CollectStruct; st != nil && len(uf.Iters) < len(st.Fields) {
+			filled := make(map[int]bool, len(uf.Iters))
+			for _, it := range uf.Iters {
+				filled[it.TargetIdx] = true
+			}
+			for idx, sf := range st.Fields {
+				if filled[idx] {
+					continue
+				}
+				es := fl.allocSlot("_ll_cfe", sf.Type)
+				if !sf.Type.IsPlain() {
+					fl.emit(&InstrZero{Var: es, VarName: es.CName, Type: sf.Type, MovedFlag: es.MovedFlag})
+					collectScope.ownedLocals = append(collectScope.ownedLocals, es)
+				}
+				fl.assignStructFieldDefault(es, st, idx)
+				omitted[idx] = es
+			}
+		}
 		for i, it := range uf.Iters {
 			fl.emitFixedCollectSlotStore(colSlot, uf, it.TargetIdx, elemSlots[i])
+		}
+		for idx := 0; len(omitted) > 0 && idx < len(uf.CollectStruct.Fields); idx++ {
+			if es := omitted[idx]; es != nil {
+				fl.emitFixedCollectSlotStore(colSlot, uf, idx, es)
+			}
 		}
 		if colSlot.MovedLocal != nil {
 			fl.emit(&InstrAssign{Dst: NewLocalExpr(colSlot.MovedLocal), Expr: NewLitBool(false)})
@@ -636,6 +666,48 @@ func (fl *funcLowerer) lowerLoopDriver(
 		fl.emit(&InstrLabel{Name: exitLbl})
 	}
 
+	// advanceRange steps curIdx to the next value of a numeric or char range.
+	advanceRange := func(curIdx *Local, elemTy types.Type) []Instr {
+		incExpr := &ExprBinary{Op: token.Plus, Left: NewLocalExpr(curIdx), Right: NewLitInt(1, false, elemTy), Typ: elemTy}
+		adv := []Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: incExpr}}
+		if types.UnwrapDistinct(elemTy).Equals(types.TypeChar) {
+			// Skip UTF-16 surrogate gap 0xD800..=0xDFFF when stepping char ranges.
+			adv = append(adv, NewInstrIf(
+				&ExprBinary{Op: token.Eq, Left: NewLocalExpr(curIdx), Right: NewLitInt(0xD800, false, elemTy), Typ: types.TypeBool},
+				[]Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: NewLitInt(0xE000, false, elemTy)}},
+				nil,
+			))
+		}
+		return adv
+	}
+
+	// emitCountedRange lowers `lo..hi` and `lo..=hi` written in the loop header, where the kind of
+	// range is known, to `while(cur < end)` or `while(cur <= end)`.
+	emitCountedRange := func(loVal, hiVal Expr, elemTy types.Type, inclusive bool) {
+		curIdx := fl.allocSlot("_ll_rcur", elemTy)
+		endIdx := fl.allocSlot("_ll_rend", elemTy)
+		fl.assignLocal(curIdx, loVal)
+		fl.assignLocal(endIdx, hiVal)
+		fl.flushStmtTemps()
+
+		stepInit := []Instr{&InstrAssign{Dst: NewLocalExpr(loc1), Expr: NewLocalExpr(curIdx)}}
+		op := token.Lt
+		var stepAdv []Instr
+		if inclusive {
+			// Leave before stepping past `end`: it may be the type's largest value.
+			op = token.Lte
+			stepAdv = append(stepAdv, NewInstrIf(
+				&ExprBinary{Op: token.Eq, Left: NewLocalExpr(curIdx), Right: NewLocalExpr(endIdx), Typ: types.TypeBool},
+				[]Instr{&InstrGoto{Label: exitLbl}},
+				nil,
+			))
+			fl.usedLabels[exitLbl] = true
+		}
+		stepAdv = append(stepAdv, advanceRange(curIdx, elemTy)...)
+		emitBodyIteration(stepInit, stepAdv, &ExprBinary{Op: op, Left: NewLocalExpr(curIdx), Right: NewLocalExpr(endIdx), Typ: types.TypeBool})
+	}
+
+	// emitNumericOrCharRange lowers iteration over a Range value, whose kind is only known at run time.
 	emitNumericOrCharRange := func(loVal, hiVal Expr, elemTy types.Type, incVal Expr) {
 		curIdx := fl.allocSlot("_ll_rcur", elemTy)
 		endIdx := fl.allocSlot("_ll_rend", elemTy)
@@ -655,16 +727,7 @@ func (fl *funcLowerer) lowerLoopDriver(
 		stepInit := []Instr{
 			&InstrAssign{Dst: NewLocalExpr(loc1), Expr: NewLocalExpr(curIdx)},
 		}
-		incExpr := &ExprBinary{Op: token.Plus, Left: NewLocalExpr(curIdx), Right: NewLitInt(1, false, elemTy), Typ: elemTy}
-		advCur := []Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: incExpr}}
-		if types.UnwrapDistinct(elemTy).Equals(types.TypeChar) {
-			// Skip UTF-16 surrogate gap 0xD800..=0xDFFF when stepping char ranges.
-			advCur = append(advCur, NewInstrIf(
-				&ExprBinary{Op: token.Eq, Left: NewLocalExpr(curIdx), Right: NewLitInt(0xD800, false, elemTy), Typ: types.TypeBool},
-				[]Instr{&InstrAssign{Dst: NewLocalExpr(curIdx), Expr: NewLitInt(0xE000, false, elemTy)}},
-				nil,
-			))
-		}
+		advCur := advanceRange(curIdx, elemTy)
 		stepAdv := []Instr{
 			NewInstrIf(
 				NewLocalExpr(incSlot),
@@ -721,7 +784,7 @@ func (fl *funcLowerer) lowerLoopDriver(
 		loTy := sym1.Type
 		loExpr := fl.lowerExprRead(condOrIter)
 		hiExpr := fl.lowerExprRead(rangeEnd)
-		emitNumericOrCharRange(loExpr, hiExpr, loTy, NewLitBool(inclusive))
+		emitCountedRange(loExpr, hiExpr, loTy, inclusive)
 
 	case ast.ForIter:
 		rawColTy := fl.info(condOrIter).Type
@@ -1563,7 +1626,7 @@ func (fl *funcLowerer) lowerIdentExpr(v *ast.IdentExpr, inf *sema.ExprInfo) Expr
 	return &ExprGlobal{Global: &Global{Name: sym.Name, CName: sym.CName, Type: sym.Type}}
 }
 
-func (fl *funcLowerer) lowerUnaryExpr(u *ast.UnaryExpr, inf *sema.ExprInfo) Expr {
+func (fl *funcLowerer) lowerUnaryExpr(u *ast.UnaryExpr, inf *sema.ExprInfo, forOwned bool) Expr {
 	switch u.Op {
 	case token.Minus:
 		if lit, isLit := u.Operand.(*ast.IntLit); isLit {
@@ -1600,7 +1663,7 @@ func (fl *funcLowerer) lowerUnaryExpr(u *ast.UnaryExpr, inf *sema.ExprInfo) Expr
 		}
 
 	case token.KwOwn:
-		return EnsureExpr(fl.lowerRawExpr(u.Operand, inf.Type, true), inf.Type)
+		return EnsureExpr(fl.lowerRawExpr(u.Operand, inf.Type, forOwned), inf.Type)
 	}
 	return nil
 }

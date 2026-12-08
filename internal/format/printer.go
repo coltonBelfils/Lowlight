@@ -632,7 +632,7 @@ func isBannerComment(text string) bool {
 
 func isCompactDecl(d ast.Decl) bool {
 	switch d.(type) {
-	case *ast.ExternHeaderDecl, *ast.ExternFnDecl, *ast.DistinctTypeDecl:
+	case *ast.ExternHeaderDecl, *ast.ExternFnDecl, *ast.DistinctTypeDecl, *ast.TopComptimeAssertDecl:
 		return true
 	}
 	return false
@@ -808,6 +808,10 @@ func (p *printer) printDecl(d ast.Decl) {
 	case *ast.TopComptimeIfDecl:
 		p.writeIndent()
 		p.printTopComptimeIfDecl(v)
+	case *ast.TopComptimeAssertDecl:
+		p.writeIndent()
+		p.write("comptime ")
+		p.printExpr(v.Call)
 	}
 }
 

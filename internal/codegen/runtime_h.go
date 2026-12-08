@@ -469,6 +469,13 @@ static inline void ll_str_push(ll_string* s, ll_string suffix) {
     s->data[s->len] = '\0';
 }
 
+// std/math functions with a direct instruction (ir.mathRuntimeFunc).
+static inline double ll_math_sqrt(double x) { return __builtin_sqrt(x); }
+static inline double ll_math_floor(double x) { return __builtin_floor(x); }
+static inline double ll_math_ceil(double x) { return __builtin_ceil(x); }
+static inline double ll_math_trunc(double x) { return __builtin_trunc(x); }
+static inline double ll_math_round(double x) { return __builtin_round(x); }
+
 static inline uint8_t* ll_str_c_str(ll_string s) {
     if (!s.data) return (uint8_t*)(uintptr_t)"";
     return s.data;

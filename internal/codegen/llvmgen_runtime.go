@@ -434,6 +434,17 @@ entry:
 	g.funcSet["ll_hash_mix64"] = true
 	g.funcSet["ll_hash_combine"] = true
 
+	// std/math functions with a direct instruction (ir.mathRuntimeFunc).
+	for _, fn := range []string{"sqrt", "floor", "ceil", "trunc", "round"} {
+		g.funcSet["ll_math_"+fn] = true
+		g.line("declare double @llvm.%s.f64(double)", fn)
+		g.line("define internal double @ll_math_%s(double %%x) alwaysinline {", fn)
+		g.line("entry:")
+		g.line("    %%r = call double @llvm.%s.f64(double %%x)", fn)
+		g.line("    ret double %%r")
+		g.line("}")
+	}
+
 	// ll_alloc_size: byte size of count elements of elem bytes, panicking instead of
 	// passing the allocator a negative or wrapped size.
 	g.line(`define internal i64 @ll_alloc_size(i64 %%count, i64 %%elem) {

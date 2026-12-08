@@ -775,6 +775,10 @@ func (c *semTokCollector) visitDecl(d ast.Decl) {
 			}
 			c.visitExpr(bm, decl.Value, false)
 		}
+	case *ast.TopComptimeAssertDecl:
+		if c.prog != nil {
+			c.visitExpr(c.prog.TopBodyMaps, decl.Call, false)
+		}
 	case *ast.TopComptimeIfDecl:
 		var topBM *sema.BodyMaps
 		if c.prog != nil {

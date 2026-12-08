@@ -344,10 +344,14 @@ func (p *Parser) parseTopDecl() ast.Decl {
 		decl = p.parseTopVarOrMethodDecl()
 	case token.KwComptime:
 		if len(attrs) > 0 {
-			p.rep.Errorf(attrs[0].Span, "attributes cannot be attached directly to `comptime if`; place attributes on declarations inside it")
+			p.rep.Errorf(attrs[0].Span, "attributes cannot be attached directly to a top-level `comptime if` or `comptime assert`; place attributes on declarations inside `comptime if`")
 			attrs = nil
 		}
-		decl = p.parseTopComptimeIfDecl()
+		if nx := p.peekAt(1); nx.Kind == token.Ident && nx.Text == "assert" {
+			decl = p.parseTopComptimeAssertDecl()
+		} else {
+			decl = p.parseTopComptimeIfDecl()
+		}
 	default:
 		if len(attrs) > 0 {
 			p.rep.Errorf(attrs[0].Span, "attributes must be attached to a declaration (`define`, `bind`, `const`, `let`, `extern`, or `import`)")
@@ -365,10 +369,23 @@ func (p *Parser) parseTopDecl() ast.Decl {
 	return decl
 }
 
+func (p *Parser) parseTopComptimeAssertDecl() ast.Decl {
+	kw := p.expect(token.KwComptime, "in top-level `comptime assert`")
+	call := p.parseExpr()
+	span := diag.Span{Start: kw.Span.Start, End: call.GetSpan().End}
+	if c, ok := call.(*ast.CallExpr); ok {
+		if id, ok := c.Callee.(*ast.IdentExpr); ok && id.Name == "assert" {
+			return &ast.TopComptimeAssertDecl{Call: call, Span: span}
+		}
+	}
+	p.rep.Errorf(span, "expected `assert(cond)` or `assert(cond, message)` after top-level `comptime`")
+	return nil
+}
+
 func (p *Parser) parseTopComptimeIfDecl() *ast.TopComptimeIfDecl {
 	startTok := p.expect(token.KwComptime, "in top-level `comptime if`")
 	if p.cur().Kind != token.KwIf {
-		p.rep.Errorf(p.cur().Span, "expected `if` after top-level `comptime`")
+		p.rep.Errorf(p.cur().Span, "expected `if` or `assert` after top-level `comptime`")
 		p.syncToStmtBoundary()
 		return &ast.TopComptimeIfDecl{Span: startTok.Span}
 	}

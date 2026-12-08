@@ -803,7 +803,7 @@ bind _test_tmp_path = fn(name: string) string: {
 		free_raw(ts)
 		n
 	}
-	"${base}/lowlight_test_${name}_${stamp}"
+	"${base}/lowlight_test_${name}_${pid()}_${stamp}"
 }
 
 @test("os system metadata: num_cpus, os_name, arch, and args")

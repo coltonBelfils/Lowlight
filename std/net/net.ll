@@ -383,6 +383,25 @@ bind raw_tcp_port = fn(fd: int) int: {
 // Low-level POSIX socket primitive: binds and listens on `host:port`, returning listener fd or `-1` on failure.
 // Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.listen`] in application code.
 bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
+	if(host.len() > 0 and host != "*"): func <- _tcp_listen(host, port, backlog)
+	// Every interface: one IPv6 socket that also takes IPv4, or IPv4 alone where the system has
+	// no IPv6. A port that's taken or off limits is the answer, not a reason to try again.
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): if(port > 0): {
+		// macOS lets an IPv6 socket share a port with an IPv4 listener, which would keep getting
+		// the IPv4 connections. Check that the port is free there too.
+		let probe = _tcp_listen("0.0.0.0", port, backlog)
+		if(probe < 0): func <- -1
+		raw_close(probe)
+	}
+	let fd = _tcp_listen("::", port, backlog)
+	if(fd >= 0): func <- fd
+	match(os.errno_name(os.last_errno())):
+		when "EADDRINUSE", "EACCES", "EPERM", "EMFILE", "ENFILE": -1
+		default: _tcp_listen("0.0.0.0", port, backlog)
+}
+
+// Listens on the first address of `host` that works. `"::"` also accepts IPv4 connections.
+bind _tcp_listen = fn(host: string, port: int, backlog: int) int: {
 	let host_z = host._nul_terminated()
 	if(host.contains_byte(u8(0)) or port < 0 or port > 65535): {
 		os.set_last_errno(22)
@@ -394,14 +413,11 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 		unsafe fill_bytes(hints, u8(0), 48)
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let use_any = host.len() == 0 or host == "0.0.0.0" or host == "*"
 		unsafe {
 			ptr_write(ptr_cast[i32](hints), i32(1))
-			ptr_write(ptr_cast[i32](ptr_add(hints, 4)), if(use_any): i32(2) else: i32(0))
 			ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
 		}
-		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host_z.c_str()
-		let gai_rc = unsafe _net_getaddrinfo(node_ptr, port_str.c_str(), hints, res_slot)
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
 		unsafe free_raw(hints)
@@ -414,6 +430,9 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 		let last_err = 0
 		let opt_slot = unsafe alloc_raw[i32](1)
 		unsafe ptr_write(opt_slot, i32(1))
+		let off_slot = unsafe alloc_raw[i32](1)
+		unsafe ptr_write(off_slot, i32(0))
+		let dual = host == "::"
 		let addr_off = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 32 else: 24
 		let bl = if(backlog > 0): backlog else: 128
 		let rp = res0
@@ -444,6 +463,10 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 						let sys_bind = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 200 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 49 else: comp.compile_error("std/net: unsupported Linux architecture for bind")
 						let sys_listen = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 201 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 50 else: comp.compile_error("std/net: unsupported Linux architecture for listen")
 						let _ = syscall(sys_so, fd, 1, 2, int(ptr_addr(opt_slot)), 4, 0)
+						// IPPROTO_IPV6, IPV6_V6ONLY
+						if(dual): {
+							let _ = syscall(sys_so, fd, 41, 26, int(ptr_addr(off_slot)), 4, 0)
+						}
 						let brc = _net_syscall_res(
 							syscall(sys_bind, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
 						)
@@ -457,6 +480,9 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 					} else: {
 						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4), ptr_cast[u8](opt_slot), u32(4))
 						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4130), ptr_cast[u8](opt_slot), u32(4))
+						if(dual): {
+							let _ = _net_setsockopt(i32(fd), i32(41), i32(27), ptr_cast[u8](off_slot), u32(4))
+						}
 						let brc = _net_bind(i32(fd), addr, u32(alen))
 						let lrc = if(brc == i32(0)): _net_listen(i32(fd), i32(bl)) else: i32(-1)
 						if(lrc == i32(0)): {
@@ -471,6 +497,7 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 				rp = next_rp
 			}
 			free_raw(opt_slot)
+			free_raw(off_slot)
 			_net_freeaddrinfo(res0)
 		}
 		if(sfd < 0): os.set_last_errno(if(last_err != 0): last_err else: 22)
@@ -517,6 +544,8 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 	} else: -1
 }
 
+// Tries each address `host` resolves to, in the resolver's order. The timeout covers all of them:
+// each gets an equal share of the time left, so one that never answers can't use it all up.
 bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 	let host_z = host._nul_terminated()
 	if(host.len() == 0 or host.contains_byte(u8(0)) or port <= 0 or port > 65535): {
@@ -547,7 +576,14 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 		let einprog = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 36 else: 115
 		let etimedout = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 60 else: 110
 		let rp = res0
+		let left = 0
+		let deadline_ms = time.now_nanos() / 1000000 + min(max(timeout_ms, 0), 1 << 40)
 		unsafe {
+			while(not is_null(rp)): {
+				left += 1
+				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			}
+			rp = res0
 			while(not is_null(rp)): {
 				let af = int(ptr_read(ptr_cast[i32](ptr_add(rp, 4))))
 				let stype = int(ptr_read(ptr_cast[i32](ptr_add(rp, 8))))
@@ -623,7 +659,8 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 							} else: {
 								let cerr = os.last_errno()
 								if(cerr == einprog or cerr == 4): {
-									let pr = _net_poll_event(fd, 4, timeout_ms)
+									let rem = max(deadline_ms - time.now_nanos() / 1000000, 0)
+									let pr = _net_poll_event(fd, 4, rem / left)
 									if(pr == 0): {
 										last_err = etimedout
 										raw_close(fd)
@@ -653,6 +690,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 						}
 					}
 				}
+				left -= 1
 				rp = next_rp
 			}
 			_net_freeaddrinfo(res0)
@@ -928,6 +966,22 @@ bind _sockaddr_ip = fn(sa: ptr[u8]) ?string:
 		none
 	}
 
+// The IPv4 address inside an IPv4-mapped IPv6 socket address (`::ffff:a.b.c.d`), which is how an
+// IPv4 peer of a dual-stack socket appears, or `none` for any other address.
+bind _mapped_ipv4 = fn(sa: ptr[u8]) ?string:
+	unsafe {
+		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(ptr_read(ptr_add(sa, 1))) == 30
+		else: int(ptr_read(ptr_cast[u16](sa))) == 10
+		if(not is_v6): func <- none
+		for(i in 0..12): {
+			let want = if(i < 10): 0 else: 255
+			if(int(ptr_read(ptr_add(sa, 8 + i))) != want): func <- none
+		}
+		let ip = 0
+		for(i in 20..24): ip = (ip << 8) | int(ptr_read(ptr_add(sa, i)))
+		_format_ipv4(ip)
+	}
+
 bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	if(fd < 0): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
@@ -950,7 +1004,8 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 				func <- none
 			}
 			let port = (int(ptr_read(ptr_add(sa, 2))) << 8) | int(ptr_read(ptr_add(sa, 3)))
-			let ip? = _sockaddr_ip(sa)
+			let ip? = _mapped_ipv4(sa)
+			if(ip? == none): ip? = _sockaddr_ip(sa)
 			free_raw(len_slot)
 			free_raw(sa)
 			let text = ip? ?? func <- none
@@ -1026,6 +1081,9 @@ bind format_ipv6 = fn(groups: [int]) string: {
 
 // Opens a TCP connection to `host:port` waiting at most `timeout_ms` milliseconds.
 //
+// `host` is a name or an IPv4 or IPv6 address (without brackets). When a name has several
+// addresses, each is tried in turn until one connects.
+//
 // ```lowlight
 // let conn = net.dial_tcp("localhost", 8080):
 // 	when refused(_): func <- println("the server isn't running")
@@ -1083,6 +1141,9 @@ bind TcpListener.port = fn(self) int: self._bound_port
 // Binds and listens for incoming TCP connections on `host:port`.
 //
 // Pass `0` for `port` to request an ephemeral port from the OS, retrievable via [`TcpListener.port`].
+//
+// An empty `host` or `"*"` listens on every interface, over IPv6 and IPv4 both (IPv4 alone where
+// the system has no IPv6). `"::"` does the same but needs IPv6, and `"0.0.0.0"` is IPv4 only.
 //
 // # Errors
 // [`ListenResult.in_use`] if something else already listens on `host:port`;
@@ -1544,6 +1605,33 @@ bind test_net_hostile_input_never_panics = fn(): {
 	pair.second.close()
 	let _ = pair.second.send("x")
 	let _ = pair.second.recv(16, 0)
+}
+
+@test("net wildcard listeners take IPv4 and IPv6, and explicit addresses take one")
+bind test_net_dual_stack = fn(): {
+	let v6 = TcpListener.listen("::1", 0):
+		default: func <-     // no IPv6 loopback available here
+	let v6_conn = TcpStream.connect("::1", v6.port(), 2000): default: panic("IPv6 loopback connects")
+	assert((v6_conn.peer_addr() ?? "") == "[::1]:${v6.port()}", "IPv6 peer address")
+	for(host in ["", "*", "::"]): {
+		let l = TcpListener.listen(host, 0): default: panic("listening on every interface")
+		for(to, shown in #["127.0.0.1": "127.0.0.1:", "::1": "[::1]:"]): {
+			let conn = TcpStream.connect(to, l.port(), 2000): default: panic("connecting to $to")
+			let peer = l.accept(2000): default: panic("accepting from $to")
+			assert((peer.peer_addr() ?? "").starts_with(shown), "the peer is shown as $shown")
+			assert((peer.local_addr() ?? "") == "$shown${l.port()}", "the local side is shown as $shown")
+			let _ = conn.is_open()
+		}
+	}
+	let v4 = TcpListener.listen("0.0.0.0", 0): default: panic("listening on IPv4")
+	let only_v4 = match(TcpStream.connect("::1", v4.port(), 500)):
+		when value(_): false
+		default: true
+	assert(only_v4, "0.0.0.0 takes no IPv6 connections")
+	let taken = match(TcpListener.listen("", v4.port())):
+		when in_use(_): true
+		default: false
+	assert(taken, "listening everywhere fails when the port is taken on IPv4")
 }
 
 @test("net lookup_host resolves localhost and IPv4/IPv6 literals")

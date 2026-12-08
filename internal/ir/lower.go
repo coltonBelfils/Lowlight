@@ -393,7 +393,12 @@ func lowerFuncInstance(
 		params = append(params, fl.callerFileLoc, fl.callerLineLoc, fl.callerColLoc)
 	}
 
-	fl.lowerFunctionBody(fi.Body, fi.Sig.Ret, fnScope)
+	if rt := mathRuntimeFunc(fi); rt != "" {
+		// Calls through a function value use the same instruction as direct calls.
+		fl.emit(&InstrReturn{Expr: &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: []Expr{NewLocalExpr(params[0])}, Typ: fi.Sig.Ret}})
+	} else {
+		fl.lowerFunctionBody(fi.Body, fi.Sig.Ret, fnScope)
+	}
 
 	pkgID := ""
 	if fi.Mod != nil && fi.Mod.Pkg != nil {
@@ -1285,6 +1290,11 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 	for cur != nil {
 		cur = fl.unwrapASTWrappers(cur)
 		switch v := cur.(type) {
+		case *ast.UnaryExpr:
+			if v.Op != token.KwOwn {
+				return false
+			}
+			cur = v.Operand
 		case *ast.MemberExpr:
 			inf := fl.info(v)
 			if inf == nil || inf.IsOptChain || inf.EnumVariant != nil {

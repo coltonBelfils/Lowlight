@@ -281,6 +281,15 @@ type TopComptimeIfDecl struct {
 func (*TopComptimeIfDecl) declNode()            {}
 func (d *TopComptimeIfDecl) GetSpan() diag.Span { return d.Span }
 
+// TopComptimeAssertDecl: top-level `comptime assert(<cond>[, <msg>])`, checked at compile time.
+type TopComptimeAssertDecl struct {
+	Call Expr // the `assert(...)` call
+	Span diag.Span
+}
+
+func (*TopComptimeAssertDecl) declNode()            {}
+func (d *TopComptimeAssertDecl) GetSpan() diag.Span { return d.Span }
+
 // Param represents a function or lambda parameter.
 type Param struct {
 	Name      string // may be empty in unnamed function type annotations `(int, int): int`
