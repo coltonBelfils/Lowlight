@@ -70,7 +70,7 @@ bind main = fn(): {
 
 // 2. Strict qualified imports, hyphen normalization, `.ll` rejection + migration hint,
 // qualifier collision hint, relative import rejection inside manifests, inter-package cycles,
-// and binary `main` import rejection (`SPECIFICATION.md §4.3, §4.5`).
+// and binary `main` import rejection (`SPECIFICATION.md §4.6, §4.9`).
 func TestPackageStrictQualifiedImportsAndErrors(t *testing.T) {
 	t.Parallel()
 	root := projectRoot(t)
@@ -175,7 +175,7 @@ bind main = fn(): {
 }
 
 // 4. `*_test.ll` isolation, `[dev-dependencies]` isolation, `tests/` integration packages,
-// and target-conditional OS/arch filename suffixes (`SPECIFICATION.md §4.1, §9.7, §12.2`).
+// and target-conditional OS/arch filename suffixes (`SPECIFICATION.md §4.1, §14.1, §14.2`).
 func TestPackageTestFilesDevDepsAndTargetSuffixes(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()

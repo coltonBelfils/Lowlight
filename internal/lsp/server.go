@@ -34,12 +34,14 @@ type FormatConfig struct {
 type InlayHintConfig struct {
 	Types      bool `json:"types"`
 	Parameters bool `json:"parameters"`
+	Captures   bool `json:"captures"` // what each closure captures and how: `[&total, names, own msg]` after `cl`
 }
 
 // ServerConfig stores dynamic workspace/didChangeConfiguration settings.
 type ServerConfig struct {
 	Format     FormatConfig
 	InlayHints InlayHintConfig
+	Target     string
 }
 
 func defaultServerConfig() ServerConfig {
@@ -47,6 +49,7 @@ func defaultServerConfig() ServerConfig {
 		InlayHints: InlayHintConfig{
 			Types:      true,
 			Parameters: true,
+			Captures:   true,
 		},
 	}
 }
@@ -71,6 +74,8 @@ type Server struct {
 	docs            map[string]string                            // canonical abs path -> open buffer content
 	docURIs         map[string]string                            // canonical abs path -> exact client URI
 	cachedProgs     map[string]*sema.CheckedProgram              // canonical abs path -> latest CheckedProgram
+	cachedProgSrc   map[string]string                            // canonical abs path -> source content for cachedProgs[path]
+	cachedProgOrder []string                                     // FIFO insertion order for bounded cache eviction
 	docIndices      map[*sema.CheckedProgram]*docgen.SymbolIndex // CheckedProgram -> doc link index
 	inlayCache      map[*sema.CheckedProgram]cachedInlayEntry    // CheckedProgram -> cached full-file inlay hints
 	semTokCache     map[*sema.CheckedProgram]*SemanticTokens     // CheckedProgram -> cached semantic tokens
@@ -82,6 +87,15 @@ type Server struct {
 	embedWatchRegID       string
 	nextServerReqID       int64
 	shutdownReq     bool
+	docsGen         uint64 // bumped whenever a document, watched file, or the target changes
+
+	inbox      *inbox
+	currentReq string // raw JSON id of the request being handled; only the message loop uses it
+
+	analysis  *analysisQueue
+	debounce  time.Duration
+	checkMu   sync.Mutex // one semantic check at a time, held until its result is published
+	publishMu sync.Mutex // orders diagnostics and watcher registrations sent to the client
 }
 
 // NewServer creates a new Lowlight LSP server bound to `r` and `w` (typically stdin/stdout).
@@ -92,6 +106,7 @@ func NewServer(r io.Reader, w io.Writer, logW io.Writer) *Server {
 		docs:            make(map[string]string),
 		docURIs:         make(map[string]string),
 		cachedProgs:     make(map[string]*sema.CheckedProgram),
+		cachedProgSrc:   make(map[string]string),
 		docIndices:      make(map[*sema.CheckedProgram]*docgen.SymbolIndex),
 		inlayCache:      make(map[*sema.CheckedProgram]cachedInlayEntry),
 		semTokCache:     make(map[*sema.CheckedProgram]*SemanticTokens),
@@ -99,6 +114,9 @@ func NewServer(r io.Reader, w io.Writer, logW io.Writer) *Server {
 		latestDiags:     make(map[string][]Diagnostic),
 		publishedImport: make(map[string]map[string]bool),
 		nextServerReqID: 1,
+		inbox:           newInbox(),
+		analysis:        newAnalysisQueue(),
+		debounce:        analysisDebounce,
 	}
 }
 
@@ -109,8 +127,12 @@ func isLowlightSourcePath(path string) bool {
 // Serve runs the main JSON-RPC message loop until `exit` or EOF.
 // Returns process exit code (0 on clean shutdown+exit or EOF, 1 if `exit` received without `shutdown`).
 func (s *Server) Serve() int {
+	stop := make(chan struct{})
+	defer close(stop)
+	go s.runAnalysisWorker(stop)
+	go s.inbox.readFrom(s.conn)
 	for {
-		msg, err := s.conn.ReadMessage()
+		msg, err := s.inbox.next()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0
@@ -128,11 +150,42 @@ func (s *Server) Serve() int {
 	}
 }
 
+func (s *Server) nextReqID() int64 {
+	s.mu.Lock()
+	id := s.nextServerReqID
+	s.nextServerReqID++
+	s.mu.Unlock()
+	return id
+}
+
 func (s *Server) handleMessage(msg *RequestMessage) {
 	if msg.Method == "" {
 		// Response to a server-initiated request (`client/registerCapability`, `window/showDocument`, etc.).
 		return
 	}
+	if msg.ID != nil {
+		s.currentReq = string(*msg.ID)
+		defer func() {
+			s.inbox.answered(s.currentReq)
+			s.currentReq = ""
+		}()
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(requestCancelled); ok {
+				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestCancelled, Message: "request cancelled"})
+				return
+			}
+			s.conn.logf("panic handling LSP method %s: %v", msg.Method, r)
+			if msg.ID != nil {
+				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{
+					Code:    ErrCodeInternalError,
+					Message: fmt.Sprintf("internal error handling %s: %v", msg.Method, r),
+				})
+			}
+		}
+	}()
+	s.stopIfCancelled()
 	switch msg.Method {
 	case "initialize":
 		var params InitializeParams
@@ -179,7 +232,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 				},
 				CodeActionProvider:         true,
 				CodeLensProvider:           &CodeLensOptions{ResolveProvider: false},
-				ExecuteCommandProvider:     &ExecuteCommandOptions{Commands: []string{"lowlight.runTest", "lowlight.runAllTests", "lowlight.runFile", "lowlight.runMain", "lowlight.goToLocation", "lowlight.showLocations", "lowlight.showImplementationsQuickPick"}},
+				ExecuteCommandProvider:     &ExecuteCommandOptions{Commands: []string{"lowlight.runTest", "lowlight.runAllTests", "lowlight.runFile", "lowlight.runMain", "lowlight.goToLocation", "lowlight.showLocations", "lowlight.showImplementationsQuickPick", "lowlight.setTarget", "lowlight.expandDocument"}},
 				DocumentFormattingProvider: true,
 				InlayHintProvider:          true,
 				FoldingRangeProvider:       true,
@@ -206,8 +259,20 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		var params DidChangeConfigurationParams
 		if err := json.Unmarshal(msg.Params, &params); err == nil && len(params.Settings) > 0 {
 			s.mu.Lock()
+			prevCfg := s.config
 			s.applyConfigLocked(params.Settings)
+			targetChanged := s.config.Target != prevCfg.Target
+			inlayChanged := s.config.InlayHints != prevCfg.InlayHints
+			var openPaths []string
+			if targetChanged {
+				openPaths = s.clearAllCachedProgsLocked()
+			} else if inlayChanged {
+				s.inlayCache = make(map[*sema.CheckedProgram]cachedInlayEntry)
+			}
 			s.mu.Unlock()
+			if targetChanged && len(openPaths) > 0 {
+				s.reanalyzeOpenPaths(openPaths, "", 0)
+			}
 		}
 
 	case "workspace/didChangeWatchedFiles":
@@ -220,8 +285,22 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 			var openDeps []string
 			seen := make(map[string]bool)
 			s.mu.Lock()
+			clearedAll := false
 			for _, ch := range payload.Changes {
 				p := URIToPath(ch.URI)
+				base := filepath.Base(p)
+				if base == "lowlight.toml" || base == ".lowlightfmt" {
+					if !clearedAll {
+						clearedAll = true
+						for _, dp := range s.clearAllCachedProgsLocked() {
+							if !seen[dp] {
+								seen[dp] = true
+								openDeps = append(openDeps, dp)
+							}
+						}
+					}
+					continue
+				}
 				for _, dep := range s.invalidateDependentsLocked(p) {
 					if !seen[dep] {
 						seen[dep] = true
@@ -230,7 +309,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 				}
 			}
 			s.mu.Unlock()
-			s.reanalyzeOpenPaths(openDeps, "")
+			s.reanalyzeOpenPaths(openDeps, "", 0)
 		}
 
 	case "shutdown":
@@ -252,10 +331,8 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		s.docURIs[path] = params.TextDocument.URI
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, params.TextDocument.Text)
-		}
+		s.reanalyzeOpenPaths(deps, path, 0)
+		s.scheduleAnalysis(path, 0)
 
 	case "textDocument/didChange":
 		var params DidChangeTextDocumentParams
@@ -279,10 +356,8 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		s.docURIs[path] = params.TextDocument.URI
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, curText)
-		}
+		s.reanalyzeOpenPaths(deps, path, s.debounce)
+		s.scheduleAnalysis(path, s.debounce)
 
 	case "textDocument/didSave":
 		var params DidSaveTextDocumentParams
@@ -294,16 +369,10 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		if params.Text != nil {
 			s.docs[path] = *params.Text
 		}
-		curText, ok := s.docs[path]
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		if !ok {
-			curText = s.readSourceForPath(path)
-		}
-		s.reanalyzeOpenPaths(deps, path)
-		if isLowlightSourcePath(path) {
-			s.analyzeAndPublish(path, params.TextDocument.URI, curText)
-		}
+		s.reanalyzeOpenPaths(deps, path, 0)
+		s.scheduleAnalysis(path, 0)
 
 	case "textDocument/didClose":
 		var params DidCloseTextDocumentParams
@@ -325,8 +394,14 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		delete(s.publishedImport, path)
 		deps := s.invalidateDependentsLocked(path)
 		s.mu.Unlock()
-		// Reanalyze open dependents and clear unopened imports BEFORE clearing closed document
-		s.reanalyzeOpenPaths(deps, path)
+		s.analysis.remove(path)
+		// A result the worker is publishing for this document goes out before the clearing
+		// message; a later one sees the new docsGen and is dropped.
+		s.publishMu.Lock()
+		defer s.publishMu.Unlock()
+		// Dependents run after the clearing messages, so what they report about this file's
+		// saved contents stays visible.
+		defer s.reanalyzeOpenPaths(deps, path, 0)
 		s.syncEmbeddedFileWatchers()
 		if isLowlightSourcePath(path) || hadDiags {
 			for imp := range prevImports {
@@ -682,7 +757,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 			if len(params.Arguments) > 1 {
 				var items []QuickPickLocationItem
 				if err := json.Unmarshal(params.Arguments[1], &items); err == nil && len(items) == 1 && items[0].URI != "" {
-					_ = s.conn.SendRequest(time.Now().UnixNano(), "window/showDocument", ShowDocumentParams{
+					_ = s.conn.SendRequest(s.nextReqID(), "window/showDocument", ShowDocumentParams{
 						URI:       items[0].URI,
 						TakeFocus: true,
 						Selection: &Range{
@@ -707,12 +782,57 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 				return
 			}
 			_ = s.conn.SendResponse(*msg.ID, res, nil)
+		case "lowlight.setTarget":
+			res, err := s.executeSetTarget(params.Arguments)
+			if err != nil {
+				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestFailed, Message: err.Error()})
+				return
+			}
+			_ = s.conn.SendResponse(*msg.ID, res, nil)
+		case "lowlight.expandDocument":
+			res, err := s.executeExpandDocument(params.Arguments)
+			if err != nil {
+				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestFailed, Message: err.Error()})
+				return
+			}
+			_ = s.conn.SendResponse(*msg.ID, res, nil)
 		default:
 			_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{
 				Code:    ErrCodeMethodNotFound,
 				Message: fmt.Sprintf("unsupported command %q", params.Command),
 			})
 		}
+
+	case "lowlight/setTarget":
+		if msg.ID == nil {
+			return
+		}
+		var rawArgs []json.RawMessage
+		if len(msg.Params) > 0 {
+			rawArgs = []json.RawMessage{msg.Params}
+		}
+		res, err := s.executeSetTarget(rawArgs)
+		if err != nil {
+			_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestFailed, Message: err.Error()})
+			return
+		}
+		_ = s.conn.SendResponse(*msg.ID, res, nil)
+
+	case "lowlight/expandDocument":
+		if msg.ID == nil {
+			return
+		}
+		var params ExpandDocumentParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeInvalidParams, Message: err.Error()})
+			return
+		}
+		res, rpcErr := s.handleExpandDocument(params)
+		if rpcErr != nil {
+			_ = s.conn.SendResponse(*msg.ID, nil, rpcErr)
+			return
+		}
+		_ = s.conn.SendResponse(*msg.ID, res, nil)
 
 	default:
 		// Ignore unknown notifications (`$/cancelRequest`, `$/setTrace`, etc.); respond to unknown requests cleanly
@@ -725,20 +845,37 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 	}
 }
 
-func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string) {
-	absFile, err := filepath.Abs(filePath)
-	if err != nil {
-		absFile = filePath
+// analyzeAndPublish checks the open document absFile and publishes the result. It reports
+// false, publishing nothing, if a document closed or anything the check may have read changed
+// in the meantime. The caller holds checkMu.
+func (s *Server) analyzeAndPublish(absFile string) bool {
+	// Off the queue before the snapshot: an edit after this point queues it again.
+	s.analysis.remove(absFile)
+	s.mu.RLock()
+	gen := s.docsGen
+	src, open := s.docs[absFile]
+	clientURI := s.docURIs[absFile]
+	overlays := make(map[string]string, len(s.docs))
+	for k, v := range s.docs {
+		overlays[k] = v
+	}
+	s.mu.RUnlock()
+	if !open {
+		return false
 	}
 
-	overlays := s.snapshotOverlays()
-	overlays[absFile] = src
-
 	rep := diag.NewReporter()
-	prog := sema.CheckForIDE(absFile, overlays, s.projectRootFor(absFile), rep)
+	prog := s.checkForIDE(absFile, overlays, rep)
 
 	diagsByFile := make(map[string][]Diagnostic)
 	fileSrcCache := map[string]string{absFile: src}
+
+	s.mu.RLock()
+	uriMap := make(map[string]string, len(s.docURIs))
+	for k, v := range s.docURIs {
+		uriMap[k] = v
+	}
+	s.mu.RUnlock()
 
 	for _, d := range rep.Diagnostics() {
 		dFile := d.Span.Start.File
@@ -789,6 +926,9 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		for _, rel := range d.Related {
 			rFile := rel.Span.Start.File
 			if rFile == "" || rel.Span.Start.Line <= 0 {
+				if rel.Message != "" {
+					fullMsg = fmt.Sprintf("%s\nnote: %s", fullMsg, rel.Message)
+				}
 				continue
 			}
 			if rAbs, err2 := filepath.Abs(rFile); err2 == nil {
@@ -803,9 +943,13 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 				}
 				fileSrcCache[rFile] = rSrc
 			}
+			rURI := uriMap[rFile]
+			if rURI == "" {
+				rURI = PathToURI(rFile)
+			}
 			related = append(related, DiagnosticRelatedInformation{
 				Location: Location{
-					URI:   PathToURI(rFile),
+					URI:   rURI,
 					Range: SpanToLSP(rSrc, rel.Span),
 				},
 				Message: rel.Message,
@@ -839,15 +983,15 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		diags []Diagnostic
 	}
 
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	s.mu.Lock()
-	if old, ok := s.cachedProgs[absFile]; ok && old != prog {
-		s.dropProgCachesLocked(old)
+	if s.docsGen != gen {
+		s.mu.Unlock()
+		return false
 	}
-	s.cachedProgs[absFile] = prog
+	s.storeCachedProgLocked(absFile, src, prog)
 	s.latestDiags[absFile] = entryDiags
-	if clientURI == "" {
-		clientURI = s.docURIs[absFile]
-	}
 	prevImports := s.publishedImport[absFile]
 	s.publishedImport[absFile] = newImports
 
@@ -884,8 +1028,12 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		})
 	}
 	for _, cleared := range clearedImports {
+		clearedURI := uriMap[cleared]
+		if clearedURI == "" {
+			clearedURI = PathToURI(cleared)
+		}
 		_ = s.conn.SendNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
-			URI:         PathToURI(cleared),
+			URI:         clearedURI,
 			Diagnostics: []Diagnostic{},
 		})
 	}
@@ -894,6 +1042,7 @@ func (s *Server) analyzeAndPublish(filePath string, clientURI string, src string
 		URI:         clientURI,
 		Diagnostics: entryDiags,
 	})
+	return true
 }
 
 func (s *Server) dropProgCachesLocked(prog *sema.CheckedProgram) {
@@ -964,6 +1113,7 @@ func (s *Server) registerBaseFileWatchers() {
 	})
 }
 
+// syncEmbeddedFileWatchers registers watchers for embedded files. The caller holds publishMu.
 func (s *Server) syncEmbeddedFileWatchers() {
 	s.mu.Lock()
 	if !s.dynamicWatchSupported {
@@ -1021,7 +1171,7 @@ func (s *Server) syncEmbeddedFileWatchers() {
 		newRegID = fmt.Sprintf("lowlight-embed-watchers-%d", newRegReqID)
 		watchers = make([]FileSystemWatcher, len(paths))
 		for i, p := range paths {
-			watchers[i] = FileSystemWatcher{GlobPattern: filepath.ToSlash(p)}
+			watchers[i] = FileSystemWatcher{GlobPattern: escapeLSPGlob(filepath.ToSlash(p))}
 		}
 	}
 	s.registeredEmbedPaths = paths
@@ -1050,6 +1200,7 @@ func (s *Server) syncEmbeddedFileWatchers() {
 }
 
 func (s *Server) invalidateDependentsLocked(changedPath string) []string {
+	s.docsGen++
 	absChanged, err := filepath.Abs(changedPath)
 	if err != nil {
 		absChanged = changedPath
@@ -1058,6 +1209,7 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 		s.dropProgCachesLocked(old)
 	}
 	delete(s.cachedProgs, absChanged)
+	delete(s.cachedProgSrc, absChanged)
 	delete(s.tokenCache, absChanged)
 
 	changedDir := filepath.Clean(filepath.Dir(absChanged))
@@ -1079,6 +1231,21 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 			kDirCanon := canonicalWatchPath(filepath.Dir(k))
 			if kDirCanon == changedDirCanon || strings.HasPrefix(kDirCanon, changedDirCanon+string(filepath.Separator)) {
 				depends = true
+			} else if p != nil && p.ManifestCtx != nil {
+				if rootDir := p.ManifestCtx.RootDir(); rootDir != "" && canonicalWatchPath(rootDir) == changedDirCanon {
+					depends = true
+				}
+				if !depends && p.ManifestCtx.ActiveManifest != nil && canonicalWatchPath(p.ManifestCtx.ActiveManifest.Dir) == changedDirCanon {
+					depends = true
+				}
+				if !depends {
+					for _, wm := range p.ManifestCtx.WorkspaceMembers {
+						if wm != nil && canonicalWatchPath(wm.Dir) == changedDirCanon {
+							depends = true
+							break
+						}
+					}
+				}
 			}
 		}
 		if !depends && p != nil {
@@ -1119,16 +1286,24 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 					}
 				}
 			}
-			// Also catch unresolved imports matching the changed package directory.
-			if !depends && p.EntryMod != nil && p.EntryMod.File != nil {
-				for _, decl := range p.EntryMod.File.Decls {
-					imp, ok := decl.(*ast.ImportDecl)
-					if !ok || imp.Path == "" {
+			// Also catch unresolved imports matching the changed package directory across all loaded modules.
+			if !depends {
+				for _, m := range p.Modules {
+					if m == nil {
 						continue
 					}
-					impClean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSuffix(imp.Path, ".ll")), "./")
-					if impClean != "" && (filepath.Base(changedDirSlash) == filepath.Base(impClean) || strings.HasSuffix(changedDirSlash, "/"+impClean)) {
-						depends = true
+					for _, decl := range m.ActiveDecls() {
+						imp, ok := decl.(*ast.ImportDecl)
+						if !ok || imp.Path == "" {
+							continue
+						}
+						impClean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSuffix(imp.Path, ".ll")), "./")
+						if impClean != "" && (filepath.Base(changedDirSlash) == filepath.Base(impClean) || strings.HasSuffix(changedDirSlash, "/"+impClean)) {
+							depends = true
+							break
+						}
+					}
+					if depends {
 						break
 					}
 				}
@@ -1137,6 +1312,7 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 		if depends {
 			s.dropProgCachesLocked(p)
 			delete(s.cachedProgs, k)
+			delete(s.cachedProgSrc, k)
 			if _, isOpen := s.docs[k]; isOpen {
 				openDependents = append(openDependents, k)
 			}
@@ -1145,7 +1321,8 @@ func (s *Server) invalidateDependentsLocked(changedPath string) []string {
 	return openDependents
 }
 
-func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string) {
+// reanalyzeOpenPaths queues the open documents among paths for background analysis.
+func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string, delay time.Duration) {
 	absSkip := skipPath
 	if skipPath != "" {
 		if a, err := filepath.Abs(skipPath); err == nil {
@@ -1159,14 +1336,9 @@ func (s *Server) reanalyzeOpenPaths(paths []string, skipPath string) {
 		if absSkip != "" && sameFilePath(p, absSkip) {
 			continue
 		}
-		s.mu.RLock()
-		src, ok := s.docs[p]
-		uri := s.docURIs[p]
-		s.mu.RUnlock()
-		if !ok {
-			continue
+		if s.isDocOpen(p) {
+			s.scheduleAnalysis(p, delay)
 		}
-		s.analyzeAndPublish(p, uri, src)
 	}
 }
 
@@ -1177,28 +1349,95 @@ func (s *Server) isDocOpen(absPath string) bool {
 	return ok
 }
 
+const maxCachedProgs = 32
+
+func (s *Server) storeCachedProgLocked(abs, src string, prog *sema.CheckedProgram) {
+	if prog == nil {
+		return
+	}
+	if old, ok := s.cachedProgs[abs]; ok && old != prog {
+		s.dropProgCachesLocked(old)
+	}
+	if s.cachedProgSrc == nil {
+		s.cachedProgSrc = make(map[string]string)
+	}
+	s.cachedProgs[abs] = prog
+	s.cachedProgSrc[abs] = src
+
+	// Maintain bounded MRU/FIFO cache of analyzed programs (move `abs` to back so it is never dropped while live).
+	for i, k := range s.cachedProgOrder {
+		if k == abs {
+			s.cachedProgOrder = append(s.cachedProgOrder[:i], s.cachedProgOrder[i+1:]...)
+			break
+		}
+	}
+	s.cachedProgOrder = append(s.cachedProgOrder, abs)
+	for len(s.cachedProgs) > maxCachedProgs && len(s.cachedProgOrder) > 0 {
+		oldest := s.cachedProgOrder[0]
+		s.cachedProgOrder = s.cachedProgOrder[1:]
+		if oldest == abs {
+			s.cachedProgOrder = append(s.cachedProgOrder, abs)
+			break
+		}
+		if oldProg, ok := s.cachedProgs[oldest]; ok {
+			s.dropProgCachesLocked(oldProg)
+			delete(s.cachedProgs, oldest)
+			delete(s.cachedProgSrc, oldest)
+		}
+	}
+}
+
+func escapeLSPGlob(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '\\', '*', '?', '[', ']', '{', '}':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
+}
+
 func (s *Server) getOrCheckProgram(filePath string, src string) *sema.CheckedProgram {
 	abs, err := filepath.Abs(filePath)
 	if err != nil {
 		abs = filePath
 	}
-	s.mu.RLock()
-	cached := s.cachedProgs[abs]
-	s.mu.RUnlock()
-	if cached != nil {
+	lookup := func() *sema.CheckedProgram {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if cachedSrc, ok := s.cachedProgSrc[abs]; ok && cachedSrc == src {
+			return s.cachedProgs[abs]
+		}
+		return nil
+	}
+	if cached := lookup(); cached != nil {
 		return cached
 	}
+	s.stopIfCancelled()
+	if s.openDocHasText(abs, src) {
+		// Run the pending analysis now rather than checking the same text twice.
+		s.ensureAnalyzed(abs)
+		s.stopIfCancelled()
+		if cached := lookup(); cached != nil {
+			return cached
+		}
+	}
 
+	s.checkMu.Lock()
+	defer s.checkMu.Unlock()
 	overlays := s.snapshotOverlays()
 	overlays[abs] = src
 	rep := diag.NewReporter()
-	prog := sema.CheckForIDE(abs, overlays, s.projectRootFor(abs), rep)
+	prog := s.checkForIDE(abs, overlays, rep)
 	s.mu.Lock()
-	if old, ok := s.cachedProgs[abs]; ok && old != prog {
-		s.dropProgCachesLocked(old)
-	}
-	s.cachedProgs[abs] = prog
+	s.storeCachedProgLocked(abs, src, prog)
 	s.mu.Unlock()
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	s.syncEmbeddedFileWatchers()
 	return prog
 }
 
@@ -1359,8 +1598,161 @@ func (s *Server) applyConfigLocked(raw json.RawMessage) {
 					s.config.InlayHints.Parameters = b
 				}
 			}
+			if v, ok := ihMap["captures"]; ok {
+				var b bool
+				if json.Unmarshal(v, &b) == nil {
+					s.config.InlayHints.Captures = b
+				}
+			}
 		}
 	}
+	if tRaw, ok := top["target"]; ok {
+		var t string
+		if json.Unmarshal(tRaw, &t) == nil {
+			s.config.Target = strings.TrimSpace(t)
+		}
+	}
+}
+
+func (s *Server) getTargetConfig() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.config.Target
+}
+
+func (s *Server) openDocPathsLocked() []string {
+	paths := make([]string, 0, len(s.docs))
+	for p := range s.docs {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func (s *Server) clearAllCachedProgsLocked() []string {
+	s.docsGen++
+	for _, p := range s.cachedProgs {
+		s.dropProgCachesLocked(p)
+	}
+	s.cachedProgs = make(map[string]*sema.CheckedProgram)
+	s.cachedProgSrc = make(map[string]string)
+	s.cachedProgOrder = nil
+	return s.openDocPathsLocked()
+}
+
+func (s *Server) setTargetConfig(triple string) (string, string, bool) {
+	next := strings.TrimSpace(triple)
+	s.mu.Lock()
+	prev := s.config.Target
+	changed := prev != next
+	var openPaths []string
+	if changed {
+		s.config.Target = next
+		openPaths = s.clearAllCachedProgsLocked()
+	}
+	s.mu.Unlock()
+	if changed && len(openPaths) > 0 {
+		s.reanalyzeOpenPaths(openPaths, "", 0)
+	}
+	return prev, next, changed
+}
+
+func (s *Server) checkForIDE(filePath string, overlays map[string]string, rep *diag.Reporter) *sema.CheckedProgram {
+	return sema.CheckForIDEWithOptions(sema.CheckIDEOptions{
+		EntryPath:    filePath,
+		Overlays:     overlays,
+		ProjectRoot:  s.projectRootFor(filePath),
+		TargetTriple: s.getTargetConfig(),
+		TestMode:     manifest.IsTestFile(filePath),
+		OnPanic: func(recovered any, stack []byte) {
+			msg := fmt.Sprintf("CheckForIDE panic (%s): %v\n%s", filePath, recovered, string(stack))
+			s.conn.logf("%s", msg)
+			_ = s.conn.SendNotification("window/logMessage", LogMessageParams{
+				Type:    1,
+				Message: msg,
+			})
+		},
+	}, rep)
+}
+
+func (s *Server) executeSetTarget(rawArgs []json.RawMessage) (any, error) {
+	var triple string
+	if len(rawArgs) > 0 {
+		var sArg string
+		if err := json.Unmarshal(rawArgs[0], &sArg); err == nil {
+			triple = sArg
+		} else {
+			var obj struct {
+				Target string `json:"target"`
+			}
+			if err := json.Unmarshal(rawArgs[0], &obj); err != nil {
+				return nil, fmt.Errorf("invalid target argument: %w", err)
+			}
+			triple = obj.Target
+		}
+	}
+	triple = strings.TrimSpace(triple)
+	info := manifest.ParseTarget(triple)
+	if triple != "" && (info.OS == "unknown" || info.Arch == "unknown") {
+		return nil, fmt.Errorf("unknown target %q (expected triple like x86_64-unknown-linux-gnu or aarch64-apple-darwin)", triple)
+	}
+	prev, next, changed := s.setTargetConfig(triple)
+	resolved := manifest.ParseTarget(next)
+	return map[string]any{
+		"previous": prev,
+		"target":   next,
+		"triple":   resolved.Triple,
+		"os":       resolved.OS,
+		"arch":     resolved.Arch,
+		"changed":  changed,
+	}, nil
+}
+
+func (s *Server) executeExpandDocument(rawArgs []json.RawMessage) (any, error) {
+	if len(rawArgs) == 0 {
+		return nil, fmt.Errorf("missing document URI argument")
+	}
+	var params ExpandDocumentParams
+	var sArg string
+	if err := json.Unmarshal(rawArgs[0], &sArg); err == nil {
+		params.TextDocument.URI = sArg
+	} else if err := json.Unmarshal(rawArgs[0], &params); err != nil || params.TextDocument.URI == "" {
+		var alt struct {
+			URI      string    `json:"uri"`
+			Position *Position `json:"position,omitempty"`
+		}
+		if err2 := json.Unmarshal(rawArgs[0], &alt); err2 == nil && alt.URI != "" {
+			params.TextDocument.URI = alt.URI
+			params.Position = alt.Position
+		} else {
+			return nil, fmt.Errorf("expected document URI or {textDocument: {uri}} argument")
+		}
+	}
+	res, rpcErr := s.handleExpandDocument(params)
+	if rpcErr != nil {
+		return nil, fmt.Errorf("%s", rpcErr.Message)
+	}
+	return res, nil
+}
+
+func (s *Server) handleExpandDocument(params ExpandDocumentParams) (*ExpandDocumentResult, *ResponseError) {
+	if params.TextDocument.URI == "" {
+		return nil, &ResponseError{Code: ErrCodeInvalidParams, Message: "missing textDocument.uri"}
+	}
+	filePath := URIToPath(params.TextDocument.URI)
+	src := s.readSourceForPath(filePath)
+	prog := s.getOrCheckProgram(filePath, src)
+	mod := findModuleForPath(prog, filePath)
+	if prog == nil || mod == nil {
+		return nil, &ResponseError{Code: ErrCodeRequestFailed, Message: fmt.Sprintf("unable to typecheck %q for expansion", filePath)}
+	}
+	expFile := sema.ExpandModuleAST(prog, mod)
+	text := driver.FormatExpandedAST(mod, src, expFile)
+	return &ExpandDocumentResult{
+		URI:    params.TextDocument.URI,
+		Target: prog.Target.Triple,
+		Text:   text,
+	}, nil
 }
 
 func (s *Server) getFormatConfig() FormatConfig {
@@ -1384,7 +1776,7 @@ func (s *Server) executeShowLocations(rawArgs []json.RawMessage) (any, error) {
 		_ = json.Unmarshal(rawArgs[0], &locs)
 	}
 	if len(locs) > 0 && locs[0].URI != "" {
-		_ = s.conn.SendRequest(time.Now().UnixNano(), "window/showDocument", ShowDocumentParams{
+		_ = s.conn.SendRequest(s.nextReqID(), "window/showDocument", ShowDocumentParams{
 			URI:       locs[0].URI,
 			TakeFocus: true,
 			Selection: &locs[0].Range,

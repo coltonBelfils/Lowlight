@@ -11,9 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"lowlight/internal/codegen"
 	"lowlight/internal/diag"
@@ -43,7 +45,10 @@ type Options struct {
 	CC            string
 	Backend       BackendKind // Target backend: "llvm" (default) or "c11"
 	Release       bool
-	ReleaseSet    bool // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	ReleaseSet    bool   // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	StrictFP      bool   // --strict-fp: never fuse float multiply-add, even in --release (-ffp-contract=off)
+	Native        bool   // Tune for the build machine's CPU (--native: -mcpu=native on arm64, else -march=native)
+	OptLevel      string // Optional C/LLVM optimization level from --opt: "0", "1", "2", "3", "s" or "z" (empty: -O2 with --release, else -O0)
 	ExtraCFlags   []string
 	Env           []string  // Optional extra environment variables when running
 	WarnWriter    io.Writer // Optional writer for compiler warnings (defaults to os.Stderr)
@@ -59,7 +64,74 @@ type Options struct {
 	Offline       bool      // Disallow any network access (`--offline`)
 	CacheRoot     string    // Optional override for dependency/object cache directory
 	NoIncremental bool      // Disable two-phase per-package `.o` incremental caching
-	ManifestCtx   *manifest.ProjectContext
+	// ObjCacheMaxBytes caps the incremental object cache; LRU entries beyond it are evicted
+	// after each build. 0 uses LOWLIGHT_OBJ_CACHE_MAX_MB or 2 GiB; negative disables eviction.
+	ObjCacheMaxBytes int64
+
+	noStdin     bool // Test binaries run in parallel get no stdin
+	ManifestCtx *manifest.ProjectContext
+}
+
+// ValidOptLevel reports whether level is accepted by --opt.
+func ValidOptLevel(level string) bool {
+	switch level {
+	case "0", "1", "2", "3", "s", "z":
+		return true
+	}
+	return false
+}
+
+// effectiveOptLevel returns the optimization level passed to the C/LLVM compiler.
+func (o Options) effectiveOptLevel() string {
+	if o.OptLevel != "" {
+		return o.OptLevel
+	}
+	if o.Release {
+		return "2"
+	}
+	return "0"
+}
+
+// optArgs returns the debug-info and optimization flags for the C/LLVM compiler.
+// Debug builds keep -g; --opt changes only the -O level.
+func (o Options) optArgs() []string {
+	var a []string
+	if !o.Release {
+		a = append(a, "-g")
+	}
+	a = append(a, "-O"+o.effectiveOptLevel())
+	if o.StrictFP {
+		a = append(a, "-ffp-contract=off")
+	}
+	if o.Native {
+		a = append(a, nativeCPUFlag(runtime.GOARCH))
+	}
+	return a
+}
+
+// nativeCPUFlag returns the clang flag that targets the host CPU. AArch64 clang only
+// accepts -mcpu=native reliably; x86 and others use -march=native.
+func nativeCPUFlag(goarch string) string {
+	if goarch == "arm64" {
+		return "-mcpu=native"
+	}
+	return "-march=native"
+}
+
+// fpContract reports whether float multiply-add may be fused: release builds, unless --strict-fp.
+func (o Options) fpContract() bool { return o.Release && !o.StrictFP }
+
+// objCacheOptKey folds every flag from optArgs that is not otherwise hashed into the
+// incremental object cache key.
+func (o Options) objCacheOptKey() string {
+	k := o.effectiveOptLevel()
+	if o.Native {
+		k += "+native"
+	}
+	if o.StrictFP {
+		k += "+strictfp"
+	}
+	return k
 }
 
 func (o Options) warnOut() io.Writer {
@@ -84,6 +156,9 @@ func (o Options) EffectiveBackend() BackendKind {
 	}
 	return BackendLLVM
 }
+
+// ErrNoMain indicates that an entry module or package defines no `main` function.
+var ErrNoMain = errors.New("entry package defines no 'main' function")
 
 // ErrNoTests indicates that an entry module or package defines no @test functions or custom test_main.
 var ErrNoTests = errors.New("no @test functions or 'test_main' found")
@@ -135,11 +210,11 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 			WorkspaceMembers:  ctx.WorkspaceMembers,
 		}
 		if opts.EntryPath == "" {
-			opts.EntryPath = member.Dir
+			opts.EntryPath = defaultPackageEntryDir(member.Dir)
 		}
 	}
 
-	// Zero-arg entry path resolution inside a `lowlight.toml` project/workspace (§12.6).
+	// Zero-arg entry path resolution inside a `lowlight.toml` project/workspace (§14.7).
 	if opts.EntryPath == "" && len(opts.Targets) == 0 && ctx != nil {
 		if ctx.ActiveManifest != nil && ctx.ActiveManifest.HasPackage {
 			opts.EntryPath = defaultPackageEntryDir(ctx.ActiveManifest.Dir)
@@ -166,6 +241,11 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 
 	// Apply [build] defaults from active manifest (falling back to workspace root manifest).
 	applyBuildManifestDefaults(&opts, ctx)
+	// The CLI checks --native against --target, but a manifest [build].target only shows up
+	// here (LOW-411).
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, ctx, fmt.Errorf("--native tunes for the build machine's CPU and cannot be combined with target %q from lowlight.toml [build].target", opts.TargetTriple)
+	}
 	if opts.ProjectRoot == "" && ctx != nil && ctx.RootDir() != "" {
 		opts.ProjectRoot = ctx.RootDir()
 	}
@@ -274,8 +354,11 @@ func applyBuildManifestDefaults(opts *Options, ctx *manifest.ProjectContext) {
 				opts.Backend = BackendC11
 			}
 		}
+		// The first manifest that sets release wins: a member's `release = false` must not be
+		// overridden by the workspace root's `release = true` (LOW-410).
 		if !opts.ReleaseSet && !opts.Release && m.Build.Release != nil {
 			opts.Release = *m.Build.Release
+			opts.ReleaseSet = true
 		}
 		if opts.TargetTriple == "" && m.Build.Target != "" {
 			opts.TargetTriple = m.Build.Target
@@ -323,7 +406,7 @@ func collectManifestLinkFlags(ctx *manifest.ProjectContext, resolved *manifest.R
 		for sel := range m.Targets {
 			selectors = append(selectors, sel)
 		}
-		sort.Strings(selectors)
+		manifest.SortTargetSelectors(selectors)
 		for _, sel := range selectors {
 			if !target.MatchesSelector(sel) {
 				continue
@@ -376,6 +459,10 @@ func Check(opts Options) (*sema.CheckedProgram, string, error) {
 	if opts.EntryPath == "" {
 		return nil, "", errors.New("missing input .ll source file or package directory")
 	}
+	return checkResolved(opts, ctx)
+}
+
+func checkResolved(opts Options, ctx *manifest.ProjectContext) (*sema.CheckedProgram, string, error) {
 	rep := diag.NewReporter()
 	prog := sema.CheckWithOptions(sema.CheckOptions{
 		EntryPath:    opts.EntryPath,
@@ -388,27 +475,43 @@ func Check(opts Options) (*sema.CheckedProgram, string, error) {
 		Locked:       opts.Locked,
 		Offline:      opts.Offline,
 	}, rep)
-	formatted := rep.Format()
-	if rep.HasErrors() {
-		return nil, "", &CompileError{Formatted: formatted}
+	var warnBuf, errBuf strings.Builder
+	for _, d := range rep.Diagnostics() {
+		rendered := rep.FormatOne(d)
+		dst := &warnBuf
+		if d.Severity == diag.Error {
+			dst = &errBuf
+		}
+		if dst.Len() > 0 && !strings.HasSuffix(dst.String(), "\n") {
+			dst.WriteByte('\n')
+		}
+		dst.WriteString(rendered)
 	}
-	return prog, formatted, nil
+	warnings := warnBuf.String()
+	if rep.HasErrors() {
+		return nil, warnings, &CompileError{Formatted: errBuf.String()}
+	}
+	return prog, warnings, nil
 }
 
 // EmitC runs semantic checking, lowers to MIR, and emits portable ISO C11 source code.
 func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
-	opts, _, err := ResolveOptions(opts)
+	opts, ctx, err := ResolveOptions(opts)
 	if err != nil {
 		return "", nil, err
 	}
-	checked, warnings, err := Check(opts)
+	checked, warnings, err := checkResolved(opts, ctx)
 	if err != nil {
+		if warnings != "" {
+			fmt.Fprint(opts.warnOut(), warnings)
+		}
 		return "", nil, err
 	}
 	if warnings != "" {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
 	}
@@ -419,18 +522,22 @@ func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
 
 // EmitLLVM runs semantic checking, lowers to MIR, and emits pure, portable LLVM IR text (.ll).
 func EmitLLVM(opts Options) (string, *sema.CheckedProgram, error) {
-	opts, _, err := ResolveOptions(opts)
+	opts, ctx, err := ResolveOptions(opts)
 	if err != nil {
 		return "", nil, err
 	}
-	checked, warnings, err := Check(opts)
+	checked, warnings, err := checkResolved(opts, ctx)
 	if err != nil {
+		if warnings != "" {
+			fmt.Fprint(opts.warnOut(), warnings)
+		}
 		return "", nil, err
 	}
 	if warnings != "" {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
 	}
@@ -546,11 +653,12 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		}
 	} else {
 		if checked.MainFunc == nil {
-			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: entry package defines no 'main' function", opts.EntryPath)
+			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: %w", opts.EntryPath, ErrNoMain)
 		}
 	}
 
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
 	}
@@ -560,6 +668,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 	if outBin == "" {
 		outBin = defaultOutputBinWithManifest(opts.EntryPath, ctx)
 	}
+	outBin = withTargetExeSuffix(outBin, checked.Target)
 	absOut, err := filepath.Abs(outBin)
 	if err != nil {
 		absOut = outBin
@@ -607,11 +716,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		}
 		args = append(args, "--target="+opts.TargetTriple)
 	}
-	if opts.Release {
-		args = append(args, "-O2")
-	} else {
-		args = append(args, "-g", "-O0")
-	}
+	args = append(args, opts.optArgs()...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, cFile)
 	args = append(args, mFlags...)
@@ -628,6 +733,26 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 			cc, strings.Join(args, " "), strings.TrimSpace(ccStderr.String()), runErr)
 	}
 	return absOut, BuildStats{}, nil
+}
+
+// targetExeSuffix returns the executable file suffix for target t: ".exe" on Windows, otherwise "".
+func targetExeSuffix(t manifest.TargetInfo) string {
+	if t.OS == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// withTargetExeSuffix adds the target's executable suffix to an output path that has no
+// extension. Windows linkers append ".exe" to such a path themselves, so without this the
+// driver would report (and try to run) a file that does not exist. A path that already has
+// an extension is left alone.
+func withTargetExeSuffix(path string, t manifest.TargetInfo) string {
+	suffix := targetExeSuffix(t)
+	if suffix == "" || filepath.Ext(filepath.Base(path)) != "" {
+		return path
+	}
+	return path + suffix
 }
 
 func targetSystemLibs(t manifest.TargetInfo) []string {
@@ -651,11 +776,12 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		}
 	} else {
 		if checked.MainFunc == nil {
-			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: entry package defines no 'main' function", opts.EntryPath)
+			return "", BuildStats{}, fmt.Errorf("%s: cannot build executable: %w", opts.EntryPath, ErrNoMain)
 		}
 	}
 
 	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
 	}
@@ -665,6 +791,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 	if outBin == "" {
 		outBin = defaultOutputBinWithManifest(opts.EntryPath, ctx)
 	}
+	outBin = withTargetExeSuffix(outBin, checked.Target)
 	absOut, err := filepath.Abs(outBin)
 	if err != nil {
 		absOut = outBin
@@ -683,7 +810,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		}
 	}
 
-	llvmSource := codegen.EmitLLVM(mirProg)
+	llvmSource := codegen.PruneLLVM(codegen.EmitLLVM(mirProg))
 
 	tmpDir, err := os.MkdirTemp("", "lowlight-llvm-build-*")
 	if err != nil {
@@ -707,11 +834,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 	if opts.TargetTriple != "" {
 		args = append(args, "--target="+opts.TargetTriple)
 	}
-	if opts.Release {
-		args = append(args, "-O2")
-	} else {
-		args = append(args, "-g", "-O0")
-	}
+	args = append(args, opts.optArgs()...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, llFile)
 	args = append(args, mFlags...)
@@ -759,7 +882,9 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 	} else {
 		cmd.Stderr = os.Stderr
 	}
-	cmd.Stdin = os.Stdin
+	if !opts.noStdin {
+		cmd.Stdin = os.Stdin
+	}
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}
@@ -767,6 +892,11 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 	if runErr := cmd.Run(); runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				sig := ws.Signal()
+				fmt.Fprintf(cmd.Stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				return 128 + int(sig), nil
+			}
 			return exitErr.ExitCode(), nil
 		}
 		return 1, runErr
@@ -779,13 +909,15 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 	opts.TestMode = true
 
-	// Resolve workspace/manifest options when `-p` or `--workspace` or zero-arg is used.
+	// Resolve enclosing manifest/workspace options (including `[build]` defaults like
+	// target triple), preserving explicit targets when neither `-p` nor `--workspace` is set.
 	rawTargets := opts.Targets
-	if opts.Package != "" || opts.Workspace || (len(rawTargets) == 0 && opts.EntryPath == "") {
+	if opts.Package != "" || opts.Workspace || (len(rawTargets) == 0 && opts.EntryPath == "") || (opts.ManifestCtx == nil && opts.SrcOverride == "") {
 		resolvedOpts, ctx, err := ResolveOptions(opts)
 		if err != nil {
 			return 1, err
 		}
+		explicitTargets := len(rawTargets) > 0
 		opts = resolvedOpts
 		if opts.Workspace && ctx != nil && len(ctx.WorkspaceMembers) > 0 {
 			rawTargets = nil
@@ -794,7 +926,7 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 			}
 		} else if opts.Package != "" && ctx != nil && ctx.ActiveManifest != nil {
 			rawTargets = []string{ctx.ActiveManifest.Dir}
-		} else if len(rawTargets) == 0 && opts.EntryPath != "" {
+		} else if !explicitTargets && len(rawTargets) == 0 && opts.EntryPath != "" {
 			rawTargets = []string{opts.EntryPath}
 		}
 	}
@@ -928,42 +1060,50 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 
 	reSummary := regexp.MustCompile(`Test results: (\d+) passed, (\d+) failed \(total (\d+)\)`)
 
+	var runnable []testCandidate
 	for _, cand := range candidates {
-		if !cand.isDir && !fileMayHaveTests(cand.path) {
-			continue
+		if cand.isDir || fileMayHaveTests(cand.path) {
+			runnable = append(runnable, cand)
 		}
-
+	}
+	jobs := maxParallelCompiles()
+	type unitResult struct {
+		code    int
+		err     error
+		summary string
+	}
+	results := make([]unitResult, len(runnable))
+	// Package test binaries build and run in parallel; each one's output is buffered and
+	// replayed in candidate order, so text output matches a serial run.
+	runOrdered(len(runnable), jobs, stdout, stderr, func(i int, out *unitOutput) {
+		cand := runnable[i]
 		unitOpts := opts
 		unitOpts.EntryPath = cand.path
 		unitOpts.Targets = nil
 		unitOpts.Package = ""
 		unitOpts.Workspace = false
 		unitOpts.ManifestCtx = nil
-
-		var buf bytes.Buffer
-		var outWriter io.Writer = &buf
-		if stdout != nil {
-			outWriter = io.MultiWriter(stdout, &buf)
+		unitOpts.WarnWriter = nil
+		unitOpts.noStdin = len(runnable) > 1 && jobs > 1
+		code, err := runSingleTest(unitOpts, &out.stdout, &out.stderr)
+		if err != nil && !errors.Is(err, ErrNoTests) {
+			fmt.Fprintf(&out.stderr, "error testing %s: %v\n", cand.path, err)
 		}
-
-		code, err := runSingleTest(unitOpts, outWriter, stderr)
-		if err != nil {
-			if errors.Is(err, ErrNoTests) {
-				continue
+		results[i] = unitResult{code: code, err: err, summary: out.stdout.String()}
+	}, func(i int) {
+		r := results[i]
+		results[i].summary = ""
+		if r.err != nil {
+			if !errors.Is(r.err, ErrNoTests) {
+				anyFailed = true
 			}
-			anyFailed = true
-			if stderr != nil {
-				fmt.Fprintf(stderr, "error testing %s: %v\n", cand.path, err)
-			}
-			continue
+			return
 		}
-
 		totalTargetsTested++
-		if code != 0 {
+		if r.code != 0 {
 			anyFailed = true
 		}
-
-		m := reSummary.FindStringSubmatch(buf.String())
+		m := reSummary.FindStringSubmatch(r.summary)
 		if len(m) == 4 {
 			p, _ := strconv.Atoi(m[1])
 			f, _ := strconv.Atoi(m[2])
@@ -972,7 +1112,7 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 			totalFailed += f
 			totalTests += t
 		}
-	}
+	})
 
 	if totalTargetsTested == 0 {
 		if anyFailed {
@@ -1028,7 +1168,10 @@ func runSingleTest(opts Options, stdout, stderr io.Writer) (int, error) {
 	} else {
 		cmd.Stderr = os.Stderr
 	}
-	cmd.Stdin = os.Stdin
+	// Parallel test binaries share no terminal input (LOW-409).
+	if !opts.noStdin {
+		cmd.Stdin = os.Stdin
+	}
 	if len(opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), opts.Env...)
 	}
@@ -1036,6 +1179,11 @@ func runSingleTest(opts Options, stdout, stderr io.Writer) (int, error) {
 	if runErr := cmd.Run(); runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				sig := ws.Signal()
+				fmt.Fprintf(cmd.Stderr, "program terminated by signal %d (%s)\n", int(sig), sig.String())
+				return 128 + int(sig), nil
+			}
 			return exitErr.ExitCode(), nil
 		}
 		return 1, runErr

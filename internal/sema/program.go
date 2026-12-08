@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -22,18 +25,14 @@ import (
 )
 
 type diskASTCacheEntry struct {
-	modTimeNano int64
-	size        int64
-	src         string
-	file        *ast.File
+	hash [32]byte
+	src  string
+	file *ast.File
 }
 
 var (
 	diskASTMu    sync.RWMutex
 	diskASTCache = make(map[string]diskASTCacheEntry)
-	// astRewriteMu serializes the few idempotent in-place disambiguation rewrites sema makes to
-	// cached ASTs (`xs[i].m` / `fns[i](...)` first parsed as type arguments).
-	astRewriteMu sync.Mutex
 )
 
 // BindKind classifies how a local variable holds its value.
@@ -73,18 +72,24 @@ type Symbol struct {
 	IsTopLevel    bool
 	IsConstInt    bool
 	ConstIntVal   int64
-	ConstVal      any // *ctVal when evaluated at compile time
+	ConstVal             any // *ctVal when evaluated at compile time
+	ConstEmbeds          []EmbeddedFileInfo
+	ConstAttemptedEmbeds []string
 	ScopeDepth    int
-	ArenaDepth    int // > 0 if this value holds `ref[T]` tied to a local Arena at ArenaDepth
+	ArenaDepth    int // > 0 if this value is tethered (a `ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
+	IsPinParam    bool // a `pin` parameter or `pin self` receiver: the caller's anchor, pinned for the whole body
+	IsLendAnchor  bool // the non-`pin` receiver of a method with a `scoped` result: values lent from it may be returned
+	IsScopedParam bool // a `scoped` closure parameter: it may borrow the caller's locals, so it cannot escape the call
 	DeclFuncDepth int // function/lambda nesting level where declared
 	MustUse       bool
 	Deprecated    bool
 	DeprecatedMsg string
 	IsTest        bool
 	IsTestOnly    bool
-	ComptimeOnly     bool
-	ComptimeLimit    int
-	ComptimeMemLimit int64
+	ComptimeOnly        bool
+	ComptimeLimit       int
+	ComptimeUnrollLimit int
+	ComptimeMemLimit    int64
 	TrackCaller      bool
 	TestDesc      string
 	FuncInst      *FuncInstance
@@ -107,6 +112,7 @@ type ExternFunc struct {
 
 // GenericStructTemplate stores an uninstantiated `define Name[T...] struct [...]`.
 type GenericStructTemplate struct {
+	mu        sync.RWMutex
 	Decl      *ast.StructDecl
 	Mod       *Module
 	Instances map[string]*types.Struct
@@ -161,13 +167,18 @@ type FuncInstance struct {
 	IsTestMain     bool
 	IsAlwaysInline bool
 	IsNoInline     bool
-	IsConst        bool
-	IsGenericInst  bool
-	IsDerived      bool
+	IsConst         bool
+	IsGenericInst   bool
+	DeriveTarget    types.Type // non-nil when instantiated via `@derive` for target type T (`H16`)
+	DerivePkg       string     // package ID/dir authorized for private `_` members of DeriveTarget (`H16`)
+	DeriveAttrSpan  diag.Span  // `@derive(...)` span for error attribution on concrete/generic derives
+	DeriveIfaceName string     // interface name requested at DeriveAttrSpan
+	IsDerived       bool
 	ConstFail      *ConstFailReason
-	ComptimeOnly     bool
-	ComptimeLimit    int
-	ComptimeMemLimit int64
+	ComptimeOnly        bool
+	ComptimeLimit       int
+	ComptimeUnrollLimit int
+	ComptimeMemLimit    int64
 	MustUse          bool
 	Deprecated     bool
 	DeprecatedMsg  string
@@ -190,16 +201,20 @@ type ConstFailReason struct {
 
 // UnrolledIter holds one statically unrolled iteration of a `comptime for` loop.
 type UnrolledIter struct {
-	IdxSym  *Symbol
-	ItemSym *Symbol
-	IdxVal  *ctVal
-	ItemVal *ctVal
-	Body    ast.Expr // Deep-cloned per iteration so AST side tables remain isolated.
+	IdxSym    *Symbol
+	ItemSym   *Symbol
+	IdxVal    *ctVal
+	ItemVal   *ctVal
+	Body      ast.Expr // Deep-cloned per iteration so AST side tables remain isolated.
+	TargetIdx int      // Concrete field/element index when collecting into struct/tuple/array.
 }
 
 // UnrolledFor holds the statically unrolled iterations for a `comptime for` expression.
 type UnrolledFor struct {
-	Iters []UnrolledIter
+	Iters         []UnrolledIter
+	CollectStruct *types.Struct
+	CollectTuple  *types.Tuple
+	CollectArray  *types.StackArray
 }
 
 // BodyMaps holds per-monomorphized-body AST side tables so multiple generic
@@ -263,6 +278,11 @@ type Capture struct {
 	Type     types.Type
 	OuterSym *Symbol
 	Moved    bool // true when a Resource variable moved into the closure
+	// Borrowed captures (scoped closures, §7.7) hold a pointer to the outer variable: Type is then
+	// `ptr[Elem]`. Mut is set for `&name` entries, which the closure may mutate.
+	Borrowed bool
+	Mut      bool
+	Elem     types.Type
 }
 
 // LambdaInfo holds resolved metadata for an `*ast.FuncLit`.
@@ -313,6 +333,18 @@ type ExprInfo struct {
 	MethodRecv     ast.Expr // receiver expression for UFCS dot-method calls
 	MethodRecvMode types.ParamMode
 	IntrinsicType  types.Type // concrete type argument `T` for `size_of[T]`, `alloc_raw[T]`, `ptr_cast[To]`, etc.
+	ResolvedCallee ast.Expr   // index-call rewritten callee when `fns[idx](...)` was parsed with TypeArgs
+	ResolvedBase   ast.Expr   // index-base rewritten base when `xs[idx].m` was parsed with BaseTypeArgs
+
+	// IndexCall is the `c.must_get(k)` call a read of `c[k]` stands for when `c` is not a built-in
+	// list, array, string, or pointer (maps, `Indexable` / `KeyIndexable` types). It is a
+	// synthesized node, checked like any other call, so lowering just lowers it; the shared AST is
+	// never rewritten.
+	IndexCall *ast.CallExpr
+	// IndexAssignCall is the synthesized `c.must_set(k, own v)` (`IndexAssignable`) or
+	// `c.insert(k, own v)` (`KeyIndexAssignable`) call for `c[k] = v`, recorded on the target
+	// index expression of a user-defined or interface-typed container.
+	IndexAssignCall *ast.CallExpr
 
 	// OpMethod is the method an overloadable operator calls: `add` for `a + b` (on the binary
 	// expression), and `add_assign` or `add` for `a += b` (on the assignment target).
@@ -322,12 +354,15 @@ type ExprInfo struct {
 	// (implicitly, or through `cl(f)`): the value is converted to that closure.
 	ToClosure *types.Func
 
-	// Member resolution (for *ast.MemberExpr)
+	// Member resolution (for *ast.MemberExpr and generic `.field`/`.elem`)
 	EnumVariant    *types.EnumVariant
 	EnumType       *types.Enum
-	IsOptChain     bool // true when `.` / `?.` short-circuits on an optional base (`?Base -> ?Result`)
-	DerefStructPtr bool // true when accessing field on boxed `?RecursiveStruct` or `ref[Struct]`
-	TupleFieldIdx  int  // 0-based field index when MemberExpr or IndexExpr accesses a tuple element
+	ResolvedIface  *types.Interface
+	ResolvedField      string // non-empty for resolved `.field(...)` access
+	ComptimeProjection bool   // true when expression crossed from `@comptime_only` into `ComptimeVals`
+	IsOptChain         bool   // true when `.` / `?.` short-circuits on an optional base (`?Base -> ?Result`)
+	DerefStructPtr bool   // true when accessing field on boxed `?RecursiveStruct` or `ref[Struct]`
+	TupleFieldIdx  int    // 0-based field/elem index for tuple `.0`, `.field(...)`, or `.elem(...)`
 
 	// Struct literal resolution (for *ast.StructLit)
 	StructType *types.Struct
@@ -356,13 +391,16 @@ const (
 
 // ContainsInfo stores semantic resolution results for `*ast.ContainsPattern`.
 type ContainsInfo struct {
-	Kind          ContainsKind
-	ContainerType types.Type
-	ElemType      types.Type
-	WrapOptional  bool
-	TargetFunc    *FuncInstance
-	InterfaceMeth *types.InterfaceMethod
-	BoxInterface  *types.Interface
+	Kind           ContainsKind
+	ContainerType  types.Type
+	ElemType       types.Type
+	WrapOptional   bool
+	// UnwrapOptional: the subject is `?T` and the container holds `T`; the pattern matches
+	// when the subject has a value the container contains (SPECIFICATION.md §6.5).
+	UnwrapOptional bool
+	TargetFunc     *FuncInstance
+	InterfaceMeth  *types.InterfaceMethod
+	BoxInterface   *types.Interface
 }
 
 // MethodPatternInfo stores semantic resolution results for `*ast.MethodPattern`.
@@ -373,11 +411,12 @@ type MethodPatternInfo struct {
 
 // UnwindInfo records which enclosing construct an `*ast.UnwindStmt` jumps to.
 type UnwindInfo struct {
-	TargetID       int
-	TargetKind     ast.UnwindTargetKind
-	IsContinue     bool // true for `next <-` and `next label <-`
-	WrapInOptional bool // true when `for <- val` yields `T` into a `?T` loop (or `?T` function)
-	ResultType     types.Type
+	TargetID             int
+	TargetKind           ast.UnwindTargetKind
+	IsContinue           bool // true for `next <-` and `next label <-`
+	WrapInOptional       bool // true when `for <- val` yields `T` into a `?T` loop (or `?T` function)
+	IsStructFieldDefault bool // true for bare `next <-` inside struct-collecting `comptime for`
+	ResultType           types.Type
 }
 
 // VTableImpl describes a `(ConcreteType, Interface)` implementation pair needed at runtime.
@@ -426,6 +465,8 @@ type Module struct {
 	Imports           []*Module          // implicit `std/core` prelude only (zero open user imports)
 	Aliased           map[string]*Module // file-scoped qualified `import "pkg" [as alias]` -> childPkg.PrimaryMod
 	DevAliased        map[string]bool    // true for qualifiers originating from `[dev-dependencies]`
+	ImportSpans       map[string]diag.Span
+	UsedImports       map[string]bool
 	Types             map[string]types.Type
 	GenericStructs    map[string]*GenericStructTemplate
 	GenericEnums      map[string]*GenericEnumTemplate
@@ -449,6 +490,19 @@ func (m *Module) ActiveDecls() []ast.Decl {
 		return m.File.Decls
 	}
 	return nil
+}
+
+func (m *Module) markImportUsed(qual string) {
+	if m == nil || qual == "" {
+		return
+	}
+	if _, ok := m.Aliased[qual]; !ok {
+		return
+	}
+	if m.UsedImports == nil {
+		m.UsedImports = make(map[string]bool)
+	}
+	m.UsedImports[qual] = true
 }
 
 // TopVarInit represents a non-function top-level `bind` constant to be emitted in C.
@@ -503,6 +557,7 @@ type CheckedProgram struct {
 	StdDir         string
 	CoreMod        *Module
 	CorePkg        *Package
+	DerivePkg      *Package
 	ManifestCtx    *manifest.ProjectContext
 	ResolvedDeps   *manifest.ResolvedGraph
 	Target         manifest.TargetInfo
@@ -538,6 +593,12 @@ type CheckedProgram struct {
 	EnumTargetArch       *types.Enum   // std/core's `@lang("target_arch")` TargetArch
 	EnumEndian           *types.Enum   // std/core's `@lang("target_endian")` Endian
 	StructTarget         *types.Struct // std/core's `@lang("target_info")` Target
+	EnumTypeKind         *types.Enum   // std/core's `@lang("comp_type_kind")` TypeKind
+	StructAttrInfo       *types.Struct // std/core's `@lang("comp_attr_info")` AttrInfo
+	StructFieldInfo      *types.Struct // std/core's `@lang("comp_field_info")` FieldInfo
+	StructVariantInfo    *types.Struct // std/core's `@lang("comp_variant_info")` VariantInfo
+	StructElemInfo       *types.Struct // std/core's `@lang("comp_elem_info")` ElemInfo
+	StructDistinctInfo   *types.Struct // std/core's `@lang("comp_distinct_info")` DistinctInfo
 	CompTargetSym        *Symbol       // synthetic `@comptime_only const` for `comp.TARGET`
 	CompTypes            map[string]types.Type
 	GenStructs           []*GenericStructTemplate
@@ -556,7 +617,7 @@ type CheckedProgram struct {
 	instantiateIfcFn    func(tmpl *GenericInterfaceTemplate, typeArgs []types.Type, span diag.Span) *types.Interface
 }
 
-// CheckOptions configures package-aware semantic analysis (`SPECIFICATION.md §4, §12`).
+// CheckOptions configures package-aware semantic analysis (`SPECIFICATION.md §4, §14`).
 type CheckOptions struct {
 	EntryPath    string
 	SrcOverride  string
@@ -565,8 +626,9 @@ type CheckOptions struct {
 	StdDir       string
 	TargetTriple string
 	TestMode     bool
-	IDEMode      bool
-	ManifestCtx  *manifest.ProjectContext
+	IDEMode            bool
+	IDEComptimeTimeout time.Duration // 0 => defaultIDEComptimeWallTimeout in IDEMode; < 0 => disabled
+	ManifestCtx        *manifest.ProjectContext
 	ResolvedDeps *manifest.ResolvedGraph
 	CacheRoot    string
 	Locked       bool
@@ -575,6 +637,8 @@ type CheckOptions struct {
 
 // Analyzer orchestrates all semantic passes.
 type Analyzer struct {
+	// anchorSigChecked records declarations whose `pin` / `scoped` signature rules were checked.
+	anchorSigChecked map[any]bool
 	Rep             *diag.Reporter
 	ProjectRoot     string
 	StdDir          string
@@ -582,7 +646,17 @@ type Analyzer struct {
 	curBM           *BodyMaps
 	target          manifest.TargetInfo
 	testMode        bool
-	ideMode         bool
+	defaultsChecked int // structs in Prog.Structs whose field defaults are checked
+	ideMode               bool
+	ideTimeout            time.Duration
+	projectRoot           string
+	loadedFileSources     map[string]string
+	loadedPkgDirs         []loadedPkgDirInfo
+	pkgFingerprints       map[*Package]string
+	missedImportDirs      []string
+	hasUnresolvedImport   bool
+	activeTopVarEmbeds    *[]EmbeddedFileInfo
+	activeTopVarAttempted *[]string
 	manifestCtx     *manifest.ProjectContext
 	resolvedDeps    *manifest.ResolvedGraph
 	overlays        map[string]string
@@ -591,6 +665,7 @@ type Analyzer struct {
 	loadingPkgStack []string            // ordered Package.ID stack for cycle chain diagnostics
 	usedTags        map[string]string   // sanitized C/LLVM tag -> Package.ID
 	corePkg         *Package
+	derivePkg       *Package
 	coreMod         *Module
 	coreTypeNames   map[string]bool // type names std/core declares; see typeTag
 
@@ -605,9 +680,19 @@ type Analyzer struct {
 	pendingDrops []types.Type
 	// derived maps each method generated by `@derive` to its origin; deriveChecking guards
 	// recursive types while deciding whether a generic instance gets a derived method.
-	derived        map[*ast.MethodDecl]*deriveInfo
-	derivedOrder   []*ast.MethodDecl // derived methods in source order, for deterministic output
-	deriveChecking map[string]bool
+	derived            map[*ast.MethodDecl]*deriveInfo
+	derivedOrder       []*ast.MethodDecl // derived methods in source order, for deterministic output
+	deriveChecking     map[string]bool
+	derivePassed       map[string]bool
+	deriveFailed       map[string]bool
+	ifaceDecls         map[*types.Interface]*ast.InterfaceDecl
+	derivable          map[*types.Interface]map[string]*derivableEntry
+	deriveCallBindings map[*ast.CallExpr]*deriveCallBinding
+	synthTypeExprs      map[ast.TypeExpr]types.Type
+	synthGenericStructs map[ast.TypeExpr]*GenericStructTemplate
+	synthGenericEnums   map[ast.TypeExpr]*GenericEnumTemplate
+	inDeriveTrial      int
+	trialUndos         []func()
 
 	inBodyPass    bool
 	nextTargetID  int
@@ -620,6 +705,7 @@ type Analyzer struct {
 	orderedTopVars       []*TopVarInit
 	deferredIfaceChecks   []deferredIfaceCheck
 	monoDepth             int
+	localTypeScopes       []map[string]types.Type
 	comptimeEvalActive    map[*Symbol]bool
 	comptimeEvalStack     []*Symbol
 	checkedComptimeFuncs  map[*FuncInstance]bool
@@ -630,13 +716,34 @@ type Analyzer struct {
 	embeddedFileIdx       map[string]int
 }
 
+type loadedPkgDirInfo struct {
+	dir          string
+	includeTests bool
+}
+
 func (a *Analyzer) recordEmbeddedFile(absPath string, data []byte) {
-	if a == nil || a.Prog == nil || absPath == "" {
+	if a == nil || absPath == "" {
+		return
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	a.recordEmbeddedFileHash(absPath, digest)
+}
+
+func (a *Analyzer) recordEmbeddedFileHash(absPath, digest string) {
+	if a == nil || absPath == "" {
 		return
 	}
 	cleanPath := filepath.Clean(absPath)
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
+	if a.activeTopVarEmbeds != nil {
+		*a.activeTopVarEmbeds = append(*a.activeTopVarEmbeds, EmbeddedFileInfo{
+			Path:   cleanPath,
+			SHA256: digest,
+		})
+	}
+	if a.Prog == nil {
+		return
+	}
 	if a.embeddedFileIdx == nil {
 		a.embeddedFileIdx = make(map[string]int)
 	}
@@ -651,11 +758,29 @@ func (a *Analyzer) recordEmbeddedFile(absPath string, data []byte) {
 	})
 }
 
+func (a *Analyzer) propagateSymEmbeds(sym *Symbol) {
+	if a == nil || sym == nil {
+		return
+	}
+	for _, ef := range sym.ConstEmbeds {
+		a.recordEmbeddedFileHash(ef.Path, ef.SHA256)
+	}
+	for _, att := range sym.ConstAttemptedEmbeds {
+		a.recordAttemptedEmbed(att)
+	}
+}
+
 func (a *Analyzer) recordAttemptedEmbed(absPath string) {
-	if a == nil || a.Prog == nil || absPath == "" {
+	if a == nil || absPath == "" {
 		return
 	}
 	cleanPath := filepath.Clean(absPath)
+	if a.activeTopVarAttempted != nil {
+		*a.activeTopVarAttempted = append(*a.activeTopVarAttempted, cleanPath)
+	}
+	if a.Prog == nil {
+		return
+	}
 	for _, existing := range a.Prog.AttemptedEmbedPaths {
 		if existing == cleanPath {
 			return
@@ -671,10 +796,11 @@ type constGenericDep struct {
 }
 
 type deferredIfaceCheck struct {
-	Concrete types.Type
-	Iface    *types.Interface
-	Span     diag.Span
-	Context  string
+	Concrete     types.Type
+	Iface        *types.Interface
+	RequirePlain bool
+	Span         diag.Span
+	Context      string
 }
 
 // Check parses and semantically validates `entryPath` (file or package directory) and all transitive imports.
@@ -686,16 +812,21 @@ func Check(entryPath, srcOverride, projectRoot string, rep *diag.Reporter) *Chec
 	}, rep)
 }
 
-// CheckWithOptions runs package-aware semantic analysis configured by `opts`.
-func CheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram {
-	overlays := make(map[string]string, len(opts.Overlays)+1)
-	for k, v := range opts.Overlays {
+func normalizeOverlays(in map[string]string) map[string]string {
+	overlays := make(map[string]string, len(in)+1)
+	for k, v := range in {
 		if abs, err := filepath.Abs(k); err == nil {
 			overlays[abs] = v
 		} else {
 			overlays[k] = v
 		}
 	}
+	return overlays
+}
+
+// CheckWithOptions runs package-aware semantic analysis configured by `opts`.
+func CheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram {
+	overlays := normalizeOverlays(opts.Overlays)
 	if opts.SrcOverride != "" && opts.EntryPath != "" {
 		absEntry, err := filepath.Abs(opts.EntryPath)
 		if err != nil {
@@ -711,38 +842,21 @@ func CheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram {
 //   - Uses live in-memory `overlays` (including empty buffers and unsaved imported files).
 //   - Continues through type registration and body checking even when syntax or header errors exist,
 //     so autocomplete, hover, go-to-definition, and real-time type/ownership diagnostics stay live while typing.
-func CheckForIDE(entryPath string, overlays map[string]string, projectRoot string, rep *diag.Reporter) (prog *CheckedProgram) {
-	defer func() {
-		if r := recover(); r != nil && prog == nil {
-			prog = &CheckedProgram{
-				PackageByID:    make(map[string]*Package),
-				StructDecls:    make(map[*types.Struct]*ast.StructDecl),
-				StructMods:     make(map[*types.Struct]*Module),
-				EnumDecls:      make(map[*types.Enum]*ast.EnumDecl),
-				EnumMods:       make(map[*types.Enum]*Module),
-				InterfaceMods:  make(map[*types.Interface]*Module),
-				DistinctMods:   make(map[*types.Distinct]*Module),
-				VTables:        make(map[string]*VTableImpl),
-				TopBodyMaps:    NewBodyMaps(),
-				StructBodyMaps: make(map[*types.Struct]*BodyMaps),
-				EnumBodyMaps:   make(map[*types.Enum]*BodyMaps),
-				MethodTable:    make(map[string]map[string]*FuncInstance),
-				GenMethods:     make(map[string]map[string]*GenericFuncTemplate),
-				TypeSpans:      make(map[types.Type]diag.Span),
-			}
-		}
-	}()
-	prog = CheckWithOptions(CheckOptions{
+func CheckForIDE(entryPath string, overlays map[string]string, projectRoot string, rep *diag.Reporter) *CheckedProgram {
+	return CheckForIDEWithOptions(CheckIDEOptions{
 		EntryPath:   entryPath,
 		Overlays:    overlays,
 		ProjectRoot: projectRoot,
 		TestMode:    manifest.IsTestFile(entryPath),
-		IDEMode:     true,
 	}, rep)
-	return prog
 }
 
 func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram {
+	prog, _ := runCheckWithOptionsAndAnalyzer(opts, rep)
+	return prog
+}
+
+func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*CheckedProgram, *Analyzer) {
 	absEntry, err := filepath.Abs(opts.EntryPath)
 	if err != nil {
 		absEntry = opts.EntryPath
@@ -788,16 +902,13 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 
 	stdDir := opts.StdDir
 	if stdDir == "" {
-		stdDir = manifest.FindStdDir(opts.ProjectRoot, entryDir)
-		if stdDir == "" || !dirExists(stdDir) {
-			stdDir = findStdDir(projectRoot, entryDir)
-		}
+		stdDir = resolveStdDir(opts.ProjectRoot, projectRoot, entryDir)
 	}
 	if absStd, err := filepath.Abs(stdDir); err == nil {
 		stdDir = absStd
 	}
 
-	// Resolve manifest dependencies offline (zero implicit network during compilation per §12.5).
+	// Resolve manifest dependencies offline (zero implicit network during compilation per §14.6).
 	resolvedDeps := opts.ResolvedDeps
 	if mCtx != nil && resolvedDeps == nil {
 		var resErr error
@@ -847,17 +958,26 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 		target:         target,
 		testMode:       opts.TestMode,
 		ideMode:        opts.IDEMode,
+		ideTimeout:     opts.IDEComptimeTimeout,
+		projectRoot:    projectRoot,
+		loadedFileSources: make(map[string]string),
 		manifestCtx:    mCtx,
 		resolvedDeps:   resolvedDeps,
 		overlays:       opts.Overlays,
 		loadedPkgs:     make(map[string]*Package),
 		loadingPkgSet:  make(map[string]bool),
 		usedTags:       make(map[string]string),
-		methods:        make(map[string]map[string]*FuncInstance),
-		genMethods:     genMethods,
-		genDropRecv:    make(map[string]bool),
-		derived:        make(map[*ast.MethodDecl]*deriveInfo),
-		deriveChecking: make(map[string]bool),
+		methods:            make(map[string]map[string]*FuncInstance),
+		genMethods:         genMethods,
+		genDropRecv:        make(map[string]bool),
+		derived:            make(map[*ast.MethodDecl]*deriveInfo),
+		deriveChecking:     make(map[string]bool),
+		derivePassed:       make(map[string]bool),
+		deriveFailed:       make(map[string]bool),
+		ifaceDecls:         make(map[*types.Interface]*ast.InterfaceDecl),
+		derivable:          make(map[*types.Interface]map[string]*derivableEntry),
+		deriveCallBindings: make(map[*ast.CallExpr]*deriveCallBinding),
+		synthTypeExprs:     make(map[ast.TypeExpr]types.Type),
 	}
 
 	a.initBuiltinInterfaces()
@@ -873,9 +993,20 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 	prog.containableItemFn = a.containableItemType
 	prog.instantiateIfcFn = a.instantiateInterface
 
-	// Determine whether the entry itself is `std/core`.
+	// Determine whether the entry itself is `std/core` or `std/derive`.
 	coreDir := filepath.Join(stdDir, "core")
+	deriveDir := filepath.Join(stdDir, "derive")
 	entryIsCore := dirExists(coreDir) && filepath.Clean(entryDir) == filepath.Clean(coreDir)
+	entryIsDerive := dirExists(deriveDir) && filepath.Clean(entryDir) == filepath.Clean(deriveDir)
+
+	// Without std/core nothing works and the errors that follow (e.g. "type [int] has no
+	// method len") hide the real cause, so stop with one clear diagnostic.
+	if !dirExists(coreDir) {
+		rep.ErrorWithHint(diag.Span{},
+			fmt.Sprintf("cannot find the Lowlight standard library: no std/core in %s", stdDir),
+			"run from inside the Lowlight toolchain checkout, or set LOWLIGHT_ROOT to the directory containing std/ (or LOWLIGHT_STD to std/ itself)")
+		return prog, a
+	}
 
 	// Load implicit `std/core` directory package first (unless entry IS `std/core`).
 	if dirExists(coreDir) && !entryIsCore {
@@ -884,6 +1015,14 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 			a.coreMod = a.corePkg.PrimaryMod
 			prog.CorePkg = a.corePkg
 			prog.CoreMod = a.coreMod
+		}
+	}
+
+	// Load built-in `std/derive` package for `@derivable` hooks on `std/core` interfaces.
+	if dirExists(deriveDir) && !entryIsCore && !entryIsDerive {
+		a.derivePkg = a.loadPackageDir(deriveDir, "std/derive", "derive", true, false, false, false, diag.Span{})
+		if a.derivePkg != nil {
+			prog.DerivePkg = a.derivePkg
 		}
 	}
 
@@ -908,6 +1047,12 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 				}
 			}
 		}
+		if dirExists(deriveDir) {
+			a.derivePkg = a.loadPackageDir(deriveDir, "std/derive", "derive", true, false, false, false, diag.Span{})
+			if a.derivePkg != nil {
+				prog.DerivePkg = a.derivePkg
+			}
+		}
 	} else {
 		useDirPackage := entryIsDir || mCtx != nil || a.isInsideStdSubdir(absEntry)
 		if useDirPackage {
@@ -915,6 +1060,10 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 			entryPkg = a.loadPackageDir(entryDir, pkgID, pkgName, isStd, false, true, isIntegTest, diag.Span{})
 			if entryPkg != nil {
 				entryMod = entryPkg.PrimaryMod
+				if entryIsDerive {
+					a.derivePkg = entryPkg
+					prog.DerivePkg = entryPkg
+				}
 				if !entryIsDir {
 					for _, f := range entryPkg.Files {
 						if filepath.Clean(f.Path) == filepath.Clean(absEntry) {
@@ -933,20 +1082,23 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 	}
 
 	if entryPkg == nil || entryMod == nil {
-		return prog
+		return prog, a
 	}
 	prog.EntryPkg = entryPkg
 	prog.EntryMod = entryMod
 	if rep.HasErrors() && !opts.IDEMode {
-		return prog
+		return prog, a
 	}
 
 	a.runTypeAndSymbolRegistration()
 	if rep.HasErrors() && !opts.IDEMode {
-		return prog
+		return prog, a
 	}
 
 	a.runBodyChecking()
+	if !rep.HasErrors() && !a.hasUnresolvedImport {
+		a.reportUnusedImports()
+	}
 	if prog.EntryPkg != nil {
 		var entryTests []*FuncInstance
 		for _, fi := range prog.TestFuncs {
@@ -956,7 +1108,7 @@ func runCheckWithOptions(opts CheckOptions, rep *diag.Reporter) *CheckedProgram 
 		}
 		prog.TestFuncs = entryTests
 	}
-	return prog
+	return prog, a
 }
 
 func findProjectRoot(startDir string) string {
@@ -999,6 +1151,52 @@ func findProjectRoot(startDir string) string {
 		}
 	}
 	return startDir
+}
+
+// resolveStdDir picks the std/ to compile against when none was given: a std/ on disk first
+// (manifest lookup, then the project root), and only then the std embedded in the binary.
+// The IDE cache re-runs it to detect a changed std, so it must stay deterministic.
+func resolveStdDir(explicitRoot, projectRoot, entryDir string) string {
+	dir, _ := resolveStdDirSource(explicitRoot, projectRoot, entryDir)
+	return dir
+}
+
+func resolveStdDirSource(explicitRoot, projectRoot, entryDir string) (string, manifest.StdSource) {
+	stdDir, src := manifest.FindLocalStdDirSource(explicitRoot, entryDir)
+	if src != manifest.StdNotFound {
+		return stdDir, src
+	}
+	if alt := findStdDir(projectRoot, entryDir); manifest.IsStdDir(alt) {
+		return alt, manifest.StdFromRoot
+	}
+	if emb, err := manifest.EmbeddedStdDir(); err == nil {
+		return emb, manifest.StdFromEmbedded
+	}
+	return stdDir, manifest.StdNotFound
+}
+
+// ResolveStd reports the std/ directory `lowlight check` would use for entryPath (a file or
+// directory) with no explicit std or project root, and how it was found. For `lowlight env`.
+func ResolveStd(entryPath string) (string, manifest.StdSource) {
+	absEntry, err := filepath.Abs(entryPath)
+	if err != nil {
+		absEntry = entryPath
+	}
+	entryDir := absEntry
+	if st, err := os.Stat(absEntry); err != nil || !st.IsDir() {
+		entryDir = filepath.Dir(absEntry)
+	}
+	projectRoot := ""
+	if ctx, err := manifest.DiscoverProject(absEntry); err == nil && ctx != nil && ctx.RootDir() != "" {
+		projectRoot = ctx.RootDir()
+	} else {
+		projectRoot = findProjectRoot(entryDir)
+	}
+	dir, src := resolveStdDirSource("", projectRoot, entryDir)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	return dir, src
 }
 
 func findStdDir(projectRoot, startDir string) string {
@@ -1235,38 +1433,60 @@ func (a *Analyzer) assignPackageTag(pkg *Package) string {
 }
 
 func (a *Analyzer) parseSourceFile(absPath string, importSpan diag.Span) *ast.File {
-	if ov, hasOverlay := a.overlays[absPath]; hasOverlay {
+	normPath := normCleanAbs(absPath)
+	if ov, hasOverlay := lookupOverlayByPath(a.overlays, absPath); hasOverlay {
+		if a.loadedFileSources != nil {
+			a.loadedFileSources[normPath] = ov
+		}
 		return parser.ParseFile(absPath, ov, a.Rep)
 	}
-	info, statErr := os.Stat(absPath)
-	if statErr == nil {
-		diskASTMu.RLock()
-		cached, ok := diskASTCache[absPath]
-		diskASTMu.RUnlock()
-		if ok && cached.modTimeNano == info.ModTime().UnixNano() && cached.size == info.Size() && cached.file != nil {
-			if a.Rep != nil {
-				a.Rep.AddSource(absPath, cached.src)
-			}
-			return cached.file
-		}
+	f, openErr := os.Open(absPath)
+	if openErr != nil {
+		a.Rep.Errorf(importSpan, "cannot read source file %q: %v", absPath, openErr)
+		return nil
 	}
-	raw, err := os.ReadFile(absPath)
+	info, statErr := f.Stat()
+	if statErr == nil && info.IsDir() {
+		_ = f.Close()
+		a.Rep.Errorf(importSpan, "cannot read source file %q: is a directory", absPath)
+		return nil
+	}
+	raw, err := io.ReadAll(f)
+	_ = f.Close()
 	if err != nil {
 		a.Rep.Errorf(importSpan, "cannot read source file %q: %v", absPath, err)
 		return nil
 	}
+	hash := sha256.Sum256(raw)
+	if statErr == nil {
+		diskASTMu.RLock()
+		cached, ok := diskASTCache[absPath]
+		diskASTMu.RUnlock()
+		if ok && cached.hash == hash && cached.file != nil {
+			if a.Rep != nil {
+				a.Rep.AddSource(absPath, cached.src)
+			}
+			if a.loadedFileSources != nil {
+				a.loadedFileSources[normPath] = cached.src
+			}
+			return cached.file
+		}
+	}
+	srcStr := string(raw)
+	if a.loadedFileSources != nil {
+		a.loadedFileSources[normPath] = srcStr
+	}
 	diagsBefore := len(a.Rep.Diagnostics())
-	astFile := parser.ParseFile(absPath, string(raw), a.Rep)
+	astFile := parser.ParseFile(absPath, srcStr, a.Rep)
 	if statErr == nil && astFile != nil && len(a.Rep.Diagnostics()) == diagsBefore {
 		diskASTMu.Lock()
 		if len(diskASTCache) > 512 {
 			diskASTCache = make(map[string]diskASTCacheEntry)
 		}
 		diskASTCache[absPath] = diskASTCacheEntry{
-			modTimeNano: info.ModTime().UnixNano(),
-			size:        info.Size(),
-			src:         string(raw),
-			file:        astFile,
+			hash: hash,
+			src:  srcStr,
+			file: astFile,
 		}
 		diskASTMu.Unlock()
 	}
@@ -1347,6 +1567,8 @@ func (a *Analyzer) newModuleInPkg(pkg *Package, absPath string, astFile *ast.Fil
 		Doc:               doc,
 		Aliased:           make(map[string]*Module),
 		DevAliased:        make(map[string]bool),
+		ImportSpans:       make(map[string]diag.Span),
+		UsedImports:       make(map[string]bool),
 		Types:             pkg.Types,
 		GenericStructs:    pkg.GenericStructs,
 		GenericEnums:      pkg.GenericEnums,
@@ -1356,45 +1578,61 @@ func (a *Analyzer) newModuleInPkg(pkg *Package, absPath string, astFile *ast.Fil
 	}
 }
 
-func (a *Analyzer) collectPackageFiles(pkgDir string, includeTests bool) []string {
+func isPackageSourceFileName(base string, target manifest.TargetInfo, includeTests bool) bool {
+	if !strings.HasSuffix(base, ".ll") {
+		return false
+	}
+	if manifest.IsTestFile(base) && !includeTests {
+		return false
+	}
+	return manifest.MatchesTargetSuffix(base, target)
+}
+
+func scanPackageDirFiles(pkgDir string, target manifest.TargetInfo, includeTests bool) []string {
 	cleanDir := filepath.Clean(pkgDir)
 	seen := make(map[string]bool)
 	var files []string
-
-	consider := func(fullPath string) {
-		abs, err := filepath.Abs(fullPath)
-		if err != nil {
-			abs = fullPath
-		}
-		if seen[abs] {
-			return
-		}
-		base := filepath.Base(abs)
-		if !strings.HasSuffix(base, ".ll") {
-			return
-		}
-		if manifest.IsTestFile(base) && !includeTests {
-			return
-		}
-		if !manifest.MatchesTargetSuffix(base, a.target) {
-			return
-		}
-		seen[abs] = true
-		files = append(files, abs)
-	}
-
 	if entries, err := os.ReadDir(cleanDir); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
 				continue
 			}
-			consider(filepath.Join(cleanDir, e.Name()))
+			fullPath := filepath.Join(cleanDir, e.Name())
+			abs, err := filepath.Abs(fullPath)
+			if err != nil {
+				abs = fullPath
+			}
+			if seen[abs] || !isPackageSourceFileName(filepath.Base(abs), target, includeTests) {
+				continue
+			}
+			seen[abs] = true
+			files = append(files, abs)
 		}
 	}
+	sort.Strings(files)
+	return files
+}
+
+func (a *Analyzer) collectPackageFiles(pkgDir string, includeTests bool) []string {
+	cleanDir := filepath.Clean(pkgDir)
+	files := scanPackageDirFiles(cleanDir, a.target, includeTests)
+	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		seen[f] = true
+	}
 	for ovPath := range a.overlays {
-		if filepath.Clean(filepath.Dir(ovPath)) == cleanDir {
-			consider(ovPath)
+		if filepath.Clean(filepath.Dir(ovPath)) != cleanDir {
+			continue
 		}
+		abs, err := filepath.Abs(ovPath)
+		if err != nil {
+			abs = ovPath
+		}
+		if seen[abs] || !isPackageSourceFileName(filepath.Base(abs), a.target, includeTests) {
+			continue
+		}
+		seen[abs] = true
+		files = append(files, abs)
 	}
 	sort.Strings(files)
 	return files
@@ -1447,6 +1685,10 @@ func (a *Analyzer) loadPackageDir(pkgDir, pkgID, pkgName string, isStd, isCore, 
 	}
 
 	includeTests := isEntry && a.testMode
+	a.loadedPkgDirs = append(a.loadedPkgDirs, loadedPkgDirInfo{
+		dir:          normCleanAbs(cleanDir),
+		includeTests: includeTests,
+	})
 	files := a.collectPackageFiles(cleanDir, includeTests)
 	if len(files) == 0 {
 		if importSpan.Start.Line > 0 {
@@ -1580,7 +1822,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 			if !ok {
 				continue
 			}
-			// Reject legacy `.ll` file suffixes with an actionable migration diagnostic (`SPECIFICATION.md §4.3`).
+			// Reject legacy `.ll` file suffixes with an actionable migration diagnostic (`SPECIFICATION.md §4.6`).
 			if strings.HasSuffix(imp.Path, ".ll") {
 				suggested := strings.TrimSuffix(imp.Path, ".ll")
 				qual := manifest.NormalizeQualifier(path.Base(suggested))
@@ -1604,7 +1846,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 
-			// Inside a `lowlight.toml` project or workspace, disallow relative `./` / `../` imports (`SPECIFICATION.md §4.3`).
+			// Inside a `lowlight.toml` project or workspace, disallow relative `./` / `../` imports (`SPECIFICATION.md §4.6`).
 			isRel := imp.Path == "." || imp.Path == ".." || strings.HasPrefix(imp.Path, "./") || strings.HasPrefix(imp.Path, "../")
 			if isRel && a.manifestCtx != nil {
 				projHint := "<project>/<subpkg>"
@@ -1621,6 +1863,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 
 			target, errMsg, hintMsg := a.resolveImportTarget(pkg, mod, imp.Path)
 			if errMsg != "" {
+				a.hasUnresolvedImport = true
 				if hintMsg != "" {
 					a.Rep.ErrorWithHint(imp.Span, errMsg, hintMsg)
 				} else {
@@ -1644,7 +1887,7 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 
-			// Executable `main` packages cannot be imported (`SPECIFICATION.md §4.5`).
+			// Executable `main` packages cannot be imported (`SPECIFICATION.md §4.9`).
 			if childPkg.HasMain && !childPkg.IsEntry {
 				a.Rep.Errorf(imp.Span, "cannot import executable package %q (defines `main`)", imp.Path)
 				continue
@@ -1663,8 +1906,130 @@ func (a *Analyzer) resolvePackageImports(pkg *Package) {
 				continue
 			}
 			mod.Aliased[qual] = childPkg.PrimaryMod
+			if mod.ImportSpans == nil {
+				mod.ImportSpans = make(map[string]diag.Span)
+			}
+			mod.ImportSpans[qual] = imp.Span
 			if target.isDevDep {
 				mod.DevAliased[qual] = true
+			}
+		}
+	}
+}
+
+func declHasTestAttr(d ast.Decl) bool {
+	var attrs []ast.Attribute
+	switch n := d.(type) {
+	case *ast.VarDecl:
+		attrs = n.Attributes
+	case *ast.MethodDecl:
+		attrs = n.Attributes
+	case *ast.StructDecl:
+		attrs = n.Attributes
+	case *ast.EnumDecl:
+		attrs = n.Attributes
+	case *ast.InterfaceDecl:
+		attrs = n.Attributes
+	case *ast.DistinctTypeDecl:
+		attrs = n.Attributes
+	case *ast.ExternFnDecl:
+		attrs = n.Attributes
+	}
+	for _, at := range attrs {
+		if at.Name == "test" || at.Name == "test_only" {
+			return true
+		}
+	}
+	return false
+}
+
+func markASTQualifierRefs(root any, mod *Module) {
+	if root == nil || mod == nil {
+		return
+	}
+	seen := make(map[uintptr]bool)
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		if !v.IsValid() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Ptr:
+			if v.IsNil() {
+				return
+			}
+			ptr := v.Pointer()
+			if seen[ptr] {
+				return
+			}
+			seen[ptr] = true
+			switch n := v.Interface().(type) {
+			case *ast.IdentExpr:
+				mod.markImportUsed(n.Name)
+			case *ast.NamedType:
+				mod.markImportUsed(n.Module)
+			case *ast.StructLit:
+				mod.markImportUsed(n.Module)
+			case *ast.MethodDecl:
+				mod.markImportUsed(n.RecvModule)
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			t := v.Type()
+			if t == reflect.TypeOf(diag.Span{}) {
+				return
+			}
+			for i := 0; i < v.NumField(); i++ {
+				walk(v.Field(i))
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(root))
+}
+
+func (a *Analyzer) reportUnusedImports() {
+	for _, mod := range a.Prog.Modules {
+		if mod == nil || mod.File == nil || len(mod.ImportSpans) == 0 {
+			continue
+		}
+		// Mark imports referenced inside skipped @test/@test_only decls (in non-test builds)
+		// or pruned top-level `comptime if` branches so they don't produce false positives.
+		for _, d := range mod.File.Decls {
+			if ((!a.testMode || !a.Prog.IsEntryPackageMod(mod)) && declHasTestAttr(d)) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
+				markASTQualifierRefs(d, mod)
+			}
+		}
+		for _, d := range mod.File.Decls {
+			imp, ok := d.(*ast.ImportDecl)
+			if !ok {
+				continue
+			}
+			qual := imp.Alias
+			if qual == "" {
+				qual = path.Base(strings.TrimSuffix(strings.TrimSpace(imp.Path), "/"))
+				if target, ok := mod.Aliased[qual]; !ok || target == nil {
+					// Fallback: find matching qualifier by span.
+					for k, sp := range mod.ImportSpans {
+						if sp == imp.Span {
+							qual = k
+							break
+						}
+					}
+				}
+			}
+			if _, ok := mod.ImportSpans[qual]; !ok {
+				continue
+			}
+			if !mod.UsedImports[qual] {
+				a.Rep.Warnf(imp.Span, "unused import %q", qual)
 			}
 		}
 	}
@@ -1890,6 +2255,120 @@ func TypeMethodKey(t types.Type) string {
 	}
 }
 
+// GenericMethodKeyForPkg returns the lookup key used in `CheckedProgram.GenMethods`
+// for a nominal or built-in generic type declared in `pkgDir`.
+func GenericMethodKeyForPkg(pkgDir, typeName string) string {
+	if typeName == "" {
+		return ""
+	}
+	if pkgDir == "" {
+		return typeName
+	}
+	return pkgDir + "\x00" + typeName
+}
+
+// GenericMethodKeyForMod returns the lookup key used in `CheckedProgram.GenMethods`
+// for a generic type declared in `mod`.
+func GenericMethodKeyForMod(mod *Module, typeName string) string {
+	if mod == nil {
+		return typeName
+	}
+	return GenericMethodKeyForPkg(mod.Dir, typeName)
+}
+
+// GenericMethodKey returns the lookup key used in `CheckedProgram.GenMethods` for `recvTy`.
+func (p *CheckedProgram) GenericMethodKey(recvTy types.Type) string {
+	switch v := recvTy.(type) {
+	case *types.Struct:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.StructMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Enum:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.EnumMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Distinct:
+		pkgDir := v.PkgDir
+		if pkgDir == "" && p != nil {
+			if m := p.DistinctMods[v]; m != nil {
+				pkgDir = m.Dir
+			}
+		}
+		return GenericMethodKeyForPkg(pkgDir, v.Name)
+	case *types.Vector:
+		if p != nil && p.GenStructList != nil && p.GenStructList.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructList.Mod, "List")
+		}
+		return "List"
+	case *types.StackArray:
+		if p != nil && p.GenStructArray != nil && p.GenStructArray.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructArray.Mod, "Array")
+		}
+		return "Array"
+	case *types.Map:
+		if p != nil && p.GenStructMap != nil && p.GenStructMap.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructMap.Mod, "Map")
+		}
+		return "Map"
+	case *types.Set:
+		if p != nil && p.GenStructSet != nil && p.GenStructSet.Mod != nil {
+			return GenericMethodKeyForMod(p.GenStructSet.Mod, "Set")
+		}
+		return "Set"
+	case *types.Primitive:
+		return v.String()
+	}
+	return ""
+}
+
+// GenericMethodsForType resolves uninstantiated generic methods for a type namespace in LSP completion.
+func (p *CheckedProgram) GenericMethodsForType(curMod *Module, nomTy types.Type, typeName string) map[string]*GenericFuncTemplate {
+	if p == nil {
+		return nil
+	}
+	if nomTy != nil {
+		if gset, ok := p.GenMethods[p.GenericMethodKey(nomTy)]; ok {
+			return gset
+		}
+	}
+	checkMod := func(m *Module) map[string]*GenericFuncTemplate {
+		if m == nil {
+			return nil
+		}
+		if g, ok := m.GenericStructs[typeName]; ok && g != nil {
+			return p.GenMethods[GenericMethodKeyForMod(g.Mod, g.Decl.Name)]
+		}
+		if g, ok := m.GenericEnums[typeName]; ok && g != nil {
+			return p.GenMethods[GenericMethodKeyForMod(g.Mod, g.Decl.Name)]
+		}
+		return nil
+	}
+	if gset := checkMod(curMod); gset != nil {
+		return gset
+	}
+	if curMod != nil {
+		for _, imp := range curMod.Imports {
+			if gset := checkMod(imp); gset != nil {
+				return gset
+			}
+		}
+	}
+	for _, m := range p.Modules {
+		if gset := checkMod(m); gset != nil {
+			return gset
+		}
+	}
+	return p.GenMethods[typeName]
+}
+
 // IsEntryPackageMod reports whether `mod` belongs to the entry package (`SPECIFICATION.md §4.1`).
 func (prog *CheckedProgram) IsEntryPackageMod(mod *Module) bool {
 	if prog == nil || mod == nil {
@@ -1901,7 +2380,7 @@ func (prog *CheckedProgram) IsEntryPackageMod(mod *Module) bool {
 	return mod == prog.EntryMod
 }
 
-// SamePackage reports whether two modules belong to the same directory package (`SPECIFICATION.md §4.4.2`).
+// SamePackage reports whether two modules belong to the same directory package (`SPECIFICATION.md §4.6`).
 func (prog *CheckedProgram) SamePackage(modA, modB *Module) bool {
 	if modA == nil || modB == nil {
 		return true
@@ -2236,7 +2715,7 @@ func (p *CheckedProgram) GenericStructImplementedInterfaces(gst *GenericStructTe
 		}
 	}
 
-	gMethods := p.GenMethods[gst.Decl.Name]
+	gMethods := p.GenMethods[GenericMethodKeyForMod(gst.Mod, gst.Decl.Name)]
 
 	// 1. Check Indexable[T]
 	if p.GenIfaceIndexable != nil {

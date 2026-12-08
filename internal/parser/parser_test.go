@@ -1279,3 +1279,147 @@ const demo = fn(v: [int]) int: {
 		t.Fatalf("expected `else comptime if` diagnostic, got:\n%s", badRep.Format())
 	}
 }
+
+func TestParseDottedAndFieldVariantAttributes(t *testing.T) {
+	src := `
+@derivable(
+    eq: derive.eq,
+    cmp: mod.custom_cmp,
+)
+define MyIface interface [
+    eq: fn(self, other: Self) bool,
+    cmp: fn(self, other: Self) int,
+]
+
+@table("users")
+define User struct [
+    // Primary id
+    @json("user_id")
+    id: int = 0,
+    @skip
+    secret?: ?string,
+]
+
+define State enum [
+    // Initial state
+    @tag("INIT")
+    Idle,
+    @renamed("BUSY")
+    Busy: int,
+]
+`
+	rep := diag.NewReporter()
+	f := parser.ParseFile("attrs_fields.ll", src, rep)
+	if rep.HasErrors() {
+		t.Fatalf("unexpected parse errors:\n%s", rep.Format())
+	}
+	if len(f.Decls) != 3 {
+		t.Fatalf("expected 3 decls, got %d", len(f.Decls))
+	}
+	ifc := f.Decls[0].(*ast.InterfaceDecl)
+	if len(ifc.Attributes) != 1 || ifc.Attributes[0].Name != "derivable" {
+		t.Fatalf("unexpected interface attrs: %+v", ifc.Attributes)
+	}
+	if len(ifc.Attributes[0].Args) != 2 || ifc.Attributes[0].Args[0] != "eq: derive.eq" || ifc.Attributes[0].Args[1] != "cmp: mod.custom_cmp" {
+		t.Fatalf("unexpected dotted attribute args: %#v", ifc.Attributes[0].Args)
+	}
+	sd := f.Decls[1].(*ast.StructDecl)
+	if len(sd.Fields) != 2 {
+		t.Fatalf("expected 2 fields, got %d", len(sd.Fields))
+	}
+	if len(sd.Fields[0].Attributes) != 1 || sd.Fields[0].Attributes[0].Name != "json" || sd.Fields[0].Attributes[0].Args[0] != "user_id" {
+		t.Fatalf("unexpected field[0] attrs: %+v", sd.Fields[0].Attributes)
+	}
+	if sd.Fields[0].Doc != "Primary id" {
+		t.Fatalf("expected doc comment attached before field attribute, got %q", sd.Fields[0].Doc)
+	}
+	if len(sd.Fields[1].Attributes) != 1 || sd.Fields[1].Attributes[0].Name != "skip" {
+		t.Fatalf("unexpected field[1] attrs: %+v", sd.Fields[1].Attributes)
+	}
+	ed := f.Decls[2].(*ast.EnumDecl)
+	if len(ed.Variants) != 2 {
+		t.Fatalf("expected 2 variants, got %d", len(ed.Variants))
+	}
+	if ed.Variants[0].Doc != "Initial state" {
+		t.Fatalf("expected doc comment attached before variant attribute, got %q", ed.Variants[0].Doc)
+	}
+	if len(ed.Variants[0].Attributes) != 1 || ed.Variants[0].Attributes[0].Name != "tag" {
+		t.Fatalf("unexpected variant[0] attrs: %+v", ed.Variants[0].Attributes)
+	}
+	if len(ed.Variants[1].Attributes) != 1 || ed.Variants[1].Attributes[0].Name != "renamed" {
+		t.Fatalf("unexpected variant[1] attrs: %+v", ed.Variants[1].Attributes)
+	}
+}
+
+func TestParseLabeledComptimeForAndSpanStart(t *testing.T) {
+	src := `bind f = fn() int: {
+	let a = (outer: comptime for(i in 0..3) int: {
+		if(i == 2): outer <- i
+		0
+	})
+	let b = comptime for(j in 0..2) int: {
+		if(j == 1): for <- 5
+		0
+	}
+	a + b
+}
+`
+	rep := diag.NewReporter()
+	f := parser.ParseFile("cf.ll", src, rep)
+	if rep.HasErrors() {
+		t.Fatalf("unexpected parse errors:\n%s", rep.Format())
+	}
+	fn := f.Decls[0].(*ast.VarDecl).Value.(*ast.FuncLit)
+	blk := fn.Body.(*ast.BlockExpr)
+	feA := blk.Stmts[0].(*ast.VarStmt).Value.(*ast.ForExpr)
+	if !feA.IsComptime || feA.Label != "outer" {
+		t.Fatalf("expected labeled comptime ForExpr `outer`, got IsComptime=%v Label=%q", feA.IsComptime, feA.Label)
+	}
+	feB := blk.Stmts[1].(*ast.VarStmt).Value.(*ast.ForExpr)
+	if !feB.IsComptime || feB.Label != "" {
+		t.Fatalf("expected unlabeled comptime ForExpr, got %+v", feB)
+	}
+	wantCol := strings.Index(strings.Split(src, "\n")[5], "comptime") + 1
+	if feB.Span.Start.Col != wantCol {
+		t.Fatalf("expected unlabeled `comptime for` Span.Start.Col=%d (start of `comptime`), got %d", wantCol, feB.Span.Start.Col)
+	}
+}
+
+// TestDeepNestingReportsCleanError checks that pathologically nested input gets one clean
+// "nested too deeply" error instead of overflowing the stack (LOW-375).
+func TestDeepNestingReportsCleanError(t *testing.T) {
+	const n = 200000
+	cases := map[string]string{
+		"parens":   "bind main = fn() int: { let x = " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n) + "; return 0; }",
+		"unary":    "bind main = fn() int: { let x = " + strings.Repeat("-", n) + "1; return 0; }",
+		"optional": "bind main = fn() int: { let x: " + strings.Repeat("? ", n) + "int = none; return 0; }",
+		"blocks":   "bind main = fn() int: " + strings.Repeat("{ ", n) + "0" + strings.Repeat(" }", n),
+		"lists":    "bind main = fn() int: { let x = " + strings.Repeat("[", n) + strings.Repeat("]", n) + "; return 0; }",
+		"unclosed": "bind main = fn() int: { let x = " + strings.Repeat("(", n),
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			rep := diag.NewReporter()
+			parser.ParseFile("deep.ll", src, rep)
+			deep := 0
+			for _, d := range rep.Diagnostics() {
+				if strings.Contains(d.Message, "nested too deeply") {
+					deep++
+				}
+			}
+			if deep != 1 {
+				t.Fatalf("want exactly one nesting error, got %d:\n%s", deep, rep.Format())
+			}
+			if rep.Len() > 3 {
+				t.Fatalf("nesting error cascaded into %d diagnostics:\n%s", rep.Len(), rep.Format())
+			}
+		})
+	}
+
+	// Ordinary nesting well under the limit still parses cleanly.
+	rep := diag.NewReporter()
+	parser.ParseFile("ok.ll", "bind main = fn() int: { let x = "+strings.Repeat("(", 100)+"1"+strings.Repeat(")", 100)+"; return 0; }", rep)
+	if rep.HasErrors() {
+		t.Fatalf("100 levels should parse:\n%s", rep.Format())
+	}
+}

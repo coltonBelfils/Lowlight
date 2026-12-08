@@ -34,6 +34,10 @@ type Options struct {
 	ShiftHeadings int
 	// CodeBlockClass is added to every <pre> element.
 	CodeBlockClass string
+	// AllowRawHTML passes HTML blocks and inline tags through verbatim. Leave it off for text
+	// from untrusted sources, such as doc comments in third-party packages: the tags are then
+	// escaped and shown as text.
+	AllowRawHTML bool
 }
 
 // Heading is one heading of a rendered document.
@@ -92,7 +96,11 @@ func SplitFrontMatter(src string) (map[string]string, string) {
 		}
 	}
 	body := rest[end:]
-	body = body[strings.IndexByte(body, '\n')+1:]
+	if nl := strings.IndexByte(body, '\n'); nl >= 0 {
+		body = body[nl+1:]
+	} else {
+		body = "" // the closing `---` is the last line, with no newline after it
+	}
 	return meta, body
 }
 
@@ -208,7 +216,7 @@ func (r *renderer) blocks(sb *strings.Builder, lines []string, tight bool) {
 			continue
 		}
 		// Raw HTML block: runs until a blank line.
-		if reHTMLBlock.MatchString(ln) {
+		if r.opts.AllowRawHTML && reHTMLBlock.MatchString(ln) {
 			j := i
 			for j < len(lines) && !isBlank(lines[j]) {
 				sb.WriteString(lines[j])
@@ -320,7 +328,7 @@ func (r *renderer) startsBlock(ln string) bool {
 	if indentWidth(ln) >= 4 {
 		return false
 	}
-	if reFence.MatchString(ln) || reATX.MatchString(ln) || reHR.MatchString(ln) || reHTMLBlock.MatchString(ln) {
+	if reFence.MatchString(ln) || reATX.MatchString(ln) || reHR.MatchString(ln) || (r.opts.AllowRawHTML && reHTMLBlock.MatchString(ln)) {
 		return true
 	}
 	if strings.HasPrefix(strings.TrimLeft(ln, " "), ">") {
@@ -529,6 +537,9 @@ func (r *renderer) heading(sb *strings.Builder, level int, text string) {
 	}
 	r.ids[base]++
 	lv := level + r.opts.ShiftHeadings
+	if lv < 1 {
+		lv = 1
+	}
 	if lv > 6 {
 		lv = 6
 	}

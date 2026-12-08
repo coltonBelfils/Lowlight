@@ -6,10 +6,18 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.lowlight.intellij.editor.LowlightBraceMatcher
 import dev.lowlight.intellij.editor.LowlightCommenter
 import dev.lowlight.intellij.editor.LowlightIndenter
+import dev.lowlight.intellij.lsp.lsp4ij.LowlightLsp4ijBackendBridge
+import dev.lowlight.intellij.lsp.lsp4ij.requestExpandDocument
 import dev.lowlight.intellij.settings.LowlightSettingsState
 import dev.lowlight.intellij.syntax.LowlightLexer
 import dev.lowlight.intellij.syntax.LowlightTokenTypes
 import dev.lowlight.intellij.util.LowlightPaths
+import com.google.gson.JsonObject
+import org.eclipse.lsp4j.DidChangeConfigurationParams
+import org.eclipse.lsp4j.DidChangeWatchedFilesParams
+import org.eclipse.lsp4j.ExecuteCommandParams
+import org.eclipse.lsp4j.services.WorkspaceService
+import java.util.concurrent.CompletableFuture
 
 class LowlightPluginTest : BasePlatformTestCase() {
 
@@ -272,5 +280,113 @@ class LowlightPluginTest : BasePlatformTestCase() {
         assertEquals("/tmp/foo.ll", parsed.filePath)
         assertEquals(14, parsed.line)
         assertEquals(5, parsed.col)
+    }
+
+    private fun lexAll(src: String): List<Pair<IElementType, String>> {
+        val lexer = LowlightLexer()
+        lexer.start(src)
+        val tokens = mutableListOf<Pair<IElementType, String>>()
+        while (lexer.tokenType != null) {
+            tokens.add(lexer.tokenType!! to src.substring(lexer.tokenStart, lexer.tokenEnd))
+            lexer.advance()
+        }
+        return tokens
+    }
+
+    private fun tokenForWord(src: String, tokens: List<Pair<IElementType, String>>, word: String): IElementType? {
+        return tokens.firstOrNull { it.second == word }?.first
+    }
+
+    fun testComptimeKeywordsAndTargetConfig() {
+        val src = "@comptime_only\nconst X = comptime { comp.compile_error(\"hi\"); 1 }\n"
+        val tokens = lexAll(src)
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "const"))
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "comptime"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "compile_error"))
+
+        val state = dev.lowlight.intellij.settings.LowlightSettingsState()
+        state.targetTriple = "x86_64-unknown-linux-gnu"
+        val cfg = state.toLspConfigMap()
+        assertEquals("x86_64-unknown-linux-gnu", cfg["target"])
+    }
+
+    fun testCompAndTypeNamespaceHighlighting() {
+        val src = """
+            const ARCH = comp.TARGET.arch
+            const NAME = comp.type_name[int]()
+            const SZ = type.size_of[int]()
+            const AL = type.align_of[int]()
+            const PLAIN = type.is_plain[int]()
+            const A = comptime {
+                comp.log(SZ)
+                if(SZ == 8): comp.compile_error("nope")
+                AL + 1
+            }
+        """.trimIndent()
+        val tokens = lexAll(src)
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "const"))
+        assertEquals(LowlightTokenTypes.KEYWORD, tokenForWord(src, tokens, "comptime"))
+        assertEquals(LowlightTokenTypes.PRIMITIVE_TYPE, tokenForWord(src, tokens, "comp"))
+        assertEquals(LowlightTokenTypes.PRIMITIVE_TYPE, tokenForWord(src, tokens, "type"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "TARGET"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "type_name"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "size_of"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "align_of"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "is_plain"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "log"))
+        assertEquals(LowlightTokenTypes.BUILTIN_FUNC, tokenForWord(src, tokens, "compile_error"))
+    }
+
+    fun testIndenterConstAndComptime() {
+        val src = listOf(
+            "@comptime_only",
+            "const helper = fn(n: int) int:",
+            "\tcomptime if(comp.TARGET.ptr_size == 8):",
+            "\t\tn * 2",
+            "\telse:",
+            "\t\tn",
+            "",
+            "const TABLE = comptime {",
+            "\tlet out = 0",
+            "\tout + helper(4)",
+            "}",
+        )
+        val indenter = LowlightIndenter(src, "\t")
+        for ((i, line) in src.withIndex()) {
+            if (line.isBlank()) continue
+            val want = line.takeWhile { it == '\t' }.length
+            assertEquals("line ${i + 1}: $line", want, indenter.levelFor(i))
+        }
+    }
+
+    private class FakeWorkspaceService(private val reply: Any?) : WorkspaceService {
+        var lastCommand: ExecuteCommandParams? = null
+
+        override fun didChangeConfiguration(params: DidChangeConfigurationParams) {}
+        override fun didChangeWatchedFiles(params: DidChangeWatchedFilesParams) {}
+        override fun executeCommand(params: ExecuteCommandParams): CompletableFuture<Any> {
+            lastCommand = params
+            @Suppress("UNCHECKED_CAST")
+            return CompletableFuture.completedFuture(reply) as CompletableFuture<Any>
+        }
+    }
+
+    fun testLsp4ijExpandsThroughLanguageServer() {
+        val json = JsonObject().apply {
+            addProperty("uri", "file:///a.ll")
+            addProperty("target", "arm64-apple-macosx")
+            addProperty("text", "expanded")
+        }
+        for (reply in listOf(json, mapOf("text" to "expanded", "target" to "arm64-apple-macosx"))) {
+            val service = FakeWorkspaceService(reply)
+            assertEquals("expanded" to "arm64-apple-macosx", requestExpandDocument(service, "file:///a.ll"))
+            assertEquals("lowlight.expandDocument", service.lastCommand?.command)
+            assertEquals(listOf<Any>("file:///a.ll"), service.lastCommand?.arguments)
+        }
+        assertNull(requestExpandDocument(FakeWorkspaceService(null), "file:///a.ll"))
+    }
+
+    fun testLsp4ijExpandWithoutRunningServerFallsBack() {
+        assertNull(LowlightLsp4ijBackendBridge().expandDocument(project, "file:///a.ll"))
     }
 }

@@ -2,7 +2,6 @@ package ir
 
 import (
 	"fmt"
-	"strings"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/sema"
@@ -86,19 +85,204 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 		}
 	}
 
+	unwrapped := e
+	for unwrapped != nil {
+		if ue, isUE := unwrapped.(*ast.UnsafeExpr); isUE {
+			unwrapped = ue.Expr
+			continue
+		}
+		if cx, isCX := unwrapped.(*ast.ComptimeExpr); isCX && (fl.bm == nil || fl.bm.ComptimeVals[cx] == nil) {
+			unwrapped = cx.Expr
+			continue
+		}
+		break
+	}
+	if unwrapped != e {
+		if uInf := fl.info(unwrapped); uInf != nil && uInf.MovedLocal != nil {
+			if loc, ok := fl.symLocals[uInf.MovedLocal]; ok {
+				mvTmp := fl.allocSlot("_ll_mv", loc.Type)
+				fl.assignLocal(mvTmp, NewLocalExpr(loc))
+				fl.emit(&InstrZero{Var: loc, VarName: loc.CName, Type: loc.Type, MovedFlag: loc.MovedFlag})
+				return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+			}
+		}
+		if u, isU := unwrapped.(*ast.UnaryExpr); isU && u.Op == token.KwOwn {
+			innerVal := fl.lowerExprOwned(u.Operand, fl.info(u.Operand).Type)
+			return fl.applyOwnedCoercions(e, inf, innerVal, targetTy)
+		}
+	}
+
 	// Check `own self` field move (`self.field`)
-	if mem, isMem := e.(*ast.MemberExpr); isMem && !inf.IsOptChain && inf.EnumVariant == nil && !inf.Type.IsPlain() {
-		if id, isId := mem.Base.(*ast.IdentExpr); isId && id.Name == "self" {
-			if selfSym := fl.info(id).Sym; selfSym != nil && selfSym.BindKind == sema.BindOwned {
-				if selfLoc, ok := fl.symLocals[selfSym]; ok {
-					st := selfLoc.Type.(*types.Struct)
-					sf, _ := st.FieldByName(mem.Member)
-					if sf != nil {
-						fieldLval := &ExprField{Base: NewLocalExpr(selfLoc), FieldName: sf.CName, Typ: sf.Type, IsPtr: false}
-						mvTmp := fl.allocSlot("_ll_fmove", sf.Type)
-						fl.assignLocal(mvTmp, fieldLval)
-						fl.emit(&InstrAssign{Dst: fieldLval, Expr: &ExprLitZero{Typ: sf.Type}})
-						return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+	if mem, isMem := unwrapped.(*ast.MemberExpr); isMem {
+		memInf := fl.info(mem)
+		if memInf != nil && !memInf.IsOptChain && memInf.EnumVariant == nil && memInf.Type != nil && !memInf.Type.IsPlain() {
+			mBase := fl.resolvedMemberBase(mem)
+			mName := fl.resolvedMemberName(mem)
+			baseExpr := fl.unwrapASTWrappers(mBase)
+			if id, isId := baseExpr.(*ast.IdentExpr); isId && id.Name == "self" {
+				if selfSym := fl.info(id).Sym; selfSym != nil && selfSym.BindKind == sema.BindOwned {
+					if selfLoc, ok := fl.symLocals[selfSym]; ok {
+						if st, isSt := types.UnwrapDistinct(selfLoc.Type).(*types.Struct); isSt {
+							if sf, fIdx := st.FieldByName(mName); sf != nil {
+								fl.tc.visit(sf.Type)
+								fieldLval := &ExprField{Base: NewLocalExpr(selfLoc), FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: selfLoc.IsMutPtr}
+								mvTmp := fl.allocSlot("_ll_fmove", sf.Type)
+								fl.assignLocal(mvTmp, fieldLval)
+								fl.finishFieldOrElemMove(selfLoc, selfLoc.Type, fIdx, fieldLval, sf.Type)
+								return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Check `own self` / `own v` / rvalue generic field/element/payload move (`v.field(f)`, `t.elem(e)`, `v.payload(vr)`)
+	if call, isCall := unwrapped.(*ast.CallExpr); isCall {
+		callInf := fl.info(call)
+		if callInf != nil && !callInf.IsOptChain && callInf.Type != nil && !callInf.Type.IsPlain() &&
+			(callInf.BuiltinName == "struct.field" || callInf.BuiltinName == "seq.elem" || callInf.BuiltinName == "enum.payload" || callInf.BuiltinName == "distinct.underlying") {
+			if mem, isMem := fl.resolvedCallee(call).(*ast.MemberExpr); isMem {
+				mBase := fl.resolvedMemberBase(mem)
+				baseExpr := fl.unwrapASTWrappers(mBase)
+				var baseLoc *Local
+				var baseAddrExpr Expr
+				var rawBaseType types.Type
+				isPackedPlace := false
+				if id, isId := baseExpr.(*ast.IdentExpr); isId {
+					if baseSym := fl.info(id).Sym; baseSym != nil && baseSym.BindKind == sema.BindOwned {
+						baseLoc = fl.symLocals[baseSym]
+						if baseLoc != nil {
+							rawBaseType = baseLoc.Type
+						}
+					}
+				} else {
+					bInf := fl.info(mBase)
+					if bInf == nil {
+						bInf = fl.info(baseExpr)
+					}
+					if bInf != nil && bInf.Type != nil && bInf.Type != types.TypeInvalid {
+						rawBaseType = bInf.Type
+						uBase := types.UnwrapDistinct(bInf.Type)
+						_, isPtr := uBase.(*types.Ptr)
+						_, isRef := uBase.(*types.Ref)
+						if !isPtr && !isRef {
+							if fl.involvesPackedStruct(mBase) {
+								if packedPlace, ok := fl.buildPackedDirectPlace(mBase); ok {
+									baseAddrExpr = packedPlace
+									isPackedPlace = true
+								}
+							} else if fl.isAddressable(mBase) {
+								addr := fl.lowerLValueAddrMut(mBase)
+								ptrSlot := fl.allocSlot("_ll_mbase", &types.Ptr{Elem: bInf.Type})
+								fl.assignLocal(ptrSlot, EnsureExpr(addr, &types.Ptr{Elem: bInf.Type}))
+								baseAddrExpr = NewLocalExpr(ptrSlot)
+							} else {
+								rawBase := fl.lowerExprOwned(mBase, bInf.Type)
+								baseLoc = fl.allocStmtTemp(bInf.Type, rawBase)
+							}
+						}
+					}
+				}
+				if baseLoc != nil || baseAddrExpr != nil {
+					baseTy := types.UnwrapDistinct(rawBaseType)
+					_, isPtr := baseTy.(*types.Ptr)
+					_, isRef := baseTy.(*types.Ref)
+					if !isPtr && !isRef {
+						var basePlaceExpr Expr
+						isPtrPlace := false
+						if baseLoc != nil {
+							basePlaceExpr = NewLocalExpr(baseLoc)
+							isPtrPlace = baseLoc.IsMutPtr
+						} else {
+							basePlaceExpr = baseAddrExpr
+							isPtrPlace = !isPackedPlace
+						}
+						if callInf.BuiltinName == "enum.payload" {
+							if en, isEn := baseTy.(*types.Enum); isEn && callInf.EnumVariant != nil {
+								baseValExpr := basePlaceExpr
+								if isPtrPlace {
+									baseValExpr = &ExprDeref{Ptr: basePlaceExpr, Typ: rawBaseType}
+								}
+								fl.emitEnumTagAssert(basePlaceExpr, en, callInf.EnumVariant, isPtrPlace, call)
+								elemTy := callInf.EnumVariant.Payload
+								elemLval := &ExprField{
+									Base:      &ExprField{Base: basePlaceExpr, FieldName: "data", IsPtr: isPtrPlace},
+									FieldName: callInf.EnumVariant.CName,
+									Typ:       elemTy,
+								}
+								mvTmp := fl.allocSlot("_ll_pmove", elemTy)
+								fl.assignLocal(mvTmp, elemLval)
+								if baseLoc != nil && !baseLoc.IsMutPtr {
+									fl.emit(&InstrZero{Var: baseLoc, VarName: baseLoc.CName, Type: baseLoc.Type, MovedFlag: baseLoc.MovedFlag})
+								} else {
+									fl.emit(&InstrAssign{Dst: baseValExpr, Expr: NewLitZero(rawBaseType)})
+								}
+								return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+							}
+						}
+						if callInf.BuiltinName == "distinct.underlying" {
+							if dt, isDt := rawBaseType.(*types.Distinct); isDt {
+								baseValExpr := basePlaceExpr
+								if isPtrPlace {
+									baseValExpr = &ExprDeref{Ptr: basePlaceExpr, Typ: rawBaseType}
+								}
+								mvTmp := fl.allocSlot("_ll_dmove", dt.Base)
+								fl.assignLocal(mvTmp, &ExprCast{Val: baseValExpr, From: dt, To: dt.Base})
+								if baseLoc != nil && !baseLoc.IsMutPtr {
+									fl.emit(&InstrZero{Var: baseLoc, VarName: baseLoc.CName, Type: baseLoc.Type, MovedFlag: baseLoc.MovedFlag})
+								} else {
+									fl.emit(&InstrAssign{Dst: baseValExpr, Expr: NewLitZero(rawBaseType)})
+								}
+								return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+							}
+						}
+						var elemLval Expr
+						var elemTy types.Type
+						skipIdx := -1
+						switch callInf.BuiltinName {
+						case "struct.field":
+							if st, isSt := baseTy.(*types.Struct); isSt {
+								sf, fIdx := st.FieldByName(callInf.ResolvedField)
+								if sf == nil && callInf.TupleFieldIdx >= 0 && callInf.TupleFieldIdx < len(st.Fields) {
+									sf = &st.Fields[callInf.TupleFieldIdx]
+									fIdx = callInf.TupleFieldIdx
+								}
+								if sf != nil {
+									elemTy = sf.Type
+									skipIdx = fIdx
+									elemLval = &ExprField{Base: basePlaceExpr, FieldName: sf.CName, FieldIdx: fIdx, Typ: elemTy, IsPtr: isPtrPlace}
+								}
+							}
+						case "seq.elem":
+							if tup, isTup := baseTy.(*types.Tuple); isTup {
+								fIdx := callInf.TupleFieldIdx
+								if fIdx >= 0 && fIdx < len(tup.Elems) {
+									elemTy = tup.Elems[fIdx]
+									skipIdx = fIdx
+									elemLval = &ExprField{Base: basePlaceExpr, FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: elemTy, IsPtr: isPtrPlace}
+								}
+							} else if arr, isArr := baseTy.(*types.StackArray); isArr {
+								fIdx := callInf.TupleFieldIdx
+								if fIdx >= 0 && int64(fIdx) < arr.Size {
+									elemTy = arr.Elem
+									skipIdx = fIdx
+									elemLval = &ExprIndex{
+										Base:  &ExprField{Base: basePlaceExpr, FieldName: "data", Typ: &types.Ptr{Elem: elemTy}, IsPtr: isPtrPlace},
+										Index: NewLitInt(uint64(fIdx), false, types.TypeInt),
+										Typ:   elemTy,
+									}
+								}
+							}
+						}
+						if elemLval != nil && elemTy != nil {
+							fl.tc.visit(elemTy)
+							mvTmp := fl.allocSlot("_ll_fmove", elemTy)
+							fl.assignLocal(mvTmp, elemLval)
+							fl.finishFieldOrElemMove(baseLoc, rawBaseType, skipIdx, elemLval, elemTy)
+							return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
+						}
 					}
 				}
 			}
@@ -109,12 +293,56 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 	return fl.applyOwnedCoercions(e, inf, raw, targetTy)
 }
 
+func (fl *funcLowerer) finishFieldOrElemMove(baseLoc *Local, rawBaseType types.Type, skipIdx int, elemLval Expr, elemTy types.Type) {
+	if baseLoc != nil && !baseLoc.IsMutPtr {
+		dropSibling := func(valExpr Expr, ty types.Type) {
+			if ty == nil || ty.IsPlain() {
+				return
+			}
+			fl.tc.visit(ty)
+			dropTmp := fl.allocSlot("_ll_fdrop", ty)
+			fl.assignLocal(dropTmp, valExpr)
+			fl.emit(&InstrDrop{Var: dropTmp, VarName: dropTmp.CName, Type: ty})
+		}
+		switch v := types.UnwrapDistinct(rawBaseType).(type) {
+		case *types.Struct:
+			for j := len(v.Fields) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					sf := v.Fields[j]
+					dropSibling(&ExprField{Base: NewLocalExpr(baseLoc), FieldName: sf.CName, FieldIdx: j, Typ: sf.Type}, sf.Type)
+				}
+			}
+		case *types.Tuple:
+			for j := len(v.Elems) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					elTy := v.Elems[j]
+					dropSibling(&ExprField{Base: NewLocalExpr(baseLoc), FieldName: fmt.Sprintf("_%d", j), FieldIdx: j, Typ: elTy}, elTy)
+				}
+			}
+		case *types.StackArray:
+			for j := int(v.Size) - 1; j >= 0; j-- {
+				if j != skipIdx {
+					dropSibling(&ExprIndex{
+						Base:  &ExprField{Base: NewLocalExpr(baseLoc), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}},
+						Index: NewLitInt(uint64(j), false, types.TypeInt),
+						Typ:   v.Elem,
+					}, v.Elem)
+				}
+			}
+		}
+		fl.emit(&InstrZero{Var: baseLoc, VarName: baseLoc.CName, Type: baseLoc.Type, MovedFlag: baseLoc.MovedFlag})
+		return
+	}
+	fl.emit(&InstrAssign{Dst: elemLval, Expr: &ExprLitZero{Typ: elemTy}})
+}
+
 func (fl *funcLowerer) lowerStackArrayAddr(e ast.Expr, arrTy *types.StackArray) Expr {
-	if fl.isAddressable(e) {
+	if fl.isAddressable(e) && !fl.involvesPackedStruct(e) {
 		return fl.lowerLValueAddr(e)
 	}
 	tmp := fl.allocSlot("_ll_arrview", arrTy)
 	fl.assignLocal(tmp, fl.lowerRawExpr(e, arrTy, false))
+	fl.dropViewTempIfFresh(tmp, e)
 	return &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: arrTy}}
 }
 
@@ -160,8 +388,14 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 		// 1. Concrete value passed to read-only `Interface` parameter -> zero-allocation stack fat pointer!
 		if inf.BoxInterface != nil && !inf.Type.Equals(inf.BoxInterface) {
 			var addr Expr
-			if fl.isAddressable(e) {
+			if fl.isAddressable(e) && !fl.involvesPackedStruct(e) {
 				addr = fl.lowerLValueAddr(e)
+			} else if fl.isAddressable(e) && fl.involvesPackedStruct(e) {
+				// Stage `@packed` lvalue into an aligned non-owned slot so we neither take an unaligned address nor double-drop it.
+				baseVal := fl.lowerRawExpr(e, inf.Type, false)
+				tmp := fl.allocSlot("_ll_pview", inf.Type)
+				fl.assignLocal(tmp, baseVal)
+				addr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: inf.Type}}
 			} else {
 				// Materialize rvalue in a temp (dropped at statement end if Resource!)
 				baseVal := fl.lowerRawExpr(e, inf.Type, false)
@@ -198,6 +432,7 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 			rawArr := fl.lowerRawExpr(e, arrSt, false)
 			arrTmp := fl.allocSlot("_ll_arrview", arrSt)
 			fl.assignLocal(arrTmp, rawArr)
+			fl.dropViewTempIfFresh(arrTmp, e)
 			tmpExpr := NewLocalExpr(arrTmp)
 			return &ExprSliceView{
 				VecType: vecTy,
@@ -211,6 +446,7 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 			raw := fl.lowerRawExpr(e, inf.Type, false)
 			tmp := fl.allocSlot("_ll_ifcb", ifc)
 			fl.assignLocal(tmp, raw)
+			fl.dropViewTempIfFresh(tmp, e)
 			return &ExprBoxInterface{
 				IfcType:      ifc,
 				ConcreteType: ifc,
@@ -221,9 +457,30 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 	}
 
 	raw := fl.lowerRawExpr(e, nil, false)
+	isFreshRes := inf.Type != nil && !inf.Type.IsPlain() && fl.isFreshResourceRValue(e, inf)
+
+	if inf.WrapOptional && inf.ToClosure == nil {
+		optTy := types.NewOptional(inf.Type)
+		fl.tc.visit(optTy)
+		if optTy.IsBoxed() {
+			if isFreshRes {
+				// Ownership of fresh rvalue moves into the heap box; register the boxed `?Struct` temp for statement-end cleanup.
+				return NewLocalExpr(fl.allocStmtTemp(optTy, fl.wrapInOptionalExpr(raw, optTy)))
+			}
+			// Borrowed read-only view of a boxed `?Struct`: pass pointer to existing lvalue (or non-owning staged slot)
+			// instead of heap-allocating and shallow-bitcopying Resource fields.
+			valExpr := raw
+			if !fl.isAddressable(e) || fl.involvesPackedStruct(e) || !isIRMemoryLValue(raw) {
+				tmp := fl.allocSlot("_ll_optview", inf.Type)
+				fl.assignLocal(tmp, raw)
+				valExpr = NewLocalExpr(tmp)
+			}
+			return &ExprWrapOptional{OptType: optTy, Value: valExpr, Borrowed: true}
+		}
+	}
 
 	// If `e` produced a fresh owned Resource rvalue, bind it into `stmtTemps` for automatic cleanup!
-	if inf.Type != nil && !inf.Type.IsPlain() && fl.isFreshResourceRValue(e, inf) {
+	if isFreshRes {
 		raw = NewLocalExpr(fl.allocStmtTemp(inf.Type, raw))
 	}
 
@@ -239,9 +496,39 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 	return raw
 }
 
+// isIRMemoryLValue reports whether e is a lowered C11/LLVM memory place whose address can be taken directly.
+func isIRMemoryLValue(e Expr) bool {
+	switch v := e.(type) {
+	case *ExprLocal, *ExprGlobal, *ExprDeref:
+		return true
+	case *ExprField:
+		if v.IsPtr {
+			return true
+		}
+		return isIRMemoryLValue(v.Base)
+	default:
+		return false
+	}
+}
+
 // isFreshResourceRValue reports whether evaluating `e` in read-only mode produces a newly owned
 // Resource value that is NOT already owned by an existing variable/place.
+// dropViewTempIfFresh registers a borrowed-view staging slot for statement-end cleanup when
+// its source is a fresh resource rvalue (a call result, a literal): nothing else owns it. A
+// slot copied from an existing place is a non-owning bit copy and must not be dropped.
+func (fl *funcLowerer) dropViewTempIfFresh(tmp *Local, e ast.Expr) {
+	if tmp.Type.IsPlain() {
+		return
+	}
+	if inf := fl.info(e); inf != nil && fl.isFreshResourceRValue(e, inf) {
+		fl.stmtTemps = append(fl.stmtTemps, tmp)
+	}
+}
+
 func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) bool {
+	if fl.bm != nil && fl.bm.ComptimeVals[e] != nil {
+		return false
+	}
 	if inf.BorrowAsView {
 		// Note: `SliceExpr` and `StringLit` with `BorrowAsView == true` have `cap = 0` (no heap alloc).
 		switch e.(type) {
@@ -265,6 +552,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		// plain `u.city` reads in-place!
 		return inf.IsOptChain || (inf.EnumVariant != nil && inf.EnumType != nil && inf.EnumType.IsTagged)
 	case *ast.IndexExpr:
+		if inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
+			return true
+		}
 		// `map[k]` clones `?V`, whereas `vec[i]` / `arr[i]` reads in-place!
 		baseTy := fl.info(v.Base).Type
 		if rf, ok := baseTy.(*types.Ref); ok {
@@ -276,6 +566,10 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		if v.Op == token.Star {
 			return false // `*p` dereferences in place
 		}
+		if v.Op == token.KwOwn {
+			// `own x` where x is only read (a borrowed parameter) leaves x with its owner.
+			return fl.isFreshResourceRValue(v.Operand, fl.info(v.Operand))
+		}
 		return true
 	case *ast.UnsafeExpr:
 		return fl.isFreshResourceRValue(v.Expr, fl.info(v.Expr))
@@ -284,6 +578,11 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 			return false
 		}
 		return fl.isFreshResourceRValue(v.Expr, fl.info(v.Expr))
+	case *ast.CallExpr:
+		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+			return false
+		}
+		return true
 	default:
 		// `InterpStringExpr`, `BinaryExpr` (`s1 + s2`, `??`), `CallExpr`, `SliceExpr` (non-view),
 		// `VecLit`, `SetLit`, `MapLit`, `StructLit`, `FuncLit`, `BlockExpr`, `IfExpr`, `ForExpr`, `MatchExpr`
@@ -304,30 +603,56 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		if v.QuestDot || inf.IsOptChain || inf.EnumVariant != nil || inf.Sym != nil {
 			return false
 		}
-		baseTy := fl.info(v.Base).Type
+		mBase := fl.resolvedMemberBase(v)
+		baseTy := fl.info(mBase).Type
 		if _, ok := baseTy.(*types.Ref); ok {
 			return true
 		}
 		if _, ok := baseTy.(*types.Ptr); ok {
 			return true
 		}
-		return fl.isAddressable(v.Base)
+		return fl.isAddressable(mBase)
 	case *ast.IndexExpr:
+		if inf := fl.info(v); inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
+			return false
+		}
 		baseTy := fl.info(v.Base).Type
+		isRef := false
 		if rf, ok := baseTy.(*types.Ref); ok {
 			baseTy = rf.Elem
+			isRef = true
 		}
-		switch baseTy.(type) {
+		switch bt := types.UnwrapDistinct(baseTy).(type) {
 		case *types.Vector, *types.StackArray, *types.Ptr:
 			return true
+		case *types.Struct:
+			if (bt.Lang == "list" && len(bt.TypeArgs) == 1) || (bt.Lang == "array" && len(bt.TypeArgs) >= 1) {
+				return true
+			}
+			return false
+		case *types.Tuple:
+			return isRef || fl.isAddressable(v.Base)
 		default:
 			// `map[k]` and `str[i]` return computed/cloned rvalues, NOT addressable places!
 			return false
 		}
 	case *ast.UnaryExpr:
-		return v.Op == token.Star
+		return v.Op == token.Star || (v.Op == token.KwOwn && fl.isAddressable(v.Operand))
 	case *ast.UnsafeExpr:
 		return fl.isAddressable(v.Expr)
+	case *ast.CallExpr:
+		inf := fl.info(v)
+		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
+				mBase := fl.resolvedMemberBase(mem)
+				baseTy := fl.info(mBase).Type
+				if _, isRef := baseTy.(*types.Ref); isRef {
+					return true
+				}
+				return fl.isAddressable(mBase)
+			}
+		}
+		return false
 	case *ast.ComptimeExpr:
 		return fl.isAddressable(v.Expr)
 	default:
@@ -350,22 +675,15 @@ func (fl *funcLowerer) ensureVecCoWPtr(colTy types.Type, colPtr Expr) Expr {
 	var vecTy *types.Vector
 	if v, ok := colTy.(*types.Vector); ok {
 		vecTy = v
-	} else if st, ok := colTy.(*types.Struct); ok && (st.Lang == "list" || ((st.Name == "List" || strings.HasPrefix(st.Name, "List[")) && len(st.TypeArgs) == 1)) {
-		if len(st.TypeArgs) == 1 {
-			vecTy = &types.Vector{Elem: st.TypeArgs[0]}
-		}
+	} else if st, ok := colTy.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+		vecTy = &types.Vector{Elem: st.TypeArgs[0]}
 	}
 	if vecTy != nil {
 		fl.tc.visit(vecTy)
 		ptrTy := &types.Ptr{Elem: colTy}
 		vSlot := fl.allocSlot("_ll_vcow", ptrTy)
 		fl.assignLocal(vSlot, EnsureExpr(colPtr, ptrTy))
-		lenExpr := &ExprField{Base: NewLocalExpr(vSlot), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
-		fl.emit(&InstrExpr{Expr: &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_reserve__" + vecTy.Mangled()},
-			Args:   []Expr{&ExprCast{Val: NewLocalExpr(vSlot), From: ptrTy, To: &types.Ptr{Elem: vecTy}}, lenExpr},
-			Typ:    types.TypeVoid,
-		}})
+		fl.emit(&InstrExpr{Expr: fl.callMethod(colTy, "_data_mut", NewLocalExpr(vSlot))})
 		return NewLocalExpr(vSlot)
 	}
 	return colPtr
@@ -399,12 +717,14 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		if v.Op == token.Star {
 			return EnsureExpr(fl.lowerExprRead(v.Operand), &types.Ptr{Elem: inf.Type})
 		}
-		if v.Op == token.Amp {
+		if v.Op == token.Amp || v.Op == token.KwOwn {
 			return fl.lowerLValueAddrMode(v.Operand, mutable)
 		}
 
 	case *ast.MemberExpr:
-		baseTy := fl.info(v.Base).Type
+		mBase := fl.resolvedMemberBase(v)
+		mName := fl.resolvedMemberName(v)
+		baseTy := fl.info(mBase).Type
 		if rf, isRef := baseTy.(*types.Ref); isRef {
 			rfElem := rf.Elem
 			if d, isDist := rfElem.(*types.Distinct); isDist {
@@ -415,31 +735,31 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 			if tup, isTup := rfElem.(*types.Tuple); isTup {
 				fIdx := inf.TupleFieldIdx
 				fName := fmt.Sprintf("_%d", fIdx)
-				ptr := fl.lowerExprRead(v.Base)
+				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
 					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
 					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
 				}
 			}
-			st := rf.Elem.(*types.Struct)
-			sf, _ := st.FieldByName(v.Member)
-			ptr := fl.lowerExprRead(v.Base)
+			st := types.UnwrapDistinct(rf.Elem).(*types.Struct)
+			sf, _ := st.FieldByName(mName)
+			ptr := fl.lowerExprRead(mBase)
 			return &ExprAddrOf{
 				Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: sf.CName, Typ: sf.Type, IsPtr: true},
 				Typ:   &types.Ptr{Elem: sf.Type},
 			}
 		}
 		if _, isVec := baseTy.(*types.Vector); isVec {
-			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
+			basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 			return &ExprAddrOf{
-				Place: &ExprField{Base: basePtr, FieldName: v.Member, Typ: inf.Type, IsPtr: true},
+				Place: &ExprField{Base: basePtr, FieldName: mName, Typ: inf.Type, IsPtr: true},
 				Typ:   &types.Ptr{Elem: inf.Type},
 			}
 		}
 		if _, isArr := baseTy.(*types.StackArray); isArr {
-			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
+			basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 			return &ExprAddrOf{
-				Place: &ExprField{Base: basePtr, FieldName: v.Member, Typ: inf.Type, IsPtr: true},
+				Place: &ExprField{Base: basePtr, FieldName: mName, Typ: inf.Type, IsPtr: true},
 				Typ:   &types.Ptr{Elem: inf.Type},
 			}
 		}
@@ -451,7 +771,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		}
 		if tup, isTup := effectiveBase.(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
-			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
+			basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 			fName := fmt.Sprintf("_%d", fIdx)
 			return &ExprAddrOf{
 				Place: &ExprField{Base: basePtr, FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
@@ -468,38 +788,38 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 			if tup, isTup := pElem.(*types.Tuple); isTup {
 				fIdx := inf.TupleFieldIdx
 				fName := fmt.Sprintf("_%d", fIdx)
-				ptr := fl.lowerExprRead(v.Base)
+				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
 					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
 					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
 				}
 			}
 			if _, isVec := p.Elem.(*types.Vector); isVec {
-				ptr := fl.lowerExprRead(v.Base)
+				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
-					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: v.Member, Typ: inf.Type, IsPtr: true},
+					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: mName, Typ: inf.Type, IsPtr: true},
 					Typ:   &types.Ptr{Elem: inf.Type},
 				}
 			}
 			if _, isArr := p.Elem.(*types.StackArray); isArr {
-				ptr := fl.lowerExprRead(v.Base)
+				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
-					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: v.Member, Typ: inf.Type, IsPtr: true},
+					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: mName, Typ: inf.Type, IsPtr: true},
 					Typ:   &types.Ptr{Elem: inf.Type},
 				}
 			}
-			if st, ok := p.Elem.(*types.Struct); ok {
-				sf, _ := st.FieldByName(v.Member)
-				ptr := fl.lowerExprRead(v.Base)
+			if st, ok := types.UnwrapDistinct(p.Elem).(*types.Struct); ok {
+				sf, _ := st.FieldByName(mName)
+				ptr := fl.lowerExprRead(mBase)
 				return &ExprAddrOf{
 					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: sf.CName, Typ: sf.Type, IsPtr: true},
 					Typ:   &types.Ptr{Elem: sf.Type},
 				}
 			}
 		}
-		st := baseTy.(*types.Struct)
-		sf, _ := st.FieldByName(v.Member)
-		basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
+		st := types.UnwrapDistinct(baseTy).(*types.Struct)
+		sf, _ := st.FieldByName(mName)
+		basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 		return &ExprAddrOf{
 			Place: &ExprField{Base: basePtr, FieldName: sf.CName, Typ: sf.Type, IsPtr: true},
 			Typ:   &types.Ptr{Elem: sf.Type},
@@ -507,7 +827,18 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 
 	case *ast.IndexExpr:
 		baseTy := fl.info(v.Base).Type
-		if tup, isTup := baseTy.(*types.Tuple); isTup {
+		if rf, isRef := baseTy.(*types.Ref); isRef {
+			if tup, isTup := types.UnwrapDistinct(rf.Elem).(*types.Tuple); isTup {
+				fIdx := inf.TupleFieldIdx
+				fName := fmt.Sprintf("_%d", fIdx)
+				ptr := fl.lowerExprRead(v.Base)
+				return &ExprAddrOf{
+					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
+					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
+				}
+			}
+		}
+		if tup, isTup := types.UnwrapDistinct(baseTy).(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
 			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
 			fName := fmt.Sprintf("_%d", fIdx)
@@ -534,6 +865,66 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 			basePtr = fl.ensureVecCoWPtr(baseTy, basePtr)
 		}
 		return fl.indexElementPtr(baseTy, basePtr, idxExpr, file, line)
+
+	case *ast.CallExpr:
+		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
+				mBase := fl.resolvedMemberBase(mem)
+				rawBaseTy := fl.info(mBase).Type
+				baseTy := rawBaseTy
+				isRef := false
+				if rf, ok := rawBaseTy.(*types.Ref); ok {
+					baseTy = rf.Elem
+					isRef = true
+				}
+				var basePtr Expr
+				if isRef {
+					basePtr = fl.lowerExprRead(mBase)
+				} else {
+					basePtr = fl.lowerLValueAddrMode(mBase, mutable)
+				}
+				switch {
+				case inf.BuiltinName == "struct.field":
+					st := types.UnwrapDistinct(baseTy).(*types.Struct)
+					sf, _ := st.FieldByName(inf.ResolvedField)
+					if sf == nil && inf.TupleFieldIdx >= 0 && inf.TupleFieldIdx < len(st.Fields) {
+						sf = &st.Fields[inf.TupleFieldIdx]
+					}
+					return &ExprAddrOf{
+						Place: &ExprField{Base: EnsureExpr(basePtr, &types.Ptr{Elem: baseTy}), FieldName: sf.CName, Typ: sf.Type, IsPtr: true},
+						Typ:   &types.Ptr{Elem: sf.Type},
+					}
+				case inf.BuiltinName == "seq.elem":
+					fIdx := inf.TupleFieldIdx
+					if tup, isTup := baseTy.(*types.Tuple); isTup {
+						return &ExprAddrOf{
+							Place: &ExprField{Base: EnsureExpr(basePtr, &types.Ptr{Elem: baseTy}), FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
+							Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
+						}
+					}
+					if arr, isArr := baseTy.(*types.StackArray); isArr {
+						dataPtr := &ExprField{Base: EnsureExpr(basePtr, &types.Ptr{Elem: baseTy}), FieldName: "data", Typ: &types.Ptr{Elem: arr.Elem}, IsPtr: true}
+						return &ExprAddrOf{
+							Place: &ExprIndex{Base: dataPtr, Index: NewLitInt(uint64(fIdx), false, types.TypeInt), Typ: arr.Elem},
+							Typ:   &types.Ptr{Elem: arr.Elem},
+						}
+					}
+				case inf.BuiltinName == "enum.payload":
+					en := baseTy.(*types.Enum)
+					ptrTmp := fl.allocSlot("_ll_epptr", &types.Ptr{Elem: en})
+					fl.assignLocal(ptrTmp, EnsureExpr(basePtr, &types.Ptr{Elem: en}))
+					fl.emitEnumTagAssert(NewLocalExpr(ptrTmp), en, inf.EnumVariant, true, v)
+					return &ExprAddrOf{
+						Place: &ExprField{
+							Base:      &ExprField{Base: NewLocalExpr(ptrTmp), FieldName: "data", IsPtr: true},
+							FieldName: inf.EnumVariant.CName,
+							Typ:       inf.EnumVariant.Payload,
+						},
+						Typ: &types.Ptr{Elem: inf.EnumVariant.Payload},
+					}
+				}
+			}
+		}
 	}
 	// Fallback: materialize into a temporary slot and return its address
 	tmp := fl.allocSlot("_ll_lval", inf.Type)
@@ -542,11 +933,21 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 }
 
 func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, file string, line int) Expr {
+	saveColPtr := func(ptrTy types.Type) Expr {
+		if _, isLoc := colPtr.(*ExprLocal); isLoc {
+			return colPtr
+		}
+		slot := fl.allocSlot("_ll_colp", ptrTy)
+		fl.assignLocal(slot, EnsureExpr(colPtr, ptrTy))
+		return NewLocalExpr(slot)
+	}
 	switch c := colTy.(type) {
 	case *types.Vector:
-		lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+		ptrTy := &types.Ptr{Elem: c}
+		cp := saveColPtr(ptrTy)
+		lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 		checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-		dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: c.Elem}, IsPtr: true}
+		dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: c.Elem}, IsPtr: true}
 		return &ExprAddrOf{
 			Place: &ExprIndex{
 				Base:  dataPtr,
@@ -568,11 +969,13 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 			Typ: &types.Ptr{Elem: c.Elem},
 		}
 	case *types.Struct:
-		if (c.Name == "List" || strings.HasPrefix(c.Name, "List[")) && len(c.TypeArgs) == 1 {
+		if c.Lang == "list" && len(c.TypeArgs) == 1 {
 			elem := c.TypeArgs[0]
-			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+			ptrTy := &types.Ptr{Elem: c}
+			cp := saveColPtr(ptrTy)
+			lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-			dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
+			dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
 			return &ExprAddrOf{
 				Place: &ExprIndex{
 					Base:  dataPtr,
@@ -582,11 +985,13 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 				Typ: &types.Ptr{Elem: elem},
 			}
 		}
-		if (c.Name == "Array" || strings.HasPrefix(c.Name, "Array[")) && len(c.TypeArgs) >= 1 {
+		if c.Lang == "array" && len(c.TypeArgs) >= 1 {
 			elem := c.TypeArgs[len(c.TypeArgs)-1]
-			lenExpr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
+			ptrTy := &types.Ptr{Elem: c}
+			cp := saveColPtr(ptrTy)
+			lenExpr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
-			dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
+			dataPtr := &ExprField{Base: EnsureExpr(cp, ptrTy), FieldName: "data", Typ: &types.Ptr{Elem: elem}, IsPtr: true}
 			return &ExprAddrOf{
 				Place: &ExprIndex{
 					Base:  dataPtr,
@@ -619,6 +1024,16 @@ func (fl *funcLowerer) checkedIndexExpr(idxExpr, lenExpr Expr, file string, line
 
 func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bool) Expr {
 	inf := fl.info(e)
+	if fl.bm != nil {
+		if cv, ok := fl.bm.ComptimeVals[e]; ok && cv != nil {
+			if _, isCe := e.(*ast.ComptimeExpr); !isCe {
+				if sd := sema.ExportStaticData(cv, inf.Type); sd != nil {
+					sv := lowerStaticData(sd, fl.tc, fl.registerThunk)
+					return &ExprConst{Static: sv, Typ: inf.Type}
+				}
+			}
+		}
+	}
 
 	switch v := e.(type) {
 	case *ast.IntLit:
@@ -651,7 +1066,7 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 		return fl.lowerIdentExpr(v, inf)
 
 	case *ast.UnaryExpr:
-		return fl.lowerUnaryExpr(v, inf)
+		return fl.lowerUnaryExpr(v, inf, forOwned)
 
 	case *ast.BinaryExpr:
 		return fl.lowerBinaryExpr(v, inf, forOwned)
@@ -750,6 +1165,10 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 // -----------------------------------------------------------------------------
 
 func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(b)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
 
@@ -802,8 +1221,17 @@ func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
 }
 
 func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
+	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
+	_, restoreOuterTemps := fl.holdOuterTemps()
+	defer restoreOuterTemps()
+
 	inf := fl.info(ie)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
+	// Set when the condition borrows from a statement temporary (`if(make().opt as s)`):
+	// that temporary then lives until the whole `if` is done.
+	condBorrowsTemp := false
+	finishCondTemps := func() {}
+	defer func() { finishCondTemps() }()
 
 	if fl.bm != nil {
 		if branch, ok := fl.bm.ComptimeIfBranch[ie]; ok {
@@ -902,14 +1330,33 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 		}
 
 	case ast.IfCondOptBind:
+		unwrappedCond := ie.Cond
+		for unwrappedCond != nil {
+			if ue, isUE := unwrappedCond.(*ast.UnsafeExpr); isUE {
+				unwrappedCond = ue.Expr
+				continue
+			}
+			if cx, isCX := unwrappedCond.(*ast.ComptimeExpr); isCX {
+				unwrappedCond = cx.Expr
+				continue
+			}
+			break
+		}
+		if condCall, isCall := unwrappedCond.(*ast.CallExpr); isCall {
+			if cInf := fl.info(condCall); cInf != nil && !cInf.IsOptChain && cInf.BuiltinName == "enum.as_variant" {
+				condExpr, bindHoldSlot, unwrapInitInstr = fl.lowerEnumVariantCondBind(ie, cInf.EnumType, cInf.EnumVariant, cInf.MethodRecv, unwrapSym)
+				break
+			}
+		}
 		if resEn := types.AsResult(fl.info(ie.Cond).Type); resEn != nil {
-			condExpr, bindHoldSlot, unwrapInitInstr = fl.lowerResultIfBind(ie, resEn, unwrapSym)
+			vv, _ := resEn.ResultValue()
+			condExpr, bindHoldSlot, unwrapInitInstr = fl.lowerEnumVariantCondBind(ie, resEn, vv, ie.Cond, unwrapSym)
 			break
 		}
 		optTy := fl.info(ie.Cond).Type.(*types.Optional)
 		fl.tc.visit(optTy)
 		if ie.MutUnwrap {
-			condPtr := fl.lowerLValueAddr(ie.Cond)
+			condPtr := fl.lowerLValueAddrMut(ie.Cond)
 			ptrTmp := fl.allocSlot("_ll_ifoptp", &types.Ptr{Elem: optTy})
 			fl.assignLocal(ptrTmp, condPtr)
 			condExpr = optHasValueExpr(&ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: optTy}, optTy)
@@ -922,7 +1369,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 		} else {
 			// Evaluate `ie.Cond` into a dedicated slot kept alive across the `then` branch!
 			// Note: if `ie.Cond` is an lvalue (`user?`), borrow it without copying; if rvalue (`m["k"]`), own & drop after `if`!
-			if fl.isAddressable(ie.Cond) {
+			if fl.isAddressable(ie.Cond) && !fl.involvesPackedStruct(ie.Cond) {
 				condPtr := fl.lowerLValueAddr(ie.Cond)
 				ptrTmp := fl.allocSlot("_ll_ifoptp", &types.Ptr{Elem: optTy})
 				fl.assignLocal(ptrTmp, condPtr)
@@ -934,20 +1381,29 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(&ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: optTy}, optTy), uLoc.Type)}
 				}
 			} else {
-				bindHoldSlot = fl.allocSlot("_ll_ifbind", optTy)
-				valStr := fl.lowerRawExpr(ie.Cond, optTy, true)
-				fl.assignLocal(bindHoldSlot, valStr)
-				condExpr = optHasValueExpr(NewLocalExpr(bindHoldSlot), optTy)
+				isBorrowedPacked := fl.isAddressable(ie.Cond) && fl.involvesPackedStruct(ie.Cond)
+				condBorrowsTemp = !isBorrowedPacked && fl.isTempProjection(ie.Cond)
+				slot := fl.allocSlot("_ll_ifbind", optTy)
+				valStr := fl.lowerRawExpr(ie.Cond, optTy, !isBorrowedPacked)
+				fl.assignLocal(slot, valStr)
+				if !isBorrowedPacked && fl.isFreshResourceRValue(ie.Cond, fl.info(ie.Cond)) {
+					bindHoldSlot = slot
+				}
+				condExpr = optHasValueExpr(NewLocalExpr(slot), optTy)
 				if unwrapSym != nil {
 					uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type}
 					fl.locals = append(fl.locals, uLoc)
 					fl.symLocals[unwrapSym] = uLoc
-					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(NewLocalExpr(bindHoldSlot), optTy), uLoc.Type)}
+					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(NewLocalExpr(slot), optTy), uLoc.Type)}
 				}
 			}
 		}
 	}
-	fl.flushStmtTemps()
+	if condBorrowsTemp {
+		finishCondTemps = fl.keepStmtTempsAlive()
+	} else {
+		fl.flushStmtTemps()
+	}
 
 	fl.pushScope(inf.TargetID, exitLbl, "", resSlot, nil, false)
 	if bindHoldSlot != nil && !bindHoldSlot.Type.IsPlain() {
@@ -1031,9 +1487,9 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 	return nil
 }
 
-// lowerResultIfBind lowers the condition of `if (r! as v)` on a result: the branch is taken when
-// `r!` holds `value`, with `v` bound to (or, for `&`, pointing at) the success payload.
-func (fl *funcLowerer) lowerResultIfBind(ie *ast.IfExpr, en *types.Enum, unwrapSym *sema.Symbol) (Expr, *Local, Instr) {
+// lowerEnumVariantCondBind lowers `if (r! as v)` and `if (v.as_variant(vr) as p)`:
+// the branch runs when `recv` holds variant `vr`, binding `unwrapSym` to (or `&` into) its payload.
+func (fl *funcLowerer) lowerEnumVariantCondBind(ie *ast.IfExpr, en *types.Enum, vr *types.EnumVariant, recvExpr ast.Expr, unwrapSym *sema.Symbol) (Expr, *Local, Instr) {
 	fl.tc.visit(en)
 	var condExpr Expr
 	var holdSlot *Local
@@ -1047,25 +1503,37 @@ func (fl *funcLowerer) lowerResultIfBind(ie *ast.IfExpr, en *types.Enum, unwrapS
 		fl.symLocals[unwrapSym] = uLoc
 		return uLoc
 	}
-	if ie.MutUnwrap || fl.isAddressable(ie.Cond) {
-		ptrTmp := fl.allocSlot("_ll_ifresp", &types.Ptr{Elem: en})
-		fl.assignLocal(ptrTmp, fl.lowerLValueAddr(ie.Cond))
+	_, isArenaRef := fl.info(recvExpr).Type.(*types.Ref)
+	if ie.MutUnwrap || isArenaRef || (fl.isAddressable(recvExpr) && !fl.involvesPackedStruct(recvExpr)) {
+		ptrTmp := fl.allocSlot("_ll_ifvarp", &types.Ptr{Elem: en})
+		var addrExpr Expr
+		if isArenaRef {
+			addrExpr = fl.lowerExprRead(recvExpr)
+		} else {
+			addrExpr = fl.lowerLValueAddrMode(recvExpr, ie.MutUnwrap)
+		}
+		fl.assignLocal(ptrTmp, EnsureExpr(addrExpr, &types.Ptr{Elem: en}))
 		deref := &ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: en}
-		condExpr = resultIsValueExpr(deref, en)
+		condExpr = enumVariantTagEqExpr(deref, en, vr)
 		if uLoc := bindLocal(ie.MutUnwrap); uLoc != nil {
 			if ie.MutUnwrap {
-				initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: resultValuePtrExpr(NewLocalExpr(ptrTmp), en)}
+				place := &ExprField{Base: &ExprField{Base: NewLocalExpr(ptrTmp), FieldName: "data", IsPtr: true}, FieldName: vr.CName, Typ: vr.Payload}
+				initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: &ExprAddrOf{Place: place, Typ: &types.Ptr{Elem: vr.Payload}}}
 			} else {
-				initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(resultValueExpr(deref, en), uLoc.Type)}
+				initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(&ExprField{Base: &ExprField{Base: deref, FieldName: "data"}, FieldName: vr.CName, Typ: vr.Payload}, uLoc.Type)}
 			}
 		}
 		return condExpr, nil, initInstr
 	}
-	holdSlot = fl.allocSlot("_ll_ifbind", en)
-	fl.assignLocal(holdSlot, fl.lowerRawExpr(ie.Cond, en, true))
-	condExpr = resultIsValueExpr(NewLocalExpr(holdSlot), en)
+	isBorrowedPacked := fl.isAddressable(recvExpr) && fl.involvesPackedStruct(recvExpr)
+	slot := fl.allocSlot("_ll_ifbind", en)
+	fl.assignLocal(slot, fl.lowerRawExpr(recvExpr, en, !isBorrowedPacked))
+	condExpr = enumVariantTagEqExpr(NewLocalExpr(slot), en, vr)
 	if uLoc := bindLocal(false); uLoc != nil {
-		initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(resultValueExpr(NewLocalExpr(holdSlot), en), uLoc.Type)}
+		initInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(&ExprField{Base: &ExprField{Base: NewLocalExpr(slot), FieldName: "data"}, FieldName: vr.CName, Typ: vr.Payload}, uLoc.Type)}
+	}
+	if !isBorrowedPacked && fl.isFreshResourceRValue(recvExpr, fl.info(recvExpr)) {
+		holdSlot = slot
 	}
 	return condExpr, holdSlot, initInstr
 }

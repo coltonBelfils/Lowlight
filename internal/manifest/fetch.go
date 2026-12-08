@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// DefaultCacheRoot returns `$LOWLIGHT_CACHE` or `~/.lowlight/cache` (`SPECIFICATION.md §12.5`).
+// DefaultCacheRoot returns `$LOWLIGHT_CACHE` or `~/.lowlight/cache` (`SPECIFICATION.md §14.6`).
 func DefaultCacheRoot() string {
 	if env := strings.TrimSpace(os.Getenv("LOWLIGHT_CACHE")); env != "" {
 		return env
@@ -41,7 +41,7 @@ func CachePackageDir(cacheRoot, hash string) (string, error) {
 	return filepath.Join(cacheRoot, "sha256", hexPart), nil
 }
 
-// ValidateRemoteURL enforces HTTPS for remote endpoints while allowing loopback HTTP for local testing (`SPECIFICATION.md §12.4`).
+// ValidateRemoteURL enforces HTTPS for remote endpoints while allowing loopback HTTP for local testing (`SPECIFICATION.md §14.5`).
 func ValidateRemoteURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -60,6 +60,15 @@ func ValidateRemoteURL(rawURL string) error {
 		return fmt.Errorf("unsupported URL scheme %q in %q (expected https://)", u.Scheme, rawURL)
 	}
 }
+
+// Size limits for dependency fetching. Archives and indexes come from untrusted
+// servers, so downloads and extraction are bounded (decompression-bomb guard).
+// They are variables so tests can lower them.
+var (
+	maxDownloadBytes  int64 = 256 << 20 // largest index or archive download
+	maxExtractedBytes int64 = 1 << 30   // total bytes written when extracting one archive
+	maxArchiveEntries       = 100_000   // files and directories in one archive
+)
 
 // Fetcher performs HTTP fetches for static indexes and package archives.
 type Fetcher struct {
@@ -83,9 +92,26 @@ func (f *Fetcher) FetchBytes(rawURL string) ([]byte, error) {
 	if err := ValidateRemoteURL(rawURL); err != nil {
 		return nil, err
 	}
-	client := f.Client
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+	base := f.Client
+	if base == nil {
+		base = &http.Client{Timeout: 30 * time.Second}
+	}
+	// Every redirect hop must pass the same HTTPS rules as the first URL, so an https index
+	// can't bounce a download to plaintext http (LOW-405). Copy the client to leave the
+	// caller's redirect policy alone.
+	client := *base
+	userCheck := base.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := ValidateRemoteURL(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect from %s refused: %w", rawURL, err)
+		}
+		if userCheck != nil {
+			return userCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
 	}
 	resp, err := client.Get(rawURL)
 	if err != nil {
@@ -95,14 +121,20 @@ func (f *Fetcher) FetchBytes(rawURL string) ([]byte, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("GET %s returned HTTP %d", rawURL, resp.StatusCode)
 	}
-	data, err := io.ReadAll(resp.Body)
+	if resp.ContentLength > maxDownloadBytes {
+		return nil, fmt.Errorf("GET %s: response is %d bytes, over the %d-byte download limit", rawURL, resp.ContentLength, maxDownloadBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading %s failed: %w", rawURL, err)
+	}
+	if int64(len(data)) > maxDownloadBytes {
+		return nil, fmt.Errorf("GET %s: response exceeds the %d-byte download limit", rawURL, maxDownloadBytes)
 	}
 	return data, nil
 }
 
-// FetchIndex downloads and parses a decentralized static TOML index (`SPECIFICATION.md §12.4`).
+// FetchIndex downloads and parses a decentralized static TOML index (`SPECIFICATION.md §14.5`).
 func (f *Fetcher) FetchIndex(indexURL string) (*StaticIndex, error) {
 	data, err := f.FetchBytes(indexURL)
 	if err != nil {
@@ -170,7 +202,7 @@ func (f *Fetcher) EnsureArchiveCached(archiveURL, expectedHash string) (string, 
 }
 
 // ExtractArchiveSafe extracts a `.tar.gz`, `.tgz`, or `.zip` archive into `destDir`,
-// enforcing `SPECIFICATION.md §12.4` safety checks (no `..` traversal, no absolute paths,
+// enforcing `SPECIFICATION.md §14.5` safety checks (no `..` traversal, no absolute paths,
 // no symlinks/device nodes) and unwrapping a uniform single top-level wrapper directory.
 func ExtractArchiveSafe(archiveName string, data []byte, destDir string) error {
 	lower := strings.ToLower(archiveName)
@@ -251,6 +283,46 @@ func validateArchiveMemberPath(destRoot, rawName string) (string, error) {
 	return target, nil
 }
 
+// extractBudget tracks the bytes and entries written while extracting one archive.
+type extractBudget struct {
+	bytesLeft   int64
+	entriesLeft int
+}
+
+func newExtractBudget() *extractBudget {
+	return &extractBudget{bytesLeft: maxExtractedBytes, entriesLeft: maxArchiveEntries}
+}
+
+func (b *extractBudget) entry(name string) error {
+	b.entriesLeft--
+	if b.entriesLeft < 0 {
+		return fmt.Errorf("archive has more than %d entries (at %q)", maxArchiveEntries, name)
+	}
+	return nil
+}
+
+// writeFile copies src into target, failing once the archive's total extracted size
+// would exceed maxExtractedBytes. Declared sizes are not trusted.
+func (b *extractBudget) writeFile(target, name string, src io.Reader) error {
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(src, b.bytesLeft+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	b.bytesLeft -= n
+	if b.bytesLeft < 0 {
+		return fmt.Errorf("archive expands past the %d-byte extraction limit (at %q)", maxExtractedBytes, name)
+	}
+	return nil
+}
+
 func extractTarGzSafe(data []byte, destRoot string) error {
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -259,6 +331,7 @@ func extractTarGzSafe(data []byte, destRoot string) error {
 	defer gz.Close()
 
 	tr := tar.NewReader(gz)
+	budget := newExtractBudget()
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -266,6 +339,9 @@ func extractTarGzSafe(data []byte, destRoot string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("corrupt tar archive: %w", err)
+		}
+		if err := budget.entry(hdr.Name); err != nil {
+			return err
 		}
 		switch hdr.Typeflag {
 		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
@@ -290,17 +366,8 @@ func extractTarGzSafe(data []byte, destRoot string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
+			if err := budget.writeFile(target, hdr.Name, tr); err != nil {
 				return err
-			}
-			_, copyErr := io.Copy(f, tr)
-			closeErr := f.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
 			}
 		}
 	}
@@ -312,7 +379,14 @@ func extractZipSafe(data []byte, destRoot string) error {
 	if err != nil {
 		return fmt.Errorf("invalid zip archive: %w", err)
 	}
+	if len(zr.File) > maxArchiveEntries {
+		return fmt.Errorf("archive has %d entries, over the %d-entry limit", len(zr.File), maxArchiveEntries)
+	}
+	budget := newExtractBudget()
 	for _, zf := range zr.File {
+		if err := budget.entry(zf.Name); err != nil {
+			return err
+		}
 		if zf.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("archive member %q contains forbidden symlink", zf.Name)
 		}
@@ -333,19 +407,10 @@ func extractZipSafe(data []byte, destRoot string) error {
 		if err != nil {
 			return err
 		}
-		f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(f, rc)
+		writeErr := budget.writeFile(target, zf.Name, rc)
 		rc.Close()
-		closeErr := f.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		if closeErr != nil {
-			return closeErr
+		if writeErr != nil {
+			return writeErr
 		}
 	}
 	return nil

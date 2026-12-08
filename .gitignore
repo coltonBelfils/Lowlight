@@ -10,6 +10,7 @@ __pycache__/
 /lowlight
 /bin/
 /.build/
+/docs/
 /benchmarks/bin/
 /benchmarks/runner_ll
 /editors/vscode/lowlight/bin/
@@ -17,5 +18,6 @@ __pycache__/
 *.vsix
 *.o
 *.out
+!website/examples/*.out
 *.exe
 *.dSYM/

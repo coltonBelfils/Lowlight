@@ -10,13 +10,14 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern clock_gettime as _time_clock_gettime: fn(clk_id: i32, ts: ptr[u8]) i32
 	extern nanosleep as _time_nanosleep: fn(req: ptr[u8], rem: ptr[u8]) i32
 	extern localtime_r as _time_localtime_r: fn(t: ptr[int], tm: ptr[u8]) ptr[u8]
+	extern __error as _time_errno_ptr: fn() ptr[i32]
 } else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 	extern localtime_r as _time_localtime_r: fn(t: ptr[int], tm: ptr[u8]) ptr[u8]
 }
 
 bind _clock_nanos = fn(linux_clk: int, darwin_clk: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_clock_gettime = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 113 else: 228
+		let sys_clock_gettime = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 113 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 228 else: comp.compile_error("std/time: unsupported Linux architecture for clock_gettime")
 		unsafe {
 			let ts = alloc_raw[int](2)
 			ptr_write(ts, 0)
@@ -82,38 +83,51 @@ bind _query_local_tz = fn(epoch_sec: int) _LocalTzInfo: {
 
 // Signed elapsed nanosecond span.
 //
-// Implements [`Printable`].
+// Implements [`Printable`], [`Equatable`], [`Comparable`], [`Hashable`], [`Addable`] (`a + b`), and
+// [`AddAssignable`] (`a += b`).
+@derive(Equatable, Comparable, Hashable)
 define Duration struct [
 	// Signed duration magnitude in nanoseconds.
 	nanos: int
 ]
 
 // Constructs a [`Duration`] from an exact nanosecond count.
-bind Duration.from_nanos = fn(nanos: int) Duration: Duration[nanos: nanos]
+const Duration.from_nanos = fn(nanos: int) Duration: Duration[nanos: nanos]
 
 // Constructs a [`Duration`] from `micros` microseconds.
-bind Duration.from_micros = fn(micros: int) Duration: Duration[nanos: micros * 1000]
+const Duration.from_micros = fn(micros: int) Duration: Duration[nanos: micros * 1000]
 
 // Constructs a [`Duration`] from fractional milliseconds `millis`.
-bind Duration.from_millis = fn(millis: float) Duration: Duration[nanos: int(millis * 1000000.0)]
+const Duration.from_millis = fn(millis: float) Duration: Duration[nanos: int(millis * 1000000.0)]
 
 // Constructs a [`Duration`] from fractional seconds `secs`.
-bind Duration.from_secs = fn(secs: float) Duration: Duration[nanos: int(secs * 1000000000.0)]
+const Duration.from_secs = fn(secs: float) Duration: Duration[nanos: int(secs * 1000000000.0)]
 
 // Returns the duration truncated/stored in whole nanoseconds.
-bind Duration.to_nanos = fn(self) int: self.nanos
+const Duration.to_nanos = fn(self) int: self.nanos
 
 // Returns the whole microsecond count contained in this duration.
-bind Duration.to_micros = fn(self) int: self.nanos / 1000
+const Duration.to_micros = fn(self) int: self.nanos / 1000
 
 // Converts the duration to floating-point milliseconds.
-bind Duration.to_millis = fn(self) float: float(self.nanos) / 1000000.0
+const Duration.to_millis = fn(self) float: float(self.nanos) / 1000000.0
 
 // Converts the duration to floating-point seconds.
-bind Duration.to_secs = fn(self) float: float(self.nanos) / 1000000000.0
+const Duration.to_secs = fn(self) float: float(self.nanos) / 1000000000.0
+
+// Returns the sum of two durations (satisfies [`Addable`]): `a + b`.
+const Duration.add = fn(self, other: Duration) Duration: Duration[nanos: self.nanos + other.nanos]
+
+// Adds `other` to this duration in place (satisfies [`AddAssignable`]): `a += b`.
+const Duration.add_assign = fn(&self, other: Duration): {
+	self.nanos += other.nanos
+}
+
+// Returns `self - other`.
+const Duration.sub = fn(self, other: Duration) Duration: Duration[nanos: self.nanos - other.nanos]
 
 // Formats the duration automatically using `ns`, `µs`, `ms`, or `s` units.
-bind Duration.to_string = fn(self) string: {
+const Duration.to_string = fn(self) string: {
 	let sign = if(self.nanos < 0): "-" else: ""
 
 	// Use a float magnitude so negating the minimum `int` cannot overflow.
@@ -132,6 +146,11 @@ bind Duration.to_string = fn(self) string: {
 // let _ = sleep_ms(5)
 // let elapsed = start.elapsed()
 // ```
+//
+// Implements [`Equatable`], [`Comparable`] (earlier instants are smaller), and [`Hashable`].
+// Instants only compare meaningfully within one process; [`Instant.add_duration`],
+// [`Instant.sub_duration`], and [`Instant.since`] do the arithmetic.
+@derive(Equatable, Comparable, Hashable)
 define Instant struct [
 	// Monotonic timestamp in nanoseconds.
 	nanos: int
@@ -158,6 +177,16 @@ bind Instant.elapsed_nanos = fn(self) int: {
 	d.to_nanos()
 }
 
+// Returns the instant `d` after this one.
+const Instant.add_duration = fn(self, d: Duration) Instant: Instant[nanos: self.nanos + d.nanos]
+
+// Returns the instant `d` before this one.
+const Instant.sub_duration = fn(self, d: Duration) Instant: Instant[nanos: self.nanos - d.nanos]
+
+// Returns the signed [`Duration`] from `earlier` to this instant (`self - earlier`).
+const Instant.since = fn(self, earlier: Instant) Duration:
+	Duration[nanos: self.nanos - earlier.nanos]
+
 // Returns the raw current monotonic clock value in nanoseconds.
 bind now_nanos = fn() int: _monotonic_nanos()
 
@@ -170,7 +199,7 @@ bind sleep_ms = fn(ms: int): {
 	let sec = ms / 1000
 	let nsec = (ms % 1000) * 1000000
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_nanosleep = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 101 else: 35
+		let sys_nanosleep = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 101 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 35 else: comp.compile_error("std/time: unsupported Linux architecture for nanosleep")
 		unsafe {
 			let req = alloc_raw[int](2)
 			let rem = alloc_raw[int](2)
@@ -190,9 +219,20 @@ bind sleep_ms = fn(ms: int): {
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
 			let req = alloc_raw[int](2)
+			let rem = alloc_raw[int](2)
 			ptr_write(req, sec)
 			ptr_write(ptr_add(req, 1), nsec)
-			let _ = _time_nanosleep(ptr_cast[u8](req), null_ptr[u8]())
+			for(true): {
+				ptr_write(rem, 0)
+				ptr_write(ptr_add(rem, 1), 0)
+				let rc = _time_nanosleep(ptr_cast[u8](req), ptr_cast[u8](rem))
+				if(rc == i32(0)): for <-
+				let err_ptr = _time_errno_ptr()
+				if(is_null(err_ptr) or int(ptr_read(err_ptr)) != 4): for <-
+				ptr_write(req, ptr_read(rem))
+				ptr_write(ptr_add(req, 1), ptr_read(ptr_add(rem, 1)))
+			}
+			free_raw(rem)
 			free_raw(req)
 		}
 	} else: {
@@ -201,7 +241,7 @@ bind sleep_ms = fn(ms: int): {
 }
 
 // Returns the three-letter English month abbreviation for `1..=12` (or `""` if out of range).
-bind month_abbr = fn(m: int) string:
+const month_abbr = fn(m: int) string:
 	if(m == 1): "Jan"
 	else if(m == 2): "Feb"
 	else if(m == 3): "Mar"
@@ -217,7 +257,7 @@ bind month_abbr = fn(m: int) string:
 	else: ""
 
 // Returns the full English month name for `1..=12` (or `""` if out of range).
-bind month_full = fn(m: int) string:
+const month_full = fn(m: int) string:
 	if(m == 1): "January"
 	else if(m == 2): "February"
 	else if(m == 3): "March"
@@ -233,7 +273,7 @@ bind month_full = fn(m: int) string:
 	else: ""
 
 // Returns the three-letter English weekday abbreviation for `0..=6` (`0` = Sunday, or `""` if out of range).
-bind weekday_abbr = fn(w: int) string:
+const weekday_abbr = fn(w: int) string:
 	if(w == 0): "Sun"
 	else if(w == 1): "Mon"
 	else if(w == 2): "Tue"
@@ -244,7 +284,7 @@ bind weekday_abbr = fn(w: int) string:
 	else: ""
 
 // Returns the full English weekday name for `0..=6` (`0` = Sunday, or `""` if out of range).
-bind weekday_full = fn(w: int) string:
+const weekday_full = fn(w: int) string:
 	if(w == 0): "Sunday"
 	else if(w == 1): "Monday"
 	else if(w == 2): "Tuesday"
@@ -255,7 +295,7 @@ bind weekday_full = fn(w: int) string:
 	else: ""
 
 // Formats a UTC timezone offset in seconds as `+HH:MM` (when `with_colon` is `true`) or `+HHMM`.
-bind format_tz_offset = fn(offset_secs: int, with_colon: bool) string: {
+const format_tz_offset = fn(offset_secs: int, with_colon: bool) string: {
 	let is_neg = offset_secs < 0
 	let total_mins = (if(is_neg): -offset_secs else: offset_secs) / 60
 	let hours = total_mins / 60
@@ -280,6 +320,9 @@ bind format_tz_offset = fn(offset_secs: int, with_colon: bool) string: {
 // let dt = DateTime.must_new(2026, 1, 15, 9, 30, 0, false)
 // assert(dt.to_date_only() == "2026-01-15")
 // ```
+//
+// Implements [`Equatable`], [`Comparable`], and [`Hashable`] by instant: values in different
+// zones that name the same moment are equal.
 @derive(Copyable)
 define DateTime struct [
 	// Full calendar year (e.g. `2026`).
@@ -310,7 +353,7 @@ define DateTime struct [
 	is_local: bool,
 ]
 
-bind _days_from_civil = fn(y: int, m: int, d: int) int: {
+const _days_from_civil = fn(y: int, m: int, d: int) int: {
 	let yr = if(m <= 2): y - 1 else: y
 	let era = if(yr >= 0): yr / 400 else: (yr - 399) / 400
 	let yoe = yr - era * 400
@@ -321,7 +364,7 @@ bind _days_from_civil = fn(y: int, m: int, d: int) int: {
 }
 
 // Floor division for positive `d`: rounds toward negative infinity so `n - q * d` is in `0..d`.
-bind _floor_div = fn(n: int, d: int) int: {
+const _floor_div = fn(n: int, d: int) int: {
 	let q = n / d
 	if(n % d < 0): q - 1 else: q
 }
@@ -341,7 +384,7 @@ bind _local_zone_name = fn(epoch_sec: int, off: int) string: {
 }
 
 // Builds a [`DateTime`] for `epoch_sec` (+ `nano`) viewed at a fixed UTC offset `off` with zone label `zone`.
-bind _build_datetime = fn(epoch_sec: int, nano: int, off: int, zone: own string, is_local: bool) DateTime: {
+const _build_datetime = fn(epoch_sec: int, nano: int, off: int, zone: own string, is_local: bool) DateTime: {
 	let adj_sec = epoch_sec + off
 	let days = if(adj_sec >= 0): adj_sec / 86400 else: (adj_sec - 86399) / 86400
 	let rem_sec = adj_sec - days * 86400
@@ -398,11 +441,8 @@ bind DateTime.now_local = fn() DateTime: {
 }
 
 // Constructs a [`DateTime`] from Unix epoch seconds, in local time when `is_local` is `true` or UTC otherwise.
-bind DateTime.from_unix_secs = fn(secs: int, is_local: bool) DateTime: _build_datetime_from_epoch(
-	secs,
-	0,
-	is_local,
-)
+bind DateTime.from_unix_secs = fn(secs: int, is_local: bool) DateTime:
+	_build_datetime_from_epoch(secs, 0, is_local)
 
 // Constructs a [`DateTime`] from Unix epoch milliseconds, preserving millisecond sub-second precision.
 bind DateTime.from_unix_millis = fn(ms: int, is_local: bool) DateTime: {
@@ -419,14 +459,14 @@ bind DateTime.from_unix_nanos = fn(nanos: int, is_local: bool) DateTime: {
 }
 
 // Smallest and largest years accepted by [`DateTime.new`] / [`DateTime.must_new`].
-bind MIN_YEAR: int = -999999
-bind MAX_YEAR: int = 999999
+const MIN_YEAR: int = -999999
+const MAX_YEAR: int = 999999
 
 // Reports whether `year` is a Gregorian leap year.
-bind is_leap_year = fn(year: int) bool: (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+const is_leap_year = fn(year: int) bool: (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
 
 // Returns the number of days in `month` (`1..=12`) of `year`, or `0` for an invalid month.
-bind days_in_month = fn(year: int, month: int) int:
+const days_in_month = fn(year: int, month: int) int:
 	if(month == 2):
 		if(is_leap_year(year)): 29 else: 28
 	else if(month == 4 or month == 6 or month == 9 or month == 11): 30
@@ -434,7 +474,7 @@ bind days_in_month = fn(year: int, month: int) int:
 	else: 0
 
 // Returns a description of the first out-of-range civil component, or `none` if all are valid.
-bind _civil_error = fn(year: int, month: int, day: int, hour: int, minute: int, second: int) ?string:
+const _civil_error = fn(year: int, month: int, day: int, hour: int, minute: int, second: int) ?string:
 	if(year < MIN_YEAR or year > MAX_YEAR): "year $year out of range $MIN_YEAR..=$MAX_YEAR"
 	else if(month < 1 or month > 12): "month $month out of range 1..=12"
 	else if(day < 1 or day > days_in_month(year, month)): "day $day out of range 1..=${days_in_month(
@@ -463,14 +503,18 @@ bind DateTime.new = fn(
 	let err? = _civil_error(year, month, day, hour, minute, second)
 	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
 	let utc_sec = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
-	let off = if(is_local): _query_local_tz(utc_sec).offset else: 0
+	let off = if(is_local): {
+		let off1 = _query_local_tz(utc_sec).offset
+		_query_local_tz(utc_sec - off1).offset
+	} else: 0
 	let sec = utc_sec - off
 	value(_build_datetime_from_epoch(sec, 0, is_local))
 }
 
 // Constructs a [`DateTime`] from civil date/time components in UTC (`is_local == false`) or local time.
 //
-// Panics if any component is out of range; use [`DateTime.new`] to handle invalid input.
+// # Panics
+// If any component is out of range; use [`DateTime.new`] to handle invalid input.
 bind DateTime.must_new = fn(
 	year: int,
 	month: int,
@@ -486,105 +530,105 @@ bind DateTime.must_new = fn(
 }
 
 // Reports whether `self.year` is a Gregorian leap year.
-bind DateTime.is_leap_year = fn(self) bool: is_leap_year(self.year)
+const DateTime.is_leap_year = fn(self) bool: is_leap_year(self.year)
 
 // -----------------------------------------------------------------------------
 // Time Format Constants (Mirroring Go Reference Formats & Standard Conventions)
 // -----------------------------------------------------------------------------
 
 // Go reference layout constant (`"01/02 03:04:05PM '06 -0700"`).
-bind LAYOUT = "01/02 03:04:05PM '06 -0700"
+const LAYOUT = "01/02 03:04:05PM '06 -0700"
 
 // ANSI C date-time layout for [`DateTime.format_go`].
-bind ANSIC = "Mon Jan _2 15:04:05 2006"
+const ANSIC = "Mon Jan _2 15:04:05 2006"
 
 // Unix `date(1)` layout for [`DateTime.format_go`].
-bind UNIX_DATE = "Mon Jan _2 15:04:05 MST 2006"
+const UNIX_DATE = "Mon Jan _2 15:04:05 MST 2006"
 
 // Ruby date-time layout for [`DateTime.format_go`].
-bind RUBY_DATE = "Mon Jan 02 15:04:05 -0700 2006"
+const RUBY_DATE = "Mon Jan 02 15:04:05 -0700 2006"
 
 // RFC 822 date-time layout with named timezone.
-bind RFC822 = "02 Jan 06 15:04 MST"
+const RFC822 = "02 Jan 06 15:04 MST"
 
 // RFC 822 date-time layout with numeric timezone offset.
-bind RFC822Z = "02 Jan 06 15:04 -0700"
+const RFC822Z = "02 Jan 06 15:04 -0700"
 
 // RFC 850 verbose date-time layout.
-bind RFC850 = "Monday, 02-Jan-06 15:04:05 MST"
+const RFC850 = "Monday, 02-Jan-06 15:04:05 MST"
 
 // RFC 1123 HTTP date layout with named timezone.
-bind RFC1123 = "Mon, 02 Jan 2006 15:04:05 MST"
+const RFC1123 = "Mon, 02 Jan 2006 15:04:05 MST"
 
 // RFC 1123 HTTP date layout with numeric offset.
-bind RFC1123Z = "Mon, 02 Jan 2006 15:04:05 -0700"
+const RFC1123Z = "Mon, 02 Jan 2006 15:04:05 -0700"
 
 // RFC 3339 / ISO-8601 date-time layout (`Z07:00`).
-bind RFC3339 = "2006-01-02T15:04:05Z07:00"
+const RFC3339 = "2006-01-02T15:04:05Z07:00"
 
 // RFC 3339 date-time layout including nanoseconds.
-bind RFC3339_NANO = "2006-01-02T15:04:05.999999999Z07:00"
+const RFC3339_NANO = "2006-01-02T15:04:05.999999999Z07:00"
 
 // Short 12-hour clock layout (`"3:04PM"`).
-bind KITCHEN = "3:04PM"
+const KITCHEN = "3:04PM"
 
 // Syslog-style short timestamp layout (`"Jan _2 15:04:05"`).
-bind STAMP = "Jan _2 15:04:05"
+const STAMP = "Jan _2 15:04:05"
 
 // Syslog timestamp layout with milliseconds.
-bind STAMP_MILLI = "Jan _2 15:04:05.000"
+const STAMP_MILLI = "Jan _2 15:04:05.000"
 
 // Syslog timestamp layout with microseconds.
-bind STAMP_MICRO = "Jan _2 15:04:05.000000"
+const STAMP_MICRO = "Jan _2 15:04:05.000000"
 
 // Syslog timestamp layout with nanoseconds.
-bind STAMP_NANO = "Jan _2 15:04:05.000000000"
+const STAMP_NANO = "Jan _2 15:04:05.000000000"
 
 // Common SQL / log timestamp layout (`"2006-01-02 15:04:05"`).
-bind DATETIME_FORMAT = "2006-01-02 15:04:05"
+const DATETIME_FORMAT = "2006-01-02 15:04:05"
 
 // Calendar date layout (`"2006-01-02"`).
-bind DATE_ONLY = "2006-01-02"
+const DATE_ONLY = "2006-01-02"
 
 // Wall clock time-of-day layout (`"15:04:05"`).
-bind TIME_ONLY = "15:04:05"
+const TIME_ONLY = "15:04:05"
 
 // ISO-8601 date-time layout (`"2006-01-02T15:04:05Z07:00"`).
-bind ISO8601 = "2006-01-02T15:04:05Z07:00"
+const ISO8601 = "2006-01-02T15:04:05Z07:00"
 
 // RFC 2822 email timestamp layout (`"Mon, 02 Jan 2006 15:04:05 -0700"`).
-bind RFC2822 = "Mon, 02 Jan 2006 15:04:05 -0700"
+const RFC2822 = "Mon, 02 Jan 2006 15:04:05 -0700"
 
 // C `strftime`-style ISO-8601 UTC format constant (`"%Y-%m-%dT%H:%M:%SZ"`).
-bind C_FMT_ISO8601 = "%Y-%m-%dT%H:%M:%SZ"
+const C_FMT_ISO8601 = "%Y-%m-%dT%H:%M:%SZ"
 
 // C `strftime`-style date-time format constant (`"%Y-%m-%d %H:%M:%S"`).
-bind C_FMT_DATETIME = "%Y-%m-%d %H:%M:%S"
+const C_FMT_DATETIME = "%Y-%m-%d %H:%M:%S"
 
 // C `strftime`-style date-only format constant (`"%Y-%m-%d"`).
-bind C_FMT_DATE_ONLY = "%Y-%m-%d"
+const C_FMT_DATE_ONLY = "%Y-%m-%d"
 
 // C `strftime`-style time-only format constant (`"%H:%M:%S"`).
-bind C_FMT_TIME_ONLY = "%H:%M:%S"
+const C_FMT_TIME_ONLY = "%H:%M:%S"
 
 // C `strftime`-style RFC 2822 format constant.
-bind C_FMT_RFC2822 = "%a, %d %b %Y %H:%M:%S %z"
+const C_FMT_RFC2822 = "%a, %d %b %Y %H:%M:%S %z"
 
 // C `strftime`-style ANSI C format constant.
-bind C_FMT_ANSIC = "%a %b %e %H:%M:%S %Y"
+const C_FMT_ANSIC = "%a %b %e %H:%M:%S %Y"
 
 // C `strftime`-style 12-hour kitchen clock format constant.
-bind C_FMT_KITCHEN = "%I:%M %p"
+const C_FMT_KITCHEN = "%I:%M %p"
 
 // C `strftime`-style 12-hour clock with seconds format constant.
-bind C_FMT_12HOUR = "%I:%M:%S %p"
+const C_FMT_12HOUR = "%I:%M:%S %p"
 
 // -----------------------------------------------------------------------------
 // Standard 1: C / POSIX / strftime Format Standard (`%` specifiers)
 // -----------------------------------------------------------------------------
 
 // Formats this [`DateTime`] using C/POSIX `strftime` `%` format specifiers (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%L`, `%f`, `%p`, `%P`, `%z`, `%Z`, `%a`, `%A`, `%b`, `%B`, `%F`, `%T`, `%R`).
-bind DateTime.format = fn(self, pattern: string) string: {
+const DateTime.format = fn(self, pattern: string) string: {
 	let out = ""
 	let n = pattern.len()
 	let i = 0
@@ -597,7 +641,7 @@ bind DateTime.format = fn(self, pattern: string) string: {
 				out.push(strfmt.pad_int_zeros(self.year, 4))
 				i += 2
 			} else if(spec == "y"): {
-				out.push(strfmt.pad_int_zeros(self.year % 100, 2))
+				out.push(strfmt.pad_int_zeros(abs(self.year) % 100, 2))
 				i += 2
 			} else if(spec == "m"): {
 				out.push(strfmt.pad_int_zeros(self.month, 2))
@@ -696,7 +740,7 @@ bind DateTime.format = fn(self, pattern: string) string: {
 // Returns the length of a Go fractional-second token (`.000`, `.999`, `,000`, ...) starting at
 // `layout[i]`, counting the repeated `0`/`9` digits, or `0` if none starts there. Like Go, the
 // run must not be followed by another digit.
-bind _frac_run_len = fn(layout: string, i: int) int: {
+const _frac_run_len = fn(layout: string, i: int) int: {
 	let n = layout.len()
 	if(i + 1 >= n): func <- 0
 	let sep = layout.byte_at(i)
@@ -712,7 +756,7 @@ bind _frac_run_len = fn(layout: string, i: int) int: {
 // Formats `nanos` as a fractional-second suffix with `digits` digits (capped at 9) after `sep`.
 // When `trim` is `true` (Go `.999`), trailing zeros are removed and an all-zero fraction is omitted
 // entirely, including `sep`.
-bind _format_frac = fn(nanos: int, digits: int, trim: bool, sep: string) string: {
+const _format_frac = fn(nanos: int, digits: int, trim: bool, sep: string) string: {
 	let width = if(digits > 9): 9 else: digits
 	let frac = strfmt.pad_int_zeros(nanos, 9)[0..width].to_string()
 	if(trim): {
@@ -728,7 +772,7 @@ bind _format_frac = fn(nanos: int, digits: int, trim: bool, sep: string) string:
 //
 // Fractional seconds use Go semantics: `.000`/`,000` print exactly that many digits, while
 // `.999`/`,999` drop trailing zeros and omit the fraction (and separator) when it is zero.
-bind DateTime.format_go = fn(self, layout: string) string: {
+const DateTime.format_go = fn(self, layout: string) string: {
 	let out = ""
 	let n = layout.len()
 	let i = 0
@@ -751,7 +795,7 @@ bind DateTime.format_go = fn(self, layout: string) string: {
 			out.push(strfmt.pad_int_zeros(self.year, 4))
 			i += 4
 		} else if(rem.starts_with("06")): {
-			out.push(strfmt.pad_int_zeros(self.year % 100, 2))
+			out.push(strfmt.pad_int_zeros(abs(self.year) % 100, 2))
 			i += 2
 		} else if(rem.starts_with("01")): {
 			out.push(strfmt.pad_int_zeros(self.month, 2))
@@ -844,7 +888,7 @@ bind DateTime.format_go = fn(self, layout: string) string: {
 // -----------------------------------------------------------------------------
 
 // Formats this [`DateTime`] using the Go reference [`LAYOUT`] convention (`"MM/DD hh:mm:ssAM 'YY ±HHMM"`).
-bind DateTime.to_layout = fn(self) string: {
+const DateTime.to_layout = fn(self) string: {
 	let mo = strfmt.pad_int_zeros(self.month, 2)
 	let dy = strfmt.pad_int_zeros(self.day, 2)
 	let h12 = if(self.hour == 0): 12
@@ -854,13 +898,13 @@ bind DateTime.to_layout = fn(self) string: {
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let sc = strfmt.pad_int_zeros(self.second, 2)
 	let ampm = if(self.hour < 12): "AM" else: "PM"
-	let yr = strfmt.pad_int_zeros(self.year % 100, 2)
+	let yr = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let tz = format_tz_offset(self.offset_secs, false)
 	"$mo/$dy $hr:$mi:$sc$ampm '$yr $tz"
 }
 
 // Formats this [`DateTime`] in [`ANSIC`] layout (`"Mon Jan _2 15:04:05 2006"`).
-bind DateTime.to_ansic = fn(self) string: {
+const DateTime.to_ansic = fn(self) string: {
 	let w = weekday_abbr(self.weekday)
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
@@ -872,7 +916,7 @@ bind DateTime.to_ansic = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`UNIX_DATE`] layout with timezone label.
-bind DateTime.to_unix_date = fn(self) string: {
+const DateTime.to_unix_date = fn(self) string: {
 	let w = weekday_abbr(self.weekday)
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
@@ -884,7 +928,7 @@ bind DateTime.to_unix_date = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RUBY_DATE`] layout with numeric timezone offset.
-bind DateTime.to_ruby_date = fn(self) string: {
+const DateTime.to_ruby_date = fn(self) string: {
 	let w = weekday_abbr(self.weekday)
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_zeros(self.day, 2)
@@ -897,20 +941,20 @@ bind DateTime.to_ruby_date = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RFC822`] layout with timezone label.
-bind DateTime.to_rfc822 = fn(self) string: {
+const DateTime.to_rfc822 = fn(self) string: {
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	"$d $m $y $h:$mi ${self.zone_name}"
 }
 
 // Formats this [`DateTime`] in [`RFC822Z`] layout with numeric timezone offset.
-bind DateTime.to_rfc822z = fn(self) string: {
+const DateTime.to_rfc822z = fn(self) string: {
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let tz = format_tz_offset(self.offset_secs, false)
@@ -918,11 +962,11 @@ bind DateTime.to_rfc822z = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RFC850`] layout with full weekday name.
-bind DateTime.to_rfc850 = fn(self) string: {
+const DateTime.to_rfc850 = fn(self) string: {
 	let w = weekday_full(self.weekday)
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
-	let y = strfmt.pad_int_zeros(self.year % 100, 2)
+	let y = strfmt.pad_int_zeros(abs(self.year) % 100, 2)
 	let h = strfmt.pad_int_zeros(self.hour, 2)
 	let mi = strfmt.pad_int_zeros(self.minute, 2)
 	let s = strfmt.pad_int_zeros(self.second, 2)
@@ -930,7 +974,7 @@ bind DateTime.to_rfc850 = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RFC1123`] HTTP header layout with timezone label.
-bind DateTime.to_rfc1123 = fn(self) string: {
+const DateTime.to_rfc1123 = fn(self) string: {
 	let w = weekday_abbr(self.weekday)
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
@@ -942,7 +986,7 @@ bind DateTime.to_rfc1123 = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RFC1123Z`] layout with numeric timezone offset.
-bind DateTime.to_rfc1123z = fn(self) string: {
+const DateTime.to_rfc1123z = fn(self) string: {
 	let w = weekday_abbr(self.weekday)
 	let d = strfmt.pad_int_zeros(self.day, 2)
 	let m = month_abbr(self.month)
@@ -955,7 +999,7 @@ bind DateTime.to_rfc1123z = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`RFC3339`] / [`ISO8601`] layout (`"2006-01-02T15:04:05Z07:00"`).
-bind DateTime.to_rfc3339 = fn(self) string: {
+const DateTime.to_rfc3339 = fn(self) string: {
 	let d = "${strfmt.pad_int_zeros(self.year, 4)}-${strfmt.pad_int_zeros(self.month, 2)}-${strfmt.pad_int_zeros(
 		self.day,
 		2,
@@ -968,12 +1012,13 @@ bind DateTime.to_rfc3339 = fn(self) string: {
 	"${d}T$tm$tz"
 }
 
-// Alias for [`DateTime.to_rfc3339`].
-bind DateTime.to_iso = fn(self) string: self.to_rfc3339()
+// Deprecated: use [`DateTime.to_rfc3339`].
+@deprecated("use DateTime.to_rfc3339")
+const DateTime.to_iso = fn(self) string: self.to_rfc3339()
 
 // Formats this [`DateTime`] in [`RFC3339_NANO`] layout, with up to 9 fractional digits and
 // trailing zeros removed (the fraction is omitted when it is zero), matching Go.
-bind DateTime.to_rfc3339_nano = fn(self) string: {
+const DateTime.to_rfc3339_nano = fn(self) string: {
 	let d = "${strfmt.pad_int_zeros(self.year, 4)}-${strfmt.pad_int_zeros(self.month, 2)}-${strfmt.pad_int_zeros(
 		self.day,
 		2,
@@ -988,7 +1033,7 @@ bind DateTime.to_rfc3339_nano = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in 12-hour [`KITCHEN`] clock format (`"3:04PM"`).
-bind DateTime.to_kitchen = fn(self) string: {
+const DateTime.to_kitchen = fn(self) string: {
 	let h12 = if(self.hour == 0): 12
 	else if(self.hour > 12): self.hour - 12
 	else: self.hour
@@ -998,7 +1043,7 @@ bind DateTime.to_kitchen = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`STAMP`] layout (`"Jan _2 15:04:05"`).
-bind DateTime.to_stamp = fn(self) string: {
+const DateTime.to_stamp = fn(self) string: {
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
 	let tm = "${strfmt.pad_int_zeros(self.hour, 2)}:${strfmt.pad_int_zeros(self.minute, 2)}:${strfmt.pad_int_zeros(
@@ -1009,7 +1054,7 @@ bind DateTime.to_stamp = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`STAMP_MILLI`] layout with millisecond precision.
-bind DateTime.to_stamp_milli = fn(self) string: {
+const DateTime.to_stamp_milli = fn(self) string: {
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
 	let ms = strfmt.pad_int_zeros(self.nanosecond / 1000000, 3)
@@ -1021,7 +1066,7 @@ bind DateTime.to_stamp_milli = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`STAMP_MICRO`] layout with microsecond precision.
-bind DateTime.to_stamp_micro = fn(self) string: {
+const DateTime.to_stamp_micro = fn(self) string: {
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
 	let us = strfmt.pad_int_zeros(self.nanosecond / 1000, 6)
@@ -1033,7 +1078,7 @@ bind DateTime.to_stamp_micro = fn(self) string: {
 }
 
 // Formats this [`DateTime`] in [`STAMP_NANO`] layout with nanosecond precision.
-bind DateTime.to_stamp_nano = fn(self) string: {
+const DateTime.to_stamp_nano = fn(self) string: {
 	let m = month_abbr(self.month)
 	let d = strfmt.pad_int_spaces(self.day, 2)
 	let ns = strfmt.pad_int_zeros(self.nanosecond, 9)
@@ -1045,7 +1090,7 @@ bind DateTime.to_stamp_nano = fn(self) string: {
 }
 
 // Formats this [`DateTime`] as `"YYYY-MM-DD HH:MM:SS"`.
-bind DateTime.to_datetime_string = fn(self) string: {
+const DateTime.to_datetime_string = fn(self) string: {
 	let d = "${strfmt.pad_int_zeros(self.year, 4)}-${strfmt.pad_int_zeros(self.month, 2)}-${strfmt.pad_int_zeros(
 		self.day,
 		2,
@@ -1058,28 +1103,48 @@ bind DateTime.to_datetime_string = fn(self) string: {
 }
 
 // Returns the default string representation ([`DateTime.to_datetime_string`]).
-bind DateTime.to_string = fn(self) string: self.to_datetime_string()
+const DateTime.to_string = fn(self) string: self.to_datetime_string()
 
 // Formats only the calendar date portion as `"YYYY-MM-DD"`.
-bind DateTime.to_date_only = fn(self) string: "${strfmt.pad_int_zeros(self.year, 4)}-${strfmt.pad_int_zeros(
+const DateTime.to_date_only = fn(self) string: "${strfmt.pad_int_zeros(self.year, 4)}-${strfmt.pad_int_zeros(
 	self.month,
 	2,
 )}-${strfmt.pad_int_zeros(self.day, 2)}"
 
-// Alias for [`DateTime.to_date_only`].
-bind DateTime.to_date_string = fn(self) string: self.to_date_only()
+// Deprecated: use [`DateTime.to_date_only`].
+@deprecated("use DateTime.to_date_only")
+const DateTime.to_date_string = fn(self) string: self.to_date_only()
 
 // Formats only the wall-clock time portion as `"HH:MM:SS"`.
-bind DateTime.to_time_only = fn(self) string: "${strfmt.pad_int_zeros(self.hour, 2)}:${strfmt.pad_int_zeros(
+const DateTime.to_time_only = fn(self) string: "${strfmt.pad_int_zeros(self.hour, 2)}:${strfmt.pad_int_zeros(
 	self.minute,
 	2,
 )}:${strfmt.pad_int_zeros(self.second, 2)}"
 
-// Alias for [`DateTime.to_time_only`].
-bind DateTime.to_time_string = fn(self) string: self.to_time_only()
+// Deprecated: use [`DateTime.to_time_only`].
+@deprecated("use DateTime.to_time_only")
+const DateTime.to_time_string = fn(self) string: self.to_time_only()
 
-// Formats this [`DateTime`] in [`RFC2822`] email layout (`"Mon, 02 Jan 2006 15:04:05 -0700"`).
-bind DateTime.to_rfc2822 = fn(self) string: self.to_rfc1123z()
+// Deprecated: use [`DateTime.to_rfc1123z`].
+@deprecated("use DateTime.to_rfc1123z")
+const DateTime.to_rfc2822 = fn(self) string: self.to_rfc1123z()
+
+// Reports whether `self` and `other` are the same instant (satisfies [`Equatable`]). The zone is
+// ignored: 12:00 UTC equals 13:00 at offset +01:00.
+const DateTime.eq = fn(self, other: DateTime) bool:
+	self.unix_secs == other.unix_secs and self.nanosecond == other.nanosecond
+
+// Orders by instant, earlier first (satisfies [`Comparable`]), ignoring the zone like
+// [`DateTime.eq`].
+const DateTime.cmp = fn(self, other: DateTime) int: {
+	if(self.unix_secs != other.unix_secs): func <- if(self.unix_secs < other.unix_secs): -1 else: 1
+	if(self.nanosecond == other.nanosecond): 0
+	else if(self.nanosecond < other.nanosecond): -1
+	else: 1
+}
+
+// Hashes the instant (satisfies [`Hashable`]); equal [`DateTime`]s in different zones hash alike.
+const DateTime.hash = fn(self) u64: self.unix_secs.hash() * u64(31) ^ self.nanosecond.hash()
 
 // Returns `self` shifted by `dsec` seconds plus `dnano` nanoseconds (`|dnano| < 1e9`), keeping
 // the same zone semantics (host local time, UTC, or the parsed fixed offset).
@@ -1113,7 +1178,7 @@ bind DateTime.sub_duration = fn(self, d: Duration) DateTime: {
 
 // Computes the signed elapsed [`Duration`] `self - other`, or `none` if it does not fit in a
 // [`Duration`] (about ±292 years).
-bind DateTime.diff = fn(self, other: DateTime) ?Duration: {
+const DateTime.diff = fn(self, other: DateTime) ?Duration: {
 	let secs = self.unix_secs - other.unix_secs
 	let ns = self.nanosecond - other.nanosecond
 	let max_secs = 9223372036
@@ -1129,7 +1194,7 @@ bind DateTime.diff = fn(self, other: DateTime) ?Duration: {
 //
 // Saturates to the minimum/maximum [`Duration`] when the span exceeds about ±292 years; use
 // [`DateTime.diff`] to detect that case.
-bind DateTime.diff_saturating = fn(self, other: DateTime) Duration: {
+const DateTime.diff_saturating = fn(self, other: DateTime) Duration: {
 	let d? = self.diff(other)
 	if(d? as d): func <- d
 	if(self.unix_secs > other.unix_secs): Duration[nanos: 9223372036854775807]
@@ -1141,7 +1206,7 @@ bind DateTime.diff_saturating = fn(self, other: DateTime) Duration: {
 // -----------------------------------------------------------------------------
 
 // Parses exactly `count` ASCII digits at `s[start..start + count]`, or returns `none`.
-bind _parse_digits = fn(s: string, start: int, count: int) ?int: {
+const _parse_digits = fn(s: string, start: int, count: int) ?int: {
 	if(start < 0 or start + count > s.len()): func <- none
 	let v = 0
 	for(i in start..start + count): {
@@ -1159,7 +1224,7 @@ bind _parse_digits = fn(s: string, start: int, count: int) ?int: {
 // optional zone designator: `Z`/`z`, `±HH:MM`, `±HHMM`, or `±HH`. Times without a zone are UTC.
 // Times with a non-zero offset keep that fixed offset (`offset_secs`, zone label `"+0530"`).
 // Out-of-range components (e.g. month 13, `25:00`, offset `+24:00`) are rejected.
-bind string.to_datetime = fn(self) ?DateTime: {
+const string.to_datetime = fn(self) ?DateTime: {
 	let s = self.trim()
 	let n = s.len()
 	if(n < 10 or s.byte_at(4) != u8(45) or s.byte_at(7) != u8(45)): func <- none
@@ -1228,6 +1293,404 @@ bind string.to_datetime = fn(self) ?DateTime: {
 }
 
 // -----------------------------------------------------------------------------
+// Layout-Based Parsing (`DateTime.parse` for strftime, `DateTime.parse_go` for Go layouts)
+// -----------------------------------------------------------------------------
+
+// Cursor and collected fields while parsing `text` against a layout.
+define _DtParse struct [
+	text: string,
+	pos: int,
+	year: int,
+	month: int,
+	day: int,
+	hour: int,
+	minute: int,
+	second: int,
+	nano: int,
+	off: int,
+	// `-1` when no AM/PM marker was parsed, `0` for AM, `1` for PM.
+	pm: int,
+	hour12: bool,
+	err: string,
+]
+
+const _DtParse.new = fn(text: string) _DtParse: _DtParse[
+	text: text.copy(),
+	pos: 0,
+	year: 1970,
+	month: 1,
+	day: 1,
+	hour: 0,
+	minute: 0,
+	second: 0,
+	nano: 0,
+	off: 0,
+	pm: -1,
+	hour12: false,
+	err: "",
+]
+
+// Records the first error; later errors are ignored.
+const _DtParse.fail = fn(&self, msg: string):
+	if(self.err.is_empty()): self.err = "$msg at byte ${self.pos} of \"${self.text}\""
+
+const _DtParse.digit_at = fn(self, i: int) bool:
+	i < self.text.len() and self.text.byte_at(i) >= u8(48) and self.text.byte_at(i) <= u8(57)
+
+// Reads between `min_d` and `max_d` ASCII digits.
+const _DtParse.num = fn(&self, min_d: int, max_d: int, what: string) int: {
+	let v = 0
+	let d = 0
+	for(d < max_d and self.digit_at(self.pos)): {
+		v = v * 10 + int(self.text.byte_at(self.pos)) - 48
+		d += 1
+		self.pos += 1
+	}
+	if(d < min_d): self.fail("expected $what")
+	v
+}
+
+// Reads a day padded with one leading space or zero (`_2`, `%e`).
+const _DtParse.space_num = fn(&self, what: string) int: {
+	if(self.pos < self.text.len() and self.text.byte_at(self.pos) == u8(32)): self.pos += 1
+	self.num(1, 2, what)
+}
+
+// Expects `lit` at the cursor.
+const _DtParse.lit = fn(&self, lit: string):
+	if(self.text[self.pos..self.text.len()].starts_with(lit)): self.pos += lit.len()
+	else: self.fail("expected \"$lit\"")
+
+// Matches a month (`weekday == false`) or weekday name, full or abbreviated, returning its
+// number (month `1..=12`, weekday `0..=6`).
+const _DtParse.name = fn(&self, full: bool, weekday: bool) int: {
+	let rem = self.text[self.pos..self.text.len()].to_string()
+	let count = if(weekday): 7 else: 12
+	for(k in 0..count): {
+		let idx = if(weekday): k else: k + 1
+		let nm = if(weekday and full): weekday_full(idx)
+		else if(weekday): weekday_abbr(idx)
+		else if(full): month_full(idx)
+		else: month_abbr(idx)
+		if(rem.starts_with(nm)): {
+			self.pos += nm.len()
+			func <- idx
+		}
+	}
+	self.fail(if(weekday): "expected a weekday name" else: "expected a month name")
+	0
+}
+
+// Reads `AM`/`PM` (`upper`) or `am`/`pm`.
+const _DtParse.ampm = fn(&self, upper: bool): {
+	let am = if(upper): "AM" else: "am"
+	let pm = if(upper): "PM" else: "pm"
+	let rem = self.text[self.pos..self.text.len()].to_string()
+	if(rem.starts_with(am)): self.pm = 0
+	else if(rem.starts_with(pm)): self.pm = 1
+	else: {
+		self.fail("expected $am or $pm")
+		func <-
+	}
+	self.pos += 2
+}
+
+// Reads a fraction of a second after its separator: exactly `digits` digits, or 1+ digits
+// when `digits == 0`. Digits past nanoseconds are truncated.
+const _DtParse.frac = fn(&self, digits: int): {
+	let d = 0
+	let scale = 100000000
+	let nano = 0
+	for(self.digit_at(self.pos) and (digits == 0 or d < digits)): {
+		if(d < 9): {
+			nano += (int(self.text.byte_at(self.pos)) - 48) * scale
+			scale /= 10
+		}
+		d += 1
+		self.pos += 1
+	}
+	if(d == 0 or (digits > 0 and d != digits)): self.fail("expected fractional seconds")
+	self.nano = nano
+}
+
+// Reads a UTC offset: `Z`/`z` when `allow_z`, else `±HH`, `±HHMM`, or `±HH:MM`. `colon` is
+// `0` (hours only), `1` (`HHMM`), or `2` (`HH:MM`); `-1` accepts any of them.
+const _DtParse.offset = fn(&self, allow_z: bool, colon: int): {
+	let n = self.text.len()
+	if(self.pos >= n): {
+		self.fail("expected a UTC offset")
+		func <-
+	}
+	let sign = self.text.byte_at(self.pos)
+	if(allow_z and (sign == u8(90) or sign == u8(122))): {
+		self.pos += 1
+		self.off = 0
+		func <-
+	}
+	if(sign != u8(43) and sign != u8(45)): {
+		self.fail("expected a UTC offset")
+		func <-
+	}
+	self.pos += 1
+	let oh = self.num(2, 2, "offset hours")
+	let om = 0
+	let has_colon = self.pos < n and self.text.byte_at(self.pos) == u8(58)
+	if(colon == 2 or (colon == -1 and has_colon)): {
+		self.lit(":")
+		om = self.num(2, 2, "offset minutes")
+	} else if(colon == 1 or (colon == -1 and self.digit_at(self.pos))):
+		om = self.num(2, 2, "offset minutes")
+	if(oh > 23 or om > 59): self.fail("UTC offset out of range")
+	self.off = oh * 3600 + om * 60
+	if(sign == u8(45)): self.off = -self.off
+}
+
+// Reads a zone abbreviation (letters only). `UTC`, `GMT` and `Z` mean offset zero; like Go,
+// any other abbreviation is accepted and also treated as offset zero.
+const _DtParse.zone_name = fn(&self): {
+	let start = self.pos
+	let n = self.text.len()
+	for(self.pos < n): {
+		let b = self.text.byte_at(self.pos)
+		if(not ((b >= u8(65) and b <= u8(90)) or (b >= u8(97) and b <= u8(122)))): func <-
+		self.pos += 1
+	}
+	if(self.pos == start): self.fail("expected a zone abbreviation")
+}
+
+// Two-digit years follow POSIX and Go: `69..=99` are 1969..1999, `00..=68` are 2000..2068.
+const _two_digit_year = fn(yy: int) int:
+	if(yy >= 69): 1900 + yy else: 2000 + yy
+
+// Validates the collected fields and builds the [`DateTime`].
+const _DtParse.finish = fn(self) Result[DateTime]: {
+	if(not self.err.is_empty()): func <- err(Error.coded("parse_datetime", self.err.copy()))
+	if(self.pos != self.text.len()): func <- err(
+		Error.coded(
+			"parse_datetime",
+			"unexpected trailing text at byte ${self.pos} of \"${self.text}\"",
+		)
+	)
+	let hour = self.hour
+	if(self.hour12): {
+		if(hour < 1 or hour > 12): func <- err(
+			Error.coded("parse_datetime", "12-hour clock hour $hour out of range 1..=12")
+		)
+		if(self.pm == 1 and hour < 12): hour += 12
+		if(self.pm == 0 and hour == 12): hour = 0
+	} else if(self.pm == 1 and hour < 12): hour += 12
+	let err? = _civil_error(self.year, self.month, self.day, hour, self.minute, self.second)
+	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
+	let local_sec = _days_from_civil(self.year, self.month, self.day) * 86400 + hour * 3600 + self.minute * 60 + self.second
+	let zone = if(self.off == 0): "UTC" else: format_tz_offset(self.off, false)
+	value(_build_datetime(local_sec - self.off, self.nano, self.off, own zone, false))
+}
+
+// Parses `text` with C/POSIX `strftime` specifiers, the inverse of [`DateTime.format`].
+//
+// Supports `%Y %y %m %d %e %H %I %M %S %L %f %p %P %z %Z %a %A %b %h %B %F %T %R %%`; other
+// characters must match literally. Missing fields default to 1970-01-01 00:00:00 UTC. `%z`
+// accepts `Z`, `±HH`, `±HHMM`, or `±HH:MM`. Weekday names are checked for form but not
+// against the date. The result keeps the parsed fixed offset (UTC when none was given).
+//
+// # Errors
+// Fails with code `parse_datetime` when `text` does not match `pattern` or has trailing text,
+// and `invalid_datetime` when the fields are out of range (e.g. February 30).
+const DateTime.parse = fn(pattern: string, text: string) Result[DateTime]: {
+	let p = _DtParse.new(text)
+	let n = pattern.len()
+	let i = 0
+	for(i < n and p.err.is_empty()): {
+		let ch = pattern[i..i + 1]
+		if(ch != "%" or i + 1 >= n): {
+			p.lit(ch)
+			i += 1
+			next <-
+		}
+		let spec = pattern[i + 1..i + 2]
+		i += 2
+		if(spec == "Y"): p.year = p.num(4, 4, "4-digit year")
+		else if(spec == "y"): p.year = _two_digit_year(p.num(2, 2, "2-digit year"))
+		else if(spec == "m"): p.month = p.num(2, 2, "2-digit month")
+		else if(spec == "d"): p.day = p.num(2, 2, "2-digit day")
+		else if(spec == "e"): p.day = p.space_num("day")
+		else if(spec == "H"): p.hour = p.num(2, 2, "2-digit hour")
+		else if(spec == "I"): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.hour12 = true
+		} else if(spec == "M"): p.minute = p.num(2, 2, "2-digit minute")
+		else if(spec == "S"): p.second = p.num(2, 2, "2-digit second")
+		else if(spec == "L"): p.frac(3)
+		else if(spec == "f"): p.frac(6)
+		else if(spec == "p"): p.ampm(true)
+		else if(spec == "P"): p.ampm(false)
+		else if(spec == "z"): p.offset(true, -1)
+		else if(spec == "Z"): p.zone_name()
+		else if(spec == "a"): let _ = p.name(false, true)
+		else if(spec == "A"): let _ = p.name(true, true)
+		else if(spec == "b" or spec == "h"): p.month = p.name(false, false)
+		else if(spec == "B"): p.month = p.name(true, false)
+		else if(spec == "F"): {
+			p.year = p.num(4, 4, "4-digit year")
+			p.lit("-")
+			p.month = p.num(2, 2, "2-digit month")
+			p.lit("-")
+			p.day = p.num(2, 2, "2-digit day")
+		} else if(spec == "T" or spec == "R"): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.lit(":")
+			p.minute = p.num(2, 2, "2-digit minute")
+			if(spec == "T"): {
+				p.lit(":")
+				p.second = p.num(2, 2, "2-digit second")
+			}
+		} else if(spec == "%"): p.lit("%")
+		else: {
+			p.lit("%")
+			p.lit(spec)
+		}
+	}
+	p.finish()
+}
+
+// Parses `text` with a Go reference layout (`"2006-01-02T15:04:05Z07:00"`), the inverse of
+// [`DateTime.format_go`].
+//
+// Supports the tokens [`DateTime.format_go`] writes: `2006 06 01 1 Jan January 02 2 _2 15 03 3
+// 04 4 05 5 PM pm Mon Monday MST Z07:00 Z0700 Z07 -07:00 -0700 -07` and fractions `.000`/`,000`
+// (exactly that many digits) or `.999`/`,999` (optional, any length). As in Go, a fraction may
+// also follow the seconds in `text` when the layout has none. Other characters match literally.
+// Missing fields default to 1970-01-01 00:00:00 UTC.
+//
+// # Errors
+// Fails with code `parse_datetime` when `text` does not match `layout` or has trailing text,
+// and `invalid_datetime` when the fields are out of range.
+const DateTime.parse_go = fn(layout: string, text: string) Result[DateTime]: {
+	let p = _DtParse.new(text)
+	let n = layout.len()
+	let i = 0
+	for(i < n and p.err.is_empty()): {
+		let rem = layout[i..n].to_string()
+		if(rem.starts_with("January")): {
+			p.month = p.name(true, false)
+			i += 7
+		} else if(rem.starts_with("Jan")): {
+			p.month = p.name(false, false)
+			i += 3
+		} else if(rem.starts_with("Monday")): {
+			let _ = p.name(true, true)
+			i += 6
+		} else if(rem.starts_with("Mon")): {
+			let _ = p.name(false, true)
+			i += 3
+		} else if(rem.starts_with("2006")): {
+			p.year = p.num(4, 4, "4-digit year")
+			i += 4
+		} else if(rem.starts_with("06")): {
+			p.year = _two_digit_year(p.num(2, 2, "2-digit year"))
+			i += 2
+		} else if(rem.starts_with("01")): {
+			p.month = p.num(2, 2, "2-digit month")
+			i += 2
+		} else if(rem.starts_with("02")): {
+			p.day = p.num(2, 2, "2-digit day")
+			i += 2
+		} else if(rem.starts_with("_2")): {
+			p.day = p.space_num("day")
+			i += 2
+		} else if(rem.starts_with("15")): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			i += 2
+		} else if(rem.starts_with("03")): {
+			p.hour = p.num(2, 2, "2-digit hour")
+			p.hour12 = true
+			i += 2
+		} else if(rem.starts_with("04")): {
+			p.minute = p.num(2, 2, "2-digit minute")
+			i += 2
+		} else if(rem.starts_with("05")): {
+			p.second = p.num(2, 2, "2-digit second")
+			i += 2
+			p.go_implicit_frac(layout, i)
+		} else if(rem.starts_with("PM")): {
+			p.ampm(true)
+			i += 2
+		} else if(rem.starts_with("pm")): {
+			p.ampm(false)
+			i += 2
+		} else if(rem.starts_with("MST")): {
+			p.zone_name()
+			i += 3
+		} else if(rem.starts_with("Z07:00")): {
+			p.offset(true, 2)
+			i += 6
+		} else if(rem.starts_with("Z0700")): {
+			p.offset(true, 1)
+			i += 5
+		} else if(rem.starts_with("Z07")): {
+			p.offset(true, 0)
+			i += 3
+		} else if(rem.starts_with("-07:00")): {
+			p.offset(false, 2)
+			i += 6
+		} else if(rem.starts_with("-0700")): {
+			p.offset(false, 1)
+			i += 5
+		} else if(rem.starts_with("-07")): {
+			p.offset(false, 0)
+			i += 3
+		} else if(_frac_run_len(layout, i) > 0): {
+			let run = _frac_run_len(layout, i)
+			let optional = layout.byte_at(i + 1) == u8(57)
+			let sep = layout[i..i + 1].to_string()
+			let has_sep = p.pos < p.text.len() and p.text[p.pos..p.pos + 1] == sep
+			if(optional and not has_sep): {
+				i += run + 1
+				next <-
+			}
+			p.lit(sep)
+			p.frac(if(optional): 0 else: run)
+			i += run + 1
+		} else if(rem.starts_with("1")): {
+			p.month = p.num(1, 2, "month")
+			i += 1
+		} else if(rem.starts_with("2")): {
+			p.day = p.num(1, 2, "day")
+			i += 1
+		} else if(rem.starts_with("3")): {
+			p.hour = p.num(1, 2, "hour")
+			p.hour12 = true
+			i += 1
+		} else if(rem.starts_with("4")): {
+			p.minute = p.num(1, 2, "minute")
+			i += 1
+		} else if(rem.starts_with("5")): {
+			p.second = p.num(1, 2, "second")
+			i += 1
+			p.go_implicit_frac(layout, i)
+		} else: {
+			p.lit(layout[i..i + 1].to_string())
+			i += 1
+		}
+	}
+	p.finish()
+}
+
+// Go accepts a fraction right after the seconds even when the layout has none, as long as
+// the layout does not continue with a digit or its own fraction there.
+const _DtParse.go_implicit_frac = fn(&self, layout: string, i: int): {
+	if(i < layout.len() and (_frac_run_len(layout, i) > 0 or (layout.byte_at(i) >= u8(48) and layout.byte_at(
+		i
+	) <= u8(57)))): func <-
+	if(self.pos + 1 < self.text.len() and self.text.byte_at(self.pos) == u8(46) and self.digit_at(
+		self.pos + 1
+	)): {
+		self.pos += 1
+		self.frac(0)
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
 
@@ -1249,6 +1712,53 @@ bind test_time_duration = fn(): {
 	assert(d_s.to_secs() == 1.5, "duration to_secs")
 
 	assert(Duration.from_nanos(50).to_string() == "50 ns", "duration string ns")
+}
+
+@test("time Duration, Instant, and DateTime equality, ordering, map keys, and + / -")
+bind test_time_operators = fn(): {
+	let a = Duration.from_secs(1.0)
+	let b = Duration.from_millis(500.0)
+	assert(a + b == Duration.from_millis(1500.0), "Duration +")
+	assert(a.sub(b) == b and b.sub(a).to_nanos() == -500000000, "Duration sub")
+	let acc = Duration.from_nanos(0)
+	acc += a
+	acc += b
+	assert(acc == Duration.from_secs(1.5), "Duration +=")
+	assert(
+		b < a and a > b and a >= Duration.from_secs(1.0) and b <= b.sub(Duration.from_nanos(0)) and a != b,
+		"Duration ordering",
+	)
+	let ds = #[a, b, Duration.from_secs(1.0)]
+	assert(ds.len() == 2, "Duration as a Set element")
+
+	let t0 = Instant[nanos: 1000]
+	let t1 = t0.add_duration(Duration.from_nanos(250))
+	assert(
+		t1.nanos == 1250 and t1.sub_duration(Duration.from_nanos(250)) == t0,
+		"Instant +/- duration",
+	)
+	assert(
+		t1.since(t0) == Duration.from_nanos(250) and t0.since(t1).to_nanos() == -250,
+		"Instant since",
+	)
+	assert(t0 < t1 and t1 > t0 and t0 == Instant[nanos: 1000], "Instant ordering")
+	let seen = #[t0: "start"]
+	assert(seen.must_get(Instant[nanos: 1000]) == "start", "Instant as a Map key")
+
+	let utc = DateTime.must_new(2026, 3, 1, 12, 0, 0, false)
+	let later = utc.add_duration(Duration.from_secs(90.0))
+	assert(
+		later > utc and utc < later and later.sub_duration(Duration.from_secs(90.0)) == utc,
+		"DateTime + / - and ordering",
+	)
+	let plus_one = "2026-03-01T13:00:00+01:00".to_datetime() ?? panic("parse offset")
+	assert(plus_one == utc and plus_one.hour == 13, "same instant in another zone is equal")
+	assert(plus_one.hash() == utc.hash() and plus_one.cmp(utc) == 0, "hash and cmp agree with eq")
+	let nano = utc.add_duration(Duration.from_nanos(1))
+	assert(nano != utc and nano > utc and utc.cmp(nano) == -1, "nanosecond precision")
+	let by_time = #[utc.copy(): 1]
+	by_time.insert(plus_one.copy(), 2)
+	assert(by_time.len() == 1 and by_time.must_get(utc) == 2, "DateTime as a Map key")
 }
 
 @test("time Instant and monotonic clock")
@@ -1528,4 +2038,198 @@ bind test_time_iso8601_parse = fn(): {
 	assert("2024-03-10X12:34:56".to_datetime() == none, "bad separator rejected")
 	assert("2024/03/10".to_datetime() == none, "slash date rejected")
 	assert("+024-03-10".to_datetime() == none, "sign in year rejected")
+}
+
+@test("time negative year two-digit formatting uses positive digits")
+bind test_time_phase8_negative_year = fn(): {
+	let bc = DateTime.must_new(-44, 3, 15, 12, 0, 0, false)
+	assert(bc.format_go("06") == "44", "M23 negative year 06")
+	assert(bc.to_layout().contains("'44"), "M23 negative year to_layout")
+	assert(not bc.to_rfc822().contains("-4"), "M23 negative year rfc822")
+}
+
+@test("time parsing and construction return none or wrap, never panic, on hostile input")
+bind test_time_hostile_input_never_panics = fn(): {
+	let bad = ""
+	bad.push_byte(u8(255))
+	let strs = [
+		"",
+		" ",
+		"2024",
+		"2024-",
+		"2024-01-0",
+		"2024-01-01T",
+		"2024-01-01T1",
+		"2024-01-01T12",
+		"2024-01-01T12:",
+		"2024-01-01T12:3",
+		"2024-01-01T12:34:",
+		"2024-01-01T12:34:5",
+		"2024-01-01T12:34:56.",
+		"2024-01-01T12:34:56+",
+		"2024-01-01T12:34:56+0",
+		"2024-01-01T12:34:56+01:",
+		"2024-01-01T12:34:56+01:0",
+		"2024-01-01T12:34:56+011",
+		"2024-01-01T12:34:56Zx",
+		"2024-02-30",
+		"0000-00-00",
+		"9999-12-31T23:59:59.999999999999999999999-23:59",
+		"2024-01-01T24:00",
+		"2024-01-01T23:60",
+		"2024-01-01T23:59:60",
+		"-024-01-01",
+		"+024-01-01",
+		"2024-1-01",
+		"2024-01-01x",
+		"2024-01-01T12:34:56,",
+		"$bad$bad$bad$bad$bad$bad$bad$bad$bad$bad",
+		"2024-01-01T$bad",
+		"2024-01-01T12:34:56+$bad",
+	]
+	for(s in strs): {
+		let got? = s.to_datetime()
+		let valid = s.starts_with("9999-")
+		assert((got? != none) == valid, "to_datetime accepts only well-formed input")
+	}
+	for(v in [
+		0,
+		1,
+		-1,
+		9223372036854775807,
+		-9223372036854775807 - 1,
+		253402300799,
+		-62135596800,
+		100000000000000,
+	]): {
+		let a = DateTime.from_unix_secs(v, false)
+		let b = DateTime.from_unix_millis(v, false)
+		let c = DateTime.from_unix_nanos(v, false)
+		let _ = a.format_go(RFC3339_NANO).len() + b.format("%Y-%m-%d %H:%M:%S %a %b %j %z").len() + c
+			.to_rfc1123z()
+			.len() + a.to_kitchen().len()
+		let d = Duration.from_nanos(v)
+		let _2 = d.to_string()
+		let _3 = Duration.from_micros(v).to_string()
+		let _4? = a.diff(c)
+		let _5 = a.diff_saturating(c)
+		let _6 = a.add_duration(d).to_string()
+		let _7 = a.sub_duration(d).to_string()
+	}
+	for(f in [0.0, -0.0, 1e300, -1e300, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 9.3e18, -9.3e18]): {
+		let _ = Duration.from_secs(f).to_string()
+		let _2 = Duration.from_millis(f).to_string()
+	}
+	for(p in ["", "%", "%%", "%Q", "%-", "2006-01-02", "Z07:00", ".000000000000", ".999", "_2"]): {
+		let a = DateTime.from_unix_secs(0, false)
+		let _ = a.format(p) + a.format_go(p)
+	}
+	for(m in [-100, 0, 13, 99999]): {
+		let _ = month_abbr(m) + month_full(m) + weekday_abbr(m) + weekday_full(m) + format_tz_offset(
+			m * 1000000000000,
+			true,
+		)
+	}
+	for(m in [-9223372036854775807 - 1, 9223372036854775807]): {
+		let _ = format_tz_offset(m, true) + format_tz_offset(m, false)
+	}
+	let _ = days_in_month(2024, 0) + days_in_month(2024, 13)
+}
+
+@test("DateTime.parse_go round-trips RFC 3339 and Go layouts")
+bind test_time_parse_go_round_trip = fn(): {
+	let base = DateTime.from_unix_nanos(1780000245123456789, false)
+	let layouts = [
+		ISO8601.copy(),
+		DATETIME_FORMAT.copy(),
+		RFC2822.copy(),
+		"2006-01-02T15:04:05.000000000Z07:00",
+		"Monday, January _2 2006 03:04:05.999 PM -0700",
+		"Jan 2 '06 3:4:5 pm MST",
+		"02/01/2006 15h04",
+	]
+	for(layout in layouts): {
+		let text = base.format_go(layout)
+		let back = DateTime.parse_go(layout, text):
+			default err(e): panic("parse_go \"$layout\" on \"$text\": ${e.message()}")
+		assert(
+			back.format_go(layout) == text,
+			"parse_go round-trip for \"$layout\": got \"${back.format_go(layout)}\", want \"$text\"",
+		)
+	}
+	let off = DateTime.parse_go(ISO8601, "2026-03-01T13:00:00+05:30"): default panic
+	let utc = "2026-03-01T07:30:00Z".to_datetime() ?? panic("to_datetime")
+	assert(
+		off.offset_secs == 19800 and off.unix_secs == utc.unix_secs,
+		"parse_go keeps the fixed offset",
+	)
+	let frac = DateTime.parse_go(DATETIME_FORMAT, "2026-03-01 13:00:00.25"): default panic
+	assert(
+		frac.nanosecond == 250000000,
+		"parse_go accepts a fraction after seconds the layout lacks",
+	)
+	let kitchen = DateTime.parse_go("3:04PM", "12:30AM"): default panic
+	assert(
+		kitchen.hour == 0 and kitchen.minute == 30 and kitchen.year == 1970,
+		"12 AM is midnight; missing date fields default",
+	)
+}
+
+@test("DateTime.parse round-trips strftime patterns")
+bind test_time_parse_strftime_round_trip = fn(): {
+	let base = DateTime.from_unix_nanos(1780000245123456789, false)
+	let patterns = [
+		C_FMT_ISO8601.copy(),
+		C_FMT_DATETIME.copy(),
+		"%a, %d %b %Y %H:%M:%S %z",
+		"%A %B %e %y %I:%M:%S.%L %p",
+		"%F %T.%f %Z",
+		"%R on %d/%m/%Y, 100%%",
+	]
+	for(pattern in patterns): {
+		let text = base.format(pattern)
+		let back = DateTime.parse(pattern, text):
+			default err(e): panic("parse \"$pattern\" on \"$text\": ${e.message()}")
+		assert(
+			back.format(pattern) == text,
+			"parse round-trip for \"$pattern\": got \"${back.format(pattern)}\", want \"$text\"",
+		)
+	}
+	let rfc = DateTime.parse("%Y-%m-%dT%H:%M:%S%z", "2026-11-04T15:30:45-08:00"): default panic
+	assert(rfc.offset_secs == -28800 and rfc.hour == 15, "%z accepts ±HH:MM")
+	let pm = DateTime.parse("%I %P", "07 pm"): default panic
+	assert(pm.hour == 19, "%I with %P")
+}
+
+@test("DateTime.parse and parse_go reject mismatched or invalid text")
+bind test_time_parse_errors = fn(): {
+	let cases = [
+		["%Y-%m-%d", "2026-13-01", "invalid_datetime"],
+		["%Y-%m-%d", "2026-02-30", "invalid_datetime"],
+		["%Y-%m-%d", "2026-2-03", "parse_datetime"],
+		["%Y-%m-%d", "2026-02-03 extra", "parse_datetime"],
+		["%H:%M", "12-30", "parse_datetime"],
+		["%I %p", "13 PM", "parse_datetime"],
+		["%b %d", "Foo 01", "parse_datetime"],
+		["%z", "+2400", "parse_datetime"],
+	]
+	for(c in cases): {
+		let code = match(DateTime.parse(c[0], c[1])):
+			when value(_): "ok"
+			default err(e): e.code() ?? "none"
+		assert(code == c[2], "parse \"${c[0]}\" on \"${c[1]}\": code $code, want ${c[2]}")
+	}
+	assert(
+		DateTime.parse_go(ISO8601, "2026-03-01 13:00:00Z").is_err(),
+		"parse_go wants the T separator",
+	)
+	assert(
+		DateTime.parse_go("2006-01-02", "2026-03-01T").is_err(),
+		"parse_go rejects trailing text",
+	)
+	assert(DateTime.parse_go("Jan 2", "Jan 32").is_err(), "parse_go rejects day 32")
+	assert(
+		DateTime.parse_go("2006-01-02 15:04:05.000", "2026-03-01 13:00:00.5").is_err(),
+		".000 needs exactly 3 digits",
+	)
 }

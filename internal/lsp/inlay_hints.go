@@ -17,7 +17,7 @@ import (
 // computeInlayHints produces type and parameter name hints for the requested range.
 func (s *Server) computeInlayHints(filePath string, src string, visRange Range) []InlayHint {
 	cfg := s.getInlayHintConfig()
-	if !cfg.Types && !cfg.Parameters {
+	if !cfg.Types && !cfg.Parameters && !cfg.Captures {
 		return []InlayHint{}
 	}
 
@@ -75,6 +75,21 @@ func (s *Server) computeInlayHints(filePath string, src string, visRange Range) 
 	for _, li := range prog.Lambdas {
 		if li != nil && li.Lit != nil && inTargetFile(li.Lit.Span) {
 			addBM(li.BodyMaps)
+		}
+	}
+
+	if cfg.Captures {
+		for _, li := range prog.Lambdas {
+			if li == nil || li.Lit == nil || !li.Lit.Closure || len(li.Captures) == 0 || !inTargetFile(li.Lit.Span) || li.Lit.Span.Start.Line <= 0 {
+				continue
+			}
+			label, tip := captureHint(li.Captures)
+			start := SpanToLSP(src, li.Lit.Span).Start
+			addHint(InlayHint{
+				Position: Position{Line: start.Line, Character: start.Character + len("cl")},
+				Label:    label,
+				Tooltip:  tip,
+			})
 		}
 	}
 
@@ -408,4 +423,27 @@ func findIfAsBindRange(src string, ifSpan diag.Span, condEndOff int, name string
 		}
 	}
 	return Range{}, false
+}
+
+// captureHint describes a closure's captures (§7.7) in the shape of a capture list, `[&total, names,
+// own msg]`, with a tooltip spelling out each mode.
+func captureHint(caps []sema.Capture) (string, string) {
+	var parts, lines []string
+	for _, c := range caps {
+		switch {
+		case c.Borrowed && c.Mut:
+			parts = append(parts, "&"+c.Name)
+			lines = append(lines, fmt.Sprintf("`%s`: borrowed, changed through `&`", c.Name))
+		case c.Borrowed:
+			parts = append(parts, c.Name)
+			lines = append(lines, fmt.Sprintf("`%s`: borrowed, read only", c.Name))
+		case c.Moved:
+			parts = append(parts, "own "+c.Name)
+			lines = append(lines, fmt.Sprintf("`%s`: moved into the closure", c.Name))
+		default:
+			parts = append(parts, c.Name)
+			lines = append(lines, fmt.Sprintf("`%s`: copied into the closure", c.Name))
+		}
+	}
+	return "[" + strings.Join(parts, ", ") + "]", "Captures:\n" + strings.Join(lines, "\n")
 }

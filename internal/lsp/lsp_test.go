@@ -87,11 +87,11 @@ func (h *rpcHarness) request(method string, params any, out any) {
 	for {
 		raw := h.readFrame()
 		var env struct {
-			ID     *int                `json:"id"`
-			Method string              `json:"method"`
-			Params json.RawMessage     `json:"params"`
-			Result json.RawMessage     `json:"result"`
-			Error  *lsp.ResponseError  `json:"error"`
+			ID     *int               `json:"id"`
+			Method string             `json:"method"`
+			Params json.RawMessage    `json:"params"`
+			Result json.RawMessage    `json:"result"`
+			Error  *lsp.ResponseError `json:"error"`
 		}
 		if err := json.Unmarshal(raw, &env); err != nil {
 			h.t.Fatalf("unmarshal frame %s: %v", string(raw), err)
@@ -511,7 +511,7 @@ bind Counter.add = fn(&self, delta: int, scale: int): {
 bind main = fn(): {
 	let c = Counter[value: 10]
 	c.add(5, 2)
-	let clamped = math.clamp_int(15, 0, 10)
+	let clamped = int(math.sqrt(100.0))
 	println(clamped)
 }
 `
@@ -533,8 +533,8 @@ bind main = fn(): {
 		t.Errorf("unexpected hover for `clamped`: %q", hov.Contents.Value)
 	}
 
-	// 2. Cross-file Go-to-Definition on `math.clamp_int` -> jumps into `std/math.ll`!
-	clampCallIdx := strings.Index(src, "math.clamp_int") + len("math.cl")
+	// 2. Cross-file Go-to-Definition on `math.sqrt` -> jumps into `std/math.ll`!
+	clampCallIdx := strings.Index(src, "math.sqrt") + len("math.sq")
 	var defLoc lsp.Location
 	h.request("textDocument/definition", lsp.TextDocumentPositionParams{
 		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
@@ -1789,7 +1789,7 @@ func TestLSPIncrementalSyncConfigAndCrossFileDeps(t *testing.T) {
 	appURI := lsp.PathToURI(appPath)
 
 	helperSrc := "bind double_it = fn(x: int) int: x * 2\n"
-	appSrc := "import \"./helper\"\nimport \"std/math\"\n\nbind main = fn(): {\n\tlet v = helper.double_it(math.clamp_int(-5, 0, 10))\n\tprintln(v)\n}\n"
+	appSrc := "import \"./helper\"\nimport \"std/math\"\n\nbind main = fn(): {\n\tlet v = helper.double_it(int(math.sqrt(4.0)))\n\tprintln(v)\n}\n"
 
 	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
 		TextDocument: lsp.TextDocumentItem{URI: helperURI, LanguageID: "lowlight", Version: 1, Text: helperSrc},
@@ -2341,7 +2341,6 @@ bind use_all = fn(flag: bool) int: {
 	}
 }
 
-
 func TestLSPComptimeEmbedOverlaysAndDynamicWatchers(t *testing.T) {
 	h := newHarness(t)
 	wsDir := t.TempDir()
@@ -2560,4 +2559,894 @@ func TestLSPComptimeEmbedOverlaysAndDynamicWatchers(t *testing.T) {
 	if len(publishedNonLL) != 0 {
 		t.Fatalf("expected zero publishDiagnostics notifications for non-.ll overlays, got: %v", publishedNonLL)
 	}
+}
+
+func TestLSPComptimeDotCompletionAttributesAndConst(t *testing.T) {
+	h := newHarness(t)
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, &initRes)
+	h.notify("initialized", struct{}{})
+
+	filePath := filepath.Join(wsDir, "phase6_lsp.ll")
+	uri := lsp.PathToURI(filePath)
+	src := `// Top constant.
+const LIMIT_VAL: int = 10
+
+@derive(Equatable)
+define Tag int
+
+bind test_ns = fn(): {
+	let _ = comp.
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(uri)
+
+	compOff := strings.Index(src, "comp.") + len("comp.")
+	var compList lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, compOff),
+	}, &compList)
+
+	labels := map[string]bool{}
+	for _, it := range compList.Items {
+		labels[it.Label] = true
+	}
+	for _, want := range []string{"type_name", "kind_of", "fields_of", "variants_of", "elems_of", "underlying_of", "attrs_of", "implements", "DistinctInfo", "TARGET"} {
+		if !labels[want] {
+			t.Fatalf("expected `comp.` completion to include %q, got: %+v", want, labels)
+		}
+	}
+
+	// Attribute completion on `@` includes @derive (with distinct) and @comptime_only / @comptime_limit / @derivable.
+	srcAttr := "@\nconst LIMIT_VAL: int = 10\n"
+	h.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+		TextDocument:   lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
+		ContentChanges: []lsp.TextDocumentContentChangeEvent{{Text: srcAttr}},
+	})
+	_ = h.waitDiagnostics(uri)
+	var attrList lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.Position{Line: 0, Character: 1},
+	}, &attrList)
+	attrLabels := map[string]bool{}
+	for _, it := range attrList.Items {
+		attrLabels[it.Label] = true
+	}
+	for _, wantAttr := range []string{"derive", "derivable", "comptime_only", "comptime_limit"} {
+		if !attrLabels[wantAttr] {
+			t.Fatalf("expected `@` attribute completion to include %q, got: %+v", wantAttr, attrLabels)
+		}
+	}
+
+	// Code action on undocumented `const LIMIT_VAL` offers Add doc comment; semanticTokens marks `const` readonly.
+	var constSemToks lsp.SemanticTokens
+	h.request("textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	}, &constSemToks)
+	// Find `LIMIT_VAL` on line 1 (`const LIMIT_VAL: int = 10` inside `srcAttr`, lines 0='@', 1='const LIMIT_VAL...').
+	foundReadonlyConst := false
+	line, char := 0, 0
+	for i := 0; i+4 < len(constSemToks.Data); i += 5 {
+		dl, ds, ln, _, mods := int(constSemToks.Data[i]), int(constSemToks.Data[i+1]), int(constSemToks.Data[i+2]), constSemToks.Data[i+3], constSemToks.Data[i+4]
+		if dl > 0 {
+			line += dl
+			char = ds
+		} else {
+			char += ds
+		}
+		if line == 1 && char == len("const ") && ln == len("LIMIT_VAL") && (mods&(1<<2)) != 0 {
+			foundReadonlyConst = true
+			break
+		}
+	}
+	if !foundReadonlyConst {
+		t.Errorf("expected semanticTokens to mark `const LIMIT_VAL` readonly, got tokens=%+v", constSemToks.Data)
+	}
+	var actions []lsp.CodeAction
+	h.request("textDocument/codeAction", lsp.CodeActionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Range:        lsp.Range{Start: lsp.Position{Line: 1, Character: 0}, End: lsp.Position{Line: 1, Character: 10}},
+	}, &actions)
+	foundDocAction := false
+	for _, a := range actions {
+		if strings.Contains(a.Title, "doc comment") {
+			foundDocAction = true
+		}
+	}
+	if !foundDocAction {
+		t.Errorf("expected doc comment code action on `const LIMIT_VAL`, got: %+v", actions)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestPhase7ComptimeHoverCompletionExpandAndTargetSwitcher(t *testing.T) {
+	h := newHarness(t)
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{
+		RootURI: lsp.PathToURI(wsDir),
+		InitializationOptions: mustJSONRaw(t, map[string]any{
+			"lowlight": map[string]any{
+				"target": "aarch64-apple-darwin",
+			},
+		}),
+	}, &initRes)
+	h.notify("initialized", struct{}{})
+
+	// Check new Phase 7 commands are registered.
+	hasSetTarget, hasExpandDoc := false, false
+	if initRes.Capabilities.ExecuteCommandProvider != nil {
+		for _, cmd := range initRes.Capabilities.ExecuteCommandProvider.Commands {
+			if cmd == "lowlight.setTarget" {
+				hasSetTarget = true
+			}
+			if cmd == "lowlight.expandDocument" {
+				hasExpandDoc = true
+			}
+		}
+	}
+	if !hasSetTarget || !hasExpandDoc {
+		t.Fatalf("expected lowlight.setTarget and lowlight.expandDocument commands advertised, got: %+v", initRes.Capabilities.ExecuteCommandProvider)
+	}
+
+	filePath := filepath.Join(wsDir, "phase7.ll")
+	uri := lsp.PathToURI(filePath)
+	src := `@derive(Equatable, Printable)
+define Vec2 struct [
+	x: int,
+	y: int,
+]
+
+const c_square = fn(n: int) int: n * n
+bind r_print_sum = fn(n: int) int: {
+	println(n)
+	n
+}
+@comptime_only
+const ct_double = fn(n: int) int: n * 2
+
+const TOTAL_SQ = c_square(6)
+@comptime_only
+const ARCH_NOW = comp.TARGET.arch
+
+bind main = fn(): {
+	let v = comptime ct_double(9)
+	let sz = type.size_of[Vec2]()
+	let rhs = comptime c_square(3)
+	let p = Vec2[x: 1, y: 2]
+	println(p.to_string())
+	println(v + sz + rhs)
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	diags := h.waitDiagnostics(uri)
+	for _, d := range diags {
+		if d.Severity == 1 {
+			t.Fatalf("unexpected diagnostic error in phase7.ll: %+v", d)
+		}
+	}
+
+	// 1. Evaluated-value hover on top-level `const` decl, `comptime` expr, and `type.size_of` call.
+	hoverAt := func(needle string, delta int) string {
+		idx := strings.Index(src, needle)
+		if idx < 0 {
+			t.Fatalf("missing %q in src", needle)
+		}
+		var hv *lsp.Hover
+		h.request("textDocument/hover", lsp.TextDocumentPositionParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+			Position:     lsp.OffsetToLSP(src, idx+delta),
+		}, &hv)
+		if hv == nil {
+			t.Fatalf("expected non-nil hover for %q", needle)
+		}
+		return hv.Contents.Value
+	}
+	if hv := hoverAt("TOTAL_SQ = ", 1); !strings.Contains(hv, "36") {
+		t.Errorf("expected evaluated value 36 in TOTAL_SQ hover, got:\n%s", hv)
+	}
+	if hv := hoverAt("ARCH_NOW = ", 1); !strings.Contains(hv, "TargetArch.arm64") {
+		t.Errorf("expected TargetArch.arm64 in ARCH_NOW hover for aarch64-apple-darwin, got:\n%s", hv)
+	}
+	if hv := hoverAt("ct_double(9)", 1); !strings.Contains(hv, "18") || !strings.Contains(hv, "@comptime_only") {
+		t.Errorf("expected evaluated value 18 + @comptime_only in comptime call hover, got:\n%s", hv)
+	}
+	if hv := hoverAt("size_of[Vec2]()", 1); !strings.Contains(hv, "16") {
+		t.Errorf("expected evaluated size_of 16 in hover, got:\n%s", hv)
+	}
+
+	// 2. `@derive` hover includes attribute docs + synthesized method preview (`const Vec2.eq`, `const Vec2.to_string`).
+	if hv := hoverAt("derive(Equatable", 1); !strings.Contains(hv, "@derive") || !strings.Contains(hv, "const Vec2.eq") || !strings.Contains(hv, "const Vec2.to_string") {
+		t.Errorf("expected `@derive` hover to include derived method preview, got:\n%s", hv)
+	}
+
+	// 3. `lowlight/expandDocument` custom request returns expanded source with @derive methods and folded comptime.
+	var expRes lsp.ExpandDocumentResult
+	h.request("lowlight/expandDocument", lsp.ExpandDocumentParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	}, &expRes)
+	if expRes.Target != "aarch64-apple-darwin" || !strings.Contains(expRes.Text, "const Vec2.eq") || !strings.Contains(expRes.Text, "18") {
+		t.Fatalf("unexpected lowlight/expandDocument result: %+v", expRes)
+	}
+
+	// 4. Target switcher (`lowlight.setTarget`) updates analysis & hover synchronously!
+	var setRes map[string]any
+	h.request("workspace/executeCommand", lsp.ExecuteCommandParams{
+		Command:   "lowlight.setTarget",
+		Arguments: []json.RawMessage{json.RawMessage(`"x86_64-unknown-linux-gnu"`)},
+	}, &setRes)
+	if setRes["target"] != "x86_64-unknown-linux-gnu" || setRes["changed"] != true {
+		t.Fatalf("unexpected setTarget response: %+v", setRes)
+	}
+	if hv := hoverAt("ARCH_NOW = ", 1); !strings.Contains(hv, "TargetArch.amd64") {
+		t.Errorf("expected TargetArch.amd64 after switching target to x86_64-unknown-linux-gnu, got:\n%s", hv)
+	}
+
+	// 5. Top-level completion offers `const` / `comptime`; `const` context ranks `const`-callable before runtime-only!
+	srcComplete := `const c_square = fn(n: int) int: n * n
+bind r_print_sum = fn(n: int) int: {
+	println(n)
+	n
+}
+@comptime_only
+const ct_double = fn(n: int) int: n * 2
+
+const NEW_RES = 
+`
+	h.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{
+		TextDocument:   lsp.VersionedTextDocumentIdentifier{URI: uri, Version: 2},
+		ContentChanges: []lsp.TextDocumentContentChangeEvent{{Text: srcComplete}},
+	})
+	_ = h.waitDiagnostics(uri)
+
+	var topComp lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(srcComplete, 0),
+	}, &topComp)
+	foundConstKw, foundComptimeKw := false, false
+	for _, it := range topComp.Items {
+		if it.Label == "const" {
+			foundConstKw = true
+		}
+		if it.Label == "comptime" {
+			foundComptimeKw = true
+		}
+	}
+	if !foundConstKw || !foundComptimeKw {
+		t.Errorf("expected top-level completions to include `const` (%v) and `comptime` (%v)", foundConstKw, foundComptimeKw)
+	}
+
+	rhsPos := lsp.OffsetToLSP(srcComplete, strings.Index(srcComplete, "NEW_RES = ")+len("NEW_RES = "))
+	var rhsComp lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     rhsPos,
+	}, &rhsComp)
+	idxC, idxCt, idxR := -1, -1, -1
+	var detailC, detailCt, detailR string
+	for i, it := range rhsComp.Items {
+		switch it.Label {
+		case "c_square":
+			idxC, detailC = i, it.Detail
+		case "ct_double":
+			idxCt, detailCt = i, it.Detail
+		case "r_print_sum":
+			idxR, detailR = i, it.Detail
+		}
+	}
+	if idxC < 0 || idxCt < 0 || idxR < 0 {
+		t.Fatalf("missing completion items in const RHS: c_square=%d ct_double=%d r_print_sum=%d", idxC, idxCt, idxR)
+	}
+	if idxC > idxR || idxCt > idxR {
+		t.Errorf("expected const/comptime_only symbols to rank BEFORE runtime-only in `const` RHS: idxC=%d idxCt=%d idxR=%d", idxC, idxCt, idxR)
+	}
+	if !strings.Contains(detailC, "[const]") || !strings.Contains(detailCt, "[@comptime_only]") || !strings.Contains(detailR, "[runtime-only]") {
+		t.Errorf("expected constness badges in const-context completion details: c=%q ct=%q r=%q", detailC, detailCt, detailR)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestPhase7CustomDerivableAndExactBuiltinLookupAndURIToPath(t *testing.T) {
+	if got := lsp.URIToPath("file:///tmp/my%20proj/foo%25bar.ll"); got != "/tmp/my proj/foo%bar.ll" {
+		t.Fatalf("expected single-unescaped path, got %q", got)
+	}
+	if bf := lsp.LookupBuiltinFunc("error"); bf != nil {
+		t.Fatalf("expected exact LookupBuiltinFunc(\"error\") to be nil, got %+v", bf)
+	}
+	if bf := lsp.LookupBuiltinFunc("comp.kind_of"); bf == nil {
+		t.Fatalf("expected LookupBuiltinFunc(\"comp.kind_of\") to resolve")
+	}
+
+	h := newHarness(t)
+	tmp := t.TempDir()
+	src := `bind default_tag[T] = fn(v: T) string: comp.type_name[T]()
+
+@derivable(tag: default_tag)
+define Taggable interface [
+	bind tag(self) string
+]
+
+@derive(Equatable, Taggable)
+define Box struct [
+	n: int,
+]
+
+bind error = fn(msg: string): println(msg)
+
+bind main = fn(): {
+	error("hi")
+}
+`
+	p := filepath.Join(tmp, "derivable.ll")
+	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uri := lsp.PathToURI(p)
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(uri)
+
+	// Custom `@derivable` interface appears in `@derive(...)` hover and completions.
+	idxTag := strings.Index(src, "Taggable)")
+	var hv *lsp.Hover
+	h.request("textDocument/hover", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxTag+2),
+	}, &hv)
+	if hv == nil || !strings.Contains(hv.Contents.Value, "Taggable") {
+		t.Fatalf("expected custom @derivable interface Taggable hover, got %#v", hv)
+	}
+	var compRes lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxTag),
+	}, &compRes)
+	foundTaggable := false
+	for _, it := range compRes.Items {
+		if it.Label == "Taggable" {
+			foundTaggable = true
+		}
+	}
+	if !foundTaggable {
+		t.Fatalf("expected custom @derivable Taggable in @derive completion items, got %#v", compRes.Items)
+	}
+
+	// User-defined `error(...)` must NOT hover as `compile_error`.
+	idxErr := strings.LastIndex(src, `error("hi")`)
+	var errHv *lsp.Hover
+	h.request("textDocument/hover", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxErr+1),
+	}, &errHv)
+	if errHv != nil && strings.Contains(errHv.Contents.Value, "compile_error") {
+		t.Fatalf("unexpected builtin compile_error hover for user fn `error`: %s", errHv.Contents.Value)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestPhase8LSPComptimeSigHelpFoldingCompletionAndSetTarget(t *testing.T) {
+	h := newHarness(t)
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{
+		RootURI: lsp.PathToURI(wsDir),
+	}, &initRes)
+	h.notify("initialized", struct{}{})
+
+	filePath := filepath.Join(wsDir, "p8.ll")
+	uri := lsp.PathToURI(filePath)
+	src := `const X = comptime {
+	let a = comp.embed_str("x")
+	let b = type.size_of[int]()
+	a.len() + b
+}
+
+bind main = fn(): {
+	let y: comp.
+	let z: int = X
+	println(z)
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(uri)
+
+	// H12: Signature help for comp.embed_str(...) and type.size_of[int](...)
+	idxComp := strings.Index(src, `comp.embed_str("x")`) + len("comp.embed_str(")
+	var sigComp *lsp.SignatureHelp
+	h.request("textDocument/signatureHelp", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxComp),
+	}, &sigComp)
+	if sigComp == nil || len(sigComp.Signatures) == 0 || !strings.Contains(sigComp.Signatures[0].Label, "comp.embed_str") {
+		t.Fatalf("H12: expected signature help for comp.embed_str, got %#v", sigComp)
+	}
+
+	idxType := strings.Index(src, `type.size_of[int]()`) + len("type.size_of[int](")
+	var sigType *lsp.SignatureHelp
+	h.request("textDocument/signatureHelp", lsp.TextDocumentPositionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxType),
+	}, &sigType)
+	if sigType == nil || len(sigType.Signatures) == 0 || !strings.Contains(sigType.Signatures[0].Label, "type.size_of") {
+		t.Fatalf("H12: expected signature help for type.size_of, got %#v", sigType)
+	}
+
+	// H13: Folding range includes comptime { ... } block.
+	var folds []lsp.FoldingRange
+	h.request("textDocument/foldingRange", lsp.FoldingRangeParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+	}, &folds)
+	hasComptimeFold := false
+	for _, f := range folds {
+		if f.StartLine == 0 && f.EndLine == 4 {
+			hasComptimeFold = true
+		}
+	}
+	if !hasComptimeFold {
+		t.Fatalf("H13: expected folding range for comptime block (lines 0..4), got %+v", folds)
+	}
+
+	// M13: Type-annotation completion after `comp.` suggests type names and excludes `TARGET` value.
+	idxCompType := strings.Index(src, "let y: comp.") + len("let y: comp.")
+	var compList lsp.CompletionList
+	h.request("textDocument/completion", lsp.CompletionParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: uri},
+		Position:     lsp.OffsetToLSP(src, idxCompType),
+	}, &compList)
+	hasTargetType, hasTargetVal := false, false
+	for _, it := range compList.Items {
+		if it.Label == "Target" {
+			hasTargetType = true
+		}
+		if it.Label == "TARGET" {
+			hasTargetVal = true
+		}
+	}
+	if !hasTargetType || hasTargetVal {
+		t.Fatalf("M13: expected Target and no TARGET in `let y: comp.` completions, got %+v", compList.Items)
+	}
+
+	// M16: Direct `lowlight/setTarget` custom request succeeds for valid triple and rejects invalid triple.
+	var setRes map[string]any
+	h.request("lowlight/setTarget", map[string]any{"target": "x86_64-unknown-linux-gnu"}, &setRes)
+	if setRes["target"] != "x86_64-unknown-linux-gnu" {
+		t.Fatalf("M16: unexpected lowlight/setTarget response: %#v", setRes)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func mustJSONRaw(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestShowDocumentReqID(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	sendGoToAndCaptureReqID := func(uri string) int {
+		t.Helper()
+		h.nextID++
+		reqID := h.nextID
+		h.sendRaw(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  "workspace/executeCommand",
+			"params": lsp.ExecuteCommandParams{
+				Command:   "lowlight.goToLocation",
+				Arguments: []json.RawMessage{mustJSONRaw(t, uri), mustJSONRaw(t, 0), mustJSONRaw(t, 0)},
+			},
+		})
+		var showDocID *int
+		for {
+			raw := h.readFrame()
+			var env struct {
+				ID     *int               `json:"id"`
+				Method string             `json:"method"`
+				Error  *lsp.ResponseError `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &env); err != nil {
+				t.Fatalf("unmarshal frame: %v", err)
+			}
+			if env.Method == "window/showDocument" {
+				if env.ID == nil {
+					t.Fatalf("window/showDocument missing request ID: %s", string(raw))
+				}
+				idVal := *env.ID
+				showDocID = &idVal
+				continue
+			}
+			if env.ID != nil && *env.ID == reqID {
+				if env.Error != nil {
+					t.Fatalf("lowlight.goToLocation error: %+v", env.Error)
+				}
+				break
+			}
+		}
+		if showDocID == nil {
+			t.Fatalf("expected window/showDocument request for %s", uri)
+		}
+		return *showDocID
+	}
+
+	id1 := sendGoToAndCaptureReqID("file:///tmp/a.ll")
+	id2 := sendGoToAndCaptureReqID("file:///tmp/b.ll")
+	if id2 != id1+1 {
+		t.Fatalf("expected monotonic nextReqID for window/showDocument, got id1=%d id2=%d", id1, id2)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestExecuteRunCommandErrorReporting(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	tmp := t.TempDir()
+	entryPath := filepath.Join(tmp, "main.ll")
+	// Write an invalid Lowlight file so driver.Run fails via EntryPath and returns an error.
+	if err := os.WriteFile(entryPath, []byte("bind main = fn(): { let bad = unknown_sym }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var res map[string]any
+	h.request("workspace/executeCommand", lsp.ExecuteCommandParams{
+		Command:   "lowlight.runFile",
+		Arguments: []json.RawMessage{mustJSONRaw(t, lsp.PathToURI(entryPath))},
+	}, &res)
+	if res["success"] != false {
+		t.Fatalf("expected failure for broken entry file, got %#v", res)
+	}
+	output, _ := res["output"].(string)
+	if !strings.Contains(output, "unknown_sym") {
+		t.Fatalf("expected output to surface EntryPath compile error, got %q", output)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestExecuteTestCommandFilter(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	tmp := t.TempDir()
+	testFile := filepath.Join(tmp, "sample_test.ll")
+	src := `import "std/test"
+
+@test
+bind test_alpha = fn(): test.assert_eq(1, 1)
+
+@test
+bind test_beta = fn(): test.assert_eq(1, 2)
+`
+	if err := os.WriteFile(testFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var res map[string]any
+	h.request("workspace/executeCommand", lsp.ExecuteCommandParams{
+		Command:   "lowlight.runTest",
+		Arguments: []json.RawMessage{mustJSONRaw(t, lsp.PathToURI(testFile)), mustJSONRaw(t, "test_alpha")},
+	}, &res)
+	if res["success"] != true {
+		t.Fatalf("expected filtered test_alpha to pass without running failing test_beta, got %#v", res)
+	}
+	output, _ := res["output"].(string)
+	if !strings.Contains(output, "test_alpha") || strings.Contains(output, "test_beta") {
+		t.Fatalf("expected output to run only test_alpha, got:\n%s", output)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestShowDocumentResponse(t *testing.T) {
+	h := newHarness(t)
+	h.request("initialize", map[string]any{}, nil)
+	h.notify("initialized", map[string]any{})
+
+	// Client response to a server-initiated request (`window/showDocument`) has an id and no method.
+	h.sendRaw(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result":  map[string]any{"success": true},
+	})
+
+	h.nextID++
+	shutID := h.nextID
+	h.sendRaw(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      shutID,
+		"method":  "shutdown",
+	})
+	for {
+		raw := h.readFrame()
+		var env struct {
+			ID    *int               `json:"id"`
+			Error *lsp.ResponseError `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal frame: %v", err)
+		}
+		if env.ID != nil && *env.ID == 1 {
+			t.Fatalf("server replied unexpectedly to client response id=1: %s", string(raw))
+		}
+		if env.ID != nil && *env.ID == shutID {
+			if env.Error != nil {
+				t.Fatalf("shutdown failed: %+v", env.Error)
+			}
+			break
+		}
+	}
+	h.notify("exit", nil)
+}
+
+func TestIfCondOptBindSemanticTokens(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, &initRes)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "optbind.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `define Box struct [val?: ?int]
+
+bind Box.val = fn(self) ?int: self.val?
+
+bind check = fn(x: Box): {
+	if(x.val() as val): println("$val")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	if diags := h.waitDiagnostics(srcURI); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+
+	var semToks lsp.SemanticTokens
+	h.request("textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+	}, &semToks)
+	if len(semToks.Data) == 0 || len(semToks.Data)%5 != 0 {
+		t.Fatalf("expected valid 5-tuple semantic tokens, got len=%d", len(semToks.Data))
+	}
+
+	varTypeIdx := -1
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenTypes {
+		if name == "variable" {
+			varTypeIdx = i
+			break
+		}
+	}
+	if varTypeIdx < 0 {
+		t.Fatalf("variable token type missing from legend")
+	}
+
+	var wantMods uint32
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenModifiers {
+		if name == "declaration" || name == "readonly" {
+			wantMods |= 1 << uint32(i)
+		}
+	}
+
+	ifLine := "if(x.val() as val): println(\"$val\")"
+	ifIdx := strings.Index(src, ifLine)
+	ifPos := lsp.OffsetToLSP(src, ifIdx)
+	condCol := ifPos.Character + strings.Index(ifLine, "x.val()") + len("x.")
+	bindCol := ifPos.Character + strings.Index(ifLine, "as val") + len("as ")
+
+	line, col := 0, 0
+	foundBindDecl := false
+	for i := 0; i < len(semToks.Data); i += 5 {
+		dLine := semToks.Data[i]
+		dCol := semToks.Data[i+1]
+		length := semToks.Data[i+2]
+		tokType := semToks.Data[i+3]
+		tokMods := semToks.Data[i+4]
+		line += int(dLine)
+		if dLine != 0 {
+			col = int(dCol)
+		} else {
+			col += int(dCol)
+		}
+		if line == ifPos.Line && tokType == uint32(varTypeIdx) && (tokMods&wantMods) == wantMods {
+			if col == condCol {
+				t.Fatalf("IfCondOptBind highlighted `val` inside v.Cond at col %d instead of `as val` at col %d", condCol, bindCol)
+			}
+			if col == bindCol && length == 3 {
+				foundBindDecl = true
+			}
+		}
+	}
+	if !foundBindDecl {
+		t.Fatalf("expected variable declaration+readonly semantic token on `as val` at line %d col %d", ifPos.Line, bindCol)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestWhileSymbols(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	var initRes lsp.InitializeResult
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, &initRes)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "whilesym.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `bind main = fn(): {
+	let items = [10, 20, 30]
+	while(x in items): println("$x")
+	while(idx, val in items): println("$idx:$val")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	if diags := h.waitDiagnostics(srcURI); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+
+	xOff := strings.Index(src, "while(x in") + len("while(")
+	var xRefs []lsp.Location
+	h.request("textDocument/references", lsp.ReferenceParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+		Position:     lsp.OffsetToLSP(src, xOff),
+		Context:      lsp.ReferenceContext{IncludeDeclaration: true},
+	}, &xRefs)
+	if len(xRefs) < 2 {
+		t.Fatalf("expected >= 2 references for while-in binding `x`, got %+v", xRefs)
+	}
+
+	idxOff := strings.Index(src, "while(idx,") + len("while(")
+	var idxRefs []lsp.Location
+	h.request("textDocument/references", lsp.ReferenceParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+		Position:     lsp.OffsetToLSP(src, idxOff),
+		Context:      lsp.ReferenceContext{IncludeDeclaration: true},
+	}, &idxRefs)
+	if len(idxRefs) < 2 {
+		t.Fatalf("expected >= 2 references for while-in index `idx`, got %+v", idxRefs)
+	}
+
+	var semToks lsp.SemanticTokens
+	h.request("textDocument/semanticTokens/full", lsp.SemanticTokensParams{
+		TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+	}, &semToks)
+	varTypeIdx := -1
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenTypes {
+		if name == "variable" {
+			varTypeIdx = i
+			break
+		}
+	}
+	var wantMods uint32
+	for i, name := range initRes.Capabilities.SemanticTokensProvider.Legend.TokenModifiers {
+		if name == "declaration" || name == "readonly" {
+			wantMods |= 1 << uint32(i)
+		}
+	}
+	xPos := lsp.OffsetToLSP(src, xOff)
+	idxPos := lsp.OffsetToLSP(src, idxOff)
+	valPos := lsp.OffsetToLSP(src, strings.Index(src, "idx, val in")+len("idx, "))
+	line, col := 0, 0
+	var gotX, gotIdx, gotVal bool
+	for i := 0; i < len(semToks.Data); i += 5 {
+		dLine, dCol, _, tokType, tokMods := semToks.Data[i], semToks.Data[i+1], semToks.Data[i+2], semToks.Data[i+3], semToks.Data[i+4]
+		line += int(dLine)
+		if dLine != 0 {
+			col = int(dCol)
+		} else {
+			col += int(dCol)
+		}
+		if tokType == uint32(varTypeIdx) && (tokMods&wantMods) == wantMods {
+			if line == xPos.Line && col == xPos.Character {
+				gotX = true
+			}
+			if line == idxPos.Line && col == idxPos.Character {
+				gotIdx = true
+			}
+			if line == valPos.Line && col == valPos.Character {
+				gotVal = true
+			}
+		}
+	}
+	if !gotX || !gotIdx || !gotVal {
+		t.Fatalf("expected semantic declaration tokens for while bindings (x=%v idx=%v val=%v)", gotX, gotIdx, gotVal)
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
+}
+
+func TestWalkExprScopesNested(t *testing.T) {
+	h := newHarness(t)
+	root := repoRoot(t)
+	os.Setenv("LOWLIGHT_ROOT", root)
+	t.Cleanup(func() { os.Unsetenv("LOWLIGHT_ROOT") })
+
+	wsDir := t.TempDir()
+	h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(wsDir)}, nil)
+	h.notify("initialized", map[string]any{})
+
+	srcPath := filepath.Join(wsDir, "nested.ll")
+	srcURI := lsp.PathToURI(srcPath)
+	src := `define Pair struct [left: int, right: int]
+
+bind f = fn(nums: [int]): {
+	let target_val = 42
+	let a = [target_val]
+	let b = Pair[left: target_val, right: 1]
+	let c = nums[target_val]
+	let d = "$target_val"
+	println("$a $b $c $d")
+}
+`
+	h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{
+		TextDocument: lsp.TextDocumentItem{URI: srcURI, LanguageID: "lowlight", Version: 1, Text: src},
+	})
+	_ = h.waitDiagnostics(srcURI)
+
+	for _, marker := range []string{"[target_val]", "left: target_val", "nums[target_val]"} {
+		idx := strings.Index(src, marker)
+		pos := lsp.OffsetToLSP(src, idx+strings.Index(marker, "target_val")+len("tar"))
+		var list lsp.CompletionList
+		h.request("textDocument/completion", lsp.CompletionParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: srcURI},
+			Position:     pos,
+		}, &list)
+		found := false
+		for _, item := range list.Items {
+			if item.Label == "target_val" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected local completion target_val inside %q", marker)
+		}
+	}
+
+	h.request("shutdown", nil, nil)
+	h.notify("exit", nil)
 }

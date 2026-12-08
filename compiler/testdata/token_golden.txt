@@ -1,0 +1,136 @@
+=== kinds
+0	EOF	false	false
+1	ILLEGAL	false	false
+2	identifier	true	false
+3	optional identifier	true	false
+4	integer literal	true	false
+5	float literal	true	false
+6	char literal	true	false
+7	string literal	true	false
+8	interpolated string start	false	false
+9	interpolated string middle	false	false
+10	interpolated string end	true	false
+11	(	false	false
+12	)	true	false
+13	[	false	false
+14	]	true	false
+15	#[	false	false
+16	+[	false	false
+17	{	false	false
+18	}	true	false
+19	,	false	false
+20	:	false	false
+21	;	false	false
+22	.	false	true
+23	?.	false	true
+24	..	false	false
+25	..=	false	false
+26	@	false	false
+27	<-	true	false
+28	?	false	false
+29	??	false	false
+30	=	false	false
+31	+	false	false
+32	-	false	false
+33	*	false	false
+34	/	false	false
+35	%	false	false
+36	&	false	false
+37	|	false	false
+38	^	false	false
+39	~	false	false
+40	<<	false	false
+41	>>	false	false
+42	+=	false	false
+43	-=	false	false
+44	*=	false	false
+45	/=	false	false
+46	%=	false	false
+47	&=	false	false
+48	|=	false	false
+49	^=	false	false
+50	<<=	false	false
+51	>>=	false	false
+52	==	false	false
+53	!=	false	false
+54	<	false	false
+55	<=	false	false
+56	>	false	false
+57	>=	false	false
+58	let	false	false
+59	bind	false	false
+60	const	false	false
+61	define	false	false
+62	struct	false	false
+63	enum	false	false
+64	interface	false	false
+65	if	false	false
+66	else	false	true
+67	for	false	false
+68	while	false	false
+69	in	false	false
+70	match	false	false
+71	when	false	true
+72	func	false	false
+73	none	true	false
+74	true	true	false
+75	false	true	false
+76	self	true	false
+77	Self	true	false
+78	own	false	false
+79	and	false	false
+80	or	false	false
+81	not	false	false
+82	as	false	false
+83	unsafe	false	false
+84	extern	false	false
+85	unpack	false	false
+86	fn	false	false
+87	cl	false	false
+88	comptime	false	false
+89	import	false	false
+=== keywords
+"let"	58
+"bind"	59
+"const"	60
+"define"	61
+"struct"	62
+"enum"	63
+"interface"	64
+"if"	65
+"else"	66
+"for"	67
+"while"	68
+"in"	69
+"match"	70
+"when"	71
+"func"	72
+"none"	73
+"true"	74
+"false"	75
+"self"	76
+"Self"	77
+"own"	78
+"and"	79
+"or"	80
+"not"	81
+"as"	82
+"unsafe"	83
+"extern"	84
+"unpack"	85
+"fn"	86
+"cl"	87
+"comptime"	88
+"import"	89
+""	2
+"Let"	2
+"SELF"	2
+"self_"	2
+"lets"	2
+"fn2"	2
+"_"	2
+"x"	2
+"None"	2
+"True"	2
+"Import"	2
+"IF"	2

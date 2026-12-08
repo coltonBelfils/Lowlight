@@ -313,13 +313,27 @@ func (v *Vector) Equals(other Type) bool {
 		return v.Elem.Equals(o.Elem)
 	}
 	if st, ok := other.(*Struct); ok {
-		if (st.Name == "List" || strings.HasPrefix(st.Name, "List[")) && len(st.TypeArgs) == 1 {
+		if st.Lang == "list" && len(st.TypeArgs) == 1 {
 			return v.Elem.Equals(st.TypeArgs[0])
 		}
 	}
 	return false
 }
 func (v *Vector) IsPlain() bool { return false }
+
+func constValueInt64(t Type) (int64, bool) {
+	cv, ok := t.(*ConstValue)
+	if !ok || cv.Kind != ConstInt {
+		return 0, false
+	}
+	if prim := UnderlyingPrimitive(cv.ConstType); prim != nil && !prim.IsSignedInt() {
+		if cv.UintVal > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(cv.UintVal), true
+	}
+	return cv.IntVal, true
+}
 
 // StackArray represents `[Size: Elem]`.
 type StackArray struct {
@@ -334,11 +348,12 @@ func (a *StackArray) Equals(other Type) bool {
 		return a.Size == o.Size && a.Elem.Equals(o.Elem)
 	}
 	if st, ok := other.(*Struct); ok {
-		if (st.Name == "Array" || strings.HasPrefix(st.Name, "Array[")) && len(st.TypeArgs) >= 1 {
-			if len(st.TypeArgs) == 2 {
-				return a.Elem.Equals(st.TypeArgs[1])
+		if st.Lang == "array" && len(st.TypeArgs) == 2 {
+			sz, okSz := constValueInt64(st.TypeArgs[0])
+			if !okSz || sz != a.Size {
+				return false
 			}
-			return a.Elem.Equals(st.TypeArgs[0])
+			return a.Elem.Equals(st.TypeArgs[1])
 		}
 	}
 	return false
@@ -454,31 +469,40 @@ func (r *Ref) Equals(other Type) bool {
 func (r *Ref) IsPlain() bool { return true }
 
 // StructField describes a resolved field on a Struct.
+// Attribute holds a resolved source attribute attached to a type, field, or variant.
+type Attribute struct {
+	Name string
+	Args []string
+}
+
 type StructField struct {
 	Name       string // includes trailing `?` if optional (`next?`)
 	CName      string // sanitized C identifier (`next_opt`)
 	Type       Type
 	HasDefault bool
+	Attributes []Attribute
 	Doc        string
 }
 
 // Struct represents a concrete (or monomorphized) struct type.
 type Struct struct {
-	Name          string
-	CName         string
-	PkgDir        string
-	Packed        bool
-	MustUse       bool
-	Deprecated    bool
-	DeprecatedMsg  string
+	Name              string
+	CName             string
+	PkgDir            string
+	Packed            bool
+	Borrowing         bool // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	MustUse           bool
+	Deprecated        bool
+	DeprecatedMsg     string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
+	Attributes        []Attribute
 	Doc               string
-	Fields        []StructField
-	HasCustomDrop bool
-	BoxedOptional bool // true if `?ThisStruct` closes a recursive cycle and compiles to `ThisStruct*`
-	TypeArgs      []Type
+	Fields            []StructField
+	HasCustomDrop     bool
+	BoxedOptional     bool // true if `?ThisStruct` closes a recursive cycle and compiles to `ThisStruct*`
+	TypeArgs          []Type
 	// Lang is the `@lang("...")` item this struct was instantiated from
 	// ("list", "array", "set", "map", "range"), or "" for ordinary structs.
 	Lang          string
@@ -512,16 +536,17 @@ func (s *Struct) Equals(other Type) bool {
 		return s == o
 	}
 	if v, ok := other.(*Vector); ok {
-		if (s.Name == "List" || strings.HasPrefix(s.Name, "List[")) && len(s.TypeArgs) == 1 {
+		if s.Lang == "list" && len(s.TypeArgs) == 1 {
 			return s.TypeArgs[0].Equals(v.Elem)
 		}
 	}
 	if arr, ok := other.(*StackArray); ok {
-		if (s.Name == "Array" || strings.HasPrefix(s.Name, "Array[")) && len(s.TypeArgs) >= 1 {
-			if len(s.TypeArgs) == 2 {
-				return s.TypeArgs[1].Equals(arr.Elem)
+		if s.Lang == "array" && len(s.TypeArgs) == 2 {
+			sz, okSz := constValueInt64(s.TypeArgs[0])
+			if !okSz || sz != arr.Size {
+				return false
 			}
-			return s.TypeArgs[0].Equals(arr.Elem)
+			return s.TypeArgs[1].Equals(arr.Elem)
 		}
 	}
 	return false
@@ -569,33 +594,36 @@ const (
 
 // EnumVariant describes a variant in a pure tag enum or a tagged union enum.
 type EnumVariant struct {
-	Name    string
-	CName   string
-	Value   int64 // 0-based (or explicit) for pure tag enums; 1..N for tagged unions (0 = inert moved/dropped sentinel)
-	Kind    EnumVariantKind
-	Payload Type // non-nil for VariantTuple
-	Doc     string
+	Name       string
+	CName      string
+	Value      int64 // 0-based (or explicit) for pure tag enums; 1..N for tagged unions (0 = inert moved/dropped sentinel)
+	Kind       EnumVariantKind
+	Payload    Type // non-nil for VariantTuple
+	Attributes []Attribute
+	Doc        string
 }
 
 // Enum represents a strongly-typed tag enum (`define Status enum ...`)
 // or a payload-carrying / generic tagged union (`define Result[T, E] enum ...`).
 type Enum struct {
-	Name          string
-	CName         string
-	PkgDir        string
-	MustUse       bool
-	Deprecated    bool
-	DeprecatedMsg  string
+	Name              string
+	CName             string
+	PkgDir            string
+	MustUse           bool
+	Deprecated        bool
+	DeprecatedMsg     string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
+	Attributes        []Attribute
 	Doc               string
-	IsTagged      bool   // true when any variant carries a payload or enum has generic type parameters
-	IsResult      bool   // declared with `define Name result [...]`: one `value` member plus failure variants
-	TypeArgs      []Type // populated for monomorphized generic enums
-	HasCustomDrop bool
-	Underlying    *Primitive // integer type for pure tag enums, default `TypeInt`
-	Variants      []EnumVariant
+	IsTagged          bool   // true when any variant carries a payload or enum has generic type parameters
+	IsResult          bool   // declared with `define Name result [...]`: one `value` member plus failure variants
+	Borrowing         bool   // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	TypeArgs          []Type // populated for monomorphized generic enums
+	HasCustomDrop     bool
+	Underlying        *Primitive // integer type for pure tag enums, default `TypeInt`
+	Variants          []EnumVariant
 
 	plainComputed bool
 	plainCached   bool
@@ -700,14 +728,15 @@ func (e *Enum) VariantByName(name string) (*EnumVariant, bool) {
 
 // Distinct represents `define UserID int`.
 type Distinct struct {
-	Name       string
-	CName      string
-	PkgDir         string
+	Name              string
+	CName             string
+	PkgDir            string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
+	Attributes        []Attribute
 	Doc               string
-	Base           Type
+	Base              Type
 }
 
 func (d *Distinct) String() string  { return d.Name }
@@ -766,6 +795,16 @@ func findComptimeOnlyRec(t Type, seen map[Type]bool) Type {
 		if v.IsComptimeOnly {
 			return v
 		}
+		for _, m := range v.Methods {
+			for _, p := range m.Params {
+				if hit := findComptimeOnlyRec(p.Type, seen); hit != nil {
+					return hit
+				}
+			}
+			if hit := findComptimeOnlyRec(m.Ret, seen); hit != nil {
+				return hit
+			}
+		}
 	case *Ptr:
 		return findComptimeOnlyRec(v.Elem, seen)
 	case *Ref:
@@ -814,6 +853,17 @@ func UnderlyingPrimitive(t Type) *Primitive {
 	}
 }
 
+// UnwrapDistinct unwraps nested Distinct types to the underlying type.
+func UnwrapDistinct(t Type) Type {
+	for {
+		if d, ok := t.(*Distinct); ok {
+			t = d.Base
+			continue
+		}
+		return t
+	}
+}
+
 // TypePkgDir returns the package directory where type `t` was defined, or empty string.
 func TypePkgDir(t Type) string {
 	if t == nil {
@@ -848,6 +898,24 @@ type FuncParam struct {
 	Name string
 	Mode ParamMode
 	Type Type
+	// Pin marks a `pin` parameter (or `pin self` receiver): the argument, an anchor, is pinned until
+	// the end of the caller's enclosing block (§7.6).
+	Pin bool
+	// Scoped marks a `scoped` parameter: its borrows may not outlive the call, or, on a `pin`
+	// function, the anchor's block.
+	Scoped bool
+}
+
+// Prefix renders the parameter's mode words, e.g. `pin &` or `scoped own `.
+func (p FuncParam) Prefix() string {
+	s := ""
+	if p.Pin {
+		s += "pin "
+	}
+	if p.Scoped {
+		s += "scoped "
+	}
+	return s + p.Mode.Prefix()
 }
 
 // Func represents `(params...): Ret` (or void when Ret == TypeVoid).
@@ -859,9 +927,12 @@ type FuncParam struct {
 // Func is a function type: `fn(params) Ret`, a function that captures nothing (a plain code
 // pointer), or `cl(params) Ret`, a closure that owns its captured variables.
 type Func struct {
-	Params  []FuncParam
-	Ret     Type // TypeVoid if void
-	Closure bool
+	Params []FuncParam
+	Ret    Type // TypeVoid if void
+	// ScopedRet marks a `scoped` result: tethered to the function's `pin` parameter, or (with no `pin`
+	// parameter) lending out the receiver until the end of the caller's block.
+	ScopedRet bool
+	Closure   bool
 	// Extern marks an `extern fn(...)`: a C function pointer, called with the platform's C calling
 	// convention and no closure environment.
 	Extern bool
@@ -870,7 +941,7 @@ type Func struct {
 func (f *Func) String() string {
 	ps := make([]string, len(f.Params))
 	for i, p := range f.Params {
-		ps[i] = p.Mode.Prefix() + p.Type.String()
+		ps[i] = p.Prefix() + p.Type.String()
 	}
 	kw := "fn"
 	if f.Closure {
@@ -881,7 +952,11 @@ func (f *Func) String() string {
 	if f.Ret == nil || f.Ret.Equals(TypeVoid) {
 		return kw + "(" + strings.Join(ps, ", ") + ")"
 	}
-	return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), f.Ret.String())
+	ret := f.Ret.String()
+	if f.ScopedRet {
+		ret = "scoped " + ret
+	}
+	return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), ret)
 }
 
 // SameSignature reports whether f and o take and return the same types, ignoring fn vs cl.
@@ -890,16 +965,17 @@ func (f *Func) SameSignature(o *Func) bool {
 		return false
 	}
 	for i := range f.Params {
-		if f.Params[i].Mode != o.Params[i].Mode || !f.Params[i].Type.Equals(o.Params[i].Type) {
+		if f.Params[i].Mode != o.Params[i].Mode || f.Params[i].Pin != o.Params[i].Pin ||
+			f.Params[i].Scoped != o.Params[i].Scoped || !f.Params[i].Type.Equals(o.Params[i].Type) {
 			return false
 		}
 	}
-	return f.Ret.Equals(o.Ret)
+	return f.ScopedRet == o.ScopedRet && f.Ret.Equals(o.Ret)
 }
 
 // AsClosure returns the closure type with f's signature.
 func (f *Func) AsClosure() *Func {
-	return &Func{Params: f.Params, Ret: f.Ret, Closure: true}
+	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, Closure: true}
 }
 
 func (f *Func) Mangled() string {
@@ -913,6 +989,12 @@ func (f *Func) Mangled() string {
 	}
 	for _, p := range f.Params {
 		sb.WriteByte('_')
+		if p.Pin {
+			sb.WriteString("pin_")
+		}
+		if p.Scoped {
+			sb.WriteString("scoped_")
+		}
 		switch p.Mode {
 		case ModeMut:
 			sb.WriteString("mut_")
@@ -922,6 +1004,9 @@ func (f *Func) Mangled() string {
 		sb.WriteString(p.Type.Mangled())
 	}
 	sb.WriteString("__ret_")
+	if f.ScopedRet {
+		sb.WriteString("scoped_")
+	}
 	if f.Ret == nil {
 		sb.WriteString("void")
 	} else {
@@ -942,11 +1027,13 @@ func (f *Func) IsPlain() bool {
 
 // InterfaceMethod describes one required method on an Interface.
 type InterfaceMethod struct {
-	Name     string
-	RecvMode ParamMode
-	Params   []FuncParam
-	Ret      Type // may be TypeSelf inside Copyable
-	Doc      string
+	Name      string
+	RecvMode  ParamMode
+	RecvPin   bool // `pin self` / `pin &self`
+	Params    []FuncParam
+	Ret       Type // may be TypeSelf inside Copyable
+	ScopedRet bool
+	Doc       string
 }
 
 // SelfPlaceholder represents `Self` inside interface definitions.
@@ -961,15 +1048,17 @@ func (*SelfPlaceholder) IsPlain() bool      { return true }
 
 // Interface represents `define Printable interface [...]`.
 type Interface struct {
-	Name       string
-	CName      string
-	PkgDir         string
+	Name              string
+	CName             string
+	PkgDir            string
 	IsTestOnly        bool
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
+	Attributes        []Attribute
 	Doc               string
-	Methods        []InterfaceMethod
-	UsesSelf   bool // if true (e.g. Copyable), usable as generic bound `[T: Copyable]`, not runtime fat pointer
+	Methods           []InterfaceMethod
+	DerivableMethods  map[string]string // optional `@derivable(method: impl_name)` mappings
+	UsesSelf          bool              // if true (e.g. Copyable), usable as generic bound `[T: Copyable]`, not runtime fat pointer
 }
 
 func (i *Interface) String() string  { return i.Name }
@@ -982,8 +1071,9 @@ func (i *Interface) IsPlain() bool { return false } // owned interface values ow
 
 // TypeParamVar represents an uninstantiated generic type parameter `T` during template checking.
 type TypeParamVar struct {
-	Name   string
-	Bounds []*Interface
+	Name      string
+	Bounds    []*Interface
+	PropPlain bool
 }
 
 func (tp *TypeParamVar) String() string  { return tp.Name }
@@ -992,7 +1082,7 @@ func (tp *TypeParamVar) Equals(other Type) bool {
 	o, ok := other.(*TypeParamVar)
 	return ok && tp.Name == o.Name
 }
-func (tp *TypeParamVar) IsPlain() bool { return false }
+func (tp *TypeParamVar) IsPlain() bool { return tp.PropPlain }
 
 // ConstValueKind classifies compile-time constant arguments in `[N: const Type]`.
 type ConstValueKind int
@@ -1206,22 +1296,18 @@ func IsHashable(t Type) bool {
 
 // SupportsEq reports whether `==` and `!=` are defined on `t`.
 func SupportsEq(t Type) bool {
-	return supportsEqVisited(t, make(map[Type]bool))
-}
-
-func supportsEqVisited(t Type, seen map[Type]bool) bool {
 	switch v := t.(type) {
 	case *Primitive:
 		return v.Kind != PrimVoid
 	case *Ptr, *Ref:
 		return true
 	case *Distinct:
-		return supportsEqVisited(v.Base, seen)
+		return SupportsEq(v.Base)
 	case *Optional:
-		return supportsEqVisited(v.Elem, seen)
+		return SupportsEq(v.Elem)
 	case *Tuple:
 		for _, el := range v.Elems {
-			if !supportsEqVisited(el, seen) {
+			if !SupportsEq(el) {
 				return false
 			}
 		}
@@ -1241,6 +1327,8 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 	switch v := t.(type) {
 	case *Ref:
 		return true
+	case *Ptr:
+		return containsRefVisited(v.Elem, seen)
 	case *Optional:
 		return containsRefVisited(v.Elem, seen)
 	case *Vector:
@@ -1261,10 +1349,18 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 	case *Distinct:
 		return containsRefVisited(v.Base, seen)
 	case *Enum:
-		if !v.IsTagged || seen[v] {
+		if seen[v] {
 			return false
 		}
 		seen[v] = true
+		for _, ta := range v.TypeArgs {
+			if containsRefVisited(ta, seen) {
+				return true
+			}
+		}
+		if !v.IsTagged {
+			return false
+		}
 		for _, vr := range v.Variants {
 			if vr.Kind == VariantTuple && vr.Payload != nil && containsRefVisited(vr.Payload, seen) {
 				return true
@@ -1276,6 +1372,11 @@ func containsRefVisited(t Type, seen map[Type]bool) bool {
 			return false
 		}
 		seen[v] = true
+		for _, ta := range v.TypeArgs {
+			if containsRefVisited(ta, seen) {
+				return true
+			}
+		}
 		for _, f := range v.Fields {
 			if containsRefVisited(f.Type, seen) {
 				return true

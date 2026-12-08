@@ -1,7 +1,7 @@
 # Lowlight `comptime` Implementation Plan
 
 **Design Specification:** [`COMPTIME_DESIGN.md`](./COMPTIME_DESIGN.md)  
-**Roadmap Tracking:** [`TODO.md`](./TODO.md) (Section 1 mirrors every phase and atomic step below 1:1)  
+**Roadmap Tracking:** `ptm` (project `LOW`, `Compile-time execution (comptime)` epic mirrors every phase and atomic step below)  
 **Review:** [`COMPTIME_REVIEW.md`](./COMPTIME_REVIEW.md) (bugs `B1`–`B12`, holes `H1`–`H17`, additions `A1`–`A15`, cited below)
 
 This plan breaks the finalized `comptime` design into 8 incremental, atomic phases across the Go compiler, standard library, CLI, LSP, editors, tests, and documentation. Each phase leaves the compiler building and passing all strict ASan/UBSan + `LOWLIGHT_CHECK_LEAKS=1` checks.
@@ -102,9 +102,9 @@ Source (.ll)
 
 ### Phase 3.5 — Remaining (open, found in the second review)
 
-1. **`string` fields under `addr_of` (`B10`):** Fix compile-time `Map.remove`, `Map.push`, and `Map.insert` over an existing key when the key or value is a `string` (`addr_of` on a `string`-typed place points into the string's bytes, not at the field), and extend `tests/comptime_parity_test.go` with `string` keys/values and `addr_of` on `string` struct fields.
-2. **Memory accounting (`B11`):** Credit `free_raw` / `realloc_raw`, charge target sizes per cell instead of `ctValMemCost`, and support `@comptime_limit(steps: N, memory: M)` (as well as `@comptime_limit(N)`) to raise memory and step budgets.
-3. **Diagnostic names (`B12`):** Show `show[U]`, not `show[ll_s_U]`, in conditional-generic downgrade errors (`internal/sema/check_calls.go`).
+1. **`string` fields under `addr_of` (`B10`):** *(done)* Fix compile-time `Map.remove`, `Map.push`, and `Map.insert` over an existing key when the key or value is a `string` (`addr_of` on a `string`-typed place points into the string's bytes, not at the field), and extend `tests/comptime_parity_test.go` with `string` keys/values and `addr_of` on `string` struct fields.
+2. **Memory accounting (`B11`):** *(done)* Credit `free_raw` / `realloc_raw`, charge target sizes per cell instead of `ctValMemCost`, and support `@comptime_limit(steps: N, memory: M)` (as well as `@comptime_limit(N)`) to raise memory and step budgets.
+3. **Diagnostic names (`B12`):** *(done)* Show `show[U]`, not `show[ll_s_U]`, in conditional-generic downgrade errors (`internal/sema/check_calls.go`).
 4. **Test helpers (`A1`, `A5`):** `assert_comptime_parity`, top-level `comptime assert`, and `@test_compile_error`.
 5. **Budgets & speed (`H8`, `A14`):** A per-package/per-build step budget, evaluator benchmarks, and a smaller `ctVal`.
 
@@ -119,7 +119,7 @@ Source (.ll)
    * Mangle `string` arguments as a sanitized ASCII prefix plus a SHA-256 hex tag (`H11.10`).
 2. **Const Generic Parameters & `[N: T]` Inference ([`internal/sema/types_pass.go`](./internal/sema/types_pass.go), [`check_calls.go`](./internal/sema/check_calls.go)):**
    * Support `[N: const Type]` on structs, enums, interfaces, generic functions, and methods (validating allowed parameter types), and infer `N: const int` from `[N: T]` array arguments, with instantiation limits (`H15`/`A9`).
-3. **`comp.TARGET` Types & Target Plumbing ([`std/core/core.ll`](./std/core/core.ll), [`internal/manifest/target.go`](./internal/manifest/target.go), [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):** *(moved from Phase 5 so top-level `comptime if` has real conditions to test, `H6`)*
+3. **`comp.TARGET` Types & Target Plumbing ([`std/core/target.ll`](./std/core/target.ll), [`internal/manifest/target.go`](./internal/manifest/target.go), [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):** *(moved from Phase 5 so top-level `comptime if` has real conditions to test, `H6`)*
    * Declare `@lang("target_os") TargetOs`, `@lang("target_arch") TargetArch`, `@lang("target_endian") Endian`, and `@lang("target_info") Target` in `std/core`.
    * Extend `manifest.TargetInfo` with `Endian`, `PtrSize` (`4`/`8`), and `PtrBits` (`32`/`64`), and register `@comptime_only` `comp.TARGET: Target`.
 4. **Top-Level `comptime if` Pruning ([`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):**
@@ -146,34 +146,34 @@ Source (.ll)
 2. **Native OS Layer on Single-File `comptime if` ([`std/os/`](./std/os), [`internal/codegen/`](./internal/codegen)):** *(done for Linux/macOS POSIX)*
    * Replaced the C `sys_*` OS built-ins across `std/core`, `std/os`, `std/fs`, `std/time`, `std/net`, and `std/http` with native Lowlight using single-file `comptime if(comp.TARGET...)` (Linux `syscall`, macOS `libSystem` `extern`), leaving only `sys_argc`/`sys_argv`, `syscall`, and `sys_tls_*`.
    * Moved `ll_format_loc` (`@lang("format_loc")`) and `os.remove_all` (with dynamic strings, no fixed 1024/4096 stack buffer, symlink-safe) out of [`runtime_h.go`](./internal/codegen/runtime_h.go) and [`llvmgen_runtime.go`](./internal/codegen/llvmgen_runtime.go) into `std/core/primitives.ll` / `std/os/os.ll`, and deleted the migrated C/LLVM wrappers (`ll_sys_*`, `ll_os_*`, `ll_time_*`, `ll_net_*`).
-   * Future follow-ups tracked in [`TODO.md`](./TODO.md): Windows Win32 branches, Native DNS resolver (`std/net`), and long-term Native TLS.
+   * Future follow-ups tracked in `ptm` (project `LOW`, Phase 5): Windows Win32 branches, Native DNS resolver (`std/net`), and long-term Native TLS.
 
 ---
 
-## Phase 6: Reflection API, `@derivable`, `std/derive`, & Tuple Generics
+## Phase 6: Reflection API, `@derivable`, `std/derive`, & Tuple Generics [Done]
 
 **Goal:** Implement full compile-time reflection, migrate `@derive` and tuples into pure Lowlight, and delete `internal/sema/derive.go` + backend struct/enum/tuple helper synthesis.
 
-1. **`comp` Descriptor Types & Predicates (new `std/core/comp.ll`, [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):**
-   * Define `@comptime_only` `TypeKind` (`tag_enum_kind`, `tagged_union_kind`, ...), `AttrInfo`, `FieldInfo`, `VariantInfo`, and `ElemInfo` in `std/core/comp.ll`.
-   * Support descriptor predicates (`f.implements(I)`, `f.has_attr(name)`, `f.attr(name)`, `vr.payload_implements(I)`, `e.implements(I)`).
-2. **`comp.*_of[T]()` Reflection Builtins ([`internal/sema/check_calls.go`](./internal/sema/check_calls.go)):**
-   * Implement `comp.type_name[T]()`, `comp.kind_of[T]()`, `comp.fields_of[T]()`, `comp.variants_of[T]()`, `comp.elems_of[T]()`, `comp.attrs_of[T]()`, and `comp.implements[T, I]()`.
-3. **Struct/Tuple Access & Collecting Construction ([`internal/sema/check_stmt_expr.go`](./internal/sema/check_stmt_expr.go), [`check_calls.go`](./internal/sema/check_calls.go), [`internal/ir/`](./internal/ir)):**
-   * Implement `v.field(f)` and `t.elem(e)` (disambiguating `FieldInfo`/`ElemInfo` args from user methods) for read, `&`, assign, and move, plus collecting `comptime for(...) T:` struct/tuple construction (`next <-` defaults/none for optional/defaulted fields).
-4. **Enum/Result Variant Intrinsics & `_` Privacy ([`internal/sema/check_stmt_expr.go`](./internal/sema/check_stmt_expr.go), [`check_calls.go`](./internal/sema/check_calls.go), [`internal/ir/`](./internal/ir)):**
-   * Implement `variant_index(v)`, `v.is_variant(vr)`, `v.payload(vr)` / `if(v.as_variant(vr) as p)`, and `make_variant[T](vr [, own payload])`.
-   * Enforce `_` field/variant privacy outside `T`'s package unless the `FuncInstance` carries `@derive(...)` authorization from `T`'s declaration. Authorization covers the derived function and the calls it makes inside the derive package with the same `T`, and cached instances are keyed on authorization as well as type arguments (`H16`).
-5. **`@derivable(...)` & `std/derive` (new `std/derive/derive.ll`, [`std/core/interfaces.ll`](./std/core/interfaces.ll), [`internal/sema/derive.go`](./internal/sema/derive.go)):**
-   * Support `@derivable(method: generic_fn, ...)` on interfaces and tag `Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`.
-   * Implement `std/derive` (`eq`, `cmp`, `hash`, `copy`, `to_string`) in Lowlight for structs, enums, results, and tuples, and benchmark release-build speed and std check time against the current compiler-generated helpers (`H16`).
-   * Replace `internal/sema/derive.go` source-text generation with `@derivable` instantiation (`@derive` privacy authorization, `const` attachment when all field ops are `const` else `bind`, conditional generics, `BoxedOptional`), support custom user `@derivable` interfaces, and delete `internal/sema/derive.go`.
-6. **Tuple & Optional Lowlight Generics + Backend Cleanup ([`std/core/`](./std/core), [`internal/codegen/cgen.go`](./internal/codegen/cgen.go), [`llvmgen_runtime.go`](./internal/codegen/llvmgen_runtime.go)):**
-   * Move tuple `eq`/`cmp`/`hash`/`copy`/`to_string` to Lowlight generics over `elems_of[T]()` (and optionals to `std/core`), then delete compiler-synthesized struct/enum/tuple helpers in `cgen.go` and `llvmgen_runtime.go` (keeping drop glue compiler-generated), running full `@derive` and tuple E2E verification.
+1. **`comp` Descriptor Types & Predicates (`std/core/comp.ll`, [`internal/sema/types_pass.go`](./internal/sema/types_pass.go)):** *(done)*
+   * Defined `@comptime_only` `TypeKind` (`tag_enum_kind`, `tagged_union_kind`, ...), `AttrInfo`, `FieldInfo`, `VariantInfo`, and `ElemInfo` in [`std/core/comp.ll`](./std/core/comp.ll).
+   * Supported descriptor predicates (`f.implements(I)`, `f.has_attr(name)`, `f.attr(name)`, `vr.payload_implements(I)`, `e.implements(I)`).
+2. **`comp.*_of[T]()` Reflection Builtins ([`internal/sema/check_calls.go`](./internal/sema/check_calls.go)):** *(done)*
+   * Implemented `comp.type_name[T]()`, `comp.kind_of[T]()`, `comp.fields_of[T]()`, `comp.variants_of[T]()`, `comp.elems_of[T]()`, `comp.attrs_of[T]()`, and `comp.implements[T, I]()`.
+3. **Struct/Tuple Access & Collecting Construction ([`internal/sema/check_stmt_expr.go`](./internal/sema/check_stmt_expr.go), [`check_calls.go`](./internal/sema/check_calls.go), [`internal/ir/`](./internal/ir)):** *(done)*
+   * Implemented `v.field(f)` and `t.elem(e)` (disambiguating `FieldInfo`/`ElemInfo` args from user methods) for read, `&`, assign, and move, plus collecting `comptime for(...) T:` struct/tuple construction (`next <-` defaults/none for optional/defaulted fields).
+4. **Enum/Result Variant Intrinsics & `_` Privacy ([`internal/sema/check_stmt_expr.go`](./internal/sema/check_stmt_expr.go), [`check_calls.go`](./internal/sema/check_calls.go), [`internal/ir/`](./internal/ir)):** *(done)*
+   * Implemented `variant_index(v)`, `v.is_variant(vr)`, `v.payload(vr)` / `if(v.as_variant(vr) as p)`, and `make_variant[T](vr [, own payload])`.
+   * Enforced `_` field/variant privacy outside `T`'s package unless the `FuncInstance` carries `@derive(...)` authorization from `T`'s declaration. Authorization covers the derived function and the calls it makes inside the derive package with the same `T`, and cached instances are keyed on authorization as well as type arguments (`H16`).
+5. **`@derivable(...)` & `std/derive` ([`std/derive/derive.ll`](./std/derive/derive.ll), [`std/core/interfaces.ll`](./std/core/interfaces.ll), [`internal/sema/derivable.go`](./internal/sema/derivable.go)):** *(done)*
+   * Supported `@derivable(method: generic_fn, ...)` on interfaces and tagged `Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`.
+   * Implemented [`std/derive/derive.ll`](./std/derive/derive.ll) (`eq`, `cmp`, `hash`, `copy`, `to_string`) in Lowlight for structs, enums, and results, and benchmarked release-build speed and std check time (`std/core std/sort` test check time improved from `2.01s` to `1.58s`, LLVM `--release` `54/56ms -> 45/50ms`, C11 `--release` `53/55ms -> 63/62ms`; `H16`).
+   * Replaced deleted `internal/sema/derive.go` source-text generation with [`internal/sema/derivable.go`](./internal/sema/derivable.go) `@derivable` instantiation (`@derive` privacy authorization, `const` attachment when all field ops are `const` else `bind`, conditional generics, `BoxedOptional`), plus custom user `@derivable` interfaces.
+6. **Tuple & Optional Lowlight Generics + Backend Cleanup ([`std/core/tuples.ll`](./std/core/tuples.ll), [`std/core/optional.ll`](./std/core/optional.ll), [`internal/codegen/cgen.go`](./internal/codegen/cgen.go), [`llvmgen.go`](./internal/codegen/llvmgen.go), [`llvmgen_runtime.go`](./internal/codegen/llvmgen_runtime.go)):** *(done)*
+   * Moved tuple `eq`/`cmp`/`hash`/`copy`/`to_string` to Lowlight generics over `elems_of[T]()` (`std/core/tuples.ll`) and optionals (`_opt_eq`/`_opt_copy`/`_opt_to_string`) to `std/core/optional.ll` via `LookupMethod`, then deleted compiler-synthesized struct/tagged-enum/optional/tuple eq/cmp/hash/copy/to_string helpers in `cgen.go`, `llvmgen.go`, and `llvmgen_runtime.go` (keeping drop/boxopt glue compiler-generated), with full `@derive` and tuple E2E verification.
 
 ---
 
-## Phase 7: Diagnostics, `lowlight expand`, LSP, & Editors
+## Phase 7: Diagnostics, `lowlight expand`, LSP, & Editors [Done]
 
 **Goal:** Deliver first-class diagnostics, expansion inspection, fast memoized LSP feedback, and editor highlighting.
 
@@ -190,16 +190,16 @@ Source (.ll)
 
 ---
 
-## Phase 8: Stdlib Migration, Specification, & Cleanup
+## Phase 8: Stdlib Migration, Specification, & Cleanup [Done]
 
 **Goal:** Put `comptime` to work across `std/` and bring all official documentation in sync.
 
-1. **Stdlib `const` & Table Migration ([`std/`](./std)):**
-   * Migrate pure `bind` helpers and constants across `std/core`, `std/chars`, `std/strings`, [`std/math/math.ll`](./std/math/math.ll), and [`std/unicode/tables.ll`](./std/unicode/tables.ll) to `const` / `@comptime_only`, computing CRC and Unicode tables at compile time.
-2. **Specification & Docs ([`SPECIFICATION.md`](./SPECIFICATION.md), [`CONVENTIONS.md`](./CONVENTIONS.md), [`IMPLEMENTATION.md`](./IMPLEMENTATION.md), [`website/`](./website)):**
-   * Fold [`COMPTIME_DESIGN.md`](./COMPTIME_DESIGN.md) into `SPECIFICATION.md`, update `CONVENTIONS.md` (`const` vs `bind` vs `let`) and `IMPLEMENTATION.md` (evaluator, static `.rodata`, `lowlight expand`), and add Tour / Guide / By Example pages under `website/`.
-3. **File-Suffix Target Filtering Decision ([`internal/manifest/target.go`](./internal/manifest/target.go)):**
-   * Decide whether to deprecate/retire `_linux.ll` / `_darwin.ll` / `_unix.ll` file-suffix target filtering or retain it alongside single-file `comptime if(comp.TARGET...)`.
+1. **Stdlib `const` & Table Migration ([`std/`](./std)):** *(done)*
+   * Migrated pure `bind` helpers, constants, and lookup tables across `std/core`, `std/unicode/` (`tables.ll` generated with `const` `.rodata` tables + `unicode.ll`), `std/chars`, `std/strings`, [`std/math/math.ll`](./std/math/math.ll), `std/strconv`, `std/strfmt`, `std/time`, and `std/http` to `const`. (CRC32 compile-time table generation is showcased in docs and website examples rather than adding a CRC module to `std/`.)
+2. **Specification & Docs ([`SPECIFICATION.md`](./SPECIFICATION.md), [`CONVENTIONS.md`](./CONVENTIONS.md), [`IMPLEMENTATION.md`](./IMPLEMENTATION.md), [`website/`](./website)):** *(done)*
+   * Folded [`COMPTIME_DESIGN.md`](./COMPTIME_DESIGN.md) into `SPECIFICATION.md`, updated `CONVENTIONS.md` (`const` vs `bind` vs `let`) and `IMPLEMENTATION.md` (`derivable.go`, `comptime.go`, static `.rodata`, `lowlight expand`, `check --all-targets`, LSP memoization), and added Tour (`comptime.md`), Guide (`comptime.md`), `generics.md` / `packages.md` / `performance.md` / `cli.md`, and By Example (`04`, `25`, `64`–`66`) pages under `website/`.
+3. **File-Suffix Target Filtering Decision ([`internal/manifest/target.go`](./internal/manifest/target.go)):** *(done)*
+   * **Retained** `_linux.ll` / `_darwin.ll` / `_unix.ll` file-suffix target filtering alongside single-file `comptime if(comp.TARGET...)`, and documented `comptime if(comp.TARGET...)` as the preferred pattern in `SPECIFICATION.md`, `CONVENTIONS.md`, `IMPLEMENTATION.md`, and `website/`.
 
 ---
 

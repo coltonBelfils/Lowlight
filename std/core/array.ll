@@ -30,6 +30,19 @@ const Array[T].get = fn(self, idx: int) ?T: {
 	unsafe self.data[idx].copy()
 }
 
+// Returns a copy of the element at `idx`, like [`Array.get`], for an index known to be valid.
+//
+// - `idx`: Zero-based element index.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const Array[T].must_get = fn(self, idx: int) T: {
+	if(idx < 0 or idx >= self.len):
+		panic("Array.must_get: index $idx out of bounds for length ${self.len}")
+	unsafe self.data[idx].copy()
+}
+
 // Reports whether any element in the array equals `item`.
 //
 // - `item`: Value to search for using `==`.
@@ -59,29 +72,27 @@ const Array[T].to_string = fn(self) string: {
 
 // Stateful forward iterator yielding copied elements from an [`Array`].
 define ArrayIterator[T] struct [
-	// Pointer to the backing array elements.
-	data: ptr[T],
-	// Total element count.
-	len: int,
+	// Owned snapshot of the elements, taken when the iterator was created, so the iterator stays
+	// valid after a stack array goes out of scope.
+	items: List[T],
 	// Next index to yield.
 	idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next element, or `none` when exhausted.
 const ArrayIterator[T].next = fn(&self) ?T: {
-	if(self.idx >= self.len): func <- none
+	if(self.idx >= self.items.len): func <- none
 	let i = self.idx
 	self.idx += 1
-	unsafe self.data[i].copy()
+	unsafe self.items.data[i].copy()
 }
 
-// Returns a forward [`Iterator`] over copied elements of the array.
-const Array[T].iter = fn(self) Iterator[T]:
-	ArrayIterator[T][
-		data: self.data,
-		len: self.len,
-		idx: 0,
-	]
+// Returns a forward [`Iterator`] over copies of the array's elements, taken now.
+const Array[T].iter = fn(self) Iterator[T]: {
+	let items: List[T] = List[T].with_capacity(self.len)
+	for(i in 0..self.len): items.push(unsafe self.data[i].copy())
+	ArrayIterator[T][items: own items, idx: 0]
+}
 
 // -----------------------------------------------------------------------------
 // Inline Unit Tests

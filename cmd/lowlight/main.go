@@ -2,6 +2,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -39,6 +40,9 @@ func runCLI(args []string) int {
 		}
 		fmt.Printf("lowlight %s (v1.0 specification, %s)\n", driver.Version, backendDesc)
 		return 0
+
+	case "env":
+		return runEnv(rest, os.Stdout, os.Stderr)
 
 	case "check":
 		opts, _, err := parseCommonFlags(rest, false, false, true)
@@ -81,7 +85,7 @@ func runCLI(args []string) int {
 		return 0
 
 	case "expand":
-		opts, _, err := parseCommonFlags(rest, false, false, false)
+		opts, _, err := parseCommonFlags(rest, true, false, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
@@ -97,7 +101,14 @@ func runCLI(args []string) int {
 			}
 			return 1
 		}
-		fmt.Print(expanded)
+		if opts.OutPath != "" {
+			if err := os.WriteFile(opts.OutPath, []byte(expanded), 0o644); err != nil {
+				fmt.Fprintf(os.Stderr, "error writing %s: %v\n", opts.OutPath, err)
+				return 1
+			}
+		} else {
+			fmt.Print(expanded)
+		}
 		return 0
 
 	case "emit-c":
@@ -159,7 +170,7 @@ func runCLI(args []string) int {
 			return runWorkspaceBuild(opts)
 		}
 		if _, err := driver.Build(opts); err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return 0
@@ -172,7 +183,7 @@ func runCLI(args []string) int {
 		}
 		code, err := driver.Run(opts, progArgs, os.Stdout, os.Stderr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return code
@@ -185,7 +196,7 @@ func runCLI(args []string) int {
 		}
 		code, err := driver.Test(opts, os.Stdout, os.Stderr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
+			printStderrLine(err.Error())
 			return 1
 		}
 		return code
@@ -230,6 +241,14 @@ func runCLI(args []string) int {
 	}
 }
 
+func printStderrLine(msg string) {
+	if strings.HasSuffix(msg, "\n") {
+		fmt.Fprint(os.Stderr, msg)
+	} else {
+		fmt.Fprintln(os.Stderr, msg)
+	}
+}
+
 func sortedMembers(ctx *manifest.ProjectContext) []*manifest.Manifest {
 	if ctx == nil {
 		return nil
@@ -269,7 +288,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 		mOpts := opts
 		mOpts.Workspace = false
 		mOpts.Package = m.Package.Name
-		mOpts.EntryPath = m.Dir
+		mOpts.EntryPath = ""
 		mOpts.ManifestCtx = &manifest.ProjectContext{
 			ActiveManifest:    m,
 			WorkspaceManifest: ctx.WorkspaceManifest,
@@ -281,7 +300,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 				fmt.Fprint(os.Stderr, warnings)
 			}
 			if checkErr != nil {
-				fmt.Fprintln(os.Stderr, checkErr.Error())
+				printStderrLine(checkErr.Error())
 				exitCode = 1
 			}
 			continue
@@ -291,7 +310,7 @@ func runWorkspaceCheck(opts driver.Options) int {
 			fmt.Fprint(os.Stderr, warnings)
 		}
 		if checkErr != nil {
-			fmt.Fprintln(os.Stderr, checkErr.Error())
+			printStderrLine(checkErr.Error())
 			exitCode = 1
 		}
 	}
@@ -315,27 +334,16 @@ func runWorkspaceBuild(opts driver.Options) int {
 		mOpts := opts
 		mOpts.Workspace = false
 		mOpts.Package = m.Package.Name
-		mOpts.EntryPath = m.Dir
+		mOpts.EntryPath = ""
 		mOpts.OutPath = ""
 		mOpts.ManifestCtx = &manifest.ProjectContext{
 			ActiveManifest:    m,
 			WorkspaceManifest: ctx.WorkspaceManifest,
 			WorkspaceMembers:  ctx.WorkspaceMembers,
 		}
-		checked, warnings, checkErr := driver.Check(mOpts)
-		if warnings != "" {
-			fmt.Fprint(os.Stderr, warnings)
-		}
-		if checkErr != nil {
-			fmt.Fprintln(os.Stderr, checkErr.Error())
+		if _, buildErr := driver.Build(mOpts); buildErr != nil && !errors.Is(buildErr, driver.ErrNoMain) {
+			printStderrLine(buildErr.Error())
 			exitCode = 1
-			continue
-		}
-		if checked.MainFunc != nil {
-			if _, buildErr := driver.Build(mOpts); buildErr != nil {
-				fmt.Fprintln(os.Stderr, buildErr.Error())
-				exitCode = 1
-			}
 		}
 	}
 	return exitCode
@@ -348,6 +356,7 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 	}
 	var progArgs []string
 
+flagLoop:
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" && allowProgArgs {
@@ -358,12 +367,18 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 		case "--release":
 			opts.Release = true
 			opts.ReleaseSet = true
+		case "--native":
+			opts.Native = true
+		case "--strict-fp":
+			opts.StrictFP = true
 		case "--workspace":
 			opts.Workspace = true
 		case "--locked":
 			opts.Locked = true
 		case "--offline":
 			opts.Offline = true
+		case "--no-incremental":
+			opts.NoIncremental = true
 		case "-p", "--package":
 			if i+1 >= len(args) {
 				return opts, nil, fmt.Errorf("missing argument for %s", arg)
@@ -382,6 +397,14 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 				opts.Backend = driver.BackendC11
 			default:
 				return opts, nil, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", args[i])
+			}
+		case "--opt":
+			if i+1 >= len(args) {
+				return opts, nil, fmt.Errorf("missing argument for --opt")
+			}
+			i++
+			if err := setOptLevel(&opts, args[i]); err != nil {
+				return opts, nil, err
 			}
 		case "--cc":
 			if i+1 >= len(args) {
@@ -422,6 +445,12 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 				}
 				continue
 			}
+			if strings.HasPrefix(arg, "--opt=") {
+				if err := setOptLevel(&opts, strings.TrimPrefix(arg, "--opt=")); err != nil {
+					return opts, nil, err
+				}
+				continue
+			}
 			if strings.HasPrefix(arg, "--cc=") {
 				opts.CC = strings.TrimPrefix(arg, "--cc=")
 				continue
@@ -443,18 +472,28 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 			}
 			if opts.EntryPath == "" {
 				opts.EntryPath = arg
-			} else if allowProgArgs {
-				// Any positional args after <path> in `lowlight run` are forwarded to the program
-				progArgs = append(progArgs, args[i:]...)
-				i = len(args)
+				if allowProgArgs {
+					// All remaining arguments after <path> in `lowlight run` belong to the program.
+					if i+1 < len(args) {
+						if args[i+1] == "--" {
+							progArgs = append(progArgs, args[i+2:]...)
+						} else {
+							progArgs = append(progArgs, args[i+1:]...)
+						}
+					}
+					break flagLoop
+				}
 			} else {
 				return opts, nil, fmt.Errorf("unexpected extra argument %q", arg)
 			}
 		}
 	}
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, nil, errNativeCross
+	}
 
 	if opts.EntryPath == "" && opts.Package == "" && !opts.Workspace {
-		// Allow zero-arg invocation inside a `lowlight.toml` project or workspace (§12.6).
+		// Allow zero-arg invocation inside a `lowlight.toml` project or workspace (§14.7).
 		if cwd, err := os.Getwd(); err == nil {
 			if ctx, derr := manifest.DiscoverProject(cwd); derr == nil && ctx != nil {
 				return opts, progArgs, nil
@@ -463,6 +502,18 @@ func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bo
 		return opts, nil, fmt.Errorf("missing <file.ll|dir> path (or run inside a directory containing lowlight.toml)")
 	}
 	return opts, progArgs, nil
+}
+
+var errNativeCross = fmt.Errorf("--native tunes for the build machine's CPU and cannot be combined with --target")
+
+// setOptLevel validates and stores an --opt level.
+func setOptLevel(opts *driver.Options, level string) error {
+	level = strings.TrimPrefix(strings.TrimSpace(level), "-O")
+	if !driver.ValidOptLevel(level) {
+		return fmt.Errorf("invalid --opt level %q (expected 0, 1, 2, 3, s or z)", level)
+	}
+	opts.OptLevel = level
+	return nil
 }
 
 func parseTestFlags(args []string) (driver.Options, error) {
@@ -479,6 +530,10 @@ func parseTestFlags(args []string) (driver.Options, error) {
 		case "--release":
 			opts.Release = true
 			opts.ReleaseSet = true
+		case "--native":
+			opts.Native = true
+		case "--strict-fp":
+			opts.StrictFP = true
 		case "--json":
 			opts.TestJSON = true
 		case "--list":
@@ -489,6 +544,8 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			opts.Locked = true
 		case "--offline":
 			opts.Offline = true
+		case "--no-incremental":
+			opts.NoIncremental = true
 		case "-p", "--package":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("missing argument for %s", arg)
@@ -507,6 +564,14 @@ func parseTestFlags(args []string) (driver.Options, error) {
 				opts.Backend = driver.BackendC11
 			default:
 				return opts, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", args[i])
+			}
+		case "--opt":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("missing argument for --opt")
+			}
+			i++
+			if err := setOptLevel(&opts, args[i]); err != nil {
+				return opts, err
 			}
 		case "--cc":
 			if i+1 >= len(args) {
@@ -536,6 +601,12 @@ func parseTestFlags(args []string) (driver.Options, error) {
 					opts.Backend = driver.BackendC11
 				default:
 					return opts, fmt.Errorf("unknown backend %q (expected 'c11' or 'llvm')", val)
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "--opt=") {
+				if err := setOptLevel(&opts, strings.TrimPrefix(arg, "--opt=")); err != nil {
+					return opts, err
 				}
 				continue
 			}
@@ -577,6 +648,9 @@ func parseTestFlags(args []string) (driver.Options, error) {
 	if len(targets) == 1 {
 		opts.EntryPath = targets[0]
 	}
+	if opts.Native && opts.TargetTriple != "" {
+		return opts, errNativeCross
+	}
 	return opts, nil
 }
 
@@ -614,11 +688,11 @@ func printUsage(w *os.File) {
 	fmt.Fprint(w, `Lowlight v1.0 Compiler & Package Manager
 
 Usage:
-  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path>]
-  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path>] [-- <args...>]
-  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--cc <compiler>] [<path...>]
+  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>]
+  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>] [-- <args...>]
+  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path...>]
   lowlight check     [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>|--all-targets] [<path>]
-  lowlight expand    [-p <pkg>] [--locked] [--offline] [--target <triple>] [<path>]
+  lowlight expand    [-o <file>] [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>] [<path>]
   lowlight emit-llvm [-o <file.ll>] [-p <pkg>] [--locked] [--offline] [--target <triple>] [--release] [<path>]
   lowlight emit-c    [-o <file.c>]  [-p <pkg>] [--locked] [--offline] [--target <triple>] [--release] [<path>]
 
@@ -634,8 +708,9 @@ Package Management:
 
 Tooling:
   lowlight fmt       [-w] [--check] [--indent tabs|spaces] [--tab-width N] [--line-width N] [<path...>]
-  lowlight doc       [-o <dir>] [--format html|md] [--check-links] [<path...>]
+  lowlight doc       [-o <dir>] [--format html|md] [--check-links] [--check-panics] [<path...>]
   lowlight lsp       [--stdio] [--log <file>]
+  lowlight env       [--json] [<path>]   show the toolchain and which std/ a build of <path> uses
   lowlight version
   lowlight help
 
@@ -645,10 +720,14 @@ Flags:
   --workspace       Operate across all workspace member packages
   --locked          Require lowlight.lock to match lowlight.toml without modification
   --offline         Disallow network requests (use local cache and/or ./vendor/)
+  --no-incremental  Disable incremental per-package object caching
   --backend <kind>  Codegen backend: "llvm" (default) or "c11" (ISO C11 backend)
   --target <triple> Target triple for cross-compilation (e.g. "aarch64-unknown-linux-gnu")
   --all-targets     Check across all canonical platform targets (lowlight check)
   --release         Optimize (-O2); bounds, division, and shift checks stay on
+  --strict-fp       Never fuse float multiply-add into FMA (on by default only in --release)
+  --native          Tune code for this machine's CPU (-mcpu=native / -march=native); not with --target
+  --opt <level>     C/LLVM optimization level: 0, 1, 2, 3, s or z (default: 2 with --release, else 0)
   --cc <compiler>   C/LLVM compiler executable (default: $LOWLIGHT_CC, $CC, or clang/cc)
   --stdio           Run Language Server Protocol (LSP 3.17) over stdin/stdout
   --log <file>      Append JSON-RPC LSP trace logs to <file>

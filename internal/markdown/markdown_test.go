@@ -5,7 +5,8 @@ import (
 	"testing"
 )
 
-func render(src string) string { return Render(src, Options{}).HTML }
+// render renders trusted markdown: raw HTML passes through, as on authored site pages.
+func render(src string) string { return Render(src, Options{AllowRawHTML: true}).HTML }
 
 func TestBlocks(t *testing.T) {
 	cases := []struct{ name, src, want string }{
@@ -56,5 +57,74 @@ func TestResolveRef(t *testing.T) {
 	}
 	if !strings.Contains(got, "[<code>Nope</code>]") {
 		t.Fatalf("unresolved ref should stay literal: %s", got)
+	}
+}
+
+func TestNegativeShiftHeadings(t *testing.T) {
+	got := Render("# Title\n## Sub\n###### Six\n", Options{ShiftHeadings: -2}).HTML
+	if strings.Contains(got, "<h0") || strings.Contains(got, "<h-1") {
+		t.Fatalf("heading level was not clamped to >= 1: %s", got)
+	}
+	if !strings.Contains(got, `<h1 id="title">`) || !strings.Contains(got, `<h1 id="sub">`) {
+		t.Fatalf("expected shifted headings to clamp to <h1>, got:\n%s", got)
+	}
+	if !strings.Contains(got, `<h4 id="six">`) {
+		t.Fatalf("expected h6 shifted by -2 to be h4, got:\n%s", got)
+	}
+}
+
+func TestDelimiterRun(t *testing.T) {
+	got := Render("*a ***b*** c*", Options{}).HTML
+	want := "<p><em>a <strong><em>b</em></strong> c</em></p>\n"
+	if got != want {
+		t.Fatalf("TestDelimiterRun mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestTripleEmphasisFallback(t *testing.T) {
+	got := Render("***foo** bar*", Options{}).HTML
+	want := "<p><em><strong>foo</strong> bar</em></p>\n"
+	if got != want {
+		t.Fatalf("TestTripleEmphasisFallback mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// LOW-424: a closing `---` on the last line, with no newline after it, is not left in the body.
+func TestSplitFrontMatterClosingAtEOF(t *testing.T) {
+	meta, body := SplitFrontMatter("---\ntitle: Hi\n---")
+	if meta["title"] != "Hi" || body != "" {
+		t.Fatalf("meta=%v body=%q", meta, body)
+	}
+}
+
+// LOW-417: without AllowRawHTML, tags are escaped, and script URLs never become links.
+func TestUntrustedMarkdownIsInert(t *testing.T) {
+	untrusted := func(src string) string { return Render(src, Options{}).HTML }
+	for _, src := range []string{
+		"<script>alert(1)</script>",
+		"hi <img src=x onerror=alert(1)> there",
+		"<div onclick=\"alert(1)\">\nx\n</div>",
+	} {
+		if got := untrusted(src); strings.Contains(got, "<script") || strings.Contains(got, "<img") || strings.Contains(got, "<div") {
+			t.Errorf("raw HTML passed through for %q: %s", src, got)
+		}
+	}
+	for _, src := range []string{
+		"[x](javascript:alert(1))",
+		"[x](JaVaScRiPt:alert(1))",
+		"[x](java\tscript:alert(1))",
+		"[x](data:text/html,<script>alert(1)</script>)",
+		"![x](javascript:alert(1))",
+		"![x](data:image/svg+xml;base64,PHN2Zz4=)",
+	} {
+		for _, opts := range []Options{{}, {AllowRawHTML: true}} {
+			got := Render(src, opts).HTML
+			if strings.Contains(strings.ToLower(got), "javascript:") || strings.Contains(got, "data:text") || strings.Contains(got, "data:image/svg") {
+				t.Errorf("unsafe URL kept for %q: %s", src, got)
+			}
+		}
+	}
+	if got := untrusted("![dot](data:image/png;base64,AAAA) [ok](https://x.test/a)"); !strings.Contains(got, `src="data:image/png;base64,AAAA"`) || !strings.Contains(got, `href="https://x.test/a"`) {
+		t.Errorf("safe URLs changed: %s", got)
 	}
 }

@@ -48,11 +48,14 @@ lowlight doc                    # HTML for the current project, into ./docs
 lowlight doc -o site/api        # choose the output directory
 lowlight doc --format md        # Markdown instead of HTML
 lowlight doc --check-links      # report unresolved [`Symbol`] links, without writing anything
+lowlight doc --check-panics     # report public functions that can panic but have no `# Panics` section
 ```
 
 The HTML output has one page per package: an overview from the package comment, an index, and every constant, function, type (with fields, variants, and methods), and method added to types from other packages, each linking to its highlighted source. Pages work offline, include search (press <kbd>/</kbd>), and follow your system's light or dark mode.
 
 Run `lowlight doc --check-links` in CI to keep doc links from going stale.
+
+`--check-panics` flags a public function or method whose body calls `panic`, `unwrap`, `expect`, or a `must_*` function, or ends a result chain with `default panic`, when its doc comment has no `# Panics` section. It looks only at the function's own body: it does not follow calls, skips closures defined inside it, and ignores implicit traps such as out-of-range indexing.
 
 ## In the editor
 

@@ -503,3 +503,318 @@ line_width = 80
 		t.Fatalf("expected local .lowlightfmt override, got found=%v opts=%+v", found2, fmtOpts2)
 	}
 }
+
+func TestTargetSelectorSpecificityOrdering(t *testing.T) {
+	// Alphabetically, "aarch64-unknown-linux-gnu" < "arm64" < "linux" < "unix".
+	// Specificity order must win so full triple overrides OS, arch, and unix.
+	tomlSrc := `[package]
+name = "spec_pkg"
+version = "0.1.0"
+
+[target.unix.dependencies]
+a = { path = "./unix_a" }
+b = { path = "./unix_b" }
+
+[target.arm64.dependencies]
+b = { path = "./arm64_b" }
+
+[target.linux.dependencies]
+b = { path = "./linux_b" }
+c = { path = "./linux_c" }
+
+[target."aarch64-unknown-linux-gnu".dependencies]
+c = { path = "./triple_c" }
+
+[target.unix]
+c_flags = ["-DUNIX"]
+
+[target.linux]
+c_flags = ["-DLINUX"]
+
+[target."aarch64-unknown-linux-gnu"]
+c_flags = ["-DTRIPLE"]
+`
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, manifest.ManifestFilename)
+	if err := os.WriteFile(path, []byte(tomlSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.LoadManifest(path)
+	if err != nil {
+		t.Fatalf("LoadManifest: %v", err)
+	}
+	target := manifest.ParseTarget("aarch64-unknown-linux-gnu")
+	deps, _ := m.EffectiveDeps(target, false)
+	if deps["a"].Path != "./unix_a" || deps["b"].Path != "./linux_b" || deps["c"].Path != "./triple_c" {
+		t.Fatalf("unexpected selector override order in EffectiveDeps: %#v", deps)
+	}
+	flags, _ := m.EffectiveTargetFlags(target)
+	gotFlags := strings.Join(flags, ",")
+	if gotFlags != "-DUNIX,-DLINUX,-DTRIPLE" {
+		t.Fatalf("expected specificity order [-DUNIX,-DLINUX,-DTRIPLE], got %q", gotFlags)
+	}
+}
+
+func TestPhase8TargetParsingSelectorsAndResolveBuildTarget(t *testing.T) {
+	// H16(1): wasm32-web-wasi must be little-endian, mips-unknown-linux-gnu big-endian.
+	wasm := manifest.ParseTarget("wasm32-web-wasi")
+	if wasm.Endian != "little" || wasm.PtrSize != 4 {
+		t.Fatalf("H16: wasm32-web-wasi = %+v, want little-endian PtrSize=4", wasm)
+	}
+	mips := manifest.ParseTarget("mips-unknown-linux-gnu")
+	if mips.Endian != "big" || mips.PtrSize != 4 {
+		t.Fatalf("H16: mips-unknown-linux-gnu = %+v, want big-endian PtrSize=4", mips)
+	}
+	arm32 := manifest.ParseTarget("arm-unknown-linux-gnueabihf")
+	if arm32.PtrSize != 4 || arm32.Endian != "little" {
+		t.Fatalf("H16: arm-unknown-linux-gnueabihf = %+v, want little-endian PtrSize=4", arm32)
+	}
+	rv32 := manifest.ParseTarget("riscv32-unknown-none")
+	if rv32.PtrSize != 4 {
+		t.Fatalf("H16: riscv32 PtrSize = %d, want 4", rv32.PtrSize)
+	}
+
+	// H16(3) & L8: MatchesSelector aliases, underscore pairs, unix-amd64, and unknown rejection.
+	linAmd64 := manifest.ParseTarget("x86_64-unknown-linux-gnu")
+	macArm64 := manifest.ParseTarget("aarch64-apple-darwin")
+	unk := manifest.ParseTarget("mystery-custom-os")
+
+	for _, sel := range []string{"x86_64", "amd64", "linux_amd64", "linux-x86_64", "unix-amd64", "unix_x86_64"} {
+		if !linAmd64.MatchesSelector(sel) {
+			t.Fatalf("H16: expected %s to match %q", linAmd64.Triple, sel)
+		}
+	}
+	for _, sel := range []string{"aarch64", "arm64", "macos", "macos-aarch64", "darwin_arm64", "unix-arm64"} {
+		if !macArm64.MatchesSelector(sel) {
+			t.Fatalf("H16: expected %s to match %q", macArm64.Triple, sel)
+		}
+	}
+	if unk.MatchesSelector("unknown") || unk.MatchesSelector("unknown-unknown") {
+		t.Fatalf("H16: unknown target must not match unknown selector")
+	}
+
+	// H14: manifest.Resolve honors [build].target when opts.Target is unset.
+	tmp := t.TempDir()
+	winDep := filepath.Join(tmp, "win_dep")
+	if err := os.MkdirAll(winDep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winDep, manifest.ManifestFilename), []byte("[package]\nname = \"win_dep\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(winDep, "win_dep.ll"), []byte("const X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appToml := `[package]
+name = "app"
+version = "0.1.0"
+
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.windows.dependencies]
+win_dep = { path = "./win_dep" }
+`
+	if err := os.WriteFile(filepath.Join(tmp, manifest.ManifestFilename), []byte(appToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "main.ll"), []byte("bind main = fn(): {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := manifest.DiscoverProject(tmp)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	res, err := manifest.Resolve(ctx, manifest.ResolveOptions{Offline: true})
+	if err != nil {
+		t.Fatalf("H14 Resolve: %v", err)
+	}
+	if _, ok := res.Packages["win_dep"]; !ok {
+		t.Fatalf("H14: expected [build].target windows dependency win_dep to be resolved, got: %#v", res.Packages)
+	}
+}
+
+func TestCaretZeroConstraint(t *testing.T) {
+	cases := []struct {
+		constraint string
+		accept     []string
+		reject     []string
+	}{
+		{
+			constraint: "^0",
+			accept:     []string{"0.0.0", "0.0.1", "0.5.0", "0.9.9"},
+			reject:     []string{"1.0.0", "1.0.1"},
+		},
+		{
+			constraint: "^0.0",
+			accept:     []string{"0.0.0", "0.0.1", "0.0.9"},
+			reject:     []string{"0.1.0", "1.0.0"},
+		},
+		{
+			constraint: "^0.0.0",
+			accept:     []string{"0.0.0"},
+			reject:     []string{"0.0.1", "0.1.0", "1.0.0"},
+		},
+	}
+	for _, tc := range cases {
+		vc, err := manifest.ParseVersionConstraint(tc.constraint)
+		if err != nil {
+			t.Fatalf("ParseVersionConstraint(%q): %v", tc.constraint, err)
+		}
+		for _, vStr := range tc.accept {
+			v, err := manifest.ParseSemVer(vStr)
+			if err != nil {
+				t.Fatalf("ParseSemVer(%q): %v", vStr, err)
+			}
+			if !vc.Matches(v) {
+				t.Errorf("%q should match %s", tc.constraint, vStr)
+			}
+		}
+		for _, vStr := range tc.reject {
+			v, err := manifest.ParseSemVer(vStr)
+			if err != nil {
+				t.Fatalf("ParseSemVer(%q): %v", vStr, err)
+			}
+			if vc.Matches(v) {
+				t.Errorf("%q should reject %s", tc.constraint, vStr)
+			}
+		}
+	}
+}
+
+func TestLockfileTransitiveFallback(t *testing.T) {
+	ws := t.TempDir()
+	appDir := filepath.Join(ws, "app")
+	libDir := filepath.Join(ws, "lib")
+	oldDepDir := filepath.Join(ws, "olddep")
+	for _, d := range []string{appDir, libDir, oldDepDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// App depends on local path ../lib.
+	appToml := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n"
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte(appToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// lib previously depended on olddep, but now removed all dependencies!
+	libToml := "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n"
+	if err := os.WriteFile(filepath.Join(libDir, "lowlight.toml"), []byte(libToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldDepToml := "[package]\nname = \"olddep\"\nversion = \"0.1.0\"\n"
+	if err := os.WriteFile(filepath.Join(oldDepDir, "lowlight.toml"), []byte(oldDepToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stale lockfile still lists lib -> olddep.
+	staleLock := `version = 1
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+path = "../lib"
+dependencies = ["olddep"]
+
+[[package]]
+name = "olddep"
+version = "0.1.0"
+path = "../olddep"
+`
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.lock"), []byte(staleLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, err := manifest.DiscoverProject(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph, err := manifest.Resolve(ctx, manifest.ResolveOptions{Offline: true})
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if _, hasOld := graph.Lockfile.FindByName("olddep"); hasOld {
+		t.Fatalf("expected removed transitive dep `olddep` not to be resurrected from stale lockfile when lib manifest exists cleanly")
+	}
+}
+
+func TestUnifiedTargetConventions(t *testing.T) {
+	osCases := map[string]string{
+		"darwin":               "darwin",
+		"macOS":                "darwin",
+		"macosx15.0.0":         "darwin",
+		"linux":                "linux",
+		"linux-gnu":            "linux",
+		"windows":              "windows",
+		"mingw32":              "windows",
+		"wasi":                 "wasm",
+		"wasm":                 "wasm",
+		"freebsd14":            "freebsd",
+		"mystery-custom-os":    "",
+	}
+	for in, want := range osCases {
+		if got := manifest.NormalizeOS(in); got != want {
+			t.Errorf("NormalizeOS(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	archCases := map[string]string{
+		"amd64":   "amd64",
+		"x86_64":  "amd64",
+		"x64":     "amd64",
+		"arm64":   "arm64",
+		"aarch64": "arm64",
+		"riscv64": "riscv64",
+		"x86":     "x86",
+		"386":     "x86",
+		"i386":    "x86",
+		"i486":    "x86",
+		"i586":    "x86",
+		"i686":    "x86",
+		"wasm32":  "wasm32",
+		"wasm64":  "wasm64",
+		"mips64":  "",
+	}
+	for in, want := range archCases {
+		if got := manifest.NormalizeArch(in); got != want {
+			t.Errorf("NormalizeArch(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	cases := []struct {
+		spec      string
+		osArch    string
+		cPrefix   string
+		canon     string
+		llvmTri   string
+		hasLayout string
+	}{
+		{"darwin-arm64", "darwin/arm64", "_", "aarch64-apple-darwin", "aarch64-apple-darwin", "e-m:o-i64:64"},
+		{"macos-aarch64", "darwin/arm64", "_", "aarch64-apple-darwin", "aarch64-apple-darwin", "e-m:o-i64:64"},
+		{"arm64-apple-darwin", "darwin/arm64", "_", "aarch64-apple-darwin", "arm64-apple-darwin", "e-m:o-i64:64"},
+		{"linux-amd64", "linux/amd64", "", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "e-m:e-p270:32:32"},
+		{"windows-arm64", "windows/arm64", "", "aarch64-pc-windows-msvc", "aarch64-pc-windows-msvc", "e-m:w-p:64:64"},
+		{"riscv64-unknown-linux-gnu", "linux/riscv64", "", "riscv64-unknown-linux-gnu", "riscv64-unknown-linux-gnu", "e-m:e-p:64:64-i64:64"},
+		{"i686-pc-windows-msvc", "windows/x86", "", "i686-pc-windows-msvc", "i686-pc-windows-msvc", "e-m:x-p:32:32"},
+		{"wasm32-unknown-unknown", "wasm/wasm32", "", "wasm32-unknown-wasi", "wasm32-unknown-unknown", "e-m:e-p:32:32-p10:8:8"},
+	}
+	for _, tc := range cases {
+		ti := manifest.ParseTarget(tc.spec)
+		if got := ti.OSArch(); got != tc.osArch {
+			t.Errorf("ParseTarget(%q).OSArch() = %q, want %q", tc.spec, got, tc.osArch)
+		}
+		if got := ti.CSymbolPrefix(); got != tc.cPrefix {
+			t.Errorf("ParseTarget(%q).CSymbolPrefix() = %q, want %q", tc.spec, got, tc.cPrefix)
+		}
+		if got := ti.CanonicalTriple(); got != tc.canon {
+			t.Errorf("ParseTarget(%q).CanonicalTriple() = %q, want %q", tc.spec, got, tc.canon)
+		}
+		if got := ti.LLVMTriple(); got != tc.llvmTri {
+			t.Errorf("ParseTarget(%q).LLVMTriple() = %q, want %q", tc.spec, got, tc.llvmTri)
+		}
+		if got := ti.LLVMDataLayout(); !strings.Contains(got, tc.hasLayout) {
+			t.Errorf("ParseTarget(%q).LLVMDataLayout() = %q, want substring %q", tc.spec, got, tc.hasLayout)
+		}
+	}
+}

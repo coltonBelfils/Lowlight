@@ -453,23 +453,95 @@ bind main = fn(): {
 	}
 }
 
-// A single-line `if` body that overflows LineWidth stays on the header line and wraps its
-// call arguments; the second pass must not then move the (now multiline) call to its own line.
-func TestOverflowingIfBodyIsIdempotent(t *testing.T) {
+// A single-line `if` body that overflows LineWidth on the header line but fits on its own
+// line moves to the next line, indented, instead of wrapping its call arguments.
+func TestOverflowingIfBodyMovesToNextLine(t *testing.T) {
 	src := `bind check = fn(idx: int, len: int): {
 	if(idx < 0 or idx > len): panic("List.insert: index $idx out of bounds for length ${len} and some more text")
 	let ok = true
 }
 `
 	want := `bind check = fn(idx: int, len: int): {
+	if(idx < 0 or idx > len):
+		panic("List.insert: index $idx out of bounds for length $len and some more text")
+	let ok = true
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A body that an earlier formatter version wrapped on the header line is unwrapped onto its
+// own line once its flat form fits there; source line breaks in its arguments do not pin it.
+func TestWrappedIfBodyUnwrapsToNextLine(t *testing.T) {
+	src := `bind parse = fn(str: string, idx: int) Result[int]: {
+	let start = idx
+	match(idx):
+		when 0: {
+			if(idx + 3 >= str.len()): func <- Result.fail_msg(
+				"Json ended while parsing boolean true value"
+			)
+			value(1)
+		}
+		default: value(2)
+}
+`
+	want := `bind parse = fn(str: string, idx: int) Result[int]: {
+	let start = idx
+	match(idx):
+		when 0: {
+			if(idx + 3 >= str.len()):
+				func <- Result.fail_msg("Json ended while parsing boolean true value")
+			value(1)
+		}
+		default: value(2)
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A single-line body too long even for its own line stays on the header line and wraps its
+// call arguments; the second pass must not then move the (now multiline) call to its own line.
+func TestOverlongIfBodyWrapsInlineIdempotently(t *testing.T) {
+	src := `bind check = fn(idx: int, len: int): {
+	if(idx < 0 or idx > len): panic("List.insert: index $idx out of bounds for length ${len} and quite a lot of extra explanatory text")
+	let ok = true
+}
+`
+	want := `bind check = fn(idx: int, len: int): {
 	if(idx < 0 or idx > len): panic(
-		"List.insert: index $idx out of bounds for length $len and some more text"
+		"List.insert: index $idx out of bounds for length $len and quite a lot of extra explanatory text"
 	)
 	let ok = true
 }
 `
 	if got := mustFormat(t, src, format.DefaultOptions()); got != want {
 		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// Types defined inside a function body are indented once, like any other statement.
+func TestLocalTypeDeclIndent(t *testing.T) {
+	src := `bind main = fn(): {
+	let before = 1
+	define Point struct [
+		x: int,
+		y: int,
+	]
+	define Color enum [
+		Red,
+		Green,
+	]
+	define Meters float
+	let p = Point[x: 1, y: 2]
+	println("$p")
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != src {
+		t.Fatalf("unexpected output:\n%s\nwant:\n%s", got, src)
 	}
 }
 
@@ -602,5 +674,275 @@ bind mixed_if = fn(flag: bool) int: {
 	out2 := mustFormat(t, out1, format.DefaultOptions())
 	if out1 != out2 {
 		t.Fatalf("comptime round-trip not idempotent!\n--- out1 ---\n%s--- out2 ---\n%s", out1, out2)
+	}
+}
+
+func TestFormatDottedAndFieldVariantAttributes(t *testing.T) {
+	src := `@derivable(eq: derive.eq, cmp: mod.cmp)
+define EqIface interface [
+	eq: fn(self, other: Self) bool,
+]
+
+@table("users")
+define User struct [
+	// Primary key
+	@json("user_id")
+	id: int,
+	@skip
+	secret?: ?string,
+]
+
+define Kind enum [
+	// First variant
+	@tag("A")
+	Alpha,
+	@renamed("B")
+	Beta: int,
+]
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	for _, want := range []string{
+		"@derivable(eq: derive.eq, cmp: mod.cmp)",
+		"// Primary key",
+		"@json(\"user_id\")",
+		"@skip",
+		"// First variant",
+		"@tag(\"A\")",
+		"@renamed(\"B\")",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("formatted output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestFormatPhase7ZeroArgMatchAndTopComptimeComments(t *testing.T) {
+	src := `const choose = fn(flag: bool) int: match() int:
+	when flag: 1
+	default: 0
+
+comptime if(true): {
+	// kept inside empty block
+} else: {
+	const B = 2
+	// kept trailing comment
+}
+`
+	out, err := format.Format("p7.ll", src, format.DefaultOptions())
+	if err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+	for _, want := range []string{
+		"match() int:",
+		"// kept inside empty block",
+		"// kept trailing comment",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in formatted output:\n%s", want, out)
+		}
+	}
+	out2, err := format.Format("p7.ll", out, format.DefaultOptions())
+	if err != nil {
+		t.Fatalf("re-parse/re-format failed: %v\nformatted was:\n%s", err, out)
+	}
+	if out2 != out {
+		t.Fatalf("format not idempotent:\nfirst:\n%s\nsecond:\n%s", out, out2)
+	}
+}
+
+func TestPhase8FormatReceiverConstParamAttrAndLoopElseComment(t *testing.T) {
+	// M12: const receiver type param preserved + numeric @comptime_limit with underscores not quoted.
+	// L5: comment before braced loop body keeps else: on a new line.
+	src := `define Buf[T, N: const int] struct [
+	data: [N: T],
+]
+
+const Buf[T, N: const int].size = fn(self) int: N
+
+@comptime_limit(steps: 1_000_000)
+const big_loop = fn() int: {
+	let acc = 0
+	for(i in 0..3):
+		// leading comment before loop body
+		{
+			acc += i
+		}
+	else: acc
+	acc
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "const Buf[T, N: const int].size") {
+		t.Fatalf("M12: expected receiver const type param preserved:\n%s", out)
+	}
+	if !strings.Contains(out, "@comptime_limit(steps: 1_000_000)") {
+		t.Fatalf("M12: expected unquoted 1_000_000 in @comptime_limit:\n%s", out)
+	}
+	if strings.Contains(out, "} else: acc") {
+		t.Fatalf("L5: expected else: on a new line after commented braced loop body:\n%s", out)
+	}
+}
+
+func TestInterpBangIdent(t *testing.T) {
+	src := `bind greet = fn(cfg!: Result[int]) string: {
+	"got ${cfg!}"
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, `"got ${cfg!}"`) {
+		t.Fatalf("expected ${cfg!} braces preserved, got:\n%s", out)
+	}
+}
+
+func TestResultChainScrutineeParens(t *testing.T) {
+	src := `bind f = fn(a?: ?Result[int], fallback!: Result[int]) int: {
+	(a? ?? fallback!): default panic
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "(a? ?? fallback!): default panic") {
+		t.Fatalf("expected parens preserved on result chain scrutinee, got:\n%s", out)
+	}
+}
+
+func TestFormatLineWidthZero(t *testing.T) {
+	tmpZero := t.TempDir()
+	tomlZero := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[format]\nline_width = 0\n"
+	if err := os.WriteFile(filepath.Join(tmpZero, "lowlight.toml"), []byte(tomlZero), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optsZero, found := format.LoadConfigFound(tmpZero)
+	if !found || optsZero.LineWidth != 0 {
+		t.Fatalf("expected explicit [format].line_width = 0 to produce LineWidth=0, got found=%v LineWidth=%d", found, optsZero.LineWidth)
+	}
+
+	tmpOmit := t.TempDir()
+	tomlOmit := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[format]\nindent_style = \"spaces\"\n"
+	if err := os.WriteFile(filepath.Join(tmpOmit, "lowlight.toml"), []byte(tomlOmit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optsOmit, found := format.LoadConfigFound(tmpOmit)
+	if !found || optsOmit.LineWidth != 100 {
+		t.Fatalf("expected omitted [format].line_width to keep default 100, got found=%v LineWidth=%d", found, optsOmit.LineWidth)
+	}
+}
+
+func TestImportAttributes(t *testing.T) {
+	src := `import "std/os"
+@test_only
+import "std/test"
+
+bind main = fn(): {
+	println("ok")
+}
+`
+	out := mustFormat(t, src, format.DefaultOptions())
+	if !strings.Contains(out, "@test_only\nimport \"std/test\"") {
+		t.Fatalf("expected @test_only attribute preserved on import, got:\n%s", out)
+	}
+	out2 := mustFormat(t, out, format.DefaultOptions())
+	if out != out2 {
+		t.Fatalf("expected idempotent formatting with import attributes:\nfirst:\n%s\nsecond:\n%s", out, out2)
+	}
+}
+
+func TestWrappedGenericMethodChain(t *testing.T) {
+	src := `bind main = fn(): {
+	let x = Pool[Node].new_with_capacity(128).build()
+}
+`
+	opts := format.Options{IndentStyle: "tabs", TabWidth: 4, LineWidth: 35}
+	out := mustFormat(t, src, opts)
+	if strings.Contains(out, "Pool\n\t") || strings.Contains(out, "\n\t[Node]") {
+		t.Fatalf("generic type args wrapped onto new line, causing ASI:\n%s", out)
+	}
+	if !strings.Contains(out, "Pool[Node]\n") {
+		t.Fatalf("expected Pool[Node] kept together before .new_with_capacity:\n%s", out)
+	}
+	out2 := mustFormat(t, out, opts)
+	if out != out2 {
+		t.Fatalf("expected idempotent wrapped generic chain:\nfirst:\n%s\nsecond:\n%s", out, out2)
+	}
+}
+
+func TestFormatPinAndScoped(t *testing.T) {
+	src := `define Pool struct [
+	n: int,
+]
+
+bind Pool.take = fn(pin &self) scoped int: {
+	self.n += 1
+	self.n
+}
+
+bind Pool.peek = fn(pin self) int: self.n
+
+bind take_from = fn(p: pin &Pool) scoped int: p.take()
+
+bind as_value = fn(f: fn(pin &Pool) scoped int) int: 0
+`
+	out := mustFormat(t, src, format.Options{})
+	for _, want := range []string{"fn(pin &self) scoped int", "fn(pin self) int", "fn(p: pin &Pool) scoped int", "fn(f: fn(pin &Pool) scoped int) int"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("formatted output lost %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestScopedTypeMarkerRoundTrips(t *testing.T) {
+	src := `define View scoped struct [
+	first: int
+]
+
+define Pair[T] scoped struct [
+	a: T
+]
+
+define Wrap scoped enum [
+	held: View,
+	empty,
+]
+
+define Pick[T] scoped result [
+	value: T,
+	missing,
+]
+`
+	got := mustFormat(t, src, format.DefaultOptions())
+	if got != src {
+		t.Fatalf("scoped marker mismatch!\n--- got ---\n%s--- want ---\n%s", got, src)
+	}
+}
+
+func TestCaptureMarksRoundTrip(t *testing.T) {
+	src := `bind run = fn(f: scoped cl()): f()
+
+bind main = fn(): {
+	let total = 0
+	let items = [1]
+	let msg = "x"
+	run(cl(): {
+		&total += 1
+		&total = 2
+		(&items).push(3)
+		(&items).clear()
+		println((own msg).len())
+	})
+}
+`
+	got := mustFormat(t, src, format.DefaultOptions())
+	if got != src {
+		t.Fatalf("capture marks mismatch!\n--- got ---\n%s--- want ---\n%s", got, src)
+	}
+}
+
+func TestFormatTopComptimeAssert(t *testing.T) {
+	src := "comptime   assert( N==4 )\ncomptime assert(N > 3,\"big\")\nconst N = 4\n"
+	want := "comptime assert(N == 4)\ncomptime assert(N > 3, \"big\")\n\nconst N = 4\n"
+	for _, in := range []string{src, want} {
+		got, err := format.Format("test.ll", in, format.DefaultOptions())
+		if err != nil || got != want {
+			t.Fatalf("got %q, %v", got, err)
+		}
 	}
 }

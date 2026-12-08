@@ -163,7 +163,7 @@ bind main = fn(): {
 			want: "cannot escape",
 		},
 		{
-			name: "arena ref returned without &Arena param",
+			name: "arena ref returned without pin param and scoped result",
 			src: `
 define BoxedInt struct [ v: int ]
 bind leak = fn() ref[BoxedInt]: {
@@ -172,7 +172,7 @@ bind leak = fn() ref[BoxedInt]: {
 }
 bind main = fn(): {}
 `,
-			want: "unless it takes an `&Arena` parameter",
+			want: "unless its result is `scoped` and it takes a `pin` parameter",
 		},
 		{
 			name: "unwind across lambda boundary",
@@ -444,5 +444,86 @@ bind main = fn(): {
 	rep := checkSrc(src)
 	if rep.HasErrors() {
 		t.Fatalf("expected valid program, got errors:\n%s", rep.Format())
+	}
+}
+
+func TestSubPlaceAssignMove(t *testing.T) {
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "list index",
+			src: `bind consume_list = fn(xs: own [string]) string: xs[0].copy()
+bind main = fn(): {
+	let xs = ["a", "b"]
+	xs[0] = consume_list(own xs)
+}
+`,
+		},
+		{
+			name: "struct field",
+			src: `define Pair struct [ f: string ]
+bind consume_pair = fn(p: own Pair) string: p.f
+bind main = fn(): {
+	let p = Pair[f: "hi".copy()]
+	p.f = consume_pair(own p)
+}
+`,
+		},
+		{
+			name: "map index",
+			src: `bind consume_map = fn(m: own #[string: string]) string: "x".copy()
+bind main = fn(): {
+	let m = #["a": "b"]
+	m["a"] = consume_map(own m)
+}
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		rep := checkSrc(tc.src)
+		if !rep.HasErrors() {
+			t.Fatalf("%s: expected error when root moved on RHS of sub-place assignment", tc.name)
+		}
+		if !strings.Contains(rep.Format(), "after it was moved while evaluating the right-hand side") {
+			t.Fatalf("%s: unexpected diagnostic:\n%s", tc.name, rep.Format())
+		}
+	}
+
+	goodSrc := `bind consume_str = fn(s: own string) string: s + "!"
+bind main = fn(): {
+	let s = "ok".copy()
+	s = consume_str(own s)
+	println(s)
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected whole-var reassignment to succeed, got:\n%s", rep.Format())
+	}
+}
+
+func TestNegatedInt64Overflow(t *testing.T) {
+	badSrc := `bind main = fn(): {
+	let x = -9223372036854775809
+	println("$x")
+}
+`
+	rep := checkSrc(badSrc)
+	if !rep.HasErrors() {
+		t.Fatalf("expected overflow error for unannotated -9223372036854775809")
+	}
+	if !strings.Contains(rep.Format(), "overflows") {
+		t.Fatalf("expected overflow diagnostic, got:\n%s", rep.Format())
+	}
+
+	goodSrc := `bind main = fn(): {
+	let x = -9223372036854775808
+	println("$x")
+}
+`
+	if rep := checkSrc(goodSrc); rep.HasErrors() {
+		t.Fatalf("expected -9223372036854775808 (min int64) to succeed, got:\n%s", rep.Format())
 	}
 }

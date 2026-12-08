@@ -15,7 +15,7 @@ define _BNode[K, V] struct [
 ]
 
 // The B-tree's minimum degree: every node but the root holds `_T - 1` to `2 * _T - 1` keys.
-bind _T = 6
+const _T = 6
 
 // A map that keeps its keys in sorted order, for ordered iteration, the smallest and largest
 // keys, and range queries. A B-tree, so lookups, inserts, and removals take O(log n).
@@ -42,12 +42,8 @@ define BTreeMap[K: Comparable, V] struct [
 ]
 
 // Constructs an empty [`BTreeMap`].
-bind BTreeMap[K, V].new = fn() BTreeMap[K, V]: BTreeMap[K, V][
-	_nodes: [],
-	_free: [],
-	_root: 0,
-	_len: 0,
-]
+bind BTreeMap[K, V].new = fn() BTreeMap[K, V]:
+	BTreeMap[K, V][_nodes: [], _free: [], _root: 0, _len: 0]
 
 // Returns the number of keys.
 bind BTreeMap[K, V].len = fn(self) int: self._len
@@ -67,9 +63,8 @@ bind BTreeMap[K, V]._lower = fn(self, n: int, key: K) int: {
 }
 
 // Reports whether node `n` holds `key` at position `i`.
-bind BTreeMap[K, V]._holds = fn(self, n: int, i: int, key: K) bool: i < self._nodes[n].keys.len() and self._nodes[n].keys[i].cmp(
-	key
-) == 0
+bind BTreeMap[K, V]._holds = fn(self, n: int, i: int, key: K) bool:
+	i < self._nodes[n].keys.len() and self._nodes[n].keys[i].cmp(key) == 0
 
 // The node and position holding `key`, or `-1` for both.
 bind BTreeMap[K, V]._locate = fn(self, key: K) +[int, int]: {
@@ -104,6 +99,9 @@ bind BTreeMap[K, V]._release = fn(&self, n: int): {
 
 // Reports whether `key` is in the map.
 bind BTreeMap[K, V].has = fn(self, key: K) bool: self._locate(key).0 >= 0
+
+// Same as [`BTreeMap.has`].
+bind BTreeMap[K, V].contains = fn(self, key: K) bool: self.has(key)
 
 // Returns a copy of the value mapped to `key`, or `none` if `key` is absent.
 bind BTreeMap[K, V].get = fn(self, key: K) ?V: {
@@ -141,6 +139,15 @@ bind BTreeMap[K, V].insert = fn(&self, key: own K, val: own V): {
 	}
 	self._insert_nonfull(self._root, own key, own val)
 	self._len += 1
+}
+
+// Returns a copy of the value mapped to `key`, inserting `val` first if `key` is absent.
+bind BTreeMap[K, V].get_or_insert = fn(&self, key: own K, val: own V) V: {
+	let at = self._locate(key)
+	if(at.0 >= 0): func <- self._nodes[at.0].vals[at.1].copy()
+	let out = val.copy()
+	self.insert(own key, own val)
+	out
 }
 
 // Inserts into the subtree of node `n`, which isn't full, splitting full children on the way down.
@@ -399,6 +406,17 @@ bind BTreeMap[K, V].copy = fn(self) BTreeMap[K, V]: BTreeMap[K, V][
 	_len: self._len,
 ]
 
+// Reports whether both maps hold the same keys with equal values.
+bind BTreeMap[K, V].eq = fn(self, other: BTreeMap[K, V]) bool: {
+	comptime if(not comp.implements[V, Equatable]()):
+		comp.compile_error("BTreeMap equality needs Equatable values")
+	if(self._len != other._len): func <- false
+	let theirs = other.entries()
+	for(i, e in self.entries()):
+		if(e.key.cmp(theirs[i].key) != 0 or e.value != theirs[i].value): func <- false
+	true
+}
+
 // Formats the map as `BTreeMap[a: 1, b: 2]`, in key order.
 bind BTreeMap[K, V].to_string = fn(self) string: {
 	let out = "BTreeMap["
@@ -414,9 +432,7 @@ bind BTreeMap[K, V].to_string = fn(self) string: {
 bind BTreeMap[K, V].push = fn(&self, entry: own Entry[K, V]): {
 	let key = unsafe ptr_read(addr_of(entry.key))
 	let val = unsafe ptr_read(addr_of(entry.value))
-
-	// All-zero bytes are the moved-from state: `entry` now drops as a no-op.
-	unsafe zero_bytes(ptr_cast[u8](addr_of(entry)), type.size_of[Entry[K, V]]())
+	unsafe forget(own entry)
 	self.insert(own key, own val)
 }
 
@@ -426,10 +442,8 @@ bind BTreeMap[K, V]._check = fn(self, n: int, depth: int) int: {
 	let count = self._nkeys(n)
 	assert(count <= 2 * _T - 1, "a node holds at most 2t - 1 keys")
 	assert(n == self._root or count >= _T - 1, "a non-root node holds at least t - 1 keys")
-	for(i in 1..count): assert(
-		self._nodes[n].keys[i - 1].cmp(self._nodes[n].keys[i]) < 0,
-		"keys are sorted",
-	)
+	for(i in 1..count):
+		assert(self._nodes[n].keys[i - 1].cmp(self._nodes[n].keys[i]) < 0, "keys are sorted")
 	if(self._is_leaf(n)): func <- depth
 	assert(self._nodes[n].kids.len() == count + 1, "an internal node has one more child than keys")
 	let leaf_depth = self._check(self._nodes[n].kids[0], depth + 1)
@@ -533,4 +547,25 @@ bind test_btree_map_api = fn(): {
 	assert(words.len() == 10, "ten keys survive")
 	let ks = words.keys()
 	for(i in 1..ks.len()): assert(ks[i - 1] < ks[i], "string keys stay sorted")
+}
+
+@test("BTreeMap contains, get_or_insert, and eq")
+bind test_btree_map_conventions = fn(): {
+	let a = BTreeMap[int, string].new()
+	let b = BTreeMap[int, string].new()
+	for(i in 0..40): a.insert(i, "v$i")
+	for(i in 0..40): b.insert(39 - i, "v${39 - i}")
+	assert(a.contains(39) and not a.contains(40), "contains")
+	assert(a == b, "equal however the trees were built")
+	assert(
+		a.get_or_insert(3, "new") == "v3" and a.len() == 40,
+		"get_or_insert keeps a present value",
+	)
+	assert(
+		a.get_or_insert(40, "new") == "new" and a.get(40) == "new",
+		"get_or_insert adds a missing one",
+	)
+	assert(a != b, "different lengths")
+	b.insert(40, "other")
+	assert(a != b, "different values")
 }

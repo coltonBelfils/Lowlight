@@ -117,7 +117,7 @@ func sanitizeStarterName(base string) string {
 		}
 	}
 	res := b.String()
-	if res == "" || (res[0] >= '0' && res[0] <= '9') || res[0] == '-' {
+	if res == "" || (res[0] >= '0' && res[0] <= '9') || res[0] == '-' || res == "std" {
 		res = "app_" + res
 	}
 	return res
@@ -126,6 +126,10 @@ func sanitizeStarterName(base string) string {
 func scaffoldProject(absDir, pkgName string, isLib, createNewDir bool, stdout, stderr io.Writer) int {
 	if !manifest.IsValidPackageName(pkgName) {
 		fmt.Fprintf(stderr, "error: invalid package name %q (must start with letter or '_' and contain only letters, digits, '_', or '-')\n", pkgName)
+		return 1
+	}
+	if pkgName == "std" {
+		fmt.Fprintf(stderr, "error: package name \"std\" is reserved for the standard library\n")
 		return 1
 	}
 	if createNewDir {

@@ -32,6 +32,8 @@ Official **Lowlight v1.0** language extension powered by the native Go `lowlight
 | Command | Description |
 | :--- | :--- |
 | `Lowlight: Run Current File` | Compiles and runs the active `.ll` file in the integrated terminal |
+| `Lowlight: Expand Document (Comptime & Derives)` | Opens a virtual preview showing the `comptime` and `@derive`-expanded source (`lowlight.expandDocument`) |
+| `Lowlight: Switch Compilation Target` | Switches the active IDE target triple via `lowlight/setTarget` (`lowlight.setTarget`) |
 | `Lowlight: Restart Language Server` | Restarts the `lowlight lsp --stdio` background process |
 | `Lowlight: Show Language Server Output` | Opens the Lowlight Language Server log panel |
 
@@ -47,3 +49,5 @@ Official **Lowlight v1.0** language extension powered by the native Go `lowlight
 | `lowlight.format.lineWidth` | `100` | Maximum formatter line width when `.lowlightfmt` is absent |
 | `lowlight.inlayHints.types` | `true` | Display inferred type inlay hints |
 | `lowlight.inlayHints.parameters` | `true` | Display parameter name inlay hints on calls |
+| `lowlight.target` | `""` | Target triple for IDE checking and `comptime` evaluation (`lowlight/setTarget`) |
+| `lowlight.test.useTerminal` | `false` | Run tests via the integrated terminal instead of VS Code's native Testing UI |

@@ -46,6 +46,11 @@ type Program struct {
 
 	// Release enables release optimizations (--release) while preserving deterministic bounds/shift traps.
 	Release bool
+
+	// FPContract lets the backend fuse a float multiply and add into one fused multiply-add
+	// (LLVM `contract` flags), matching C11's -ffp-contract=on. Set for --release builds
+	// unless --strict-fp asks for IEEE-exact separate rounding.
+	FPContract bool
 }
 
 // StaticThunk records a top-level static function referenced as a first-class closure value.
@@ -291,6 +296,8 @@ type typeCollector struct {
 	ordered  []types.Type
 	deferred []types.Type
 	inVisit  int
+
+	skipTestOnly bool // leave out `@test_only` types, except as a field of some other type
 }
 
 func newTypeCollector() *typeCollector {
@@ -314,6 +321,9 @@ func (tc *typeCollector) deferVisit(t types.Type) {
 }
 
 func (tc *typeCollector) visit(t types.Type) {
+	if tc.inVisit == 0 && tc.skipTestOnly && sema.TypeContainsTestOnly(t) {
+		return
+	}
 	tc.inVisit++
 	tc.visitValue(t)
 	tc.inVisit--
@@ -330,6 +340,9 @@ func (tc *typeCollector) visit(t types.Type) {
 
 func (tc *typeCollector) visitValue(t types.Type) {
 	if t == nil || t == types.TypeInvalid || t == types.TypeVoid || t == types.TypeNever {
+		return
+	}
+	if types.FindComptimeOnlyType(t) != nil {
 		return
 	}
 	if _, isTP := t.(*types.TypeParamVar); isTP {
@@ -380,7 +393,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 		if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 			return
 		}
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			tc.visit(&types.Vector{Elem: v.TypeArgs[0]})
 		}
 		if !tc.stSeen[v] {

@@ -93,3 +93,142 @@ func TestBuildAPIDocs(t *testing.T) {
 		}
 	}
 }
+
+func TestPhase7SiteConstBadges(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "badges")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := `// Const global.
+const PI: float = 3.14
+
+// Runtime global.
+bind LIMIT: int = 5
+
+// Comptime-only helper.
+@comptime_only
+const ct_meta = fn() int: 1
+
+// Pure const fn.
+const pure_add = fn(a: int, b: int) int: a + b
+
+// Runtime fn.
+bind runtime_id = fn(a: int) int: a
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "badges.ll"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "lowlight.toml"), []byte("[package]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ld, err := docgen.Load([]string{tmp}, tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(tmp, "out")
+	if _, probs, err := BuildAPIDocs(APIDocsConfig{Loaded: ld, OutDir: out}); err != nil || len(probs) != 0 {
+		t.Fatalf("BuildAPIDocs failed: err=%v probs=%v", err, probs)
+	}
+	page, err := os.ReadFile(filepath.Join(out, "pkg", "badges.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(page)
+	for _, want := range []string{
+		`<span class="api-badge">const</span>`,
+		`<span class="api-badge">bind</span>`,
+		`<span class="api-badge">const fn</span>`,
+		`<span class="api-badge">func</span>`,
+		`<span class="api-badge">@comptime_only</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("expected API HTML to render badge %q:\n%s", want, html)
+		}
+	}
+}
+
+func TestPhase8SiteRelativeLinksUTF8AndExampleCategories(t *testing.T) {
+	// C6: Relative .html links inside subdirectory pages with s.Root != "" must render as <a href=...>.
+	root := t.TempDir()
+	out := filepath.Join(root, "out")
+	s := &Site{
+		Title:    "T",
+		Root:     root,
+		Sections: []Section{{ID: "tour", Title: "Tour", Index: "tour/index.html"}},
+	}
+	s.AddPage(&Page{Path: "index.html", Title: "Home", Layout: "home", Body: "<p>home</p>"})
+	s.AddPage(&Page{Section: "tour", Path: "tour/index.html", Title: "Tour", Markdown: "# Tour\n\nNext: [Comptime](comptime.html).\n", Order: 1})
+	s.AddPage(&Page{Section: "tour", Path: "tour/comptime.html", Title: "Comptime", Markdown: "# Comptime\n\nSee [Guide](../guides/c.html) and [Intro](index.html).\n", Order: 2})
+	s.AddPage(&Page{Section: "tour", Path: "guides/c.html", Title: "Guide", Markdown: "# Guide\n", Order: 3})
+	probs, err := s.Build(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(probs) != 0 {
+		t.Fatalf("C6: unexpected broken link problems: %v", probs)
+	}
+	tourBytes, err := os.ReadFile(filepath.Join(out, "tour", "comptime.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tourHTML := string(tourBytes)
+	if strings.Contains(tourHTML, "repo-link") {
+		t.Fatalf("C6: relative .html links were downgraded to repo-link spans:\n%s", tourHTML)
+	}
+	if !strings.Contains(tourHTML, `href="../guides/c.html"`) || !strings.Contains(tourHTML, `href="index.html"`) {
+		t.Fatalf("C6: expected rewritten <a href> links in tour/comptime.html:\n%s", tourHTML)
+	}
+
+	// M20: highlightRegex preserves multi-byte UTF-8 runes without corrupting bytes.
+	gotRe := highlightRegex("café🚀+", nil)
+	if !strings.Contains(gotRe, "café🚀") {
+		t.Fatalf("M20: highlightRegex corrupted UTF-8: %q", gotRe)
+	}
+
+	// L14: Non-contiguous example categories are grouped without duplicate <h2 id=...>.
+	exs := []*Example{
+		{Order: 1, Slug: "01-a", Title: "A", Category: "Basics", Summary: "First"},
+		{Order: 2, Slug: "02-b", Title: "B", Category: "Advanced", Summary: "Second"},
+		{Order: 3, Slug: "03-c", Title: "C", Category: "Basics", Summary: "Third"},
+	}
+	body := examplesIndexBody(exs)
+	if strings.Count(body, `id="basics"`) != 1 {
+		t.Fatalf("L14: expected exactly one Basics heading, got:\n%s", body)
+	}
+	if !strings.Contains(body, "First") || !strings.Contains(body, "Third") {
+		t.Fatalf("L14: expected example summaries rendered in index:\n%s", body)
+	}
+}
+
+func TestPreludeLinksInUserProject(t *testing.T) {
+	tmp := t.TempDir()
+	modPath := filepath.Join(tmp, "main.ll")
+	src := `// User module referencing prelude [` + "`List`" + `] and [` + "`Error`" + `].
+
+// Returns an [` + "`Error`" + `] or [` + "`List`" + `].
+bind make_it = fn() int: 1
+`
+	if err := os.WriteFile(modPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ld, err := docgen.Load([]string{modPath}, tmp)
+	if err != nil {
+		t.Fatalf("docgen.Load: %v", err)
+	}
+	outDir := filepath.Join(tmp, "site")
+	_, probs, err := BuildAPIDocs(APIDocsConfig{Loaded: ld, OutDir: outDir, Title: "userproj"})
+	if err != nil {
+		t.Fatalf("BuildAPIDocs: %v", err)
+	}
+	if len(probs) != 0 {
+		t.Fatalf("expected 0 broken links/problems, got %+v", probs)
+	}
+	pageBytes, err := os.ReadFile(filepath.Join(outDir, "pkg", "userproj.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(pageBytes), "std_core_") {
+		t.Fatalf("user project HTML must not emit broken std_core_*.html prelude link:\n%s", string(pageBytes))
+	}
+}

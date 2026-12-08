@@ -36,7 +36,14 @@ func TestStandardLibraryInlineSuites(t *testing.T) {
 		"http",
 		"unicode",
 		"collections",
+		"derive",
 		"json",
+		"env",
+		"term",
+		"path",
+		"process",
+		"io",
+		"flag",
 	}
 
 	for _, pkg := range stdPackages {
@@ -117,7 +124,7 @@ bind main = fn(): {
     println("math_nan_inf_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "std_math_nan_inf", src, release)
 		if strings.TrimSpace(out) != "math_nan_inf_ok" {
 			t.Fatalf("[release=%v] unexpected stdout: %q", release, out)
@@ -172,7 +179,7 @@ bind main = fn(): {
     println("fs_os_edge_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "std_fs_exists_mkdir_p", src, release)
 		if strings.TrimSpace(out) != "fs_os_edge_ok" {
 			t.Fatalf("[release=%v] unexpected stdout: %q", release, out)
@@ -210,7 +217,7 @@ func TestCoreReadFileNonSeekable(t *testing.T) {
 	}
 
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			name := fmt.Sprintf("%s_release_%v", backend, release)
 			t.Run(name, func(t *testing.T) {
 				subTmp := t.TempDir()
@@ -534,5 +541,34 @@ bind main = fn(): {
 				}
 			})
 		}
+	}
+}
+
+// TestSelfHostedCompilerSuite runs the inline tests of the self-hosted compiler port in
+// compiler/ on both backends, including its parity checks against the Go implementation's
+// golden output.
+func TestSelfHostedCompilerSuite(t *testing.T) {
+	t.Parallel()
+	root := projectRoot(t)
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		backend := backend
+		t.Run(string(backend), func(t *testing.T) {
+			t.Parallel()
+			opts := driver.Options{
+				EntryPath:   filepath.Join(root, "compiler"),
+				ProjectRoot: root,
+				Backend:     backend,
+				TestMode:    true,
+			}
+			var stdout, stderr bytes.Buffer
+			code, err := driver.Test(opts, &stdout, &stderr)
+			out := stdout.String() + stderr.String()
+			if err != nil || code != 0 || !strings.Contains(out, " 0 failed") {
+				t.Fatalf("compiler/ tests failed (%s): code=%d err=%v\n%s", backend, code, err, out)
+			}
+			if strings.Contains(out, "leak") && !strings.Contains(out, "0 leaks") {
+				t.Fatalf("leak in compiler/ tests (%s):\n%s", backend, out)
+			}
+		})
 	}
 }

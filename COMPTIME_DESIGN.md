@@ -1,7 +1,7 @@
 # Lowlight Compile-Time Execution (`comptime`) Design Specification
 
-**Status:** Finalized Design (2026-11-24) · Phases 1–3.5 implemented (see [`TODO.md`](./TODO.md) and [`COMPTIME_REVIEW.md`](./COMPTIME_REVIEW.md))  
-**Companion Roadmap:** [`TODO.md`](./TODO.md) (Section 1)
+**Status:** Finalized Design (2026-11-24) · Phases 1–8 tracked in `ptm` (project `LOW`, Comptime epic; see also [`COMPTIME_REVIEW.md`](./COMPTIME_REVIEW.md))  
+**Companion Roadmap:** `ptm` (project `LOW`, `Compile-time execution (comptime)` epic)
 
 This document records every finalized language design decision for compile-time execution (`comptime`), `const` bindings and parameters, type reflection, `@derive` / `@derivable`, `target` introspection, file embedding, diagnostics, and tooling in Lowlight. Once each milestone lands in the compiler, the normative sections below fold directly into [`SPECIFICATION.md`](./SPECIFICATION.md), [`CONVENTIONS.md`](./CONVENTIONS.md), [`IMPLEMENTATION.md`](./IMPLEMENTATION.md), and the website.
 
@@ -77,7 +77,7 @@ bind main = fn(): {
 * Prefix expression operator at the same precedence tier as `unsafe expr`.
 * Forces compile-time evaluation of `expr` or the block `{ ... }` anywhere an expression is expected (inside a runtime function, as a call argument, inside a `bind`, etc.).
 * Inside `comptime { ... }`, local `let` variables, loops, `if`/`match`, and `const` function calls run inside the compile-time evaluator; the resulting value is baked into the surrounding runtime expression (or rejected if it cannot cross to runtime).
-* Inside a `const` initializer, `const fn` / `@comptime_only` body, `[N: T]` size expression, or enum tag expression, compile-time evaluation is already active, so nested `comptime` is optional.
+* Inside a `const` initializer, `const f = fn(...)` / `@comptime_only` body, `[N: T]` size expression, or enum tag expression, compile-time evaluation is already active, so nested `comptime` is optional.
 
 ```lowlight
 bind hash_tag = fn() u64: comptime {
@@ -195,7 +195,7 @@ When a `const` declaration or `comptime expr` returns a value into runtime code:
 
 ### 4.4 Execution Budgets
 * Default evaluator limits: step budget (`1_000_000` interpreter steps per root evaluation), call-stack depth (`1024`), and heap allocation memory cap (`64 MB`).
-* **`@comptime_limit(steps: N, memory: M)`** (or single-argument **`@comptime_limit(steps)`**) attribute on a `const` declaration or `const` function raises the step and/or byte memory budget for legitimate heavy table generators (e.g., `@comptime_limit(steps: 10_000_000, memory: 256_000_000)`).
+* **`@comptime_limit(steps: N, memory: M, unroll: U)`** (or single-argument **`@comptime_limit(steps)`**) attribute on a `const` declaration or `const` function raises the step, byte memory, and/or loop-unroll budget for legitimate heavy table generators (e.g., `@comptime_limit(steps: 10_000_000, memory: 256_000_000, unroll: 4096)`).
 * Exceeding any budget reports a compile error naming the active function/loop and trace.
 
 ---

@@ -19,20 +19,21 @@ define PriorityQueue[T] struct [
 ]
 
 // Constructs an empty [`PriorityQueue`] that pops elements in `order`.
-bind PriorityQueue[T].new = fn(order: own cl(T, T) int) PriorityQueue[T]: PriorityQueue[T][
-	_heap: [],
-	_order: own order,
-]
+bind PriorityQueue[T].new = fn(order: own cl(T, T) int) PriorityQueue[T]:
+	PriorityQueue[T][_heap: [], _order: own order]
+
+// Constructs an empty [`PriorityQueue`] that pops elements in `order`, with room for `cap` elements
+// before it grows.
+bind PriorityQueue[T].with_capacity = fn(cap: int, order: own cl(T, T) int) PriorityQueue[T]:
+	PriorityQueue[T][_heap: List[T].with_capacity(cap), _order: own order]
 
 // An empty [`PriorityQueue`] that pops the smallest element first.
-bind min_first[T: Comparable] = fn() PriorityQueue[T]: PriorityQueue[T].new(
-	fn(a: T, b: T) int: a.cmp(b)
-)
+bind min_first[T: Comparable] = fn() PriorityQueue[T]:
+	PriorityQueue[T].new(fn(a: T, b: T) int: a.cmp(b))
 
 // An empty [`PriorityQueue`] that pops the largest element first.
-bind max_first[T: Comparable] = fn() PriorityQueue[T]: PriorityQueue[T].new(
-	fn(a: T, b: T) int: b.cmp(a)
-)
+bind max_first[T: Comparable] = fn() PriorityQueue[T]:
+	PriorityQueue[T].new(fn(a: T, b: T) int: b.cmp(a))
 
 // Returns the number of queued elements.
 bind PriorityQueue[T].len = fn(self) int: self._heap.len()
@@ -41,10 +42,8 @@ bind PriorityQueue[T].len = fn(self) int: self._heap.len()
 bind PriorityQueue[T].is_empty = fn(self) bool: self._heap.is_empty()
 
 // Reports whether the element at heap slot `i` comes out before the one at `j`.
-bind PriorityQueue[T]._before = fn(self, i: int, j: int) bool: self._order(
-	self._heap[i],
-	self._heap[j],
-) < 0
+bind PriorityQueue[T]._before = fn(self, i: int, j: int) bool:
+	self._order(self._heap[i], self._heap[j]) < 0
 
 // Adds `item`.
 bind PriorityQueue[T].push = fn(&self, item: own T): {
@@ -94,11 +93,21 @@ bind PriorityQueue[T].drain = fn(&self) [T]: {
 	out
 }
 
+// Returns copies of the elements in the order they would come out.
+bind PriorityQueue[T].to_list = fn(self) [T]: {
+	let rest = self.copy()
+	rest.drain()
+}
+
+// Returns an iterator over copies of the elements, in the order they would come out.
+bind PriorityQueue[T].iter = fn(self) Iterator[T]: self.to_list().iter()
+
+// Formats the queue as `PriorityQueue[a, b, ...]`, in the order elements would come out.
+bind PriorityQueue[T].to_string = fn(self) string: "PriorityQueue" + self.to_list().to_string()
+
 // Returns a deep copy of the queue, with the same order.
-bind PriorityQueue[T].copy = fn(self) PriorityQueue[T]: PriorityQueue[T][
-	_heap: self._heap.copy(),
-	_order: self._order.copy(),
-]
+bind PriorityQueue[T].copy = fn(self) PriorityQueue[T]:
+	PriorityQueue[T][_heap: self._heap.copy(), _order: self._order.copy()]
 
 @test("PriorityQueue pops in order")
 bind test_priority_queue = fn(): {
@@ -119,4 +128,14 @@ bind test_priority_queue = fn(): {
 	let near = PriorityQueue[int].new(cl(a: int, b: int) int: abs(a - target) - abs(b - target))
 	for(x in [1, 25, 9, 14, 10]): near.push(x)
 	assert(near.drain().to_string() == "[10, 9, 14, 1, 25]", "closure order")
+}
+
+@test("PriorityQueue to_string, iter, and with_capacity")
+bind test_priority_queue_conventions = fn(): {
+	let q = PriorityQueue[int].with_capacity(8, fn(a: int, b: int) int: a - b)
+	for(x in [5, 1, 8, 3]): q.push(x)
+	assert(q.to_string() == "PriorityQueue[1, 3, 5, 8]", "to_string is in pop order")
+	let it = q.iter()
+	assert(it.next() == 1 and it.next() == 3, "iter is in pop order")
+	assert(q.len() == 4, "the queue is unchanged")
 }

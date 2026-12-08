@@ -126,7 +126,7 @@ bind main = fn() int: {
     ]
     let has = mut_map.has(+[1, 2])
     println("has: ${has}")
-    let val? = mut_map[+[1, 2]]
+    let val? = mut_map.get(+[1, 2])
     let fallback = "none"
     println("map get: ${val? ?? fallback}")
 

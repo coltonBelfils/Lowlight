@@ -59,10 +59,21 @@ func runInlineStrictBackend(t *testing.T, name string, src string, release bool,
 
 func runInlineStrict(t *testing.T, name string, src string, release bool) string {
 	t.Helper()
+	if release && testing.Short() {
+		// -short skips release variants: reuse this test's debug run of the same source
+		// when there was one, else run it in debug mode.
+		if out, ok := shortDebugOutputs.Load(shortKey(t, src)); ok {
+			return out.(string)
+		}
+		release = false
+	}
 	outLLVM := runInlineStrictBackend(t, name+"_llvm", src, release, driver.BackendLLVM)
 	outC11 := runInlineStrictBackend(t, name+"_c11", src, release, driver.BackendC11)
 	if outLLVM != outC11 {
 		t.Fatalf("[%s release=%v] backend parity mismatch between LLVM and C11:\nLLVM output:\n%s\nC11 output:\n%s", name, release, outLLVM, outC11)
+	}
+	if !release && testing.Short() {
+		shortDebugOutputs.Store(shortKey(t, src), outLLVM)
 	}
 	return outLLVM
 }
@@ -88,7 +99,7 @@ func TestAllShowcaseExamplesStrict(t *testing.T) {
 	for _, base := range showcaseNames {
 		file := filepath.Join(root, "examples", base)
 		for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
-			for _, release := range []bool{false, true} {
+			for _, release := range releaseModes() {
 				mode := "debug"
 				if release {
 					mode = "release"
@@ -182,7 +193,7 @@ bind main = fn(): {
     assert(int(guest) == 42)
 
     let roles = #[root: "admin", guest: "viewer"]
-    assert((roles[UserId(1)] ?? "") == "admin")
+    assert((roles.get(UserId(1)) ?? "") == "admin")
     assert(is_even(12) and not is_even(13))
     assert(is_odd(13) and not is_odd(12))
     println("primitives_ok")
@@ -715,7 +726,7 @@ bind main = fn() int: {
 	}
 
 	// 5. `build` + execute (both default LLVM and --backend c11)
-	for _, backend := range []string{"", "--backend=c11", "--backend=llvm"} {
+	for _, backend := range cliBackendFlags() {
 		appBin := filepath.Join(tmp, "cli_prog_bin_"+backend)
 		buildArgs := []string{"build", "-o", appBin}
 		if backend != "" {
@@ -732,7 +743,7 @@ bind main = fn() int: {
 	}
 
 	// 6. `run` with forwarded arguments (both default LLVM and --backend c11)
-	for _, backend := range []string{"", "--backend=c11", "--backend=llvm"} {
+	for _, backend := range cliBackendFlags() {
 		runArgs := []string{"run"}
 		if backend != "" {
 			runArgs = append(runArgs, backend)
@@ -760,7 +771,7 @@ func TestStdHttpPackage(t *testing.T) {
 		t.Fatalf("failed to read %s: %v", httpTestPath, err)
 	}
 
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "http_test", string(httpTestBytes), release)
 		if !strings.Contains(out, "All 7 std/http test suites passed with 0 leaks!") {
 			t.Fatalf("[release=%v] expected test success message, got:\n%s", release, out)
@@ -820,7 +831,7 @@ func TestOrphanedLLTestFiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read %s: %v", name, err)
 		}
-		for _, release := range []bool{false, true} {
+		for _, release := range releaseModes() {
 			mode := "debug"
 			if release {
 				mode = "release"
@@ -1089,7 +1100,7 @@ bind main = fn(): {
     println("no_sigpipe_ok")
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		out := runInlineStrict(t, "socket_no_sigpipe", src, release)
 		if strings.TrimSpace(out) != "no_sigpipe_ok" {
 			t.Fatalf("[release=%v] unexpected stdout: %q", release, out)
@@ -1153,7 +1164,7 @@ int main(void) {
 
 	t.Run("RawFD_LLVM", func(t *testing.T) {
 		tmp := t.TempDir()
-		rawSendRe := regexp.MustCompile(`define i64 @(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
+		rawSendRe := regexp.MustCompile(`define (?:internal )?i64 @(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
 		m := rawSendRe.FindStringSubmatch(llvmSrc)
 		if len(m) < 2 {
 			t.Fatal("failed to locate LLVM raw_send_all definition")
@@ -1296,8 +1307,11 @@ int main(int argc, char** argv) {
     g_fail_sym = argv[1];
     int64_t avail = test_call_tls_available();
     int expect_avail = (strcmp(g_fail_sym, "NONE") == 0) ? 1 : 0;
-    int expect_close = (expect_avail == 1) ? 0 : 1;
-    if (avail != expect_avail || g_open_count != 1 || g_close_count != expect_close) {
+    /* A library missing a symbol is closed and every remaining candidate path (11 in all,
+     * shared with the C11 runtime) is tried; the stub dlopen succeeds for each. */
+    int expect_open = (expect_avail == 1) ? 1 : 11;
+    int expect_close = (expect_avail == 1) ? 0 : 11;
+    if (avail != expect_avail || g_open_count != expect_open || g_close_count != expect_close) {
         fprintf(stderr, "fail_sym=%s avail=%lld open=%d close=%d\n",
                 g_fail_sym, (long long)avail, g_open_count, g_close_count);
         return 1;

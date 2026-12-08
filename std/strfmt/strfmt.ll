@@ -7,17 +7,17 @@
 // -----------------------------------------------------------------------------
 
 // Formats this [`float`] with `precision` decimal digits (or general format when `precision < 0`).
-bind float.format_float = fn(self, precision: int) string:
+const float.format_float = fn(self, precision: int) string:
 	if(precision < 0): "$self" else: format_float_prec(self, precision)
 
 // Shorthand alias for [`float.format_float`].
-bind float.format = fn(self, precision: int) string: self.format_float(precision)
+const float.format = fn(self, precision: int) string: self.format_float(precision)
 
 // Formats this [`int`] as a base-10 decimal string.
-bind int.format_int = fn(self) string: "$self"
+const int.format_int = fn(self) string: "$self"
 
 // Formats this [`int`] with ASCII comma thousands separators (e.g. `"1,234,567"`).
-bind int.format_commas = fn(self) string: {
+const int.format_commas = fn(self) string: {
 	if(self == -9223372036854775807 - 1): func <- "-9,223,372,036,854,775,808"
 	let is_neg = self < 0
 	let abs_val = if(is_neg): -self else: self
@@ -43,11 +43,13 @@ bind int.format_commas = fn(self) string: {
 }
 
 // Alias for [`int.format_commas`].
-bind int.format_int_commas = fn(self) string: self.format_commas()
+const int.format_int_commas = fn(self) string: self.format_commas()
 
 // Formats this [`float`] with `precision` fractional digits and comma thousands separators.
-bind float.format_commas = fn(self, precision: int) string: {
+const float.format_commas = fn(self, precision: int) string: {
 	let s = self.format_float(precision)
+	if(not (self == self) or s.contains("e") or s.contains("E") or s.contains("inf") or s.contains("Inf") or s.contains("nan") or s.contains("NaN")):
+		func <- s
 	let dot_pos? = s.index_of(".")
 	if(dot_pos? as dot): {
 		let int_part = s[0..dot]
@@ -90,54 +92,63 @@ bind float.format_commas = fn(self, precision: int) string: {
 }
 
 // Alias for [`float.format_commas`].
-bind float.format_float_commas = fn(self, precision: int) string: self.format_commas(precision)
+const float.format_float_commas = fn(self, precision: int) string: self.format_commas(precision)
 
-// Formats this byte size in human-readable units (`B`, `KB`, `MB`, or `GB`).
-bind int.format_bytes = fn(self) string:
-	if(self < 1024): "$self B"
-	else if(self < 1048576): {
-		let kb = float(self) / 1024.0
-		"${kb.format_float(2)} KB"
-	} else if(self < 1073741824): {
-		let mb = float(self) / 1048576.0
-		"${mb.format_float(2)} MB"
+// Formats this byte size in human-readable units (`B`, `KB`, `MB`, `GB`, or `TB`).
+const int.format_bytes = fn(self) string: {
+	let neg = self < 0
+	let sign = if(neg): "-" else: ""
+	let mag = if(neg): -float(self) else: float(self)
+	if(mag < 1024.0): "$self B"
+	else if(mag < 1048576.0): {
+		let kb = mag / 1024.0
+		"$sign${kb.format_float(2)} KB"
+	} else if(mag < 1073741824.0): {
+		let mb = mag / 1048576.0
+		"$sign${mb.format_float(2)} MB"
+	} else if(mag < 1099511627776.0): {
+		let gb = mag / 1073741824.0
+		"$sign${gb.format_float(2)} GB"
 	} else: {
-		let gb = float(self) / 1073741824.0
-		"${gb.format_float(2)} GB"
+		let tb = mag / 1099511627776.0
+		"$sign${tb.format_float(2)} TB"
 	}
+}
 
 // Scales this fraction (`0.25` -> `"25%"`) and formats it as a percentage with `precision` decimals.
-bind float.format_percent = fn(self, precision: int) string: {
+const float.format_percent = fn(self, precision: int) string: {
 	let pct = self * 100.0
 	"${pct.format_float(precision)}%"
 }
 
 // Formats this numeric amount prefixed with `symbol` and comma-grouped to `precision` decimal places.
-bind float.format_currency = fn(self, symbol: string, precision: int) string: {
+const float.format_currency = fn(self, symbol: string, precision: int) string: {
 	let formatted = self.format_commas(precision)
 	"$symbol$formatted"
 }
 
-// Function form of [`float.format_float`].
-bind format_float = fn(v: float, precision: int) string: v.format_float(precision)
+// Deprecated: use `strconv.float_to_str`.
+@deprecated("use strconv.float_to_str")
+const format_float = fn(v: float, precision: int) string: v.format_float(precision)
 
-// Function form of [`int.format_int`].
-bind format_int = fn(v: int) string: v.format_int()
+// Deprecated: use `strconv.int_to_str`.
+@deprecated("use strconv.int_to_str")
+const format_int = fn(v: int) string: v.format_int()
 
 // Function form of [`int.format_commas`].
-bind format_int_commas = fn(v: int) string: v.format_commas()
+const format_int_commas = fn(v: int) string: v.format_commas()
 
 // Function form of [`float.format_commas`].
-bind format_float_commas = fn(v: float, precision: int) string: v.format_commas(precision)
+const format_float_commas = fn(v: float, precision: int) string: v.format_commas(precision)
 
 // Function form of [`int.format_bytes`].
-bind format_bytes = fn(bytes: int) string: bytes.format_bytes()
+const format_bytes = fn(bytes: int) string: bytes.format_bytes()
 
 // Function form of [`float.format_percent`].
-bind format_percent = fn(v: float, precision: int) string: v.format_percent(precision)
+const format_percent = fn(v: float, precision: int) string: v.format_percent(precision)
 
 // Function form of [`float.format_currency`].
-bind format_currency = fn(amount: float, symbol: string, precision: int) string:
+const format_currency = fn(amount: float, symbol: string, precision: int) string:
 	amount.format_currency(symbol, precision)
 
 // -----------------------------------------------------------------------------
@@ -145,21 +156,28 @@ bind format_currency = fn(amount: float, symbol: string, precision: int) string:
 // -----------------------------------------------------------------------------
 
 // Formats signed integer `val` left-padded with `'0'` to at least `width` characters.
-bind pad_int_zeros = fn(val: int, width: int) string: {
+const pad_int_zeros = fn(val: int, width: int) string: {
 	let s = "$val"
+	// Compare before subtracting: `width - s.len()` would wrap for a very negative width.
+	if(width <= s.len()): func <- s
 	let diff = width - s.len()
-	if(diff <= 0): func <- s
 	let out = ""
+	if(s.starts_with("-")): {
+		out.push("-")
+		for(i in 0..diff): out.push("0")
+		out.push(s[1..s.len()])
+		func <- out
+	}
 	for(i in 0..diff): out.push("0")
 	out.push(s)
 	out
 }
 
 // Formats signed integer `val` left-padded with spaces to at least `width` characters.
-bind pad_int_spaces = fn(val: int, width: int) string: {
+const pad_int_spaces = fn(val: int, width: int) string: {
 	let s = "$val"
+	if(width <= s.len()): func <- s
 	let diff = width - s.len()
-	if(diff <= 0): func <- s
 	let out = ""
 	for(i in 0..diff): out.push(" ")
 	out.push(s)
@@ -167,88 +185,110 @@ bind pad_int_spaces = fn(val: int, width: int) string: {
 }
 
 // Method form of [`pad_int_zeros`].
-bind int.pad_zeros = fn(self, width: int) string: pad_int_zeros(self, width)
+const int.pad_zeros = fn(self, width: int) string: pad_int_zeros(self, width)
 
 // Method form of [`pad_int_spaces`].
-bind int.pad_spaces = fn(self, width: int) string: pad_int_spaces(self, width)
+const int.pad_spaces = fn(self, width: int) string: pad_int_spaces(self, width)
 
 // -----------------------------------------------------------------------------
 // String Extension Methods (Uniform Method Call Syntax)
 // -----------------------------------------------------------------------------
 
-bind _strfmt_char_count = fn(s: string) int: {
+const _strfmt_char_count = fn(s: string) int: {
 	let n = 0
 	for(ch in s): n += 1
 	n
 }
 
-bind _strfmt_first_char = fn(fill: string) char: {
+const _strfmt_first_char = fn(fill: string) char: {
 	if(fill.len() == 0): func <- ' '
 	let next_i = 0
 	str_utf8_next(fill, 0, &next_i)
 }
 
-// Left-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-bind string.pad_left_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
-	let fill_ch = _strfmt_first_char(fill)
-	let out = ""
-	for(i in 0..diff): out.push_char(fill_ch)
-	out.push(self)
+const _pad_left_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
+	let diff = width - count
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
+	for(i in 0..diff): out.push(fill_unit)
+	out.push(s)
 	out
 }
+
+// Deprecated: use `strings`'s [`string.pad_left_char`] (or [`string.pad_left`] for spaces).
+@deprecated("use strings.pad_left_char")
+const string.pad_left_fill = fn(self, width: int, fill: string) string: _pad_left_fill(self, width, fill)
 
 // Left-pads the string with spaces to at least `width` Unicode codepoints.
-bind string.pad_left = fn(self, width: int) string: self.pad_left_fill(width, " ")
+const string.pad_left = fn(self, width: int) string: _pad_left_fill(self, width, " ")
 
-// Right-pads the string to at least `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-bind string.pad_right_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
-	let fill_ch = _strfmt_first_char(fill)
-	let out = self.copy()
-	for(i in 0..diff): out.push_char(fill_ch)
+const _pad_right_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
+	let diff = width - count
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
+	out.push(s)
+	for(i in 0..diff): out.push(fill_unit)
 	out
 }
+
+// Deprecated: use `strings`'s [`string.pad_right_char`] (or [`string.pad_right`] for spaces).
+@deprecated("use strings.pad_right_char")
+const string.pad_right_fill = fn(self, width: int, fill: string) string: _pad_right_fill(self, width, fill)
 
 // Right-pads the string with spaces to at least `width` Unicode codepoints.
-bind string.pad_right = fn(self, width: int) string: self.pad_right_fill(width, " ")
+const string.pad_right = fn(self, width: int) string: _pad_right_fill(self, width, " ")
 
-// Centers the string within `width` Unicode codepoints using the first codepoint of `fill` (or space if empty).
-bind string.center_fill = fn(self, width: int, fill: string) string: {
-	let diff = width - _strfmt_char_count(self)
-	if(diff <= 0): func <- self.copy()
+const _center_fill = fn(s: string, width: int, fill: string) string: {
+	let count = _strfmt_char_count(s)
+	if(width <= count): func <- s.copy()
+	let diff = width - count
 	let left_pad = diff / 2
 	let right_pad = diff - left_pad
-	let fill_ch = _strfmt_first_char(fill)
-	let out = ""
-	for(i in 0..left_pad): out.push_char(fill_ch)
-	out.push(self)
-	for(i in 0..right_pad): out.push_char(fill_ch)
+	let fill_unit = _strfmt_first_char(fill).to_string()
+	let out = string.with_capacity(s.len() + diff * fill_unit.len())
+	for(i in 0..left_pad): out.push(fill_unit)
+	out.push(s)
+	for(i in 0..right_pad): out.push(fill_unit)
 	out
 }
 
-// Centers the string with spaces within `width` Unicode codepoints.
-bind string.center = fn(self, width: int) string: self.center_fill(width, " ")
+// Deprecated: use `strings`'s [`string.center_char`] (or [`string.center`] for spaces).
+@deprecated("use strings.center_char")
+const string.center_fill = fn(self, width: int, fill: string) string: _center_fill(self, width, fill)
 
-// Truncates the string to `max_len` bytes, appending `ellipsis` when shortened.
-bind string.truncate_with = fn(self, max_len: int, ellipsis: string) string:
+// Centers the string with spaces within `width` Unicode codepoints.
+const string.center = fn(self, width: int) string: _center_fill(self, width, " ")
+
+const _utf8_floor_boundary = fn(s: string, idx: int) int: {
+	if(idx <= 0): func <- 0
+	if(idx >= s.len()): func <- s.len()
+	let i = idx
+	for(i > 0 and (s.byte_at(i) & u8(0xc0)) == u8(0x80)): i -= 1
+	i
+}
+
+// Truncates the string to at most `max_len` bytes on a UTF-8 boundary, appending `ellipsis` when shortened.
+const string.truncate_with = fn(self, max_len: int, ellipsis: string) string:
 	if(max_len <= 0): ""
 	else if(self.len() <= max_len): self.copy()
-	else if(max_len <= ellipsis.len()): self[0..max_len]
+	else if(max_len <= ellipsis.len()): self[0.._utf8_floor_boundary(self, max_len)]
 	else: {
-		let keep = max_len - ellipsis.len()
+		let keep = _utf8_floor_boundary(self, max_len - ellipsis.len())
 		let out = self[0..keep]
 		out.push(ellipsis)
 		out
 	}
 
 // Truncates the string to `max_len` bytes using `"..."` as the ellipsis.
-bind string.truncate = fn(self, max_len: int) string: self.truncate_with(max_len, "...")
+const string.truncate = fn(self, max_len: int) string: self.truncate_with(max_len, "...")
 
 // Converts words delimited by whitespace, `'_'`, or `'-'` to Title Case.
-bind string.to_title = fn(self) string: {
+// (For sentence case on the first byte only, use `strings`'s [`string.capitalize`].)
+const string.to_title = fn(self) string: {
 	let out = ""
 	let capitalize_next = true
 	for(ch in self):
@@ -267,7 +307,7 @@ bind string.to_title = fn(self) string: {
 }
 
 // Converts camelCase, spaces, or hyphens into `snake_case`.
-bind string.to_snake_case = fn(self) string: {
+const string.to_snake_case = fn(self) string: {
 	let out = ""
 	let prev_was_sep = true
 	for(i, ch in self):
@@ -286,13 +326,13 @@ bind string.to_snake_case = fn(self) string: {
 }
 
 // Converts camelCase, spaces, or underscores into `kebab-case`.
-bind string.to_kebab_case = fn(self) string: {
+const string.to_kebab_case = fn(self) string: {
 	let s = self.to_snake_case()
 	s.replace_all("_", "-")
 }
 
 // Converts snake_case, kebab-case, or spaced words into `camelCase`.
-bind string.to_camel_case = fn(self) string: {
+const string.to_camel_case = fn(self) string: {
 	let out = ""
 	let upper_next = false
 	let is_first = true
@@ -311,21 +351,33 @@ bind string.to_camel_case = fn(self) string: {
 	out
 }
 
-// Wraps the string in double quotes and escapes `\"`, `\\`, `\n`, `\t`, and `\r`.
-bind string.quote = fn(self) string: {
+// Wraps the string in double quotes and escapes `\"`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, and other ASCII control characters as `\u00XX`.
+const string.quote = fn(self) string: {
+	let hex = "0123456789abcdef"
 	let out = "\""
-	for(ch in self):
+	for(ch in self): {
+		let code = int(ch)
 		if(ch == '"'): out.push("\\\"")
 		else if(ch == '\\'): out.push("\\\\")
 		else if(ch == '\n'): out.push("\\n")
 		else if(ch == '\t'): out.push("\\t")
 		else if(ch == '\r'): out.push("\\r")
-		else: out.push_char(ch)
+		else if(code == 0): out.push("\\0")
+		else if(code == 8): out.push("\\b")
+		else if(code == 12): out.push("\\f")
+		else if(code < 32 or code == 127): {
+			let hi = hex.byte_at((code >> 4) & 0x0f)
+			let lo = hex.byte_at(code & 0x0f)
+			out.push("\\u00")
+			out.push_byte(hi)
+			out.push_byte(lo)
+		} else: out.push_char(ch)
+	}
 	out.push("\"")
 	out
 }
 
-bind _strfmt_hex_digit = fn(b: u8) int: {
+const _strfmt_hex_digit = fn(b: u8) int: {
 	let v = int(b)
 	if(v >= 48 and v <= 57): func <- v - 48
 	if(v >= 65 and v <= 70): func <- v - 65 + 10
@@ -333,7 +385,7 @@ bind _strfmt_hex_digit = fn(b: u8) int: {
 	-1
 }
 
-bind _strfmt_parse_hex4 = fn(s: string, pos: int) int: {
+const _strfmt_parse_hex4 = fn(s: string, pos: int) int: {
 	if(pos + 4 > s.len()): func <- -1
 	let d0 = _strfmt_hex_digit(s.byte_at(pos))
 	let d1 = _strfmt_hex_digit(s.byte_at(pos + 1))
@@ -344,7 +396,7 @@ bind _strfmt_parse_hex4 = fn(s: string, pos: int) int: {
 }
 
 // Unquotes a trimmed double-quoted string and decodes escape sequences (`\n`, `\t`, `\r`, `\"`, `\\`, `\/`, `\b`, `\f`, `\0`, `\'`, and `\uXXXX` including UTF-16 surrogate pairs), returning `none` if unquoted or malformed.
-bind string.unquote = fn(self) ?string: {
+const string.unquote = fn(self) ?string: {
 	let trimmed = self.trim()
 	let tlen = trimmed.len()
 	if(tlen < 2): func <- none
@@ -376,7 +428,8 @@ bind string.unquote = fn(self) ?string: {
 				if(u1 < 0): func <- none
 				i += 4
 				if(u1 >= 0xD800 and u1 <= 0xDBFF): {
-					if(i + 6 > n or inner.byte_at(i) != u8(92) or inner.byte_at(i + 1) != u8(117)): func <- none
+					if(i + 6 > n or inner.byte_at(i) != u8(92) or inner.byte_at(i + 1) != u8(117)):
+						func <- none
 					let u2 = _strfmt_parse_hex4(inner, i + 2)
 					if(u2 < 0xDC00 or u2 > 0xDFFF): func <- none
 					i += 6
@@ -394,7 +447,7 @@ bind string.unquote = fn(self) ?string: {
 }
 
 // Prefixes every non-empty line in the string with `spaces` ASCII spaces.
-bind string.indent = fn(self, spaces: int) string: {
+const string.indent = fn(self, spaces: int) string: {
 	if(spaces <= 0): func <- self.copy()
 	let prefix = ""
 	for(i in 0..spaces): prefix.push(" ")
@@ -405,7 +458,7 @@ bind string.indent = fn(self, spaces: int) string: {
 	out_lines.join("\n")
 }
 
-bind _str_matches_at = fn(s: string, pos: int, sub: string) bool: {
+const _str_matches_at = fn(s: string, pos: int, sub: string) bool: {
 	let j = 0
 	let n = sub.len()
 	for(j < n): {
@@ -415,8 +468,9 @@ bind _str_matches_at = fn(s: string, pos: int, sub: string) bool: {
 	true
 }
 
-// Counts non-overlapping occurrences of `sub` in the string (`0` if `sub` is empty).
-bind string.count_occurrences = fn(self, sub: string) int: {
+// Deprecated: use `strings`'s [`string.count`].
+@deprecated("use strings.count")
+const string.count_occurrences = fn(self, sub: string) int: {
 	let sub_len = sub.len()
 	if(sub_len == 0 or self.len() < sub_len): func <- 0
 	let count = 0
@@ -587,4 +641,151 @@ bind test_strfmt_high_precision = fn(): {
 	assert((-0.000123).format_float(20) == "-0.00012300000000000001", "negative")
 	assert((1e22).format_float(16) == "10000000000000000000000.0000000000000000", "large integer")
 	assert((0.1).format_float(2) == "0.10", "short precisions unchanged")
+}
+
+@test("strfmt pad_int_zeros negative, format_commas scientific/non-finite, and UTF-8 truncate_with")
+bind test_strfmt_phase8_fixes = fn(): {
+	assert(pad_int_zeros(-5, 4) == "-005", "H19 negative pad_int_zeros sign before zeros")
+	assert(pad_int_zeros(-12345, 4) == "-12345", "H19 negative pad_int_zeros already wider")
+	assert(pad_int_zeros(5, 4) == "0005", "positive pad_int_zeros unchanged")
+
+	let sci = (1e25).format_commas(-1)
+	assert(not sci.contains(","), "M22 scientific notation not corrupted with commas")
+	assert((1e6).format_commas(-1) == "1e+06", "1e+06 format_commas keeps scientific notation")
+	assert((1e6).format_currency("\$", -1) == "\$1e+06", "1e+06 format_currency keeps scientific notation")
+	assert((1e25).format_currency("\$", -1) == "\$$sci", "1e+25 format_currency keeps scientific notation")
+	assert((12345.67).format_commas(2) == "12,345.67", "M22 normal float format_commas")
+	assert((0.0 / 0.0).format_commas(2) == "nan", "M22 NaN format_commas")
+	assert((1.0 / 0.0).format_commas(2) == "inf", "M22 Inf format_commas")
+
+	let utf = "héllo🚀world".truncate_with(6, "…")
+	assert(utf.ends_with("…") and utf.len() <= 6, "L13 truncate_with respects UTF-8 boundaries")
+}
+
+@test("strfmt format_bytes negative/TB and quote/unquote ASCII control round-trips")
+bind test_strfmt_bytes_and_quote_controls = fn(): {
+	assert((-512).format_bytes() == "-512 B", "negative bytes")
+	assert((-2048).format_bytes() == "-2.00 KB", "negative kilobytes")
+	assert((-1048576).format_bytes() == "-1.00 MB", "negative megabytes")
+	assert((1099511627776).format_bytes() == "1.00 TB", "one terabyte")
+	assert((-2199023255552).format_bytes() == "-2.00 TB", "negative two terabytes")
+
+	for(c in 0..32): {
+		let s = ""
+		s.push_byte(u8(c))
+		let q = s.quote()
+		let u? = q.unquote()
+		assert(u? == s, "quote/unquote round-trip control byte $c: $q")
+	}
+	let del_s = ""
+	del_s.push_byte(u8(127))
+	let del_q = del_s.quote()
+	assert(del_q == "\"\\u007f\"", "DEL quote escaping")
+	assert(del_q.unquote() == del_s, "DEL unquote round-trip")
+}
+
+// Strings that are not valid UTF-8, or sit at awkward boundaries.
+const _hostile_strings = fn() [string]: {
+	let out: [string] = [
+		"",
+		" ",
+		"a",
+		"\t\n",
+		"é",
+		"日本",
+		"😀",
+		"ß",
+		"Σ",
+		"ΑΣ",
+		"Σ'",
+		"İ",
+		"\"",
+		"\"\"",
+		"\"\\",
+		"\"\\u\"",
+		"\"\\uD800\"",
+		"\"\\uD800\\u0041\"",
+		"\"\\uDC00\"",
+		"\"\\uZZZZ\"",
+		"\"\\u12\"",
+		"\"\\x\"",
+		"\"a\"b\"",
+		"\\",
+		"a_b-c d",
+		"__",
+		"--",
+		"  a  ",
+		"\r\n\r\n",
+		"a\n\nb\n",
+	]
+	for(bytes in [
+		[255],
+		[128],
+		[192],
+		[224, 128],
+		[240, 159, 152],
+		[237, 160, 128],
+		[192, 128],
+		[244, 144, 128, 128],
+		[97, 255, 98],
+		[206],
+		[195, 255],
+	]): {
+		let s = ""
+		for(b in bytes): s.push_byte(u8(b))
+		out.push(s.copy())
+		out.push("x${s}y")
+		out.push("\"$s\"")
+		out.push("Σ$s")
+	}
+	out
+}
+
+@test("strfmt functions never panic on invalid UTF-8 or out-of-range arguments")
+bind test_strfmt_hostile_input_never_panics = fn(): {
+	let nums = [-9223372036854775807 - 1, -5, -1, 0, 1, 2, 3, 7, 100]
+	for(s in _hostile_strings()): {
+		for(n in nums): {
+			let _ = s.pad_left(n) + s.pad_right_fill(n, "é") + s.center_fill(n, "") + s.pad_left_fill(
+				n,
+				s.copy(),
+			)
+			let _2 = s.truncate(n) + s.truncate_with(n, "…") + s.truncate_with(n, "") + s.indent(n)
+		}
+		let _3 = s.to_title() + s.to_snake_case() + s.to_kebab_case() + s.to_camel_case() + s.quote()
+		let _4? = s.unquote()
+		let _5 = s.count_occurrences("") + s.count_occurrences("a") + s.count_occurrences(s.copy())
+	}
+	for(n in [-9223372036854775807 - 1, -1234567, -1, 0, 999, 1024, 9223372036854775807]): {
+		let _ = n.format_commas() + n.format_bytes() + pad_int_zeros(n, 5) + pad_int_spaces(n, -3) + n.pad_zeros(
+			30
+		)
+	}
+	for(f in [0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0, 1e308, -1e-308, 123456.789]):
+		for(p in [-5, -1, 0, 3, 40]): {
+			let _ = f.format_float(p) + f.format_commas(p) + f.format_percent(p) + f.format_currency(
+				"€",
+				p,
+			)
+		}
+	assert(
+		"\"\\uD800\"".unquote() == none and "\"\\uDC00\"".unquote() == none,
+		"lone surrogates are none",
+	)
+	assert(
+		"\"\\u12\"".unquote() == none and "\"a\"b\"".unquote() == none,
+		"short escape or inner quote is none",
+	)
+	assert("\"\\uD83D\\uDE00\"".unquote() == "😀", "surrogate pair decodes")
+	assert("日本語".truncate_with(4, "") == "日", "truncation lands on a character boundary")
+	let min = -9223372036854775807 - 1
+	assert(
+		"ab".pad_left(min) == "ab" and "ab".pad_right(min) == "ab" and "ab".center(min) == "ab",
+		"int-minimum width does not wrap",
+	)
+	assert(
+		pad_int_zeros(7, min) == "7" and pad_int_spaces(7, min) == "7",
+		"int-minimum numeric width does not wrap",
+	)
+	for(n in [min, -1, 0, 5]): assert(pad_int_zeros(-42, n).len() < 10, "small padding only")
 }

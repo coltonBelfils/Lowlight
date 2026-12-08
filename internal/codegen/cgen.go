@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"lowlight/internal/ir"
-	"lowlight/internal/manifest"
 	"lowlight/internal/sema"
 	"lowlight/internal/token"
 	"lowlight/internal/types"
@@ -40,17 +39,19 @@ type cEmitter struct {
 	prog        *ir.Program
 	unitMode    UnitMode
 	defineFuncs map[string]bool
-	sb          strings.Builder
-	optSet      map[string]bool
-	vecSet      map[string]bool
+	// crossUnitRefs names the link unit's functions that package units call (split builds only).
+	crossUnitRefs map[string]bool
+	sb            strings.Builder
+	optSet        map[string]bool
+	vecSet        map[string]bool
 	// externAliases maps a user `extern` function's C symbol to the primary private name, while
 	// externAliasesByEF and externAliasSigs distinguish duplicate C symbols with differing signatures.
 	externAliases     map[string]string
 	externAliasesByEF map[*sema.ExternFunc]string
 	externAliasSigs   map[string]string
 	staticValSyms     map[*ir.StaticVal]string
-	constArrCounter int
-	loweredLambdas  map[*sema.LambdaInfo]bool
+	constArrCounter   int
+	loweredLambdas    map[*sema.LambdaInfo]bool
 }
 
 func (g *cEmitter) isLambdaLowered(li *sema.LambdaInfo) bool {
@@ -169,7 +170,13 @@ func (g *cEmitter) emitEnumsAndForwardDecls() {
 		for _, en := range g.prog.Enums {
 			g.line("typedef %s %s;", CType(en.Underlying), en.CName)
 			for _, v := range en.Variants {
-				g.line("#define %s__%s ((%s)%dLL)", en.CName, v.Name, en.CName, v.Value)
+				var lit string
+				if v.Value < 0 {
+					lit = formatCIntLit(uint64(-v.Value), true, en.Underlying)
+				} else {
+					lit = formatCIntLit(uint64(v.Value), false, en.Underlying)
+				}
+				g.line("#define %s__%s ((%s)%s)", en.CName, v.Name, en.CName, lit)
 			}
 		}
 		g.line("")
@@ -184,7 +191,7 @@ func (g *cEmitter) emitEnumsAndForwardDecls() {
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				g.line("typedef struct ll_vec_%s %s;", v.TypeArgs[0].Mangled(), v.CName)
 				continue
 			}
@@ -268,7 +275,7 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				continue
 			}
 			attr := ""
@@ -293,7 +300,11 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 
 		case *types.StackArray:
 			cn := CType(v)
-			g.line("struct %s { %s data[%d]; };", cn, CType(v.Elem), v.Size)
+			arrLen := v.Size
+			if arrLen == 0 {
+				arrLen = 1
+			}
+			g.line("struct %s { %s data[%d]; };", cn, CType(v.Elem), arrLen)
 
 		case *types.Tuple:
 			cn := CType(v)
@@ -468,17 +479,9 @@ func (g *cEmitter) externAliasBySig(sym string, sig *types.Func) (string, bool) 
 	return alias, ok
 }
 
-// cSymbolPrefix is the prefix the target C ABI adds to symbol names (`_` on macOS/Darwin).
-func cSymbolPrefix(target manifest.TargetInfo) string {
-	if target.OS == "darwin" {
-		return "_"
-	}
-	return ""
-}
-
 func (g *cEmitter) emitForwardPrototypes() {
 	target := targetInfoForProg(g.prog)
-	symPrefix := cSymbolPrefix(target)
+	symPrefix := target.CSymbolPrefix()
 	// A user `extern` is declared under a private name bound to the real symbol with an asm label,
 	// so its Lowlight signature can't conflict with a system header's prototype of the same
 	// function (`write` in <unistd.h> takes `const void*` and `size_t`). Distinct signatures for
@@ -514,6 +517,9 @@ func (g *cEmitter) emitForwardPrototypes() {
 	}
 
 	for _, en := range g.prog.Enums {
+		if en.IsTagged {
+			continue
+		}
 		g.line("static inline ll_string %s(%s v);", ir.ToStrFnName(en), CType(en))
 		g.line("static inline uint64_t %s(%s v);", ir.HashFnName(en), CType(en))
 	}
@@ -522,52 +528,30 @@ func (g *cEmitter) emitForwardPrototypes() {
 		if !t.IsPlain() {
 			g.line("static inline void %s(%s* p);", ir.DropFnName(t), CType(t))
 		}
-		if g.canCopy(t) && !t.IsPlain() {
-			g.line("static inline %s %s(%s v);", CType(t), ir.CopyFnName(t), CType(t))
-		}
-		hasEq := CanEqType(g.prog, t)
-		if hasEq {
-			switch t.(type) {
-			case *types.Struct, *types.Optional, *types.Enum, *types.Tuple:
-				g.line("static inline bool %s(%s a, %s b);", ir.EqFnName(t), CType(t), CType(t))
+		switch t.(type) {
+		case *types.Distinct, *types.Vector, *types.StackArray, *types.Func, *types.Interface:
+			if g.canCopy(t) && !t.IsPlain() {
+				g.line("static inline %s %s(%s v);", CType(t), ir.CopyFnName(t), CType(t))
 			}
 		}
-		if g.prog.Checked.LookupConcreteMethod(t, "cmp") != nil {
-			g.line("static inline int64_t %s(%s a, %s b);", ir.CmpFnName(t), CType(t), CType(t))
-		} else if d, isDist := t.(*types.Distinct); isDist {
-			if g.prog.Checked.LookupConcreteMethod(d.Base, "cmp") != nil || types.UnderlyingPrimitive(d.Base) != nil {
-				g.line("static inline int64_t %s(%s a, %s b);", ir.CmpFnName(t), CType(t), CType(t))
+		if d, isDist := t.(*types.Distinct); isDist {
+			if CanCmpType(g.prog, d) {
+				g.line("static inline int64_t %s(%s a, %s b);", ir.CmpFnName(d), CType(d), CType(d))
 			}
-		} else if tup, isTup := t.(*types.Tuple); isTup {
-			if g.canCmp(tup) {
-				g.line("static inline int64_t %s(%s a, %s b);", ir.CmpFnName(t), CType(t), CType(t))
+			if CanHashType(g.prog, d) {
+				g.line("static inline uint64_t %s(%s v);", ir.HashFnName(d), CType(d))
 			}
 		}
-		if CanHashType(g.prog, t) {
-			switch t.(type) {
-			case *types.Distinct, *types.Tuple:
-				g.line("static inline uint64_t %s(%s v);", ir.HashFnName(t), CType(t))
+		switch t.(type) {
+		case *types.Distinct, *types.Vector, *types.StackArray, *types.Interface:
+			if g.canToString(t) {
+				g.line("static inline ll_string %s(%s v);", ir.ToStrFnName(t), CType(t))
 			}
-		}
-		if g.prog.Checked.LookupConcreteMethod(t, "hash") != nil {
-			g.line("static inline uint64_t %s(%s v);", ir.HashFnName(t), CType(t))
-		}
-		if g.canToString(t) {
-			g.line("static inline ll_string %s(%s v);", ir.ToStrFnName(t), CType(t))
 		}
 		if st, isSt := t.(*types.Struct); isSt && st.BoxedOptional {
 			optSt := types.NewOptional(st)
 			g.line("static inline %s* %s(%s v);", st.CName, ir.BoxOptFnName(st), st.CName)
 			g.line("static inline void %s(%s** p);", ir.DropFnName(optSt), st.CName)
-			if g.canCopy(optSt) {
-				g.line("static inline %s* %s(%s* p);", st.CName, ir.CopyFnName(optSt), st.CName)
-			}
-			if CanEqType(g.prog, optSt) {
-				g.line("static inline bool %s(%s* a, %s* b);", ir.EqFnName(optSt), st.CName, st.CName)
-			}
-			if g.canToString(optSt) {
-				g.line("static inline ll_string %s(%s* p);", ir.ToStrFnName(optSt), st.CName)
-			}
 		}
 	}
 	g.line("")
@@ -589,8 +573,11 @@ func (g *cEmitter) hashMixFnName() string {
 }
 
 func (g *cEmitter) emitSynthesizedTypeHelpers() {
-	// Enum helpers
+	// Simple tag enum helpers (for built-in compiler/reflect enums; tagged enums use Lowlight methods)
 	for _, en := range g.prog.Enums {
+		if en.IsTagged {
+			continue
+		}
 		cEn := CType(en)
 		g.line("static inline uint64_t %s(%s v) { return %s((uint64_t)v); }", ir.HashFnName(en), cEn, g.hashMixFnName())
 		g.line("static inline ll_string %s(%s v) {", ir.ToStrFnName(en), cEn)
@@ -650,73 +637,74 @@ func (g *cEmitter) emitSynthesizedTypeHelpers() {
 		}
 	}
 
-	// 6b. Vector & stack-array methods first (so `Set.to_vec` / `Map.keys` / `Map.values` can call `ll_vec_push` / `ll_vec_reserve`)
+	// 6b. Stack-array methods
 	for _, t := range g.prog.OrderedTypes {
-		switch v := t.(type) {
-		case *types.StackArray:
-			g.emitStackArrayMethods(v)
-		case *types.Vector:
-			g.emitVectorMethods(v)
+		if arr, ok := t.(*types.StackArray); ok {
+			g.emitStackArrayMethods(arr)
 		}
 	}
+}
+
+func isCScalarType(t types.Type) bool {
+	eff := unwrapDistinctType(t)
+	switch v := eff.(type) {
+	case *types.Primitive:
+		return v.Kind != types.PrimString
+	case *types.Enum:
+		return !v.IsTagged
+	case *types.Ptr, *types.Ref:
+		return true
+	case *types.Func:
+		return !v.Closure
+	case *types.Optional:
+		return v.IsBoxed()
+	}
+	return false
 }
 
 func (g *cEmitter) emitDistinctHelpers(d *types.Distinct) {
 	cD := CType(d)
 	cBase := CType(d.Base)
+	scalarBase := isCScalarType(d.Base)
+	asBase := func(expr string) string {
+		if scalarBase {
+			return fmt.Sprintf("((%s)(%s))", cBase, expr)
+		}
+		return expr
+	}
 	if !d.IsPlain() {
 		g.line("static inline void %s(%s* p) { %s((%s*)p); }", ir.DropFnName(d), cD, ir.DropFnName(d.Base), cBase)
 	}
 	if g.canCopy(d) && !d.IsPlain() {
 		if custom := g.prog.Checked.LookupConcreteMethod(d, "copy"); custom != nil {
 			g.line("static inline %s %s(%s v) { return %s(v); }", cD, ir.CopyFnName(d), cD, custom.CName)
+		} else if scalarBase {
+			g.line("static inline %s %s(%s v) { return (%s)%s(%s); }", cD, ir.CopyFnName(d), cD, cD, g.copyExpr(d.Base), asBase("v"))
 		} else {
-			g.line("static inline %s %s(%s v) { return (%s)%s((%s)v); }", cD, ir.CopyFnName(d), cD, cD, g.copyExpr(d.Base), cBase)
+			g.line("static inline %s %s(%s v) { return %s(v); }", cD, ir.CopyFnName(d), cD, g.copyExpr(d.Base))
 		}
 	}
 	if CanHashType(g.prog, d) {
-		g.line("static inline uint64_t %s(%s v) { return %s; }", ir.HashFnName(d), cD, g.hashInlineExpr(d.Base, fmt.Sprintf("((%s)v)", cBase)))
-	}
-	if customCmp := g.prog.Checked.LookupConcreteMethod(d, "cmp"); customCmp != nil {
-		g.line("static inline int64_t %s(%s a, %s b) { return %s(a, b); }", ir.CmpFnName(d), cD, cD, customCmp.CName)
-	} else if customBase := g.prog.Checked.LookupConcreteMethod(d.Base, "cmp"); customBase != nil {
-		g.line("static inline int64_t %s(%s a, %s b) { return %s((%s)a, (%s)b); }", ir.CmpFnName(d), cD, cD, customBase.CName, cBase, cBase)
-	} else if tup, isTup := d.Base.(*types.Tuple); isTup && g.canCmp(tup) {
-		g.line("static inline int64_t %s(%s a, %s b) { return %s((%s)a, (%s)b); }", ir.CmpFnName(d), cD, cD, ir.CmpFnName(tup), cBase, cBase)
-	} else if p := types.UnderlyingPrimitive(d.Base); p != nil {
-		if p.Kind == types.PrimString {
-			if cmpM := g.prog.Checked.LookupConcreteMethod(types.TypeString, "cmp"); cmpM != nil {
-				g.line("static inline int64_t %s(%s a, %s b) { return %s((ll_string)a, (ll_string)b); }", ir.CmpFnName(d), cD, cD, cmpM.CName)
-			}
+		if customH := g.prog.Checked.LookupConcreteMethod(d, "hash"); customH != nil {
+			g.line("static inline uint64_t %s(%s v) { return %s(v); }", ir.HashFnName(d), cD, customH.CName)
 		} else {
-			g.line("static inline int64_t %s(%s a, %s b) { return (a < b) ? -1 : ((a > b) ? 1 : 0); }", ir.CmpFnName(d), cD, cD)
+			g.line("static inline uint64_t %s(%s v) { return %s; }", ir.HashFnName(d), cD, g.hashInlineExpr(d.Base, asBase("v")))
+		}
+	}
+	if CanCmpType(g.prog, d) {
+		if customCmp := g.prog.Checked.LookupConcreteMethod(d, "cmp"); customCmp != nil {
+			g.line("static inline int64_t %s(%s a, %s b) { return %s(a, b); }", ir.CmpFnName(d), cD, cD, customCmp.CName)
+		} else {
+			g.line("static inline int64_t %s(%s a, %s b) { return %s; }", ir.CmpFnName(d), cD, cD, g.cmpInlineExpr(d.Base, asBase("a"), asBase("b")))
 		}
 	}
 	if g.canToString(d) {
 		if custom := g.prog.Checked.LookupConcreteMethod(d, "to_string"); custom != nil {
 			g.line("static inline ll_string %s(%s v) { return %s(v); }", ir.ToStrFnName(d), cD, g.toStrFn(d))
 		} else {
-			g.line("static inline ll_string %s(%s v) { return %s((%s)v); }", ir.ToStrFnName(d), cD, g.toStrFn(d.Base), cBase)
+			g.line("static inline ll_string %s(%s v) { return %s(%s); }", ir.ToStrFnName(d), cD, g.toStrFn(d.Base), asBase("v"))
 		}
 	}
-}
-
-// emitCustomEqAndCmp emits `ll_eq__` / `ll_cmp__` wrappers delegating to user-defined
-// `.eq` / `.cmp` methods when present, returning true if equality was satisfied.
-func (g *cEmitter) emitCustomEqAndCmp(t types.Type, cTy string) bool {
-	handledEq := false
-	if custom := g.prog.Checked.LookupConcreteMethod(t, "eq"); custom != nil {
-		g.line("static inline bool %s(%s a, %s b) { return %s(a, b); }", ir.EqFnName(t), cTy, cTy, custom.CName)
-		handledEq = true
-	}
-	if customCmp := g.prog.Checked.LookupConcreteMethod(t, "cmp"); customCmp != nil {
-		if !handledEq {
-			g.line("static inline bool %s(%s a, %s b) { return %s(a, b) == 0; }", ir.EqFnName(t), cTy, cTy, customCmp.CName)
-			handledEq = true
-		}
-		g.line("static inline int64_t %s(%s a, %s b) { return %s(a, b); }", ir.CmpFnName(t), cTy, cTy, customCmp.CName)
-	}
-	return handledEq
 }
 
 func (g *cEmitter) emitTaggedEnumHelpers(en *types.Enum) {
@@ -742,77 +730,6 @@ func (g *cEmitter) emitTaggedEnumHelpers(en *types.Enum) {
 		g.line("    *p = (%s){0};", cEn)
 		g.line("}")
 	}
-
-	// copy
-	if g.canCopy(en) && !en.IsPlain() {
-		g.line("static inline %s %s(%s v) {", cEn, ir.CopyFnName(en), cEn)
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "copy"); custom != nil {
-			g.line("    return %s(v);", custom.CName)
-		} else {
-			g.line("    %s out = (%s){0};", cEn, cEn)
-			g.line("    out.tag = v.tag;")
-			g.line("    switch (v.tag) {")
-			for _, vr := range en.Variants {
-				if vr.Kind == types.VariantTuple && vr.Payload != nil {
-					if vr.Payload.IsPlain() {
-						g.line("        case %d: out.data.%s = v.data.%s; break;", vr.Value, vr.CName, vr.CName)
-					} else {
-						g.line("        case %d: out.data.%s = %s(v.data.%s); break;", vr.Value, vr.CName, g.copyExpr(vr.Payload), vr.CName)
-					}
-				}
-			}
-			g.line("        default: break;")
-			g.line("    }")
-			g.line("    return out;")
-		}
-		g.line("}")
-	}
-
-	// eq / cmp
-	if !g.emitCustomEqAndCmp(en, cEn) && CanEqType(g.prog, en) {
-		g.line("static inline bool %s(%s a, %s b) {", ir.EqFnName(en), cEn, cEn)
-		g.line("    if (a.tag != b.tag) return false;")
-		g.line("    switch (a.tag) {")
-		for _, vr := range en.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil {
-				g.line("        case %d: return %s;", vr.Value, g.eqInlineExpr(vr.Payload, "a.data."+vr.CName, "b.data."+vr.CName))
-			}
-		}
-		g.line("        default: return true;")
-		g.line("    }")
-		g.line("}")
-	}
-
-	// to_string
-	if g.canToString(en) {
-		g.line("static inline ll_string %s(%s v) {", ir.ToStrFnName(en), cEn)
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "to_string"); custom != nil {
-			g.line("    return %s(v);", g.toStrFn(en))
-		} else {
-			g.line("    switch (v.tag) {")
-			for _, vr := range en.Variants {
-				switch vr.Kind {
-				case types.VariantUnit:
-					label := fmt.Sprintf("%s.%s", en.Name, vr.Name)
-					g.line("        case %d: return ll_str_lit(%q, %dLL);", vr.Value, label, len(label))
-				case types.VariantTuple:
-					prefix := fmt.Sprintf("%s.%s(", en.Name, vr.Name)
-					g.line("        case %d: {", vr.Value)
-					g.line("            ll_string s = ll_str_lit(%q, %dLL);", prefix, len(prefix))
-					g.line("            ll_string p0 = %s(v.data.%s);", g.toStrFn(vr.Payload), vr.CName)
-					g.line("            ll_str_push(&s, p0);")
-					g.line("            ll_drop__string(&p0);")
-					g.line("            ll_str_push(&s, ll_str_lit(\")\", 1LL));")
-					g.line("            return s;")
-					g.line("        }")
-				}
-			}
-			fallback := en.Name + "(?)"
-			g.line("        default: return ll_str_lit(%q, %dLL);", fallback, len(fallback))
-			g.line("    }")
-		}
-		g.line("}")
-	}
 }
 
 func (g *cEmitter) emitStructHelpers(st *types.Struct) {
@@ -830,54 +747,16 @@ func (g *cEmitter) emitStructHelpers(st *types.Struct) {
 		for i := len(st.Fields) - 1; i >= 0; i-- {
 			f := st.Fields[i]
 			if !f.Type.IsPlain() {
-				g.line("    %s(&p->%s);", ir.DropFnName(f.Type), f.CName)
+				if st.Packed {
+					cFT := CType(f.Type)
+					g.line("    { %s _ll_ptmp = p->%s; p->%s = (%s){0}; %s(&_ll_ptmp); }", cFT, f.CName, f.CName, cFT, ir.DropFnName(f.Type))
+				} else {
+					g.line("    %s(&p->%s);", ir.DropFnName(f.Type), f.CName)
+				}
 			}
 		}
 		g.line("    *p = (%s){0};", cSt)
 		g.line("}")
-	}
-
-	// copy
-	if g.canCopy(st) && !st.IsPlain() {
-		g.line("static inline %s %s(%s v) {", cSt, ir.CopyFnName(st), cSt)
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "copy"); custom != nil {
-			g.line("    return %s(v);", custom.CName)
-		} else {
-			g.line("    %s out = (%s){0};", cSt, cSt)
-			g.line("    (void)v;")
-			for _, f := range st.Fields {
-				if f.Type.IsPlain() {
-					g.line("    out.%s = v.%s;", f.CName, f.CName)
-				} else {
-					g.line("    out.%s = %s(v.%s);", f.CName, g.copyExpr(f.Type), f.CName)
-				}
-			}
-			g.line("    return out;")
-		}
-		g.line("}")
-	}
-
-	// eq / cmp
-	if !g.emitCustomEqAndCmp(st, cSt) && CanEqType(g.prog, st) {
-		g.line("static inline bool %s(%s a, %s b) {", ir.EqFnName(st), cSt, cSt)
-		g.line("    (void)a; (void)b;")
-		for _, f := range st.Fields {
-			g.line("    if (!(%s)) return false;", stripOuterParens(g.eqInlineExpr(f.Type, "a."+f.CName, "b."+f.CName)))
-		}
-		g.line("    return true;")
-		g.line("}")
-	}
-
-	// to_string (only if custom `to_string` defined)
-	if g.canToString(st) {
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "to_string"); custom != nil {
-			g.line("static inline ll_string %s(%s v) { return %s(v); }", ir.ToStrFnName(st), cSt, g.toStrFn(st))
-		}
-	}
-
-	// hash (if custom `hash` method defined)
-	if custom := g.prog.Checked.LookupConcreteMethod(st, "hash"); custom != nil {
-		g.line("static inline uint64_t %s(%s v) { return %s(v); }", ir.HashFnName(st), cSt, custom.CName)
 	}
 }
 
@@ -899,28 +778,6 @@ func (g *cEmitter) emitBoxedOptionalHelpers(st *types.Struct) {
 	g.line("    ll_free(*p);")
 	g.line("    *p = NULL;")
 	g.line("}")
-
-	if g.canCopy(optSt) {
-		g.line("static inline %s* %s(%s* p) {", cSt, ir.CopyFnName(optSt), cSt)
-		g.line("    if (!p) return NULL;")
-		g.line("    return %s(%s(*p));", ir.BoxOptFnName(st), g.copyExpr(st))
-		g.line("}")
-	}
-
-	if CanEqType(g.prog, optSt) {
-		g.line("static inline bool %s(%s* a, %s* b) {", ir.EqFnName(optSt), cSt, cSt)
-		g.line("    if (!a && !b) return true;")
-		g.line("    if (!a || !b) return false;")
-		g.line("    return %s;", g.eqInlineExpr(st, "*a", "*b"))
-		g.line("}")
-	}
-
-	if g.canToString(optSt) {
-		g.line("static inline ll_string %s(%s* p) {", ir.ToStrFnName(optSt), cSt)
-		g.line("    if (!p) return ll_str_lit(\"none\", 4LL);")
-		g.line("    return %s(*p);", g.toStrFn(st))
-		g.line("}")
-	}
 }
 
 func (g *cEmitter) emitFlatOptionalHelpers(o *types.Optional) {
@@ -930,25 +787,6 @@ func (g *cEmitter) emitFlatOptionalHelpers(o *types.Optional) {
 		g.line("    if (p && p->has_value) { %s(&p->value); p->has_value = false; }", ir.DropFnName(o.Elem))
 		g.line("}")
 	}
-	if g.canCopy(o) && !o.IsPlain() {
-		g.line("static inline %s %s(%s v) {", cOpt, ir.CopyFnName(o), cOpt)
-		g.line("    if (!v.has_value) return (%s){ .has_value = false };", cOpt)
-		g.line("    return (%s){ .has_value = true, .value = %s(v.value) };", cOpt, g.copyExpr(o.Elem))
-		g.line("}")
-	}
-	if CanEqType(g.prog, o) {
-		g.line("static inline bool %s(%s a, %s b) {", ir.EqFnName(o), cOpt, cOpt)
-		g.line("    if (!a.has_value && !b.has_value) return true;")
-		g.line("    if (!a.has_value || !b.has_value) return false;")
-		g.line("    return %s;", g.eqInlineExpr(o.Elem, "a.value", "b.value"))
-		g.line("}")
-	}
-	if g.canToString(o) {
-		g.line("static inline ll_string %s(%s v) {", ir.ToStrFnName(o), cOpt)
-		g.line("    if (!v.has_value) return ll_str_lit(\"none\", 4LL);")
-		g.line("    return %s(v.value);", g.toStrFn(o.Elem))
-		g.line("}")
-	}
 }
 
 func (g *cEmitter) emitStackArrayHelpers(a *types.StackArray) {
@@ -956,20 +794,25 @@ func (g *cEmitter) emitStackArrayHelpers(a *types.StackArray) {
 	if !a.IsPlain() {
 		g.line("static inline void %s(%s* p) {", ir.DropFnName(a), cArr)
 		g.line("    if (!p) return;")
-		g.line("    for (int64_t i = %dLL - 1LL; i >= 0; i--) %s(&p->data[i]);", a.Size, ir.DropFnName(a.Elem))
+		if a.Size > 0 {
+			g.line("    for (int64_t i = %dLL - 1LL; i >= 0; i--) %s(&p->data[i]);", a.Size, ir.DropFnName(a.Elem))
+		}
 		g.line("}")
 	}
 	if g.canCopy(a) && !a.IsPlain() {
 		g.line("static inline %s %s(%s v) {", cArr, ir.CopyFnName(a), cArr)
 		g.line("    %s out = (%s){0};", cArr, cArr)
-		g.line("    for (int64_t i = 0; i < %dLL; i++) out.data[i] = %s(v.data[i]);", a.Size, g.copyExpr(a.Elem))
+		if a.Size > 0 {
+			g.line("    for (int64_t i = 0; i < %dLL; i++) out.data[i] = %s(v.data[i]);", a.Size, g.copyExpr(a.Elem))
+		} else {
+			g.line("    (void)v;")
+		}
 		g.line("    return out;")
 		g.line("}")
 	}
 	if g.canToString(a) {
 		g.line("static inline ll_string %s(%s v) {", ir.ToStrFnName(a), cArr)
-		prefix := fmt.Sprintf("[%d: ", a.Size)
-		g.line("    ll_string s = ll_str_lit(%q, %dLL);", prefix, len(prefix))
+		g.line("    ll_string s = ll_str_lit(\"[\", 1LL);")
 		g.line("    for (int64_t i = 0; i < %dLL; i++) {", a.Size)
 		g.line("        if (i > 0) ll_str_push(&s, ll_str_lit(\", \", 2LL));")
 		g.line("        ll_string el = %s(v.data[i]);", g.toStrFn(a.Elem))
@@ -993,66 +836,6 @@ func (g *cEmitter) emitTupleHelpers(tup *types.Tuple) {
 				g.line("    %s(&p->_%d);", ir.DropFnName(el), i)
 			}
 		}
-		g.line("}")
-	}
-	if g.canCopy(tup) && !tup.IsPlain() {
-		g.line("static inline %s %s(%s v) {", cTup, ir.CopyFnName(tup), cTup)
-		g.line("    %s res;", cTup)
-		for i, el := range tup.Elems {
-			if el.IsPlain() {
-				g.line("    res._%d = v._%d;", i, i)
-			} else {
-				g.line("    res._%d = %s(v._%d);", i, g.copyExpr(el), i)
-			}
-		}
-		if len(tup.Elems) == 0 {
-			g.line("    res._ll_empty = 0;")
-		}
-		g.line("    return res;")
-		g.line("}")
-	}
-	if CanEqType(g.prog, tup) {
-		g.line("static inline bool %s(%s a, %s b) {", ir.EqFnName(tup), cTup, cTup)
-		g.line("    (void)a; (void)b;")
-		for i, el := range tup.Elems {
-			g.line("    if (!(%s)) return false;", stripOuterParens(g.eqInlineExpr(el, fmt.Sprintf("a._%d", i), fmt.Sprintf("b._%d", i))))
-		}
-		g.line("    return true;")
-		g.line("}")
-	}
-	if g.canCmp(tup) {
-		g.line("static inline int64_t %s(%s a, %s b) {", ir.CmpFnName(tup), cTup, cTup)
-		g.line("    (void)a; (void)b;")
-		for i, el := range tup.Elems {
-			g.line("    { int64_t c = %s; if (c != 0) return c; }", g.cmpInlineExpr(el, fmt.Sprintf("a._%d", i), fmt.Sprintf("b._%d", i)))
-		}
-		g.line("    return 0;")
-		g.line("}")
-	}
-	if g.canToString(tup) {
-		g.line("static inline ll_string %s(%s v) {", ir.ToStrFnName(tup), cTup)
-		g.line("    (void)v;")
-		g.line("    ll_string s = ll_str_lit(\"+[\", 2LL);")
-		for i, el := range tup.Elems {
-			if i > 0 {
-				g.line("    ll_str_push(&s, ll_str_lit(\", \", 2LL));")
-			}
-			g.line("    ll_string p%d = %s(v._%d);", i, g.toStrFn(el), i)
-			g.line("    ll_str_push(&s, p%d);", i)
-			g.line("    ll_drop__string(&p%d);", i)
-		}
-		g.line("    ll_str_push(&s, ll_str_lit(\"]\", 1LL));")
-		g.line("    return s;")
-		g.line("}")
-	}
-	if CanHashType(g.prog, tup) {
-		g.line("static inline uint64_t %s(%s v) {", ir.HashFnName(tup), cTup)
-		g.line("    (void)v;")
-		g.line("    uint64_t h = 1469598103934665603ULL;")
-		for i, el := range tup.Elems {
-			g.line("    h = (h ^ %s) * 1099511628211ULL;", g.hashInlineExpr(el, fmt.Sprintf("v._%d", i)))
-		}
-		g.line("    return h;")
 		g.line("}")
 	}
 }
@@ -1271,6 +1054,10 @@ func (g *cEmitter) emitCCallbackThunk(st *ir.StaticThunk) {
 	g.line("}")
 }
 
+// vtableCallerFile is the caller location passed to a `@track_caller` method invoked through an
+// interface vtable, where the real call site is not available.
+const vtableCallerFile = "<interface call>"
+
 func (g *cEmitter) emitVTables() {
 	if len(g.prog.VTables) == 0 {
 		return
@@ -1328,13 +1115,6 @@ func (g *cEmitter) emitVTables() {
 			}
 
 			g.line("static inline %s %s(%s) {", CType(im.Ret), wName, strings.Join(pDecls, ", "))
-			if vec, isVec := vt.Concrete.(*types.Vector); isVec {
-				if im.Name == "contains" {
-					g.line("    return ll_vec_contains__%s(*(const %s*)_self, _p0);", vec.Mangled(), cCon)
-					g.line("}")
-					continue
-				}
-			}
 			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
 				if im.Name == "len" {
 					g.line("    (void)_self; return (int64_t)%dLL;", arr.Size)
@@ -1348,13 +1128,6 @@ func (g *cEmitter) emitVTables() {
 				}
 				if im.Name == "contains" {
 					g.line("    return ll_arr_contains__%s(*(const %s*)_self, _p0);", arr.Mangled(), cCon)
-					g.line("}")
-					continue
-				}
-			}
-			if setTy, isSet := vt.Concrete.(*types.Set); isSet {
-				if im.Name == "contains" {
-					g.line("    return ll_set_has__%s((const %s*)_self, _p0);", setTy.Mangled(), cCon)
 					g.line("}")
 					continue
 				}
@@ -1375,29 +1148,22 @@ func (g *cEmitter) emitVTables() {
 					continue
 				}
 			}
-			if mp, isMp := vt.Concrete.(*types.Map); isMp {
-				if im.Name == "len" {
-					g.line("    return ((const %s*)_self)->len;", cCon)
-					g.line("}")
-					continue
-				}
-				if im.Name == "get" {
-					g.line("    return ll_map_get__%s((const %s*)_self, _p0);", mp.Mangled(), cCon)
-					g.line("}")
-					continue
-				}
-				if im.Name == "has" || im.Name == "contains" {
-					g.line("    return ll_map_has__%s((const %s*)_self, _p0);", mp.Mangled(), cCon)
-					g.line("}")
-					continue
-				}
-			}
 			fi := vt.Methods[idx]
 			targetFn := ""
 			if fi != nil {
 				targetFn = fi.CName
 			} else if im.Name == "to_string" {
 				targetFn = g.toStrFn(vt.Concrete)
+			}
+			if targetFn == "" {
+				panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
+			}
+			if fi != nil && fi.TrackCaller {
+				// Interface method signatures carry no caller location, so a `@track_caller`
+				// implementation reached through dynamic dispatch reports the dispatch shim.
+				callArgs = append(callArgs,
+					fmt.Sprintf("ll_str_lit(%s, %dLL)", quoteCString(vtableCallerFile), len(vtableCallerFile)),
+					"0LL", "0LL")
 			}
 			if im.Ret.Equals(types.TypeVoid) {
 				g.line("    %s(%s);", targetFn, strings.Join(callArgs, ", "))
@@ -1428,14 +1194,13 @@ func (g *cEmitter) emitVTables() {
 // -----------------------------------------------------------------------------
 
 func (g *cEmitter) funcSignature(fn *ir.Function) string {
-	return funcSignatureCWithMode(fn, g.unitMode)
+	defined := g.unitMode == UnitStandalone || fn.IsAlwaysInline || g.defineFuncs[fn.CName]
+	return funcSignatureC(fn, defined && funcIsUnitLocal(fn, g.unitMode, g.crossUnitRefs))
 }
 
-func funcSignatureC(fn *ir.Function) string {
-	return funcSignatureCWithMode(fn, UnitStandalone)
-}
-
-func funcSignatureCWithMode(fn *ir.Function, mode UnitMode) string {
+// funcSignatureC formats fn's C prototype; isStatic gives it internal linkage. Always-inline
+// functions are `static inline` in every unit.
+func funcSignatureC(fn *ir.Function, isStatic bool) string {
 	var ps []string
 	if fn.IsLambda {
 		ps = append(ps, "void* _ll_env")
@@ -1456,9 +1221,9 @@ func funcSignatureCWithMode(fn *ir.Function, mode UnitMode) string {
 	} else if fn.IsNoInline {
 		attr = "__attribute__((noinline)) "
 	}
-	storage := "static "
-	if mode != UnitStandalone && !fn.IsAlwaysInline {
-		storage = ""
+	storage := ""
+	if isStatic || fn.IsAlwaysInline {
+		storage = "static "
 	}
 	return fmt.Sprintf("%s%s%s %s(%s)", storage, attr, CType(fn.RetType), fn.CName, strings.Join(ps, ", "))
 }
@@ -1509,6 +1274,14 @@ func (g *cEmitter) emitFunction(fn *ir.Function) {
 	g.emitInstrList(1, fn.Body)
 	g.line("}")
 	g.line("")
+}
+
+// emitPlace emits e as an lvalue, for assigning to it or taking its address.
+func (g *cEmitter) emitPlace(e ir.Expr) string {
+	if d, ok := e.(*ir.ExprDeref); ok {
+		return fmt.Sprintf("(*(%s))", g.emitExpr(d.Ptr))
+	}
+	return g.emitExpr(e)
 }
 
 func (g *cEmitter) emitExpr(e ir.Expr) string {
@@ -1577,10 +1350,13 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 		idxCode := g.emitExpr(v.Index)
 		return fmt.Sprintf("(%s)[%s]", baseCode, idxCode)
 	case *ir.ExprDeref:
-		ptrCode := g.emitExpr(v.Ptr)
-		return fmt.Sprintf("(*(%s))", ptrCode)
+		if v.Typ != nil && CType(v.Typ) == "bool" {
+			// C code may have stored any nonzero byte; reading one other than 1 as a bool is UB.
+			return fmt.Sprintf("((bool)(*(const unsigned char*)(%s) != 0))", g.emitExpr(v.Ptr))
+		}
+		return g.emitPlace(v)
 	case *ir.ExprAddrOf:
-		placeCode := g.emitExpr(v.Place)
+		placeCode := g.emitPlace(v.Place)
 		return fmt.Sprintf("(&(%s))", placeCode)
 	case *ir.ExprBinary:
 		return g.emitBinaryExpr(v)
@@ -1598,6 +1374,9 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 		}
 		if !fromIsPtr && toIsPtr {
 			return fmt.Sprintf("((%s)(uintptr_t)(%s))", CType(v.To), valCode)
+		}
+		if !isCScalarType(v.To) && unwrapDistinctType(v.From).Equals(unwrapDistinctType(v.To)) {
+			return valCode
 		}
 		return fmt.Sprintf("((%s)(%s))", CType(v.To), valCode)
 	case *ir.ExprCall:
@@ -1621,7 +1400,10 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 			}
 			return fmt.Sprintf("(%s){ .tag = %d }", CType(v.EnumType), v.Variant.Value)
 		}
-		return fmt.Sprintf("((%s)%dLL)", CType(v.EnumType), v.Variant.Value)
+		if v.Variant.Value < 0 {
+			return formatCIntLit(uint64(-v.Variant.Value), true, v.EnumType)
+		}
+		return formatCIntLit(uint64(v.Variant.Value), false, v.EnumType)
 	case *ir.ExprConstructArray:
 		elems := make([]string, len(v.Elems))
 		for i, el := range v.Elems {
@@ -1660,6 +1442,9 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 	case *ir.ExprWrapOptional:
 		valCode := g.emitExpr(v.Value)
 		if v.OptType.IsBoxed() {
+			if v.Borrowed {
+				return fmt.Sprintf("(&(%s))", valCode)
+			}
 			st := v.OptType.Elem.(*types.Struct)
 			return fmt.Sprintf("%s(%s)", ir.BoxOptFnName(st), valCode)
 		}
@@ -1704,11 +1489,11 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 			fn = "ll_alloc_uninit"
 		}
 		if v.Count != nil {
-			return fmt.Sprintf("((%s*)%s((%s) * (int64_t)sizeof(%s)))", CType(v.AllocType), fn, g.emitExpr(v.Count), CType(v.AllocType))
+			return fmt.Sprintf("((%s*)%s(ll_alloc_size((%s), (int64_t)sizeof(%s))))", CType(v.AllocType), fn, g.emitExpr(v.Count), CType(v.AllocType))
 		}
 		return fmt.Sprintf("((%s*)%s((int64_t)sizeof(%s)))", CType(v.AllocType), fn, CType(v.AllocType))
 	case *ir.ExprRealloc:
-		return fmt.Sprintf("((%s*)ll_realloc((void*)(%s), (%s) * (int64_t)sizeof(%s)))",
+		return fmt.Sprintf("((%s*)ll_realloc((void*)(%s), ll_alloc_size((%s), (int64_t)sizeof(%s))))",
 			CType(v.AllocType), g.emitExpr(v.Ptr), g.emitExpr(v.Count), CType(v.AllocType))
 	case *ir.ExprFree:
 		return fmt.Sprintf("ll_free(%s)", g.emitExpr(v.Ptr))
@@ -1728,15 +1513,13 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 	case *ir.ExprDrop:
 		return fmt.Sprintf("%s(%s)", ir.DropFnName(v.ValType), g.emitExpr(v.Ptr))
 	case *ir.ExprCopy:
-		return fmt.Sprintf("%s(%s)", ir.CopyFnName(v.ValType), g.emitExpr(v.Val))
+		return fmt.Sprintf("%s(%s)", g.copyExpr(v.ValType), g.emitExpr(v.Val))
 	case *ir.ExprEq:
-		return fmt.Sprintf("%s(%s, %s)", ir.EqFnName(v.ValType), g.emitExpr(v.Left), g.emitExpr(v.Right))
+		return g.eqInlineExpr(v.ValType, g.emitExpr(v.Left), g.emitExpr(v.Right))
 	case *ir.ExprCmp:
-		return fmt.Sprintf("%s(%s, %s)", ir.CmpFnName(v.ValType), g.emitExpr(v.Left), g.emitExpr(v.Right))
+		return g.cmpInlineExpr(v.ValType, g.emitExpr(v.Left), g.emitExpr(v.Right))
 	case *ir.ExprHash:
-		return fmt.Sprintf("%s(%s)", ir.HashFnName(v.ValType), g.emitExpr(v.Val))
-	case *ir.ExprVecPush:
-		return fmt.Sprintf("ll_vec_push__%s(%s, %s)", v.VecType.Mangled(), g.emitExpr(v.VecPtr), g.emitExpr(v.Item))
+		return g.hashInlineExpr(v.ValType, g.emitExpr(v.Val))
 	default:
 		return fmt.Sprintf("%v", e)
 	}
@@ -1884,7 +1667,7 @@ func (g *cEmitter) emitUnaryExpr(u *ir.ExprUnary) string {
 	case token.Star:
 		return fmt.Sprintf("(*(%s))", operand)
 	case token.Amp:
-		return fmt.Sprintf("(&(%s))", operand)
+		return fmt.Sprintf("(&(%s))", g.emitPlace(u.Operand))
 	default:
 		return fmt.Sprintf("(%s(%s))", u.Op.String(), operand)
 	}
@@ -1941,7 +1724,7 @@ func CType(t types.Type) string {
 	case *types.Distinct:
 		return v.CName
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			return "ll_vec_" + v.TypeArgs[0].Mangled()
 		}
 		return v.CName
@@ -1965,17 +1748,15 @@ func CType(t types.Type) string {
 	}
 }
 
+// unsignedCTypeForWidth returns the unsigned C type for wrapping arithmetic on a bits-wide
+// integer. Narrow widths use uint32_t: C promotes uint8_t and uint16_t operands to (signed) int,
+// so `(uint16_t)a * (uint16_t)b` could overflow int, which is undefined behaviour. Truncating
+// the uint32_t result back to the operand type keeps the right low bits.
 func unsignedCTypeForWidth(bits int) string {
-	switch bits {
-	case 8:
-		return "uint8_t"
-	case 16:
-		return "uint16_t"
-	case 32:
+	if bits <= 32 {
 		return "uint32_t"
-	default:
-		return "uint64_t"
 	}
+	return "uint64_t"
 }
 
 func formatCIntLit(val uint64, negated bool, ty types.Type) string {
@@ -2057,20 +1838,19 @@ func (g *cEmitter) emitInstrList(indent int, ins []ir.Instr) {
 	for _, in := range ins {
 		switch v := in.(type) {
 		case *ir.InstrAssign:
-			g.indentLine(indent, "%s = %s;", g.emitExpr(v.Dst), g.emitExpr(v.Expr))
+			g.indentLine(indent, "%s = %s;", g.emitPlace(v.Dst), g.emitExpr(v.Expr))
 
 		case *ir.InstrCompoundAssign:
-			g.indentLine(indent, "%s = %s;", g.emitExpr(v.Dst), g.emitExpr(v.Expr))
+			g.indentLine(indent, "%s = %s;", g.emitPlace(v.Dst), g.emitExpr(v.Expr))
 
 		case *ir.InstrExpr:
 			if v.Expr != nil {
 				code := g.emitExpr(v.Expr)
 				if code != "" {
-					switch v.Expr.(type) {
-					case *ir.ExprLocal, *ir.ExprGlobal, *ir.ExprField:
-						// A discarded value, such as a statement chain's unused success value.
+					if v.Expr.Type() != nil && !v.Expr.Type().Equals(types.TypeVoid) {
+						// Explicitly cast discarded non-void expressions to void so -Wunused-value stays quiet.
 						g.indentLine(indent, "(void)(%s);", code)
-					default:
+					} else {
 						g.indentLine(indent, "%s;", code)
 					}
 				}
@@ -2143,6 +1923,9 @@ func (g *cEmitter) emitCMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
+	g.line("    ll_install_signal_handlers();")
+	g.line("#endif")
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)
 	for _, gl := range g.prog.Globals {
@@ -2197,6 +1980,9 @@ func (g *cEmitter) emitCTestMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
+	g.line("    ll_install_signal_handlers();")
+	g.line("#endif")
 	g.line("")
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)
@@ -2309,32 +2095,6 @@ func (g *cEmitter) emitCTestMain() {
 // Capability & Inline Expression Helpers
 // -----------------------------------------------------------------------------
 
-func (g *cEmitter) canCmp(t types.Type) bool {
-	if custom := g.prog.Checked.LookupConcreteMethod(t, "cmp"); custom != nil {
-		return true
-	}
-	if p, isPrim := t.(*types.Primitive); isPrim {
-		return p.IsNumeric() || p.Kind == types.PrimBool || p.Kind == types.PrimChar || p.Kind == types.PrimString
-	}
-	switch v := t.(type) {
-	case *types.Distinct:
-		return g.canCmp(v.Base)
-	case *types.Enum:
-		return !v.IsTagged
-	case *types.Tuple:
-		if len(v.Elems) == 0 {
-			return false
-		}
-		for _, el := range v.Elems {
-			if !g.canCmp(el) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
 func (g *cEmitter) cmpInlineExpr(t types.Type, a, b string) string {
 	if customCmp := g.prog.Checked.LookupConcreteMethod(t, "cmp"); customCmp != nil {
 		return fmt.Sprintf("%s(%s, %s)", customCmp.CName, a, b)
@@ -2349,15 +2109,16 @@ func (g *cEmitter) cmpInlineExpr(t types.Type, a, b string) string {
 	}
 	switch v := t.(type) {
 	case *types.Distinct:
-		return g.cmpInlineExpr(v.Base, fmt.Sprintf("(%s)(%s)", CType(v.Base), a), fmt.Sprintf("(%s)(%s)", CType(v.Base), b))
-	case *types.Tuple:
-		return fmt.Sprintf("%s(%s, %s)", ir.CmpFnName(v), a, b)
+		if isCScalarType(v.Base) {
+			return g.cmpInlineExpr(v.Base, fmt.Sprintf("(%s)(%s)", CType(v.Base), a), fmt.Sprintf("(%s)(%s)", CType(v.Base), b))
+		}
+		return g.cmpInlineExpr(v.Base, a, b)
 	case *types.Enum:
 		if !v.IsTagged {
 			return fmt.Sprintf("(((%s) < (%s)) ? -1LL : (((%s) > (%s)) ? 1LL : 0LL))", a, b, a, b)
 		}
 	}
-	return "0LL"
+	panic(fmt.Sprintf("ICE: no C cmp implementation for %s", t.String()))
 }
 
 func (g *cEmitter) copyExpr(t types.Type) string {
@@ -2367,7 +2128,21 @@ func (g *cEmitter) copyExpr(t types.Type) string {
 	if t.IsPlain() {
 		return ""
 	}
-	return ir.CopyFnName(t)
+	switch v := t.(type) {
+	case *types.Primitive:
+		if v.Kind == types.PrimString {
+			return "ll_copy__string"
+		}
+	case *types.Vector, *types.StackArray, *types.Distinct, *types.Interface, *types.Func:
+		if fn, isFn := v.(*types.Func); isFn && !fn.Closure {
+			return ""
+		}
+		if ifc, isIfc := v.(*types.Interface); isIfc && ifc.UsesSelf {
+			panic(fmt.Sprintf("ICE: cannot copy Self-using interface %s", t.String()))
+		}
+		return ir.CopyFnName(t)
+	}
+	panic(fmt.Sprintf("ICE: no C copy implementation for %s", t.String()))
 }
 
 func (g *cEmitter) eqInlineExpr(t types.Type, a, b string) string {
@@ -2389,20 +2164,19 @@ func (g *cEmitter) eqInlineExpr(t types.Type, a, b string) string {
 		}
 		return fmt.Sprintf("((%s) == (%s))", a, b)
 	case *types.Enum:
-		if v.IsTagged {
-			return fmt.Sprintf("%s(%s, %s)", ir.EqFnName(t), a, b)
+		if !v.IsTagged {
+			return fmt.Sprintf("((%s) == (%s))", a, b)
 		}
-		return fmt.Sprintf("((%s) == (%s))", a, b)
 	case *types.Ptr, *types.Ref:
 		return fmt.Sprintf("((%s) == (%s))", a, b)
 	case *types.Distinct:
-		cBase := CType(v.Base)
-		return g.eqInlineExpr(v.Base, fmt.Sprintf("((%s)(%s))", cBase, a), fmt.Sprintf("((%s)(%s))", cBase, b))
-	case *types.Struct, *types.Optional, *types.Tuple:
-		return fmt.Sprintf("%s(%s, %s)", ir.EqFnName(t), a, b)
-	default:
-		return fmt.Sprintf("((%s) == (%s))", a, b)
+		if isCScalarType(v.Base) {
+			cBase := CType(v.Base)
+			return g.eqInlineExpr(v.Base, fmt.Sprintf("((%s)(%s))", cBase, a), fmt.Sprintf("((%s)(%s))", cBase, b))
+		}
+		return g.eqInlineExpr(v.Base, a, b)
 	}
+	panic(fmt.Sprintf("ICE: no C eq implementation for %s", t.String()))
 }
 
 func (g *cEmitter) hashInlineExpr(t types.Type, expr string) string {
@@ -2412,15 +2186,18 @@ func (g *cEmitter) hashInlineExpr(t types.Type, expr string) string {
 	switch v := t.(type) {
 	case *types.Distinct:
 		return fmt.Sprintf("%s(%s)", ir.HashFnName(v), expr)
-	case *types.Tuple:
-		return fmt.Sprintf("%s(%s)", ir.HashFnName(v), expr)
 	case *types.Enum:
-		return fmt.Sprintf("%s((uint64_t)(%s))", g.hashMixFnName(), expr)
+		if !v.IsTagged {
+			return fmt.Sprintf("%s((uint64_t)(%s))", g.hashMixFnName(), expr)
+		}
 	case *types.Ptr:
 		return fmt.Sprintf("%s((uint64_t)(uintptr_t)(%s))", g.hashMixFnName(), expr)
-	default:
-		return fmt.Sprintf("%s((uint64_t)(%s))", g.hashMixFnName(), expr)
+	case *types.Primitive:
+		if v.IsInteger() || v.Kind == types.PrimBool || v.Kind == types.PrimChar {
+			return fmt.Sprintf("%s((uint64_t)(%s))", g.hashMixFnName(), expr)
+		}
 	}
+	panic(fmt.Sprintf("ICE: no C hash implementation for %s", t.String()))
 }
 
 func CanCopyType(prog *ir.Program, t types.Type) bool {
@@ -2441,6 +2218,12 @@ func canCopyVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool) bo
 	if prog.Checked.LookupConcreteMethod(t, "copy") != nil {
 		return true
 	}
+	// Recursive types (`define Tree [Tree]`) reach themselves again through heap
+	// indirection; assume copyable on revisit so the answer depends on the other parts.
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
 	switch v := t.(type) {
 	case *types.Primitive:
 		return v.Kind == types.PrimString
@@ -2448,48 +2231,11 @@ func canCopyVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool) bo
 		return canCopyVisited(prog, v.Elem, seen)
 	case *types.StackArray:
 		return canCopyVisited(prog, v.Elem, seen)
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if !canCopyVisited(prog, el, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Optional:
-		return canCopyVisited(prog, v.Elem, seen)
 	case *types.Distinct:
 		return canCopyVisited(prog, v.Base, seen)
 	case *types.Interface:
 		return !v.UsesSelf
 	case *types.Func:
-		return true
-	case *types.Enum:
-		if v.HasCustomDrop {
-			return false
-		}
-		if !v.IsTagged || seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && !canCopyVisited(prog, vr.Payload, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Struct:
-		if v.HasCustomDrop {
-			return false
-		}
-		if seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, f := range v.Fields {
-			if !canCopyVisited(prog, f.Type, seen) {
-				return false
-			}
-		}
 		return true
 	default:
 		return false
@@ -2504,56 +2250,14 @@ func (g *cEmitter) toStrFn(t types.Type) string {
 	case *types.Ptr, *types.Ref:
 		return "ll_tostr_ptr"
 	}
-	return ir.ToStrFnName(t)
+	if CanToStringType(g.prog, t) {
+		return ir.ToStrFnName(t)
+	}
+	panic(fmt.Sprintf("ICE: no C to_string implementation for %s", t.String()))
 }
 
 func (g *cEmitter) canToString(t types.Type) bool {
-	return g.canToStringVisited(t, make(map[types.Type]bool))
-}
-
-func (g *cEmitter) canToStringVisited(t types.Type, seen map[types.Type]bool) bool {
-	if t == nil {
-		return false
-	}
-	if g.prog.Checked.LookupConcreteMethod(t, "to_string") != nil {
-		return true
-	}
-	switch v := t.(type) {
-	case *types.Primitive:
-		return v.Kind != types.PrimVoid
-	case *types.Ptr, *types.Ref:
-		return true
-	case *types.Enum:
-		if !v.IsTagged || seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && !g.canToStringVisited(vr.Payload, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Distinct:
-		return g.canToStringVisited(v.Base, seen)
-	case *types.Vector:
-		return g.canToStringVisited(v.Elem, seen)
-	case *types.StackArray:
-		return g.canToStringVisited(v.Elem, seen)
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if !g.canToStringVisited(el, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Optional:
-		return g.canToStringVisited(v.Elem, seen)
-	case *types.Interface:
-		return v == g.prog.Checked.IfacePrintable
-	default:
-		return false
-	}
+	return CanToStringType(g.prog, t)
 }
 
 // stripOuterParens removes redundant balanced outer parentheses around a C condition
@@ -2774,10 +2478,6 @@ func (g *cEmitter) collectCExprConsts(e ir.Expr, out *[]*ir.StaticVal) {
 		for _, el := range v.Elems {
 			g.collectCExprConsts(el, out)
 		}
-	case *ir.ExprConstructVector:
-		for _, el := range v.Elems {
-			g.collectCExprConsts(el, out)
-		}
 	case *ir.ExprConstructTuple:
 		for _, el := range v.Elems {
 			g.collectCExprConsts(el, out)
@@ -2824,9 +2524,6 @@ func (g *cEmitter) collectCExprConsts(e ir.Expr, out *[]*ir.StaticVal) {
 		g.collectCExprConsts(v.Right, out)
 	case *ir.ExprHash:
 		g.collectCExprConsts(v.Val, out)
-	case *ir.ExprVecPush:
-		g.collectCExprConsts(v.VecPtr, out)
-		g.collectCExprConsts(v.Item, out)
 	}
 }
 
@@ -2835,7 +2532,12 @@ func isImmediateCStatic(sv *ir.StaticVal) bool {
 		return true
 	}
 	switch sv.Kind {
-	case sema.StaticVoid, sema.StaticInt, sema.StaticFloat, sema.StaticBool, sema.StaticChar, sema.StaticFn:
+	case sema.StaticVoid, sema.StaticInt, sema.StaticFloat, sema.StaticBool, sema.StaticChar:
+		return true
+	case sema.StaticFn:
+		if fnTy, ok := unwrapDistinctType(sv.Type).(*types.Func); ok && fnTy.Closure {
+			return false
+		}
 		return true
 	case sema.StaticEnum:
 		effTy := unwrapDistinctType(sv.Type)
@@ -2845,7 +2547,7 @@ func isImmediateCStatic(sv *ir.StaticVal) bool {
 	case sema.StaticOpt:
 		effTy := unwrapDistinctType(sv.Type)
 		if opt, ok := effTy.(*types.Optional); ok && opt.IsBoxed() {
-			return true
+			return !sv.HasOpt
 		}
 	}
 	return false
@@ -2879,8 +2581,14 @@ func formatCStaticScalar(sv *ir.StaticVal, fallbackTy types.Type) string {
 		}
 		return fmt.Sprintf("((%s)%s)", CType(ty), sv.FnEntry)
 	case sema.StaticEnum:
-		return fmt.Sprintf("((%s)%dLL)", CType(ty), sv.VariantVal)
+		if sv.VariantVal < 0 {
+			return formatCIntLit(uint64(-sv.VariantVal), true, ty)
+		}
+		return formatCIntLit(uint64(sv.VariantVal), false, ty)
 	case sema.StaticOpt:
+		if sv.HasOpt {
+			panic(fmt.Sprintf("ICE: cannot emit non-none boxed StaticOpt %s as immediate C static", ty.String()))
+		}
 		return fmt.Sprintf("((%s)NULL)", CType(ty))
 	}
 	return "0"
@@ -2970,7 +2678,22 @@ func (g *cEmitter) buildCStaticInit(sv *ir.StaticVal, backingDefs *[]string) str
 				sv.VariantVal, sv.VariantCN, g.buildCStaticInit(sv.Payload, backingDefs))
 		}
 		return fmt.Sprintf("{ .tag = %d }", sv.VariantVal)
+	case sema.StaticFn:
+		if fnTy, ok := unwrapDistinctType(sv.Type).(*types.Func); ok && fnTy.Closure {
+			fnExpr := "NULL"
+			if sv.FnEntry != "" {
+				fnExpr = sv.FnEntry
+			}
+			return fmt.Sprintf("{ .fn = %s, .env = NULL, .copy_env = NULL, .drop_env = NULL }", fnExpr)
+		}
+		return formatCStaticScalar(sv, sv.Type)
 	case sema.StaticOpt:
+		if opt, ok := unwrapDistinctType(sv.Type).(*types.Optional); ok && opt.IsBoxed() {
+			if sv.HasOpt {
+				panic(fmt.Sprintf("ICE: cannot emit non-none boxed StaticOpt %s in C static init", sv.Type.String()))
+			}
+			return fmt.Sprintf("((%s)NULL)", CType(sv.Type))
+		}
 		if !sv.HasOpt {
 			return "{ .has_value = false }"
 		}

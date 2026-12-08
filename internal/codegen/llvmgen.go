@@ -7,23 +7,10 @@ import (
 	"strings"
 
 	"lowlight/internal/ir"
-	"lowlight/internal/manifest"
 	"lowlight/internal/sema"
 	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
-
-func targetInfoForProg(prog *ir.Program) manifest.TargetInfo {
-	if prog != nil {
-		if prog.TargetTriple != "" {
-			return manifest.ParseTarget(prog.TargetTriple)
-		}
-		if prog.Checked != nil && prog.Checked.Target.Triple != "" {
-			return prog.Checked.Target
-		}
-	}
-	return manifest.ParseTarget("")
-}
 
 func llvmGlobalRef(name string) string {
 	for i := 0; i < len(name); i++ {
@@ -39,7 +26,8 @@ func llvmGlobalRef(name string) string {
 	return "@" + name
 }
 
-// EmitLLVM generates a complete, valid, standalone LLVM IR (.ll) translation unit from `prog`.
+// EmitLLVM generates a complete, valid, standalone LLVM IR (.ll) translation unit from `prog`,
+// including every runtime helper. Builds pass the result through PruneLLVM.
 func EmitLLVM(prog *ir.Program) string {
 	g := newLLVMEmitter(prog)
 	g.emitAll()
@@ -60,22 +48,25 @@ type helperDecl struct {
 }
 
 type llvmEmitter struct {
-	prog         *ir.Program
-	unitMode     UnitMode
-	defineFuncs  map[string]bool
-	sb           strings.Builder
-	strings      map[string]*stringLitEntry
-	stringList   []*stringLitEntry
-	nextStrID    int
-	nextRegID    int
-	nextBlockID  int
-	isTerminated bool
-	currentBlock string
-	localSlots   map[*ir.Local]string
-	movedSlots   map[string]string
-	entryAllocas []string
+	prog        *ir.Program
+	unitMode    UnitMode
+	defineFuncs map[string]bool
+	// crossUnitRefs names the link unit's functions that package units call (split builds only).
+	crossUnitRefs   map[string]bool
+	sb              strings.Builder
+	strings         map[string]*stringLitEntry
+	stringList      []*stringLitEntry
+	nextStrID       int
+	nextRegID       int
+	nextBlockID     int
+	isTerminated    bool
+	currentBlock    string
+	localSlots      map[*ir.Local]string
+	movedSlots      map[string]string
+	entryAllocas    []string
 	declaredFns     map[string]bool
 	declaredSigs    map[string]string
+	externSigs      map[string]*types.Func // user `extern` functions, for C ABI extension attributes
 	declaredTyps    map[string]bool
 	funcSet         map[string]bool
 	helperDecls     []helperDecl
@@ -84,6 +75,15 @@ type llvmEmitter struct {
 	collectedConsts []*ir.StaticVal
 	staticValSyms   map[*ir.StaticVal]string
 	constArrCounter int
+}
+
+// fpFlags returns the fast-math flags for float add/sub/mul: `contract ` when the program
+// allows fused multiply-add (release builds without --strict-fp), else nothing.
+func (g *llvmEmitter) fpFlags() string {
+	if g.prog != nil && g.prog.FPContract {
+		return "contract "
+	}
+	return ""
 }
 
 func newLLVMEmitter(prog *ir.Program) *llvmEmitter {
@@ -111,6 +111,7 @@ func newLLVMEmitter(prog *ir.Program) *llvmEmitter {
 		movedSlots:   make(map[string]string),
 		declaredFns:  make(map[string]bool),
 		declaredSigs: make(map[string]string),
+		externSigs:   make(map[string]*types.Func),
 		declaredTyps: make(map[string]bool),
 		funcSet:      funcSet,
 		structMap:    structMap,
@@ -287,64 +288,9 @@ func (g *llvmEmitter) emitExternHeadersMetadata() {
 
 func (g *llvmEmitter) emitHeader() {
 	g.line("; Lowlight LLVM IR Module")
-	triple := ""
-	if g.prog != nil {
-		triple = g.prog.TargetTriple
-		if triple == "" && g.prog.Checked != nil {
-			triple = g.prog.Checked.Target.Triple
-		}
-	}
-	if triple == "" {
-		tgt := targetInfoForProg(g.prog)
-		switch tgt.OS {
-		case "darwin":
-			if tgt.Arch == "arm64" {
-				triple = "arm64-apple-macosx15.0.0"
-			} else {
-				triple = "x86_64-apple-macosx15.0.0"
-			}
-		case "windows":
-			if tgt.Arch == "arm64" {
-				triple = "aarch64-pc-windows-msvc"
-			} else {
-				triple = "x86_64-pc-windows-msvc"
-			}
-		case "wasm":
-			if tgt.Arch == "wasm64" {
-				triple = "wasm64-unknown-unknown"
-			} else {
-				triple = "wasm32-unknown-unknown"
-			}
-		default:
-			if tgt.Arch == "arm64" {
-				triple = "aarch64-unknown-linux-gnu"
-			} else {
-				triple = "x86_64-unknown-linux-gnu"
-			}
-		}
-	}
-
-	datalayout := "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-	if strings.HasPrefix(triple, "wasm32") {
-		datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
-	} else if strings.HasPrefix(triple, "wasm64") {
-		datalayout = "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
-	} else if strings.Contains(triple, "windows") || strings.Contains(triple, "mingw") {
-		if strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64") {
-			datalayout = "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"
-		} else {
-			datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-		}
-	} else if strings.HasPrefix(triple, "arm64-apple") || strings.HasPrefix(triple, "aarch64-apple") {
-		datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
-	} else if strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64") {
-		datalayout = "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
-	} else if strings.Contains(triple, "-apple-") {
-		datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
-	}
-
-	g.line("target datalayout = %q", datalayout)
-	g.line("target triple = %q", triple)
+	tgt := targetInfoForProg(g.prog)
+	g.line("target datalayout = %q", tgt.LLVMDataLayout())
+	g.line("target triple = %q", tgt.LLVMTriple())
 	g.line("")
 }
 
@@ -392,7 +338,7 @@ func (g *llvmEmitter) llvmType(t types.Type) string {
 		}
 		return "%struct." + v.CName
 	case *types.Struct:
-		if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			return "%struct.ll_vec_" + v.TypeArgs[0].Mangled()
 		}
 		return "%struct." + v.CName
@@ -431,23 +377,13 @@ func (g *llvmEmitter) emitTypeDefs() {
 		switch v := t.(type) {
 		case *types.Enum:
 			if v.IsTagged {
-				// Compute max payload size in 64-bit words (minimum 2 words = 16 bytes for pointer/int pairs)
-				maxPayloadWords := 2
-				for _, vr := range v.Variants {
-					if vr.Kind == types.VariantTuple {
-						w := (g.typeSize(vr.Payload) + 7) / 8
-						if w > maxPayloadWords {
-							maxPayloadWords = w
-						}
-					}
-				}
-				g.line("%%struct.%s = type { i32, [%d x i64] }", v.CName, maxPayloadWords)
+				g.line("%%struct.%s = type { i32, %s }", v.CName, g.taggedEnumPayloadLLVMType(v))
 			}
 		case *types.Struct:
 			if strings.HasPrefix(v.CName, "ll_lambda_env_") {
 				continue
 			}
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				continue
 			}
 			var fieldTypes []string
@@ -484,7 +420,7 @@ func (g *llvmEmitter) emitTypeDefs() {
 				optCn := CType(optElem)
 				if !emittedOptStructs[optCn] {
 					emittedOptStructs[optCn] = true
-					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(v.Elem))
+					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(optElem.Elem))
 				}
 			}
 		case *types.Tuple:
@@ -501,14 +437,6 @@ func (g *llvmEmitter) emitTypeDefs() {
 		case *types.Vector:
 			cn := CType(v)
 			g.line("%%struct.%s = type { ptr, i64, i64 }", cn)
-			optElem := types.NewOptional(v.Elem)
-			if !optElem.IsBoxed() {
-				optCn := CType(optElem)
-				if !emittedOptStructs[optCn] {
-					emittedOptStructs[optCn] = true
-					g.line("%%struct.%s = type { i1, %s }", optCn, g.llvmType(v.Elem))
-				}
-			}
 		case *types.Interface:
 			g.line("%%struct.%s = type { ptr, ptr, i1 }", v.CName)
 			var vtFields []string
@@ -563,7 +491,8 @@ func (g *llvmEmitter) typeAlign(t types.Type) int {
 			}
 			return 8
 		}
-		return 8
+		pa, _ := g.taggedEnumPayloadLayout(v)
+		return max(4, pa)
 	case *types.Struct:
 		if v.Packed {
 			return 1
@@ -615,6 +544,71 @@ func (g *llvmEmitter) typeAlign(t types.Type) int {
 	}
 }
 
+// lvalueAlign returns 1 if `e` addresses a field or element embedded inside a `@packed`
+// struct without an intervening pointer/ref dereference, otherwise `g.typeAlign(e.Type())`.
+func (g *llvmEmitter) lvalueAlign(e ir.Expr) int {
+	if e == nil {
+		return 8
+	}
+	if g.isPackedLValue(e) {
+		return 1
+	}
+	return g.typeAlign(e.Type())
+}
+
+func (g *llvmEmitter) isPackedLValue(e ir.Expr) bool {
+	for e != nil {
+		switch v := e.(type) {
+		case *ir.ExprField:
+			if v.Base != nil && v.Base.Type() != nil {
+				baseTy := v.Base.Type()
+				if p, ok := baseTy.(*types.Ptr); ok {
+					baseTy = p.Elem
+				} else if r, ok := baseTy.(*types.Ref); ok {
+					baseTy = r.Elem
+				}
+				if st, ok := unwrapDistinctType(baseTy).(*types.Struct); ok && st.Packed {
+					return true
+				}
+			}
+			if !v.IsPtr {
+				e = v.Base
+				continue
+			}
+			if addr, ok := v.Base.(*ir.ExprAddrOf); ok {
+				e = addr.Place
+				continue
+			}
+			return false
+		case *ir.ExprIndex:
+			if f, ok := v.Base.(*ir.ExprField); ok && f.FieldName == "data" {
+				if f.Base != nil && f.Base.Type() != nil {
+					baseTy := f.Base.Type()
+					if p, ok := baseTy.(*types.Ptr); ok {
+						baseTy = p.Elem
+					} else if r, ok := baseTy.(*types.Ref); ok {
+						baseTy = r.Elem
+					}
+					if _, isArr := unwrapDistinctType(baseTy).(*types.StackArray); isArr {
+						e = f
+						continue
+					}
+				}
+			}
+			return false
+		case *ir.ExprDeref:
+			if addr, ok := v.Ptr.(*ir.ExprAddrOf); ok {
+				e = addr.Place
+				continue
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (g *llvmEmitter) typeSize(t types.Type) int {
 	if t == nil {
 		return 0
@@ -648,16 +642,9 @@ func (g *llvmEmitter) typeSize(t types.Type) int {
 			}
 			return 8
 		}
-		maxPayloadWords := 2
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple {
-				w := (g.typeSize(vr.Payload) + 7) / 8
-				if w > maxPayloadWords {
-					maxPayloadWords = w
-				}
-			}
-		}
-		return 8 + maxPayloadWords*8
+		pa, ps := g.taggedEnumPayloadLayout(v)
+		al := max(4, pa)
+		return alignUp(alignUp(4, pa)+ps, al)
 	case *types.Struct:
 		if len(v.Fields) == 0 {
 			if realSt, ok := g.structMap[v.CName]; ok && len(realSt.Fields) > 0 {
@@ -904,10 +891,6 @@ func (g *llvmEmitter) collectExprStrings(e ir.Expr) {
 		for _, el := range v.Elems {
 			g.collectExprStrings(el)
 		}
-	case *ir.ExprConstructVector:
-		for _, el := range v.Elems {
-			g.collectExprStrings(el)
-		}
 	case *ir.ExprConstructClosure:
 		g.collectExprStrings(v.EnvPtr)
 	case *ir.ExprFnToClosure:
@@ -950,9 +933,6 @@ func (g *llvmEmitter) collectExprStrings(e ir.Expr) {
 		g.collectExprStrings(v.Right)
 	case *ir.ExprHash:
 		g.collectExprStrings(v.Val)
-	case *ir.ExprVecPush:
-		g.collectExprStrings(v.VecPtr)
-		g.collectExprStrings(v.Item)
 	}
 }
 
@@ -1021,7 +1001,7 @@ func parseLLVMDeclareSig(decl string) string {
 }
 
 func (g *llvmEmitter) declareBuiltin(name, decl string) {
-	if g.declaredFns[name] {
+	if g.declaredFns[name] || g.funcSet[name] {
 		return
 	}
 	g.line("%s", decl)
@@ -1083,29 +1063,43 @@ func (g *llvmEmitter) emitGlobals() {
 	}
 	g.line("; Top-Level Constants")
 	for _, gl := range g.prog.Globals {
+		glAlign := g.typeAlign(gl.Type)
+		if glAlign <= 0 {
+			glAlign = 1
+		}
 		if gl.IsConst && gl.StaticInit != nil {
 			switch g.unitMode {
 			case UnitPackage:
-				g.line("@%s = external constant %s, align 8", gl.CName, g.llvmType(gl.Type))
+				g.line("@%s = external constant %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 			case UnitLinkMain:
 				gi := globalInits[gl]
-				g.line("@%s = constant %s %s, align 8", gl.CName, gi[0], gi[1])
+				g.line("@%s = constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
 			default:
 				gi := globalInits[gl]
-				g.line("@%s = internal constant %s %s, align 8", gl.CName, gi[0], gi[1])
+				g.line("@%s = internal constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
 			}
 			continue
 		}
 		switch g.unitMode {
 		case UnitPackage:
-			g.line("@%s = external global %s, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = external global %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		case UnitLinkMain:
-			g.line("@%s = global %s zeroinitializer, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		default:
-			g.line("@%s = internal global %s zeroinitializer, align 8", gl.CName, g.llvmType(gl.Type))
+			g.line("@%s = internal global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		}
 	}
 	g.line("")
+}
+
+func (g *llvmEmitter) resolveLLVMFnEntry(entryFn string) string {
+	if strings.HasSuffix(entryFn, "_entry") {
+		base := strings.TrimSuffix(entryFn, "_entry")
+		if g.funcSet[base] || g.declaredFns[base] {
+			return base
+		}
+	}
+	return entryFn
 }
 
 func isImmediateLLVMStatic(sv *ir.StaticVal) bool {
@@ -1113,7 +1107,12 @@ func isImmediateLLVMStatic(sv *ir.StaticVal) bool {
 		return true
 	}
 	switch sv.Kind {
-	case sema.StaticVoid, sema.StaticInt, sema.StaticFloat, sema.StaticBool, sema.StaticChar, sema.StaticFn:
+	case sema.StaticVoid, sema.StaticInt, sema.StaticFloat, sema.StaticBool, sema.StaticChar:
+		return true
+	case sema.StaticFn:
+		if fnTy, ok := unwrapDistinctType(sv.Type).(*types.Func); ok && fnTy.Closure {
+			return false
+		}
 		return true
 	case sema.StaticEnum:
 		effTy := unwrapDistinctType(sv.Type)
@@ -1123,7 +1122,7 @@ func isImmediateLLVMStatic(sv *ir.StaticVal) bool {
 	case sema.StaticOpt:
 		effTy := unwrapDistinctType(sv.Type)
 		if opt, ok := effTy.(*types.Optional); ok && opt.IsBoxed() {
-			return true
+			return !sv.HasOpt
 		}
 	}
 	return false
@@ -1181,10 +1180,17 @@ func (g *llvmEmitter) buildLLVMStaticVal(sv *ir.StaticVal, backingDefs *[]string
 		entry := g.internString(sv.Str)
 		return "%struct.ll_string", fmt.Sprintf("{ ptr %s, i64 %d, i64 0 }", entry.symbol, len([]byte(sv.Str)))
 	case sema.StaticFn:
+		if fnTy, ok := effTy.(*types.Func); ok && fnTy.Closure {
+			fnRef := "null"
+			if sv.FnEntry != "" {
+				fnRef = llvmGlobalRef(g.resolveLLVMFnEntry(sv.FnEntry))
+			}
+			return "%struct.ll_closure", fmt.Sprintf("{ ptr %s, ptr null, ptr null, ptr null }", fnRef)
+		}
 		if sv.FnEntry == "" {
 			return "ptr", "null"
 		}
-		return "ptr", llvmGlobalRef(sv.FnEntry)
+		return "ptr", llvmGlobalRef(g.resolveLLVMFnEntry(sv.FnEntry))
 	case sema.StaticList:
 		if sv.HasRawBytes {
 			if len(sv.RawBytes) == 0 {
@@ -1309,37 +1315,36 @@ func (g *llvmEmitter) buildLLVMStaticVal(sv *ir.StaticVal, backingDefs *[]string
 		if !en.IsTagged {
 			return nomTy, fmt.Sprintf("%d", sv.VariantVal)
 		}
-		maxPayloadWords := 2
 		var vrPayloadTy types.Type
 		for _, vr := range en.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil {
-				w := (g.typeSize(vr.Payload) + 7) / 8
-				if w > maxPayloadWords {
-					maxPayloadWords = w
-				}
-				if vr.Value == sv.VariantVal {
-					vrPayloadTy = vr.Payload
-				}
+			if vr.Kind == types.VariantTuple && vr.Payload != nil && vr.Value == sv.VariantVal {
+				vrPayloadTy = vr.Payload
 			}
 		}
+		payloadTy := g.taggedEnumPayloadLLVMType(en)
 		if sv.Payload == nil || vrPayloadTy == nil {
-			return nomTy, fmt.Sprintf("{ i32 %d, [%d x i64] zeroinitializer }", sv.VariantVal, maxPayloadWords)
+			return nomTy, fmt.Sprintf("{ i32 %d, %s zeroinitializer }", sv.VariantVal, payloadTy)
 		}
+		// Same bytes as the named type: tag, padding to the payload's offset, this variant's
+		// payload, tail padding. The [0 x iA] member keeps the global's alignment.
+		pa, _ := g.taggedEnumPayloadLayout(en)
+		off := alignUp(4, pa)
 		pTy, pVal := g.buildLLVMStaticVal(sv.Payload, backingDefs)
-		pSz := g.typeSize(vrPayloadTy)
-		maxPayloadBytes := maxPayloadWords * 8
-		rem := maxPayloadBytes - pSz
+		rem := g.typeSize(en) - off - g.typeSize(vrPayloadTy)
+		alignTy := fmt.Sprintf("[0 x i%d]", pa*8)
+		anonTy := fmt.Sprintf("{ i32, [%d x i8], %s, %s", off-4, alignTy, pTy)
+		anonVal := fmt.Sprintf("{ i32 %d, [%d x i8] zeroinitializer, %s zeroinitializer, %s %s", sv.VariantVal, off-4, alignTy, pTy, pVal)
 		if rem > 0 {
-			anonTy := fmt.Sprintf("{ i32, [4 x i8], [0 x i64], %s, [%d x i8] }", pTy, rem)
-			anonVal := fmt.Sprintf("{ i32 %d, [4 x i8] zeroinitializer, [0 x i64] zeroinitializer, %s %s, [%d x i8] zeroinitializer }", sv.VariantVal, pTy, pVal, rem)
-			return anonTy, anonVal
+			anonTy += fmt.Sprintf(", [%d x i8]", rem)
+			anonVal += fmt.Sprintf(", [%d x i8] zeroinitializer", rem)
 		}
-		anonTy := fmt.Sprintf("{ i32, [4 x i8], [0 x i64], %s }", pTy)
-		anonVal := fmt.Sprintf("{ i32 %d, [4 x i8] zeroinitializer, [0 x i64] zeroinitializer, %s %s }", sv.VariantVal, pTy, pVal)
-		return anonTy, anonVal
+		return anonTy + " }", anonVal + " }"
 	case sema.StaticOpt:
 		opt := effTy.(*types.Optional)
 		if opt.IsBoxed() {
+			if sv.HasOpt {
+				panic(fmt.Sprintf("ICE: cannot emit non-none boxed StaticOpt %s in LLVM static val", sv.Type.String()))
+			}
 			return "ptr", "null"
 		}
 		if !sv.HasOpt {
@@ -1396,7 +1401,17 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	retTy := g.llvmType(fn.RetType)
 
 	var headerSB strings.Builder
-	headerSB.WriteString(fmt.Sprintf("define %s @%s(%s) {\n", retTy, fn.CName, strings.Join(paramDecls, ", ")))
+	linkage := ""
+	if funcIsUnitLocal(fn, g.unitMode, g.crossUnitRefs) {
+		linkage = "internal "
+	}
+	attrs := ""
+	if fn.IsAlwaysInline {
+		attrs = " alwaysinline"
+	} else if fn.IsNoInline {
+		attrs = " noinline"
+	}
+	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s)%s {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", "), attrs))
 	headerSB.WriteString("entry:\n")
 
 	var paramInitSB strings.Builder
@@ -1443,12 +1458,15 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 		slot := fmt.Sprintf("%%%s.slot", loc.CName)
 		g.localSlots[loc] = slot
 		locTy := g.llvmType(loc.Type)
+		locAlign := 8
 		if loc.IsMutPtr {
 			locTy = "ptr"
+		} else if a := g.typeAlign(loc.Type); a > 0 {
+			locAlign = a
 		}
-		headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align 8\n", slot, locTy))
+		headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align %d\n", slot, locTy, locAlign))
 		if !loc.NoZeroInit {
-			paramInitSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align 8\n", locTy, slot))
+			paramInitSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align %d\n", locTy, slot, locAlign))
 		}
 
 		if loc.MovedFlag != "" {
@@ -1494,10 +1512,14 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	g.line("}")
 	g.line("")
 
-	if (strings.HasSuffix(fn.CName, "_to_string") || strings.Contains(fn.CName, "_to_string") || strings.HasSuffix(fn.Name, ".to_string")) && len(fn.Params) == 1 && fn.RetType != nil && fn.RetType.Equals(types.TypeString) {
+	if g.needsPointerToStringWrapper(fn) {
 		pTy := g.llvmType(fn.Params[0].Type)
 		align := g.typeAlign(fn.Params[0].Type)
-		g.line("define void @%s_p(ptr %%res, ptr %%self) {", fn.CName)
+		pLinkage := ""
+		if g.unitMode == UnitStandalone {
+			pLinkage = "internal "
+		}
+		g.line("define %svoid @%s_p(ptr %%res, ptr %%self) {", pLinkage, fn.CName)
 		g.line("entry:")
 		g.indentLine(1, "%%val = load %s, ptr %%self, align %d", pTy, align)
 		g.indentLine(1, "%%ret = call %%struct.ll_string @%s(%s %%val)", fn.CName, pTy)
@@ -1506,6 +1528,21 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 		g.line("}")
 		g.line("")
 	}
+}
+
+func (g *llvmEmitter) needsPointerToStringWrapper(fn *ir.Function) bool {
+	if fn == nil || len(fn.Params) != 1 || fn.Params[0].IsMutPtr || fn.Params[0].Type == nil || fn.RetType == nil || !fn.RetType.Equals(types.TypeString) {
+		return false
+	}
+	if strings.HasSuffix(fn.Name, ".to_string") {
+		return true
+	}
+	if g.prog.Checked != nil {
+		if m := g.prog.Checked.LookupConcreteMethod(fn.Params[0].Type, "to_string"); m != nil && m.CName == fn.CName {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *llvmEmitter) emitInstr(instr ir.Instr) {
@@ -1533,6 +1570,9 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 			}
 			if isAddr {
 				val := g.emitExpr(v.Expr)
+				if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+					return
+				}
 				slot := g.localSlots[loc.Local]
 				if slot == "" {
 					slot = fmt.Sprintf("%%%s.slot", loc.Local.CName)
@@ -1542,25 +1582,25 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 			}
 		}
 		val := g.emitExpr(v.Expr)
-		addr := g.emitLValueAddr(v.Dst)
-		dstTy := v.Dst.Type()
-		prim := types.UnderlyingPrimitive(dstTy)
-		if prim != nil && prim.Kind == types.PrimBool {
-			zReg := g.newReg()
-			g.indentLine(1, "%s = zext i1 %s to i8", zReg, val)
-			g.indentLine(1, "store i8 %s, ptr %s, align 1", zReg, addr)
-		} else {
-			align := g.typeAlign(dstTy)
-			g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(dstTy), val, addr, align)
+		if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+			return
 		}
+		addr := g.emitLValueAddr(v.Dst)
+		g.emitStoreAligned(addr, val, v.Dst.Type(), g.lvalueAlign(v.Dst))
 
 	case *ir.InstrCompoundAssign:
-		addr := g.emitLValueAddr(v.Dst)
-		currVal := g.emitLoad(addr, v.Dst.Type())
 		rhsVal := g.emitExpr(v.Expr)
-		resVal := g.emitBinaryOp(v.Op, currVal, rhsVal, v.Dst.Type(), "", 0, v.Expr.Type())
-		align := g.typeAlign(v.Dst.Type())
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(v.Dst.Type()), resVal, addr, align)
+		if g.isTerminated || (v.Expr != nil && v.Expr.Type() == types.TypeNever) {
+			return
+		}
+		addr := g.emitLValueAddr(v.Dst)
+		align := g.lvalueAlign(v.Dst)
+		currVal := g.emitLoadAligned(addr, v.Dst.Type(), align)
+		resVal := g.emitBinaryOp(v.Op, currVal, rhsVal, v.Dst.Type(), v.File, v.Line, v.Expr.Type())
+		if g.isTerminated {
+			return
+		}
+		g.emitStoreAligned(addr, resVal, v.Dst.Type(), align)
 
 	case *ir.InstrExpr:
 		g.emitExpr(v.Expr)
@@ -1573,7 +1613,11 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		if slot != "" {
 			sz := g.typeSize(v.Type)
 			if sz <= 8 {
-				g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.Type), slot)
+				al := g.typeAlign(v.Type)
+				if al <= 0 {
+					al = 1
+				}
+				g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.Type), slot, al)
 			} else {
 				g.indentLine(1, "call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %d, i1 false)", slot, sz)
 			}
@@ -1720,85 +1764,7 @@ func (g *llvmEmitter) emitTypeDrop(ptrSlot string, t types.Type) {
 }
 
 func (g *llvmEmitter) emitCopyVal(destAddr, srcAddr string, t types.Type) {
-	if t == nil || t.IsPlain() {
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(t), srcAddr, g.typeAlign(t))
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), r, destAddr, g.typeAlign(t))
-		return
-	}
-	if t.Mangled() == "string" {
-		g.declareHelper("ll_copy_p__string", "void", "ptr, ptr")
-		g.indentLine(1, "call void @ll_copy_p__string(ptr %s, ptr %s)", destAddr, srcAddr)
-		return
-	}
-	if custom := g.prog.Checked.LookupConcreteMethod(t, "copy"); custom != nil {
-		arg := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", arg, g.llvmType(t), srcAddr, g.typeAlign(t))
-		copied := g.newReg()
-		g.indentLine(1, "%s = call %s @%s(%s %s)", copied, g.llvmType(t), custom.CName, g.llvmType(t), arg)
-		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), copied, destAddr, g.typeAlign(t))
-		return
-	}
-	if opt, ok := t.(*types.Optional); ok {
-		if opt.IsBoxed() {
-			fn := "ll_copy_p__" + opt.Mangled()
-			g.declareHelper(fn, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, destAddr, srcAddr)
-			return
-		}
-		pHasSrc := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHasSrc, g.llvmType(opt), srcAddr)
-		hasVal := g.newReg()
-		g.indentLine(1, "%s = load i1, ptr %s, align 1", hasVal, pHasSrc)
-		pHasDest := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHasDest, g.llvmType(opt), destAddr)
-		g.indentLine(1, "store i1 %s, ptr %s, align 1", hasVal, pHasDest)
-		lSome := g.newBlockLabel("opt.copy.some")
-		lNone := g.newBlockLabel("opt.copy.none")
-		lCont := g.newBlockLabel("opt.copy.cont")
-		g.indentLine(1, "br i1 %s, label %%%s, label %%%s", hasVal, lSome, lNone)
-		g.isTerminated = true
-		g.emitLabel(lSome)
-		pValSrc := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pValSrc, g.llvmType(opt), srcAddr)
-		pValDest := g.newReg()
-		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pValDest, g.llvmType(opt), destAddr)
-		g.emitCopyVal(pValDest, pValSrc, opt.Elem)
-		g.indentLine(1, "br label %%%s", lCont)
-		g.isTerminated = true
-		g.emitLabel(lNone)
-		g.indentLine(1, "br label %%%s", lCont)
-		g.isTerminated = true
-		g.emitLabel(lCont)
-		return
-	}
-	if st, ok := t.(*types.Struct); ok {
-		for i, f := range st.Fields {
-			srcField := g.newReg()
-			destField := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", srcField, g.llvmType(st), srcAddr, i)
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", destField, g.llvmType(st), destAddr, i)
-			g.emitCopyVal(destField, srcField, f.Type)
-		}
-		return
-	}
-	if tup, ok := t.(*types.Tuple); ok {
-		for i, el := range tup.Elems {
-			srcField := g.newReg()
-			destField := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", srcField, g.llvmType(tup), srcAddr, i)
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d", destField, g.llvmType(tup), destAddr, i)
-			g.emitCopyVal(destField, srcField, el)
-		}
-		return
-	}
-	if d, ok := t.(*types.Distinct); ok {
-		g.emitCopyVal(destAddr, srcAddr, d.Base)
-		return
-	}
-	fn := "ll_copy_p__" + t.Mangled()
-	g.declareHelper(fn, "void", "ptr, ptr")
-	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, destAddr, srcAddr)
+	g.emitValueCopyInline(destAddr, srcAddr, t)
 }
 
 func (g *llvmEmitter) declareHelper(fn, retTy, paramTypes string) {
@@ -2076,8 +2042,9 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 			return g.emitLValueAddr(v.Operand)
 		}
 		val := g.emitExpr(e)
-		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), 8)
-		g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(e.Type()), val, tmpSlot)
+		tmpAlign := g.typeAlign(e.Type())
+		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), tmpAlign)
+		g.emitStoreAligned(tmpSlot, val, e.Type(), tmpAlign)
 		return tmpSlot
 
 	case *ir.ExprDeref:
@@ -2086,16 +2053,40 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 	default:
 		// For non-memory places, allocate a temporary stack slot
 		val := g.emitExpr(e)
-		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), 8)
-		g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(e.Type()), val, tmpSlot)
+		tmpAlign := g.typeAlign(e.Type())
+		tmpSlot := g.allocaEntry(g.llvmType(e.Type()), tmpAlign)
+		g.emitStoreAligned(tmpSlot, val, e.Type(), tmpAlign)
 		return tmpSlot
 	}
 }
 
-func (g *llvmEmitter) emitLoad(addr string, t types.Type) string {
+func (g *llvmEmitter) emitLoadAligned(addr string, t types.Type, align int) string {
+	if prim := types.UnderlyingPrimitive(t); prim != nil && prim.Kind == types.PrimBool {
+		b := g.newReg()
+		r := g.newReg()
+		g.indentLine(1, "%s = load i8, ptr %s, align 1", b, addr)
+		g.indentLine(1, "%s = icmp ne i8 %s, 0", r, b)
+		return r
+	}
+	if align <= 0 {
+		align = 1
+	}
 	r := g.newReg()
-	g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(t), addr, g.typeAlign(t))
+	g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(t), addr, align)
 	return r
+}
+
+func (g *llvmEmitter) emitStoreAligned(addr, val string, t types.Type, align int) {
+	if prim := types.UnderlyingPrimitive(t); prim != nil && prim.Kind == types.PrimBool {
+		zReg := g.newReg()
+		g.indentLine(1, "%s = zext i1 %s to i8", zReg, val)
+		g.indentLine(1, "store i8 %s, ptr %s, align 1", zReg, addr)
+		return
+	}
+	if align <= 0 {
+		align = 1
+	}
+	g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(t), val, addr, align)
 }
 
 func (g *llvmEmitter) emitExpr(e ir.Expr) string {
@@ -2178,10 +2169,12 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		case sema.StaticChar:
 			return fmt.Sprintf("%d", uint32(v.Static.Char))
 		case sema.StaticFn:
-			if v.Static.FnEntry == "" {
-				return "null"
+			if isImmediateLLVMStatic(v.Static) {
+				if v.Static.FnEntry == "" {
+					return "null"
+				}
+				return llvmGlobalRef(g.resolveLLVMFnEntry(v.Static.FnEntry))
 			}
-			return "@" + v.Static.FnEntry
 		case sema.StaticEnum:
 			if isImmediateLLVMStatic(v.Static) {
 				return fmt.Sprintf("%d", v.Static.VariantVal)
@@ -2189,6 +2182,10 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		case sema.StaticOpt:
 			if isImmediateLLVMStatic(v.Static) {
 				return "null"
+			}
+			effOpt := unwrapDistinctType(v.Static.Type)
+			if opt, ok := effOpt.(*types.Optional); ok && opt.IsBoxed() && v.Static.HasOpt {
+				panic(fmt.Sprintf("ICE: cannot emit non-none boxed StaticOpt %s as LLVM ExprConst", v.Static.Type.String()))
 			}
 		}
 		if sym, ok := g.staticValSyms[v.Static]; ok {
@@ -2207,10 +2204,11 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.OptType != nil && v.OptType.IsBoxed() {
 			return "null"
 		}
-		optSlot := g.allocaEntry(g.llvmType(v.Type()), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.Type()), optSlot)
+		optAlign := g.typeAlign(v.Type())
+		optSlot := g.allocaEntry(g.llvmType(v.Type()), optAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.Type()), optSlot, optAlign)
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.Type()), optSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Type()), optSlot, optAlign)
 		return r
 
 	case *ir.ExprLitZero:
@@ -2221,13 +2219,17 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if tyStr == "i1" {
 			return "false"
 		}
-		if strings.HasPrefix(tyStr, "i") || tyStr == "float" || tyStr == "double" {
+		if tyStr == "float" || tyStr == "double" {
+			return "0.0"
+		}
+		if strings.HasPrefix(tyStr, "i") {
 			return "0"
 		}
-		zSlot := g.allocaEntry(tyStr, 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", tyStr, zSlot)
+		zAlign := g.typeAlign(v.Type())
+		zSlot := g.allocaEntry(tyStr, zAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", tyStr, zSlot, zAlign)
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, tyStr, zSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, tyStr, zSlot, zAlign)
 		return r
 
 	case *ir.ExprLocal:
@@ -2240,18 +2242,14 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			g.indentLine(1, "%s = load ptr, ptr %s, align 8", ptrReg, slot)
 			return ptrReg
 		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Local.Type), slot, g.typeAlign(v.Local.Type))
-		return r
+		return g.emitLoadAligned(slot, v.Local.Type, g.typeAlign(v.Local.Type))
 
 	case *ir.ExprGlobal:
 		sym := v.Global.CName
 		if sym == "" {
 			sym = v.Global.Name
 		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr @%s, align 8", r, g.llvmType(v.Global.Type), sym)
-		return r
+		return g.emitLoadAligned("@"+sym, v.Global.Type, g.typeAlign(v.Global.Type))
 
 	case *ir.ExprFuncRef:
 		return "@" + v.Name
@@ -2270,10 +2268,14 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 				return fReg
 			}
 			if _, isEn := baseTy.(*types.Enum); isEn && v.FieldName == "tag" {
+				tagAlign := 4
+				if g.isPackedLValue(v) {
+					tagAlign = 1
+				}
 				f32 := g.newReg()
-				g.indentLine(1, "%s = load i32, ptr %s, align 4", f32, fReg)
+				g.indentLine(1, "%s = load i32, ptr %s, align %d", f32, fReg, tagAlign)
 				r := g.newReg()
-				g.indentLine(1, "%s = zext i32 %s to i64", r, f32)
+				g.indentLine(1, "%s = sext i32 %s to i64", r, f32)
 				return r
 			}
 			if _, isFunc := v.Base.Type().(*types.Func); isFunc {
@@ -2285,7 +2287,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 				}
 			}
 		}
-		return g.emitLoad(fReg, fTy)
+		return g.emitLoadAligned(fReg, fTy, g.lvalueAlign(v))
 
 	case *ir.ExprIndex:
 		baseTy := v.Base.Type()
@@ -2297,7 +2299,8 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			elReg := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %%struct.ll_string, ptr %s, i32 0, i32 0",
 				dataPtrReg, baseAddr)
-			g.indentLine(1, "%s = load ptr, ptr %s, align 8", dataReg, dataPtrReg)
+			strAl := g.lvalueAlign(v.Base)
+			g.indentLine(1, "%s = load ptr, ptr %s, align %d", dataReg, dataPtrReg, strAl)
 			g.indentLine(1, "%s = getelementptr inbounds i8, ptr %s, i64 %s",
 				elReg, dataReg, idxVal)
 			r := g.newReg()
@@ -2305,13 +2308,13 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			return r
 		}
 		elAddr := g.emitLValueAddr(v)
-		return g.emitLoad(elAddr, v.Typ)
+		return g.emitLoadAligned(elAddr, v.Typ, g.lvalueAlign(v))
 
 	case *ir.ExprDeref:
 		ptrVal := g.emitExpr(v.Ptr)
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.Typ), ptrVal, g.typeAlign(v.Typ))
-		return r
+		// emitLoadAligned reads bool as a byte and tests != 0, so a pointer to a
+		// C-written bool (any nonzero byte) never yields an out-of-range i1.
+		return g.emitLoadAligned(ptrVal, v.Typ, g.lvalueAlign(v))
 
 	case *ir.ExprAddrOf:
 		return g.emitLValueAddr(v.Place)
@@ -2360,10 +2363,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.Left.Type() != nil && !g.isScalar(v.Left.Type()) && !g.isFloat(v.Left.Type()) && (v.Op == token.Eq || v.Op == token.Neq) {
 			leftAddr := g.emitLValueAddr(v.Left)
 			rightAddr := g.emitLValueAddr(v.Right)
-			fn := "ll_eq_p__" + v.Left.Type().Mangled()
-			g.declareHelper(fn, "i1", "ptr, ptr")
-			eqReg := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", eqReg, fn, leftAddr, rightAddr)
+			eqReg := g.emitValueEqInline(leftAddr, rightAddr, v.Left.Type())
 			if v.Op == token.Eq {
 				return eqReg
 			}
@@ -2394,7 +2394,15 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		return g.emitCall(v)
 
 	case *ir.ExprConstructStruct:
-		sSlot := g.allocaEntry(g.llvmType(v.StructType), 8)
+		isPacked := false
+		if st, ok := unwrapDistinctType(v.StructType).(*types.Struct); ok && st.Packed {
+			isPacked = true
+		}
+		sAlign := g.typeAlign(v.StructType)
+		if sAlign <= 0 {
+			sAlign = 1
+		}
+		sSlot := g.allocaEntry(g.llvmType(v.StructType), sAlign)
 		for _, f := range v.Fields {
 			fVal := g.emitExpr(f.Value)
 			fIdx := f.Index
@@ -2404,18 +2412,23 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			fp := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d",
 				fp, g.llvmType(v.StructType), sSlot, fIdx)
-			g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(f.Value.Type()), fVal, fp)
+			fAlign := g.typeAlign(f.Value.Type())
+			if isPacked || fAlign <= 0 {
+				fAlign = 1
+			}
+			g.emitStoreAligned(fp, fVal, f.Value.Type(), fAlign)
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.StructType), sSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.StructType), sSlot, sAlign)
 		return r
 
 	case *ir.ExprConstructEnum:
 		if !v.EnumType.IsTagged {
 			return fmt.Sprintf("%d", v.Variant.Value)
 		}
-		eSlot := g.allocaEntry(g.llvmType(v.EnumType), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.EnumType), eSlot)
+		eAlign := g.typeAlign(v.EnumType)
+		eSlot := g.allocaEntry(g.llvmType(v.EnumType), eAlign)
+		g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.EnumType), eSlot, eAlign)
 		tagPtr := g.newReg()
 		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0",
 			tagPtr, g.llvmType(v.EnumType), eSlot)
@@ -2425,68 +2438,50 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			dataPtr := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1",
 				dataPtr, g.llvmType(v.EnumType), eSlot)
-			g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(v.Payload.Type()), pVal, dataPtr)
+			g.emitStoreAligned(dataPtr, pVal, v.Payload.Type(), g.typeAlign(v.Payload.Type()))
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.EnumType), eSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.EnumType), eSlot, eAlign)
 		return r
 
 	case *ir.ExprConstructArray:
-		arrSlot := g.allocaEntry(g.llvmType(v.ArrayType), 8)
-		for i, el := range v.Elems {
-			elVal := g.emitExpr(el)
-			ep := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0, i64 %d",
-				ep, g.llvmType(v.ArrayType), arrSlot, i)
-			g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(el.Type()), elVal, ep)
+		arrAl := g.typeAlign(v.ArrayType)
+		arrSlot := g.allocaEntry(g.llvmType(v.ArrayType), arrAl)
+		if len(v.Elems) == 0 {
+			g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.ArrayType), arrSlot, arrAl)
+		} else {
+			for i, el := range v.Elems {
+				elVal := g.emitExpr(el)
+				ep := g.newReg()
+				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0, i64 %d",
+					ep, g.llvmType(v.ArrayType), arrSlot, i)
+				g.emitStoreAligned(ep, elVal, el.Type(), g.typeAlign(el.Type()))
+			}
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.ArrayType), arrSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.ArrayType), arrSlot, arrAl)
 		return r
 
 	case *ir.ExprConstructTuple:
-		tupSlot := g.allocaEntry(g.llvmType(v.TupleType), 8)
+		tupAlign := g.typeAlign(v.TupleType)
+		tupSlot := g.allocaEntry(g.llvmType(v.TupleType), tupAlign)
 		if len(v.Elems) == 0 {
-			g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.TupleType), tupSlot)
+			g.indentLine(1, "store %s zeroinitializer, ptr %s, align %d", g.llvmType(v.TupleType), tupSlot, tupAlign)
 		} else {
 			for i, el := range v.Elems {
 				elVal := g.emitExpr(el)
 				ep := g.newReg()
 				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 %d",
 					ep, g.llvmType(v.TupleType), tupSlot, i)
-				g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(el.Type()), elVal, ep, g.typeAlign(el.Type()))
+				g.emitStoreAligned(ep, elVal, el.Type(), g.typeAlign(el.Type()))
 			}
 		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.TupleType), tupSlot)
-		return r
-
-	case *ir.ExprConstructVector:
-		vecSlot := g.allocaEntry(g.llvmType(v.VecType), 8)
-		g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(v.VecType), vecSlot)
-		if len(v.Elems) > 0 {
-			resFn := "ll_vec_reserve__" + v.VecType.Mangled()
-			g.declareHelper(resFn, "void", "ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, i64 %d)", resFn, vecSlot, len(v.Elems))
-			pushFn := "ll_vec_push_p__" + v.VecType.Mangled()
-			g.declareHelper(pushFn, "void", "ptr, ptr")
-			for _, el := range v.Elems {
-				elAddr := g.emitLValueAddr(el)
-				g.indentLine(1, "call void @%s(ptr %s, ptr %s)", pushFn, vecSlot, elAddr)
-			}
-		}
-		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.VecType), vecSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.TupleType), tupSlot, tupAlign)
 		return r
 
 	case *ir.ExprConstructClosure:
-		entryFn := v.EntryFn
-		if strings.HasSuffix(entryFn, "_entry") {
-			base := strings.TrimSuffix(entryFn, "_entry")
-			if g.funcSet[base] {
-				entryFn = base
-			}
-		}
+		entryFn := g.resolveLLVMFnEntry(v.EntryFn)
 		if entryFn != "" && !g.funcSet[entryFn] {
 			g.declareHelper(entryFn, "void", "...")
 		}
@@ -2497,7 +2492,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			g.declareHelper(v.DropFn, "void", "ptr")
 		}
 		if !v.FuncType.Closure {
-			return "@" + entryFn
+			return llvmGlobalRef(entryFn)
 		}
 
 		closSlot := g.allocaEntry("%struct.ll_closure", 8)
@@ -2539,24 +2534,30 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 
 	case *ir.ExprWrapOptional:
 		if v.OptType.IsBoxed() {
+			if v.Borrowed {
+				return g.emitLValueAddr(v.Value)
+			}
 			st := v.OptType.Elem.(*types.Struct)
 			sz := g.typeSize(st)
+			stAl := g.typeAlign(st)
 			allocReg := g.newReg()
 			g.indentLine(1, "%s = call ptr @ll_alloc(i64 %d)", allocReg, sz)
 			val := g.emitExpr(v.Value)
-			g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(st), val, allocReg)
+			g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(st), val, allocReg, stAl)
 			return allocReg
 		}
-		optSlot := g.allocaEntry(g.llvmType(v.OptType), 8)
+		optAl := g.typeAlign(v.OptType)
+		valAl := g.typeAlign(v.Value.Type())
+		optSlot := g.allocaEntry(g.llvmType(v.OptType), optAl)
 		pHas := g.newReg()
 		pVal := g.newReg()
 		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHas, g.llvmType(v.OptType), optSlot)
 		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pVal, g.llvmType(v.OptType), optSlot)
 		g.indentLine(1, "store i1 true, ptr %s, align 1", pHas)
 		val := g.emitExpr(v.Value)
-		g.indentLine(1, "store %s %s, ptr %s, align 8", g.llvmType(v.Value.Type()), val, pVal)
+		g.indentLine(1, "store %s %s, ptr %s, align %d", g.llvmType(v.Value.Type()), val, pVal, valAl)
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.OptType), optSlot)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.OptType), optSlot, optAl)
 		return r
 
 	case *ir.ExprOptionalHasValue:
@@ -2577,14 +2578,18 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.IsBoxed {
 			ptrVal := g.emitExpr(v.Opt)
 			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.ElemType), ptrVal)
+			g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.ElemType), ptrVal, g.typeAlign(v.ElemType))
 			return r
 		}
 		optAddr := g.emitLValueAddr(v.Opt)
 		pVal := g.newReg()
 		g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pVal, g.llvmType(v.Opt.Type()), optAddr)
+		valAl := g.typeAlign(v.ElemType)
+		if g.isPackedLValue(v.Opt) {
+			valAl = 1
+		}
 		r := g.newReg()
-		g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(v.ElemType), pVal)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", r, g.llvmType(v.ElemType), pVal, valAl)
 		return r
 
 	case *ir.ExprOptionalValuePtr:
@@ -2669,7 +2674,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.Count != nil {
 			cntVal := g.emitExpr(v.Count)
 			mulReg := g.newReg()
-			g.indentLine(1, "%s = mul i64 %s, %d", mulReg, cntVal, sz)
+			g.indentLine(1, "%s = call i64 @ll_alloc_size(i64 %s, i64 %d)", mulReg, cntVal, sz)
 			totBytes = mulReg
 		}
 		fnName := "ll_alloc"
@@ -2692,7 +2697,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		if v.Count != nil {
 			cntVal := g.emitExpr(v.Count)
 			mulReg := g.newReg()
-			g.indentLine(1, "%s = mul i64 %s, %d", mulReg, cntVal, sz)
+			g.indentLine(1, "%s = call i64 @ll_alloc_size(i64 %s, i64 %d)", mulReg, cntVal, sz)
 			totBytes = mulReg
 		}
 		r := g.newReg()
@@ -2740,10 +2745,8 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			return r
 		}
 		srcAddr := g.emitLValueAddr(v.Val)
-		fn := "ll_tostr_p__" + v.ValType.Mangled()
-		g.declareHelper(fn, "void", "ptr, ptr")
 		resSlot := g.allocaEntry("%struct.ll_string", 8)
-		g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, resSlot, srcAddr)
+		g.emitValueToStrInline(resSlot, srcAddr, v.ValType)
 		r := g.newReg()
 		g.indentLine(1, "%s = load %%struct.ll_string, ptr %s, align 8", r, resSlot)
 		return r
@@ -2781,25 +2784,12 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		}
 		leftAddr := g.emitLValueAddr(v.Left)
 		rightAddr := g.emitLValueAddr(v.Right)
-		fn := "ll_eq_p__" + v.ValType.Mangled()
-		g.declareHelper(fn, "i1", "ptr, ptr")
-		r := g.newReg()
-		g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, fn, leftAddr, rightAddr)
-		return r
+		return g.emitValueEqInline(leftAddr, rightAddr, v.ValType)
 
 	case *ir.ExprCmp:
 		leftAddr := g.emitLValueAddr(v.Left)
 		rightAddr := g.emitLValueAddr(v.Right)
-		if v.ValType != nil && v.ValType.Equals(types.TypeString) {
-			r := g.newReg()
-			g.indentLine(1, "%s = call i64 @ll_str_cmp_p(ptr %s, ptr %s)", r, leftAddr, rightAddr)
-			return r
-		}
-		fn := "ll_cmp_p__" + v.ValType.Mangled()
-		g.declareHelper(fn, "i64", "ptr, ptr")
-		r := g.newReg()
-		g.indentLine(1, "%s = call i64 @%s(ptr %s, ptr %s)", r, fn, leftAddr, rightAddr)
-		return r
+		return g.emitValueCmpInline(leftAddr, rightAddr, v.ValType)
 
 	case *ir.ExprHash:
 		if v.ValType != nil && v.ValType.Equals(types.TypeString) {
@@ -2825,20 +2815,8 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			g.indentLine(1, "%s = call i64 @ll_hash_mix64(i64 %s)", r, i)
 			return r
 		}
-		val := g.emitExpr(v.Val)
-		fn := ir.HashFnName(v.ValType)
-		g.declareHelper(fn, "i64", g.llvmType(v.ValType))
-		r := g.newReg()
-		g.indentLine(1, "%s = call i64 @%s(%s %s)", r, fn, g.llvmType(v.ValType), val)
-		return r
-
-	case *ir.ExprVecPush:
-		vecAddr := g.emitExpr(v.VecPtr)
-		itemAddr := g.emitLValueAddr(v.Item)
-		fn := "ll_vec_push_p__" + v.VecType.Mangled()
-		g.declareHelper(fn, "void", "ptr, ptr")
-		g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, vecAddr, itemAddr)
-		return "void"
+		addr := g.emitLValueAddr(v.Val)
+		return g.emitValueHashInline(addr, v.ValType)
 
 	default:
 		return "0"
@@ -2849,11 +2827,38 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 // Operation Emitters (Binary, Unary, Cast, Call)
 // -----------------------------------------------------------------------------
 
-func (g *llvmEmitter) isIntegerType(t types.Type) bool {
-	if prim := types.UnderlyingPrimitive(t); prim != nil {
-		return prim.IsInteger()
+// taggedEnumPayloadLayout returns the alignment and size of a tagged enum's payload union,
+// laid out like the C11 backend's `struct { int32_t tag; union { ... } data; }`: the
+// largest payload alignment (capped at 8) and the largest payload size rounded up to it.
+func (g *llvmEmitter) taggedEnumPayloadLayout(en *types.Enum) (align, size int) {
+	align = 1
+	for _, vr := range en.Variants {
+		if vr.Kind != types.VariantTuple || vr.Payload == nil {
+			continue
+		}
+		align = max(align, g.typeAlign(vr.Payload))
+		size = max(size, g.typeSize(vr.Payload))
 	}
-	return false
+	align = min(align, 8)
+	return align, alignUp(size, align)
+}
+
+// taggedEnumPayloadLLVMType is the payload field of a tagged enum's struct type: an array of
+// payload-aligned integers covering the union (empty when no variant carries a payload, so
+// field 1 still exists for GEPs).
+func (g *llvmEmitter) taggedEnumPayloadLLVMType(en *types.Enum) string {
+	align, size := g.taggedEnumPayloadLayout(en)
+	if size == 0 {
+		return "[0 x i8]"
+	}
+	return fmt.Sprintf("[%d x i%d]", size/align, align*8)
+}
+
+func alignUp(n, a int) int {
+	if a <= 1 {
+		return n
+	}
+	return (n + a - 1) / a * a
 }
 
 func (g *llvmEmitter) isFloat(t types.Type) bool {
@@ -2864,8 +2869,14 @@ func (g *llvmEmitter) isFloat(t types.Type) bool {
 }
 
 func (g *llvmEmitter) isUnsigned(t types.Type) bool {
+	// An untagged enum takes its signedness from its declared underlying
+	// integer type (`enum u8 [...]`), so ordering and widening casts on
+	// it must use unsigned predicates and zext.
+	if en, ok := types.UnwrapDistinct(t).(*types.Enum); ok && !en.IsTagged {
+		return en.Underlying != nil && g.isUnsigned(en.Underlying)
+	}
 	if prim := types.UnderlyingPrimitive(t); prim != nil {
-		return prim.IsUnsignedInt()
+		return prim.IsUnsignedInt() || prim.Kind == types.PrimBool || prim.Kind == types.PrimChar
 	}
 	return false
 }
@@ -2962,7 +2973,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 	switch op {
 	case token.Plus:
 		if isFloat {
-			g.indentLine(1, "%s = fadd %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fadd %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = add %s %s, %s", r, tyStr, lVal, rVal)
 		}
@@ -2970,7 +2981,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 
 	case token.Minus:
 		if isFloat {
-			g.indentLine(1, "%s = fsub %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fsub %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = sub %s %s, %s", r, tyStr, lVal, rVal)
 		}
@@ -2978,7 +2989,7 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 
 	case token.Star:
 		if isFloat {
-			g.indentLine(1, "%s = fmul %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fmul %s%s %s, %s", r, g.fpFlags(), tyStr, lVal, rVal)
 		} else {
 			g.indentLine(1, "%s = mul %s %s, %s", r, tyStr, lVal, rVal)
 		}
@@ -3037,6 +3048,10 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 		return r
 
 	case token.Percent:
+		if isFloat {
+			g.indentLine(1, "%s = frem %s %s, %s", r, tyStr, lVal, rVal)
+			return r
+		}
 		fileVal := "null"
 		if file != "" {
 			fileVal = g.internString(file).symbol
@@ -3156,30 +3171,17 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 		} else if g.isScalar(t) {
 			g.indentLine(1, "%s = icmp eq %s %s, %s", r, tyStr, lVal, rVal)
 		} else {
-			slotL := g.allocaEntry(tyStr, g.typeAlign(t))
-			g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, lVal, slotL, g.typeAlign(t))
-			slotR := g.allocaEntry(tyStr, g.typeAlign(t))
-			g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, rVal, slotR, g.typeAlign(t))
-			fn := "ll_eq_p__" + t.Mangled()
-			g.declareHelper(fn, "i1", "ptr, ptr")
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, fn, slotL, slotR)
+			return g.emitValueEqByVal(lVal, rVal, t)
 		}
 		return r
 
 	case token.Neq:
 		if isFloat {
-			g.indentLine(1, "%s = fcmp one %s %s, %s", r, tyStr, lVal, rVal)
+			g.indentLine(1, "%s = fcmp une %s %s, %s", r, tyStr, lVal, rVal)
 		} else if g.isScalar(t) {
 			g.indentLine(1, "%s = icmp ne %s %s, %s", r, tyStr, lVal, rVal)
 		} else {
-			slotL := g.allocaEntry(tyStr, g.typeAlign(t))
-			g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, lVal, slotL, g.typeAlign(t))
-			slotR := g.allocaEntry(tyStr, g.typeAlign(t))
-			g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, rVal, slotR, g.typeAlign(t))
-			fn := "ll_eq_p__" + t.Mangled()
-			g.declareHelper(fn, "i1", "ptr, ptr")
-			eqReg := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", eqReg, fn, slotL, slotR)
+			eqReg := g.emitValueEqByVal(lVal, rVal, t)
 			g.indentLine(1, "%s = xor i1 %s, true", r, eqReg)
 		}
 		return r
@@ -3280,6 +3282,16 @@ func (g *llvmEmitter) emitCastOp(val string, from, to types.Type) string {
 	if fromIsPtr && toIsPtr {
 		return val
 	}
+	if toTyStr == "i1" {
+		if fromIsPtr {
+			g.indentLine(1, "%s = icmp ne ptr %s, null", r, val)
+		} else if g.isFloat(from) {
+			g.indentLine(1, "%s = fcmp une %s %s, 0.0", r, fromTyStr, val)
+		} else {
+			g.indentLine(1, "%s = icmp ne %s %s, 0", r, fromTyStr, val)
+		}
+		return r
+	}
 	if fromIsPtr && !toIsPtr {
 		g.indentLine(1, "%s = ptrtoint ptr %s to %s", r, val, toTyStr)
 		return r
@@ -3294,6 +3306,15 @@ func (g *llvmEmitter) emitCastOp(val string, from, to types.Type) string {
 
 	fromIsFloat := g.isFloat(from)
 	toIsFloat := g.isFloat(to)
+
+	if fromTyStr == "i1" {
+		if toIsFloat {
+			g.indentLine(1, "%s = uitofp i1 %s to %s", r, val, toTyStr)
+		} else {
+			g.indentLine(1, "%s = zext i1 %s to %s", r, val, toTyStr)
+		}
+		return r
+	}
 
 	if fromIsFloat && toIsFloat {
 		if fromSize < toSize {
@@ -3427,50 +3448,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.isTerminated = true
 			return "void"
 		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_slice_view__") && len(call.Args) >= 3 {
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_slice_view__")
-			wrapper := "ll_vec_slice_view_p__" + mangled
-			vecAddr := g.emitLValueAddr(call.Args[0])
-			loVal := g.emitExpr(call.Args[1])
-			hiVal := g.emitExpr(call.Args[2])
-			checkVal := "1"
-			fileVal := "null"
-			lineVal := "0"
-			if len(call.Args) >= 6 {
-				checkVal = g.emitExpr(call.Args[3])
-				fileVal = g.emitExpr(call.Args[4])
-				lineVal = g.emitExpr(call.Args[5])
-			}
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, i64, i64, i32, ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, i64 %s, i64 %s, i32 %s, ptr %s, i64 %s)",
-				wrapper, resSlot, vecAddr, loVal, hiVal, checkVal, fileVal, lineVal)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_slice_owned__") && len(call.Args) >= 3 {
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_slice_owned__")
-			wrapper := "ll_vec_slice_owned_p__" + mangled
-			vecAddr := g.emitLValueAddr(call.Args[0])
-			loVal := g.emitExpr(call.Args[1])
-			hiVal := g.emitExpr(call.Args[2])
-			checkVal := "1"
-			fileVal := "null"
-			lineVal := "0"
-			if len(call.Args) >= 6 {
-				checkVal = g.emitExpr(call.Args[3])
-				fileVal = g.emitExpr(call.Args[4])
-				lineVal = g.emitExpr(call.Args[5])
-			}
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, i64, i64, i32, ptr, i64")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, i64 %s, i64 %s, i32 %s, ptr %s, i64 %s)",
-				wrapper, resSlot, vecAddr, loVal, hiVal, checkVal, fileVal, lineVal)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
 		if fnRef.Name == "ll_assert" && len(call.Args) >= 4 {
 			condVal := g.emitExpr(call.Args[0])
 			msgAddr := g.emitLValueAddr(call.Args[1])
@@ -3497,99 +3474,6 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.indentLine(1, "%s = select i1 %s, ptr %s, ptr %s", r, isNull, emptySym, rawPtr)
 			return r
 		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_push__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			itemAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_push__")
-			wrapper := "ll_vec_push_p__" + mangled
-			g.declareHelper(wrapper, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", wrapper, vecAddr, itemAddr)
-			return "void"
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_get__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			idxVal := g.emitExpr(call.Args[1])
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			optTy, _ := call.Typ.(*types.Optional)
-			elemTy := optTy.Elem
-
-			pLen := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 1", pLen, vecAddr)
-			lenVal := g.newReg()
-			g.indentLine(1, "%s = load i64, ptr %s, align 8", lenVal, pLen)
-
-			cond1 := g.newReg()
-			g.indentLine(1, "%s = icmp sge i64 %s, 0", cond1, idxVal)
-			cond2 := g.newReg()
-			g.indentLine(1, "%s = icmp slt i64 %s, %s", cond2, idxVal, lenVal)
-			inBounds := g.newReg()
-			g.indentLine(1, "%s = and i1 %s, %s", inBounds, cond1, cond2)
-
-			lIn := g.newBlockLabel("vec_get.in")
-			lOut := g.newBlockLabel("vec_get.out")
-			lCont := g.newBlockLabel("vec_get.cont")
-			g.indentLine(1, "br i1 %s, label %%%s, label %%%s", inBounds, lIn, lOut)
-			g.isTerminated = true
-
-			// In bounds:
-			g.emitLabel(lIn)
-			if optTy.IsBoxed() {
-				sz := g.typeSize(elemTy)
-				allocReg := g.newReg()
-				g.indentLine(1, "%s = call ptr @ll_alloc(i64 %d)", allocReg, sz)
-				pData := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 0", pData, vecAddr)
-				dataVal := g.newReg()
-				g.indentLine(1, "%s = load ptr, ptr %s, align 8", dataVal, pData)
-				pElem := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s", pElem, g.llvmType(elemTy), dataVal, idxVal)
-				g.emitCopyVal(allocReg, pElem, elemTy)
-				g.indentLine(1, "store ptr %s, ptr %s, align 8", allocReg, resSlot)
-			} else {
-				pHas := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 0", pHas, g.llvmType(call.Typ), resSlot)
-				g.indentLine(1, "store i1 true, ptr %s, align 1", pHas)
-
-				pData := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i32 0, i32 0", pData, vecAddr)
-				dataVal := g.newReg()
-				g.indentLine(1, "%s = load ptr, ptr %s, align 8", dataVal, pData)
-				pElem := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s", pElem, g.llvmType(elemTy), dataVal, idxVal)
-
-				pDest := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i32 0, i32 1", pDest, g.llvmType(call.Typ), resSlot)
-				g.emitCopyVal(pDest, pElem, elemTy)
-			}
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-
-			// Out of bounds:
-			g.emitLabel(lOut)
-			if optTy.IsBoxed() {
-				g.indentLine(1, "store ptr null, ptr %s, align 8", resSlot)
-			} else {
-				g.indentLine(1, "store %s zeroinitializer, ptr %s, align 8", g.llvmType(call.Typ), resSlot)
-			}
-			g.indentLine(1, "br label %%%s", lCont)
-			g.isTerminated = true
-
-			// Continuation:
-			g.emitLabel(lCont)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_contains__") && len(call.Args) == 2 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			itemAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_contains__")
-			wrapper := "ll_vec_contains_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, vecAddr, itemAddr)
-			return r
-		}
 		if strings.HasPrefix(fnRef.Name, "ll_arr_contains__") && len(call.Args) == 2 {
 			arrAddr := g.emitLValueAddr(call.Args[0])
 			itemAddr := g.emitLValueAddr(call.Args[1])
@@ -3600,131 +3484,96 @@ func (g *llvmEmitter) emitCall(call *ir.ExprCall) string {
 			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, arrAddr, itemAddr)
 			return r
 		}
-		if strings.HasPrefix(fnRef.Name, "ll_vec_pop__") && len(call.Args) == 1 {
-			vecAddr := g.emitAsPtr(call.Args[0])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_vec_pop__")
-			wrapper := "ll_vec_pop_p__" + mangled
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s)", wrapper, resSlot, vecAddr)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_set_insert__") && len(call.Args) == 2 {
-			setAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_set_insert__")
-			wrapper := "ll_set_insert_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, setAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_set_has__") && len(call.Args) == 2 {
-			setAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_set_has__")
-			wrapper := "ll_set_has_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, setAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_set_remove__") && len(call.Args) == 2 {
-			setAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_set_remove__")
-			wrapper := "ll_set_remove_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, setAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_insert__") && len(call.Args) == 3 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			valAddr := g.emitLValueAddr(call.Args[2])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_insert__")
-			wrapper := "ll_map_insert_p__" + mangled
-			g.declareHelper(wrapper, "void", "ptr, ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, ptr %s)", wrapper, mapAddr, keyAddr, valAddr)
-			return "void"
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_get__") && len(call.Args) == 2 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_get__")
-			wrapper := "ll_map_get_p__" + mangled
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, ptr %s)", wrapper, resSlot, mapAddr, keyAddr)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_has__") && len(call.Args) == 2 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_has__")
-			wrapper := "ll_map_has_p__" + mangled
-			g.declareHelper(wrapper, "i1", "ptr, ptr")
-			r := g.newReg()
-			g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, wrapper, mapAddr, keyAddr)
-			return r
-		}
-		if strings.HasPrefix(fnRef.Name, "ll_map_remove__") && len(call.Args) == 2 {
-			mapAddr := g.emitAsPtr(call.Args[0])
-			keyAddr := g.emitLValueAddr(call.Args[1])
-			mangled := strings.TrimPrefix(fnRef.Name, "ll_map_remove__")
-			wrapper := "ll_map_remove_p__" + mangled
-			resSlot := g.allocaEntry(g.llvmType(call.Typ), 8)
-			g.declareHelper(wrapper, "void", "ptr, ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %s, ptr %s, ptr %s)", wrapper, resSlot, mapAddr, keyAddr)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %s, ptr %s, align 8", r, g.llvmType(call.Typ), resSlot)
-			return r
-		}
 	}
 
 	// Function call (static or indirect)
 	retTyStr := g.llvmType(call.Typ)
 	var argTys []string
 	var typedArgs []string
-	for _, a := range call.Args {
+	// A C callee expects narrow integer and bool arguments (and returns) extended to 32 bits
+	// by the C ABI: mark them zeroext/signext like the extern's declaration.
+	var externSig *types.Func
+	if fnRef, ok := call.Callee.(*ir.ExprFuncRef); ok {
+		externSig = g.externSigs[fnRef.Name]
+	}
+	for i, a := range call.Args {
 		aTy := g.exprLLVMType(a)
 		aVal := g.emitExpr(a)
 		argTys = append(argTys, aTy)
-		typedArgs = append(typedArgs, fmt.Sprintf("%s %s", aTy, aVal))
+		attr := ""
+		if externSig != nil && i < len(externSig.Params) && externSig.Params[i].Mode != types.ModeMut {
+			attr = cExtAttr(externSig.Params[i].Type)
+		}
+		typedArgs = append(typedArgs, fmt.Sprintf("%s%s %s", aTy, attr, aVal))
 	}
 	callSig := retTyStr + "(" + strings.Join(argTys, ", ") + ")"
+	retAttr := ""
+	if externSig != nil {
+		if a := cExtAttr(externSig.Ret); a != "" {
+			retAttr = a[1:] + " "
+		}
+	}
 
 	calleeSymbol := ""
+	variadicSigParams := ""
 	if fnRef, ok := call.Callee.(*ir.ExprFuncRef); ok {
 		calleeSymbol = llvmGlobalRef(fnRef.Name)
 		if !g.funcSet[fnRef.Name] && !g.declaredFns[fnRef.Name] {
 			g.declareHelper(fnRef.Name, retTyStr, strings.Join(argTys, ", "))
 		} else if declSig, isExtDecl := g.declaredSigs[fnRef.Name]; isExtDecl && declSig != "" && declSig != callSig {
-			bc := g.newReg()
-			g.indentLine(1, "%s = bitcast ptr %s to ptr", bc, calleeSymbol)
-			calleeSymbol = bc
+			if strings.HasSuffix(declSig, ", ...)") {
+				if open := strings.IndexByte(declSig, '('); open > 0 && declSig[:open] == retTyStr {
+					variadicSigParams = declSig[open:]
+				}
+			}
+			if variadicSigParams == "" {
+				bc := g.newReg()
+				g.indentLine(1, "%s = bitcast ptr %s to ptr", bc, calleeSymbol)
+				calleeSymbol = bc
+			}
 		}
 	} else {
 		calleeSymbol = g.emitExpr(call.Callee)
 	}
 
 	if retTyStr == "void" {
-		g.indentLine(1, "call void %s(%s)", calleeSymbol, strings.Join(typedArgs, ", "))
+		if variadicSigParams != "" {
+			g.indentLine(1, "call void %s %s(%s)", variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
+		} else {
+			g.indentLine(1, "call void %s(%s)", calleeSymbol, strings.Join(typedArgs, ", "))
+		}
 		return "void"
 	}
 	r := g.newReg()
-	g.indentLine(1, "%s = call %s %s(%s)", r, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
+	if variadicSigParams != "" {
+		g.indentLine(1, "%s = call %s%s %s %s(%s)", r, retAttr, retTyStr, variadicSigParams, calleeSymbol, strings.Join(typedArgs, ", "))
+	} else {
+		g.indentLine(1, "%s = call %s%s %s(%s)", r, retAttr, retTyStr, calleeSymbol, strings.Join(typedArgs, ", "))
+	}
 	return r
 }
 
-func isFuncRef(e ir.Expr) bool {
-	_, ok := e.(*ir.ExprFuncRef)
-	return ok
+// cExtAttr is the C ABI extension attribute (with a leading space) for a narrow integer or
+// bool parameter or return of an extern C function: clang extends them to 32 bits at the
+// call boundary, so LLVM must know which way.
+func cExtAttr(t types.Type) string {
+	prim := types.UnderlyingPrimitive(t)
+	if en, ok := types.UnwrapDistinct(t).(*types.Enum); ok && !en.IsTagged && en.Underlying != nil {
+		prim = types.UnderlyingPrimitive(en.Underlying)
+	}
+	if prim == nil {
+		return ""
+	}
+	if prim.Kind == types.PrimBool {
+		return " zeroext"
+	}
+	if prim.IsInteger() && prim.BitWidth() < 32 {
+		if prim.IsUnsignedInt() {
+			return " zeroext"
+		}
+		return " signext"
+	}
+	return ""
 }
 
 func (g *llvmEmitter) emitStaticThunks() {
@@ -3837,12 +3686,12 @@ func (g *llvmEmitter) emitVTables() {
 		if CanCopyType(g.prog, vt.Concrete) {
 			sz := g.typeSize(vt.Concrete)
 			g.indentLine(1, "%%nb = call ptr @ll_alloc(i64 %d)", sz)
-			copyP := "ll_copy_p__" + vt.Concrete.Mangled()
-			g.declareHelper(copyP, "void", "ptr, ptr")
-			g.indentLine(1, "call void @%s(ptr %%nb, ptr %%_data.param)", copyP)
+			g.emitValueCopyInline("%nb", "%_data.param", vt.Concrete)
 			g.indentRaw(1, "ret ptr %nb")
 		} else {
-			g.indentLine(1, "call void @ll_panic_cstr(ptr null, ptr null, i32 0)")
+			msg := g.internString("boxed interface concrete value does not support .copy()").symbol
+			file := g.internString("<vtable>").symbol
+			g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr %s, i32 0)", msg, file)
 			g.indentLine(1, "unreachable")
 		}
 		g.line("}")
@@ -3883,12 +3732,6 @@ func (g *llvmEmitter) emitVTables() {
 				g.line("")
 			}
 
-			if vec, isVec := vt.Concrete.(*types.Vector); isVec {
-				if im.Name == "contains" {
-					emitPtrContains("ll_vec_contains_p__"+vec.Mangled(), vec.Elem)
-					continue
-				}
-			}
 			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
 				if im.Name == "len" {
 					g.indentLine(1, "ret i64 %d", arr.Size)
@@ -3907,12 +3750,6 @@ func (g *llvmEmitter) emitVTables() {
 				}
 				if im.Name == "contains" {
 					emitPtrContains("ll_arr_contains_p__"+arr.Mangled(), arr.Elem)
-					continue
-				}
-			}
-			if setTy, isSet := vt.Concrete.(*types.Set); isSet {
-				if im.Name == "contains" {
-					emitPtrContains("ll_set_has_p__"+setTy.Mangled(), setTy.Elem)
 					continue
 				}
 			}
@@ -3947,29 +3784,6 @@ func (g *llvmEmitter) emitVTables() {
 					continue
 				}
 			}
-			if mp, isMp := vt.Concrete.(*types.Map); isMp {
-				if im.Name == "len" {
-					g.indentLine(1, "%%lenPtr = getelementptr inbounds %s, ptr %%_self.param, i32 0, i32 5", cTy)
-					g.indentRaw(1, "%lenVal = load i64, ptr %lenPtr, align 8")
-					g.indentRaw(1, "ret i64 %lenVal")
-					g.line("}")
-					g.line("")
-					continue
-				}
-				if im.Name == "get" {
-					g.indentLine(1, "%%selfVal = load %s, ptr %%_self.param, align 8", cTy)
-					keyTy := g.llvmType(mp.Key)
-					g.indentLine(1, "%%res = call %s @ll_map_get__%s(%s %%selfVal, %s %%_p0.param)", retTy, mp.Mangled(), cTy, keyTy)
-					g.indentLine(1, "ret %s %%res", retTy)
-					g.line("}")
-					g.line("")
-					continue
-				}
-				if im.Name == "has" || im.Name == "contains" {
-					emitPtrContains("ll_map_has_p__"+mp.Mangled(), mp.Key)
-					continue
-				}
-			}
 
 			fi := vt.Methods[idx]
 			targetFn := ""
@@ -3986,6 +3800,13 @@ func (g *llvmEmitter) emitVTables() {
 					recvArg = fmt.Sprintf("%s %%selfVal", cTy)
 				}
 				allArgs := append([]string{recvArg}, callArgs...)
+				if fi.TrackCaller {
+					// See vtableCallerFile: no call site is available through dynamic dispatch.
+					entry := g.internString(vtableCallerFile)
+					allArgs = append(allArgs,
+						fmt.Sprintf("%%struct.ll_string { ptr %s, i64 %d, i64 0 }", entry.symbol, len(vtableCallerFile)),
+						"i64 0", "i64 0")
+				}
 				if im.Ret.Equals(types.TypeVoid) {
 					g.indentLine(1, "call void @%s(%s)", targetFn, strings.Join(allArgs, ", "))
 					g.indentLine(1, "ret void")
@@ -3995,17 +3816,11 @@ func (g *llvmEmitter) emitVTables() {
 				}
 			} else if im.Name == "to_string" {
 				g.indentRaw(1, "%_tostr_res = alloca %struct.ll_string, align 8")
-				toStrP := "ll_tostr_p__" + vt.Concrete.Mangled()
-				g.declareHelper(toStrP, "void", "ptr, ptr")
-				g.indentLine(1, "call void @%s(ptr %%_tostr_res, ptr %%_self.param)", toStrP)
+				g.emitValueToStrInline("%_tostr_res", "%_self.param", vt.Concrete)
 				g.indentRaw(1, "%res = load %struct.ll_string, ptr %_tostr_res, align 8")
 				g.indentRaw(1, "ret %struct.ll_string %res")
 			} else {
-				if retTy == "void" {
-					g.indentLine(1, "ret void")
-				} else {
-					g.indentLine(1, "ret %s zeroinitializer", retTy)
-				}
+				panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
 			}
 			g.line("}")
 			g.line("")
@@ -4047,6 +3862,9 @@ func (g *llvmEmitter) emitMain() {
 	var initSB strings.Builder
 	initSB.WriteString("    store i32 %argc, ptr @ll_rt_argc, align 4\n")
 	initSB.WriteString("    store ptr %argv, ptr @ll_rt_argv, align 8\n")
+	if targetInfoForProg(g.prog).IsUnix {
+		initSB.WriteString("    call void @ll_install_signal_handlers()\n")
+	}
 
 	// 2. Initialize top-level `bind` constants in declaration order. Each global's initializer
 	// is lowered separately, so its temporaries' names can repeat across globals; prefix them
@@ -4058,8 +3876,17 @@ func (g *llvmEmitter) emitMain() {
 		for _, loc := range gl.Locals {
 			slot := fmt.Sprintf("%%g%d.%s.slot", gi, loc.CName)
 			g.localSlots[loc] = slot
-			headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align 8\n", slot, g.llvmType(loc.Type)))
-			initSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align 8\n", g.llvmType(loc.Type), slot))
+			locTy := g.llvmType(loc.Type)
+			locAlign := 8
+			if loc.IsMutPtr {
+				locTy = "ptr"
+			} else if a := g.typeAlign(loc.Type); a > 0 {
+				locAlign = a
+			}
+			headerSB.WriteString(fmt.Sprintf("    %s = alloca %s, align %d\n", slot, locTy, locAlign))
+			if !loc.NoZeroInit {
+				initSB.WriteString(fmt.Sprintf("    store %s zeroinitializer, ptr %s, align %d\n", locTy, slot, locAlign))
+			}
 			if loc.MovedFlag != "" {
 				flagSlot := fmt.Sprintf("%%g%d.%s.slot", gi, loc.MovedFlag)
 				g.movedSlots[loc.MovedFlag] = flagSlot
@@ -4091,7 +3918,7 @@ func (g *llvmEmitter) emitMain() {
 		}
 		if gl.InitExpr != nil {
 			initVal := g.emitExpr(gl.InitExpr)
-			g.indentLine(1, "store %s %s, ptr @%s, align 8", g.llvmType(gl.Type), initVal, gl.CName)
+			g.emitStoreAligned("@"+gl.CName, initVal, gl.Type, g.typeAlign(gl.Type))
 		}
 	}
 

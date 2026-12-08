@@ -13,121 +13,121 @@ import "std/time"
 // ============================================================================
 
 // HTTP 100 Continue.
-bind STATUS_CONTINUE = 100
+const STATUS_CONTINUE = 100
 
 // HTTP 101 Switching Protocols.
-bind STATUS_SWITCHING_PROTOCOLS = 101
+const STATUS_SWITCHING_PROTOCOLS = 101
 
 // HTTP 200 OK.
-bind STATUS_OK = 200
+const STATUS_OK = 200
 
 // HTTP 201 Created.
-bind STATUS_CREATED = 201
+const STATUS_CREATED = 201
 
 // HTTP 202 Accepted.
-bind STATUS_ACCEPTED = 202
+const STATUS_ACCEPTED = 202
 
 // HTTP 203 Non-Authoritative Information.
-bind STATUS_NON_AUTHORITATIVE_INFO = 203
+const STATUS_NON_AUTHORITATIVE_INFO = 203
 
 // HTTP 204 No Content.
-bind STATUS_NO_CONTENT = 204
+const STATUS_NO_CONTENT = 204
 
 // HTTP 205 Reset Content.
-bind STATUS_RESET_CONTENT = 205
+const STATUS_RESET_CONTENT = 205
 
 // HTTP 206 Partial Content.
-bind STATUS_PARTIAL_CONTENT = 206
+const STATUS_PARTIAL_CONTENT = 206
 
 // HTTP 300 Multiple Choices.
-bind STATUS_MULTIPLE_CHOICES = 300
+const STATUS_MULTIPLE_CHOICES = 300
 
 // HTTP 301 Moved Permanently.
-bind STATUS_MOVED_PERMANENTLY = 301
+const STATUS_MOVED_PERMANENTLY = 301
 
 // HTTP 302 Found.
-bind STATUS_FOUND = 302
+const STATUS_FOUND = 302
 
 // HTTP 303 See Other.
-bind STATUS_SEE_OTHER = 303
+const STATUS_SEE_OTHER = 303
 
 // HTTP 304 Not Modified.
-bind STATUS_NOT_MODIFIED = 304
+const STATUS_NOT_MODIFIED = 304
 
 // HTTP 307 Temporary Redirect.
-bind STATUS_TEMPORARY_REDIRECT = 307
+const STATUS_TEMPORARY_REDIRECT = 307
 
 // HTTP 308 Permanent Redirect.
-bind STATUS_PERMANENT_REDIRECT = 308
+const STATUS_PERMANENT_REDIRECT = 308
 
 // HTTP 400 Bad Request.
-bind STATUS_BAD_REQUEST = 400
+const STATUS_BAD_REQUEST = 400
 
 // HTTP 401 Unauthorized.
-bind STATUS_UNAUTHORIZED = 401
+const STATUS_UNAUTHORIZED = 401
 
 // HTTP 402 Payment Required.
-bind STATUS_PAYMENT_REQUIRED = 402
+const STATUS_PAYMENT_REQUIRED = 402
 
 // HTTP 403 Forbidden.
-bind STATUS_FORBIDDEN = 403
+const STATUS_FORBIDDEN = 403
 
 // HTTP 404 Not Found.
-bind STATUS_NOT_FOUND = 404
+const STATUS_NOT_FOUND = 404
 
 // HTTP 405 Method Not Allowed.
-bind STATUS_METHOD_NOT_ALLOWED = 405
+const STATUS_METHOD_NOT_ALLOWED = 405
 
 // HTTP 406 Not Acceptable.
-bind STATUS_NOT_ACCEPTABLE = 406
+const STATUS_NOT_ACCEPTABLE = 406
 
 // HTTP 407 Proxy Authentication Required.
-bind STATUS_PROXY_AUTH_REQUIRED = 407
+const STATUS_PROXY_AUTH_REQUIRED = 407
 
 // HTTP 408 Request Timeout.
-bind STATUS_REQUEST_TIMEOUT = 408
+const STATUS_REQUEST_TIMEOUT = 408
 
 // HTTP 409 Conflict.
-bind STATUS_CONFLICT = 409
+const STATUS_CONFLICT = 409
 
 // HTTP 410 Gone.
-bind STATUS_GONE = 410
+const STATUS_GONE = 410
 
 // HTTP 411 Length Required.
-bind STATUS_LENGTH_REQUIRED = 411
+const STATUS_LENGTH_REQUIRED = 411
 
 // HTTP 413 Payload Too Large.
-bind STATUS_PAYLOAD_TOO_LARGE = 413
+const STATUS_PAYLOAD_TOO_LARGE = 413
 
 // HTTP 414 URI Too Long.
-bind STATUS_URI_TOO_LONG = 414
+const STATUS_URI_TOO_LONG = 414
 
 // HTTP 415 Unsupported Media Type.
-bind STATUS_UNSUPPORTED_MEDIA_TYPE = 415
+const STATUS_UNSUPPORTED_MEDIA_TYPE = 415
 
 // HTTP 429 Too Many Requests.
-bind STATUS_TOO_MANY_REQUESTS = 429
+const STATUS_TOO_MANY_REQUESTS = 429
 
 // HTTP 500 Internal Server Error.
-bind STATUS_INTERNAL_SERVER_ERROR = 500
+const STATUS_INTERNAL_SERVER_ERROR = 500
 
 // HTTP 501 Not Implemented.
-bind STATUS_NOT_IMPLEMENTED = 501
+const STATUS_NOT_IMPLEMENTED = 501
 
 // HTTP 502 Bad Gateway.
-bind STATUS_BAD_GATEWAY = 502
+const STATUS_BAD_GATEWAY = 502
 
 // HTTP 503 Service Unavailable.
-bind STATUS_SERVICE_UNAVAILABLE = 503
+const STATUS_SERVICE_UNAVAILABLE = 503
 
 // HTTP 504 Gateway Timeout.
-bind STATUS_GATEWAY_TIMEOUT = 504
+const STATUS_GATEWAY_TIMEOUT = 504
 
 // HTTP 505 HTTP Version Not Supported.
-bind STATUS_HTTP_VERSION_NOT_SUPPORTED = 505
+const STATUS_HTTP_VERSION_NOT_SUPPORTED = 505
 
 // Returns the standard RFC reason phrase for HTTP status `code`, or `"Unknown"` if unrecognized.
-bind status_text = fn(code: int) string:
+const status_text = fn(code: int) string:
 	match(code):
 		when 100: "Continue"
 		when 101: "Switching Protocols"
@@ -203,11 +203,11 @@ define Url struct [
 ]
 
 // Returns the parsed query parameter value for `key`, or `none` if absent.
-bind Url.query_param = fn(self, key: string) ?string: self.query[key]
+bind Url.query_param = fn(self, key: string) ?string: self.query.get(key)
 
 // Returns the default port of a URL scheme: `80` for `http` and `ws`, `443` for
 // `https` and `wss`, and `0` for unknown schemes.
-bind default_port = fn(scheme: string) int:
+const default_port = fn(scheme: string) int:
 	match(scheme.to_lower()):
 		when "http", "ws": 80
 		when "https", "wss": 443
@@ -235,13 +235,13 @@ bind Url.to_string = fn(self) string: {
 	out
 }
 
-bind _hex_digit_val = fn(b: u8) ?int:
+const _hex_digit_val = fn(b: u8) ?int:
 	if(b >= 48 and b <= 57): int(b - 48)
 	else if(b >= 97 and b <= 102): int(b - 97 + 10)
 	else if(b >= 65 and b <= 70): int(b - 65 + 10)
 	else: none
 
-bind _byte_to_hex_str = fn(b: u8) string: {
+const _byte_to_hex_str = fn(b: u8) string: {
 	let digits = "0123456789ABCDEF"
 	let hi = int(b >> 4)
 	let lo = int(b & 0x0F)
@@ -251,10 +251,10 @@ bind _byte_to_hex_str = fn(b: u8) string: {
 	out
 }
 
-bind _is_url_unreserved = fn(b: u8) bool: (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
+const _is_url_unreserved = fn(b: u8) bool: (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126
 
 // Percent-encodes non-unreserved bytes in `s` (encoding spaces as `"%20"`).
-bind url_encode = fn(s: string) string: {
+const url_encode = fn(s: string) string: {
 	let out = ""
 	let bytes = s.bytes()
 	for(b in bytes):
@@ -268,7 +268,7 @@ bind url_encode = fn(s: string) string: {
 }
 
 // Decodes `%XX` hex escape sequences and `'+'` spaces in `s`.
-bind url_decode = fn(s: string) string: {
+const url_decode = fn(s: string) string: {
 	let out = ""
 	let n = s.len()
 	let i = 0
@@ -296,7 +296,7 @@ bind url_decode = fn(s: string) string: {
 
 // Decodes `%XX` hex escape sequences in a URL path. Unlike [`url_decode`], `'+'` is kept
 // as a literal plus sign, since only query strings use `'+'` for spaces.
-bind url_path_decode = fn(s: string) string: {
+const url_path_decode = fn(s: string) string: {
 	let out = ""
 	let n = s.len()
 	let i = 0
@@ -373,11 +373,24 @@ bind parse_url = fn(raw: string) Result[Url]: {
 			let close = host.index_of("]") ?? func <- err(Error.coded("invalid_url", "missing ']' in IPv6 host: $host"))
 			hostname = host[1..close]
 			let after = host[close + 1..]
-			if(after.starts_with(":")): port = parse_int(after[1..]) ?? scheme_port
-			else if(not after.is_empty()): func <- err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
+			if(after.starts_with(":")): {
+				let port_str = after[1..]
+				if(port_str.is_empty()): port = scheme_port
+				else: {
+					let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+					if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+					port = p
+				}
+			} else if(not after.is_empty()): func <- err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
 		} else if(host.index_of(":") as colon): {
 			hostname = host[0..colon]
-			port = parse_int(host[colon + 1..]) ?? scheme_port
+			let port_str = host[colon + 1..]
+			if(port_str.is_empty()): port = scheme_port
+			else: {
+				let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+				if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+				port = p
+			}
 		} else: hostname = host.copy()
 	} else: path_and_query = rest.copy()
 
@@ -450,7 +463,7 @@ define Headers struct [
 bind Headers.new = fn() Headers: Headers[_fields: []]
 
 // Reports whether two header names are equal ignoring ASCII case.
-bind header_name_eq = fn(a: string, b: string) bool: {
+const header_name_eq = fn(a: string, b: string) bool: {
 	if(a.len() != b.len()): func <- false
 	for(i in 0..a.len()): {
 		let x = a.byte_at(i)
@@ -521,21 +534,52 @@ bind Headers.is_empty = fn(self) bool: self._fields.is_empty()
 bind Headers.fields = fn(self) [HeaderField]: self._fields.copy()
 
 // Reports whether `name` is a valid field name: a non-empty RFC 9110 token.
-bind _is_token = fn(name: string) bool: {
+const _is_token = fn(name: string) bool: {
 	if(name.is_empty()): func <- false
 	for(i in 0..name.len()): {
 		let b = name.byte_at(i)
-		let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or "!#\$%&'*+-.^_`|~".contains(string_from_byte(b))
+		let ok = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or "!#\$%&'*+-.^_`|~".contains(_string_from_byte(b))
 		if(not ok): func <- false
 	}
 	true
 }
 
-bind string_from_byte = fn(b: u8) string: {
+const _string_from_byte = fn(b: u8) string: {
 	let s = ""
 	s.push_byte(b)
 	s
 }
+
+const _parse_base10_uint = fn(s: string) ?int: {
+	if(s.is_empty()): func <- none
+	let acc = 0
+	for(i in 0..s.len()): {
+		let b = s.byte_at(i)
+		if(b < u8(48) or b > u8(57)): func <- none
+		let d = int(b - u8(48))
+		if(acc > (9223372036854775807 - d) / 10): func <- none
+		acc = acc * 10 + d
+	}
+	acc
+}
+
+const _parse_hex_uint = fn(s: string) ?int: {
+	if(s.is_empty()): func <- none
+	let acc = 0
+	for(i in 0..s.len()): {
+		let b = s.byte_at(i)
+		let d = if(b >= u8(48) and b <= u8(57)): int(b - u8(48))
+		else if(b >= u8(97) and b <= u8(102)): int(b - u8(97)) + 10
+		else if(b >= u8(65) and b <= u8(70)): int(b - u8(65)) + 10
+		else: func <- none
+		if(acc > (9223372036854775807 - d) / 16): func <- none
+		acc = acc * 16 + d
+	}
+	acc
+}
+
+const _MAX_HEADER_BYTES = 65536
+const _MAX_BODY_BYTES = 67108864
 
 // Parses header lines (each `Name: value`, without line terminators) into [`Headers`].
 //
@@ -639,9 +683,9 @@ bind Request.set_header = fn(&self, name: string, value: string): self.headers.s
 bind Request.add_header = fn(&self, name: string, value: string): self.headers.add(name, value)
 
 // Returns the URL query parameter value for `name`, or `none` if absent.
-bind Request.query_param = fn(self, name: string) ?string: self.query[name]
+bind Request.query_param = fn(self, name: string) ?string: self.query.get(name)
 
-bind _strip_crlf = fn(s: string) string: {
+const _strip_crlf = fn(s: string) string: {
 	let has_bad = false
 	for(b in s.bytes()):
 		if(b == 13 or b == 10 or b == 0): {
@@ -656,10 +700,10 @@ bind _strip_crlf = fn(s: string) string: {
 
 // Percent-encodes a decoded path for a request line: unreserved characters, `/`, and the
 // RFC 3986 sub-delimiters, `:`, and `@` stay as they are.
-bind _escape_path = fn(path: string) string: {
+const _escape_path = fn(path: string) string: {
 	let out = ""
 	for(b in path.bytes()): {
-		let keep = _is_url_unreserved(b) or "/!\$&'()*+,;=:@".contains(string_from_byte(b))
+		let keep = _is_url_unreserved(b) or "/!\$&'()*+,;=:@".contains(_string_from_byte(b))
 		if(keep): out.push_byte(b)
 		else: {
 			out.push("%")
@@ -708,10 +752,16 @@ bind Request.parse = fn(raw: string) Result[Request]: {
 		if(lf_end? != none): {
 			header_end = lf_end? ?? 0
 			sep_len = 2
-		} else: func <- err(
-			Error.new("malformed HTTP request: missing header terminator")
-		)
+		} else: {
+			if(raw.len() > _MAX_HEADER_BYTES):
+				func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
+			func <- err(Error.new("malformed HTTP request: missing header terminator"))
+		}
 	}
+	if(header_end > _MAX_HEADER_BYTES):
+		func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
+	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
+		func <- err(Error.coded("malformed", "HTTP request body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
@@ -798,7 +848,7 @@ bind Response.set_header = fn(&self, name: string, value: string): self.headers.
 bind Response.add_header = fn(&self, name: string, value: string): self.headers.add(name, value)
 
 // Reports whether `status_code` is in the 2xx success range (`200..300`).
-bind Response.is_success = fn(self) bool: self.status_code >= 200 and self.status_code < 300
+const Response.is_success = fn(self) bool: self.status_code >= 200 and self.status_code < 300
 
 // Returns a copy of the response body string.
 bind Response.text = fn(self) string: self.body.copy()
@@ -832,10 +882,16 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 		if(lf_end? != none): {
 			header_end = lf_end? ?? 0
 			sep_len = 2
-		} else: func <- err(
-			Error.new("malformed HTTP response: missing header terminator")
-		)
+		} else: {
+			if(raw.len() > _MAX_HEADER_BYTES):
+				func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
+			func <- err(Error.new("malformed HTTP response: missing header terminator"))
+		}
 	}
+	if(header_end > _MAX_HEADER_BYTES):
+		func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
+	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
+		func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
@@ -848,8 +904,9 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 	if(parts.len() < 2): func <- err(Error.new("invalid HTTP status line: $status_line"))
 
 	let proto = parts.get(0) ?? "HTTP/1.1"
-	let code_str = parts.get(1) ?? "200"
-	let status_code = parse_int(code_str) ?? 200
+	let code_str = parts.get(1) ?? ""
+	let status_code = _parse_base10_uint(code_str) ?? func <- err(Error.coded("malformed", "invalid HTTP status code: $code_str"))
+	if(status_code < 100 or status_code > 999): func <- err(Error.coded("malformed", "HTTP status code out of range (100..=999): $code_str"))
 
 	let status_msg = ""
 	if(parts.len() >= 3): {
@@ -860,7 +917,8 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 
 	let headers = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
 	let body = body_part.copy()
-	if(_is_chunked(headers.get("transfer-encoding") ?? "")): {
+	let te_vals = headers.values("transfer-encoding")
+	if(not te_vals.is_empty() and _is_chunked(te_vals.join(","))): {
 		let decoded = _scan_chunked(body_part):
 			when incomplete: func <- err(Error.coded("malformed", "chunked body is incomplete"))
 			default malformed(why): func <- err(Error.coded("malformed", "malformed chunked body: $why"))
@@ -898,12 +956,8 @@ define ResponseWriter struct [
 ]
 
 // Creates a blank [`ResponseWriter`] initialized to `200 OK` with empty headers and body.
-bind ResponseWriter.new = fn() ResponseWriter: ResponseWriter[
-	status_code: 200,
-	headers: Headers.new(),
-	body: "",
-	_header_written: false,
-]
+bind ResponseWriter.new = fn() ResponseWriter:
+	ResponseWriter[status_code: 200, headers: Headers.new(), body: "", _header_written: false]
 
 // Records the HTTP status `code` if headers have not yet been written.
 //
@@ -960,11 +1014,8 @@ define _Route struct [
 	handler: cl(Request, &ResponseWriter),
 ]
 
-bind _Route.copy = fn(self) _Route: _Route[
-	pattern: self.pattern.copy(),
-	is_prefix: self.is_prefix,
-	handler: self.handler.copy(),
-]
+bind _Route.copy = fn(self) _Route:
+	_Route[pattern: self.pattern.copy(), is_prefix: self.is_prefix, handler: self.handler.copy()]
 
 // HTTP path multiplexer routing incoming [`Request`] values to registered handlers.
 //
@@ -1051,6 +1102,9 @@ define _MessageReader struct [
 	tls: ptr[u8],
 	buf: string,
 	eof: bool,
+	// Whether any bytes have arrived, and whether a read failed other than by timing out.
+	received: bool = false,
+	failed: bool = false,
 ]
 
 bind _MessageReader.plain = fn(fd: int) _MessageReader:
@@ -1072,13 +1126,16 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 		got
 	}
 	if(n == -2): func <- err(Error.coded("timeout", "timeout waiting for HTTP data"))
-	if(n < 0): func <- err(Error.new("connection error while reading HTTP data"))
-	if(n == 0): self.eof = true
+	if(n < 0): {
+		self.failed = true
+		func <- err(Error.new("connection error while reading HTTP data"))
+	}
+	if(n == 0): self.eof = true else: self.received = true
 	value(n)
 }
 
 // Reports whether a `Transfer-Encoding` value ends with the `chunked` coding.
-bind _is_chunked = fn(te: string) bool: {
+const _is_chunked = fn(te: string) bool: {
 	let codings = te.split(",")
 	if(codings.is_empty()): func <- false
 	codings[codings.len() - 1].trim().to_lower() == "chunked"
@@ -1093,7 +1150,7 @@ define _ChunkScan result [
 ]
 
 // Returns the index of the next `\n` at or after `from`, or `none`.
-bind _line_end = fn(data: string, from: int) ?int: {
+const _line_end = fn(data: string, from: int) ?int: {
 	for(i in from..data.len()): if(data.byte_at(i) == 10): func <- i
 	none
 }
@@ -1103,16 +1160,28 @@ bind _scan_chunked = fn(data: string) _ChunkScan: {
 	let body = ""
 	let pos = 0
 	while(true): {
-		let eol = _line_end(data, pos) ?? func <- incomplete
+		let eol = _line_end(data, pos) ?? {
+			if(data.len() - pos > _MAX_HEADER_BYTES): func <- malformed("chunk header exceeds maximum size")
+			func <- incomplete
+		}
+		if(eol - pos > _MAX_HEADER_BYTES): func <- malformed("chunk header exceeds maximum size")
 		let size_line = data[pos..eol].trim()
 		let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
-		let size = parse_int_radix(hex, 16) ?? func <- malformed("invalid chunk size '$hex'")
+		let size = _parse_hex_uint(hex) ?? func <- malformed("invalid chunk size '$hex'")
 		if(size < 0): func <- malformed("negative chunk size")
+		if(size > _MAX_BODY_BYTES - body.len()): func <- malformed("chunked body exceeds maximum size")
 		pos = eol + 1
 		if(size == 0): {
 			let trailers: [HeaderField] = []
+			let trailer_bytes = 0
 			while(true): {
-				let tl_end = _line_end(data, pos) ?? func <- incomplete
+				let tl_end = _line_end(data, pos) ?? {
+					if(data.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
+					func <- incomplete
+				}
+				let line_len = tl_end - pos
+				if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
+				trailer_bytes += line_len + 1
 				let line = data[pos..tl_end].trim()
 				pos = tl_end + 1
 				if(line.is_empty()): while <-
@@ -1120,11 +1189,11 @@ bind _scan_chunked = fn(data: string) _ChunkScan: {
 			}
 			func <- value(+[own body, pos, own trailers])
 		}
-		if(data.len() < pos + size + 1): func <- incomplete
+		if(data.len() - pos < size + 1): func <- incomplete
 		body.push(data[pos..pos + size])
 		pos += size
 		if(data.byte_at(pos) == 13): {
-			if(data.len() < pos + 2): func <- incomplete
+			if(data.len() - pos < 2): func <- incomplete
 			if(data.byte_at(pos + 1) != 10): func <- malformed("missing line break after chunk data")
 			pos += 2
 		} else if(data.byte_at(pos) == 10): pos += 1
@@ -1151,8 +1220,14 @@ bind _status_of = fn(status_line: string) int: {
 // arrives in time, and `"malformed"` for invalid framing.
 bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms: int) Result[string]: {
 	// Skip blank lines that may precede a request line.
-	while(self.buf.starts_with("\r\n") or self.buf.starts_with("\n")):
-		self.buf = if(self.buf.starts_with("\r\n")): self.buf[2..].copy() else: self.buf[1..].copy()
+	let skip = 0
+	while(skip < self.buf.len()): {
+		if(self.buf[skip..].starts_with("\r\n")): skip += 2
+		else if(self.buf[skip..].starts_with("\n")): skip += 1
+		else: while <-
+	}
+	if(skip > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
+	if(skip > 0): self.buf = self.buf[skip..].copy()
 
 	// 1. The header block.
 	let head_end = -1
@@ -1170,14 +1245,16 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 			sep_len = 2
 			while <-
 		}
+		if(self.buf.len() >= _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
 		let n = self.fill(timeout_ms): default err(own e): func <- err(e)
 		if(n == 0): {
 			if(self.buf.trim().is_empty()): func <- err(Error.coded("eof", "connection closed before an HTTP message"))
 			func <- err(Error.coded("malformed", "connection closed in the middle of HTTP headers"))
 		}
 	}
+	if(head_end > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
 	let lines = self.buf[..head_end].split("\n")
-	let start_line = lines[0].trim()
+	let start_line = (lines.get(0) ?? "").trim()
 	let fields = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
 	let body_start = head_end + sep_len
 
@@ -1185,38 +1262,116 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 	let is_response = not request_method.is_empty()
 	let status = if(is_response): _status_of(start_line) else: 0
 	let no_body = is_response and (request_method.to_upper() == "HEAD" or (status >= 100 and status < 200) or status == 204 or status == 304)
-	let chunked = _is_chunked(fields.get("transfer-encoding") ?? "")
+	let te_vals = fields.values("transfer-encoding")
+	let chunked = not te_vals.is_empty() and _is_chunked(te_vals.join(","))
+	if(not is_response and not te_vals.is_empty()): {
+		// RFC 9112 §6.3: a request whose last coding is not chunked has no reliable length, and
+		// one with both Transfer-Encoding and Content-Length is a smuggling attempt. Reject both.
+		if(not chunked): func <- err(Error.coded("malformed", "request Transfer-Encoding does not end with chunked"))
+		if(not fields.values("content-length").is_empty()): func <- err(Error.coded("malformed", "request has both Transfer-Encoding and Content-Length"))
+	}
 	let body = ""
 	let consumed = body_start
 	if(no_body): {}
 	else if(chunked): {
+		let pos = body_start
 		while(true): {
-			let decoded = _scan_chunked(self.buf[body_start..]):
-				when incomplete: {
+			if(pos >= 65536): {
+				self.buf = self.buf[pos..].copy()
+				pos = 0
+			}
+			let eol = -1
+			while(eol < 0): {
+				if(_line_end(self.buf, pos) as found): {
+					if(found - pos > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunk header exceeds maximum size"))
+					eol = found
+					while <-
+				}
+				if(self.buf.len() - pos > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunk header exceeds maximum size"))
+				let n = self.fill(timeout_ms): default err(own e): func <- err(e)
+				if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
+			}
+			let size_line = self.buf[pos..eol].trim()
+			let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
+			let size = _parse_hex_uint(hex) ?? func <- err(Error.coded("malformed", "malformed chunked body: invalid chunk size '$hex'"))
+			if(size < 0): func <- err(Error.coded("malformed", "malformed chunked body: negative chunk size"))
+			if(size > _MAX_BODY_BYTES - body.len()): func <- err(Error.coded("malformed", "chunked body exceeds maximum size"))
+			pos = eol + 1
+			if(size == 0): {
+				let trailers: [HeaderField] = []
+				let trailer_bytes = 0
+				while(true): {
+					let tl_end = -1
+					while(tl_end < 0): {
+						if(_line_end(self.buf, pos) as found): {
+							if(found - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+							tl_end = found
+							while <-
+						}
+						if(self.buf.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+						let n = self.fill(timeout_ms): default err(own e): func <- err(e)
+						if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of chunked trailers"))
+					}
+					let line_len = tl_end - pos
+					if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+					trailer_bytes += line_len + 1
+					let line = self.buf[pos..tl_end].trim()
+					pos = tl_end + 1
+					if(line.is_empty()): while <-
+					if(line.index_of(":") as c): trailers.push(HeaderField[name: line[..c].trim(), value: line[c + 1..].trim()])
+				}
+				consumed = pos
+				fields.remove("transfer-encoding")
+				for(f in trailers): fields.add(f.name, f.value)
+				fields.set("Content-Length", "${body.len()}")
+				while <-
+			}
+			let rem = size
+			while(rem > 0): {
+				let avail = self.buf.len() - pos
+				if(avail > 0): {
+					let take = if(avail < rem): avail else: rem
+					body.push(self.buf[pos..pos + take])
+					pos += take
+					rem -= take
+				}
+				if(rem > 0): {
+					self.buf = ""
+					pos = 0
 					let n = self.fill(timeout_ms): default err(own e): func <- err(e)
 					if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
-					next <-
 				}
-				default malformed(why): func <- err(Error.coded("malformed", "malformed chunked body: $why"))
-			let text, used, trailers = unpack decoded
-			body = own text
-			consumed = body_start + used
-			fields.remove("transfer-encoding")
-			for(f in trailers): fields.add(f.name, f.value)
-			fields.set("Content-Length", "${body.len()}")
-			while <-
+			}
+			while(self.buf.len() - pos < 1): {
+				let n = self.fill(timeout_ms): default err(own e): func <- err(e)
+				if(n == 0): func <- err(Error.coded("malformed", "connection closed before chunk line break"))
+			}
+			if(self.buf.byte_at(pos) == 13): {
+				while(self.buf.len() - pos < 2): {
+					let n = self.fill(timeout_ms): default err(own e): func <- err(e)
+					if(n == 0): func <- err(Error.coded("malformed", "connection closed before chunk line break"))
+				}
+				if(self.buf.byte_at(pos + 1) != 10): func <- err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
+				pos += 2
+			} else if(self.buf.byte_at(pos) == 10): {
+				pos += 1
+			} else: {
+				func <- err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
+			}
 		}
-	} else if(fields.get("content-length") as cl_text): {
-		// Repeated or comma-separated lengths must agree.
+	} else if(fields.get("content-length") as _): {
+		// Repeated or comma-separated Content-Length fields must all agree cleanly.
 		let length = -1
-		for(part in cl_text.split(",")): {
-			let v = parse_int(part.trim()) ?? func <- err(Error.coded("malformed", "invalid Content-Length '$cl_text'"))
-			if(v < 0 or (length >= 0 and v != length)): func <- err(Error.coded("malformed", "invalid Content-Length '$cl_text'"))
-			length = v
+		for(cl_hdr in fields.values("content-length")): {
+			for(part in cl_hdr.split(",")): {
+				let v = _parse_base10_uint(part.trim()) ?? func <- err(Error.coded("malformed", "invalid Content-Length '$cl_hdr'"))
+				if(v < 0 or (length >= 0 and v != length)): func <- err(Error.coded("malformed", "conflicting or invalid Content-Length '$cl_hdr'"))
+				if(v > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP body exceeds maximum size"))
+				length = v
+			}
 		}
-		for(other in fields.values("content-length")):
-			if(parse_int(other.trim()) != length): func <- err(Error.coded("malformed", "conflicting Content-Length fields"))
-		while(self.buf.len() < body_start + length): {
+		if(length < 0): func <- err(Error.coded("malformed", "missing Content-Length value"))
+		while(self.buf.len() - body_start < length): {
 			let n = self.fill(timeout_ms): default err(own e): func <- err(e)
 			if(n == 0): func <- err(Error.coded("malformed", "connection closed before the body was complete"))
 		}
@@ -1224,8 +1379,10 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 		consumed = body_start + length
 	} else if(is_response): {
 		while(not self.eof): {
+			if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 			let _ = self.fill(timeout_ms): default err(own e): func <- err(e)
 		}
+		if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 		body = self.buf[body_start..].copy()
 		consumed = self.buf.len()
 		fields.set("Content-Length", "${body.len()}")
@@ -1278,7 +1435,47 @@ bind _TlsSession.send = fn(&self, data: string) Result[int]: {
 // 9. HTTP Client
 // ============================================================================
 
+// A connection to one server, kept open between requests. `tls` is closed (null) for plain HTTP.
+define _Conn struct [
+	// `scheme://host:port`, or empty when there is no connection.
+	origin: string,
+	stream?: ?net.TcpStream,
+	tls: _TlsSession,
+]
+
+bind _Conn.closed = fn() _Conn:
+	_Conn[origin: "", stream?: none, tls: _TlsSession[_raw: unsafe null_ptr[u8]()]]
+
+// Says goodbye over TLS before the socket closes.
+bind _Conn.drop = fn(&self): self.tls.close()
+
+// Whether a request to `origin` can go over this connection. Nothing should arrive between
+// requests, so a readable socket means the server closed it, or sent something unexpected.
+bind _Conn.usable_for = fn(&self, origin: string) bool: {
+	if(self.origin != origin): func <- false
+	if(&self.stream? as s): match(s.recv(1, 0)):
+		when timeout(_): true
+		default: false
+	else: false
+}
+
+bind _Conn.send = fn(&self, data: string) Result[int]: {
+	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- self.tls.send(data)
+	if(&self.stream? as s): s.send(data)
+	else: err(Error.new("send on closed connection"))
+}
+
+bind _Conn.reader = fn(self) _MessageReader: {
+	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- _MessageReader.over_tls(self.tls._raw)
+	if(self.stream? as s): _MessageReader.plain(s.raw_fd())
+	else: _MessageReader.plain(-1)
+}
+
 // Configurable HTTP/HTTPS client with default headers, a request timeout, and redirects.
+//
+// A client keeps its last connection open and uses it again when the next request goes to the
+// same server, which saves connecting (and the TLS handshake) each time. Dropping the client
+// closes it. To close after each request instead, set the header `Connection: close`.
 define Client struct [
 	// Socket connect, write, and response-read timeout in milliseconds (default `15000`).
 	timeout_ms: int,
@@ -1286,6 +1483,7 @@ define Client struct [
 	headers: Headers,
 	// How many redirects [`Client.do`] follows before failing; `0` returns redirects as is.
 	max_redirects: int = 10,
+	_conn: _Conn = _Conn.closed(),
 ]
 
 // Creates a [`Client`] with a `15000` ms timeout, no default headers, and up to 10 redirects.
@@ -1293,6 +1491,13 @@ bind Client.new = fn() Client: Client[
 	timeout_ms: 15000,
 	headers: Headers.new(),
 	max_redirects: 10,
+]
+
+// Copies the client's settings. The copy opens its own connections.
+bind Client.copy = fn(self) Client: Client[
+	timeout_ms: self.timeout_ms,
+	headers: self.headers.copy(),
+	max_redirects: self.max_redirects,
 ]
 
 // The result of an HTTP request ([`Client.do`], [`get`], [`post`], ...). A response with an
@@ -1316,14 +1521,18 @@ define RequestResult result [
 	err: Error,
 ]
 
-// Executes `req` over HTTP or HTTPS (`https://` or port `443`) and returns the parsed [`Response`].
+// Executes `req` over HTTP or HTTPS (`https://`) and returns the parsed [`Response`].
 //
-// Populates `Host`, `User-Agent`, `Accept`, `Connection: close`, `Content-Length` (when the body
-// is non-empty), and any client-level default headers if not already set on `req`.
+// Populates `Host`, `User-Agent`, `Accept`, `Content-Length` (when the body is
+// non-empty), and any client-level default headers if not already set on `req`.
 //
 // Follows `301`, `302`, `303`, `307`, and `308` redirects up to [`Client.max_redirects`]: `303`
 // (and `301`/`302` after a `POST`) continue with a bodiless `GET`, while `307` and `308` repeat the
 // method and body. `Authorization` and `Cookie` headers are not sent to a different host.
+//
+// If a kept connection turns out to be closed, the request is sent again on a new one, but only
+// for methods that are safe to repeat: a `POST` or `PATCH` fails instead, since the server may
+// already have acted on it.
 //
 // # Errors
 // [`RequestResult.unreachable`] if the host doesn't resolve or refuses the connection;
@@ -1332,15 +1541,15 @@ define RequestResult result [
 // or the handshake fails (HTTPS loads OpenSSL `libssl` dynamically), sending fails, the
 // response is malformed, or more than `max_redirects` redirects occur (code
 // `"too_many_redirects"`).
-bind Client.do = fn(self, req: Request) RequestResult: self.do_with(req, _client_round_trip)
+bind Client.do = fn(&self, req: Request) RequestResult: self.do_with(req, _client_round_trip)
 
 // Like [`Client.do`], but sends each request (the original and every redirect) through
 // `transport` instead of the network. Tests use it to exercise redirect handling.
-bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) RequestResult) RequestResult: {
+bind Client.do_with = fn(&self, req: Request, transport: cl(&Client, Request) RequestResult) RequestResult: {
 	let cur = req.copy()
 	let hops = 0
 	while(true): {
-		let resp = transport(self, cur):
+		let resp = transport(&self, cur):
 			when unreachable(own e): func <- unreachable(e)
 			when timeout(own e): func <- timeout(e)
 			default err(own e): func <- err(e)
@@ -1358,7 +1567,7 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 		else: cur.method.copy()
 		let keep_body = (code == 307 or code == 308)
 		let next = Request.new(method, next_url, if(keep_body): cur.body.copy() else: "")
-		let same_host = header_name_eq(base.host, next_base.host)
+		let same_host = _redirect_keeps_credentials(base, next_base)
 		for(f in cur.headers.fields()): {
 			if(header_name_eq(f.name, "host") or header_name_eq(f.name, "content-length")): next <-
 			if(not same_host and (header_name_eq(f.name, "authorization") or header_name_eq(f.name, "cookie"))): next <-
@@ -1371,14 +1580,38 @@ bind Client.do_with = fn(self, req: Request, transport: cl(Client, Request) Requ
 	err(Error.new("redirect loop ended unexpectedly"))
 }
 
+// Reports whether `Authorization` and `Cookie` headers may follow a redirect from `from` to `to`:
+// only to the same host, and never from https down to http, where they would cross the network
+// in plain text.
+bind _redirect_keeps_credentials = fn(from: Url, to: Url) bool: {
+	let downgrade = header_name_eq(from.scheme, "https") and not header_name_eq(to.scheme, "https")
+	header_name_eq(from.host, to.host) and not downgrade
+}
+
 // Reports whether `code` is a redirect that [`Client.do`] follows.
-bind is_redirect = fn(code: int) bool: code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+const is_redirect = fn(code: int) bool:
+	code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+
+// Returns `true` when `s` matches RFC 3986 §3.1 scheme syntax: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+const _is_valid_scheme = fn(s: string) bool: {
+	if(s.is_empty()): func <- false
+	let b0 = s.byte_at(0)
+	let first_alpha = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122)
+	if(not first_alpha): func <- false
+	for(i in 1..s.len()): {
+		let b = s.byte_at(i)
+		let ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 43 or b == 45 or b == 46
+		if(not ok): func <- false
+	}
+	true
+}
 
 // Resolves a `Location` value (or any URL reference) against `base`, as RFC 3986 §5.2 describes:
 // absolute URLs are returned unchanged, and `//host/path`, `/path`, `?query`, and relative
 // paths are combined with the base's scheme, host, and directory.
-bind resolve_reference = fn(base: Url, reference: string) string: {
-	if(reference.index_of("://") as i): if(not reference[..i].contains("/")): func <- reference.copy()
+const resolve_reference = fn(base: Url, reference: string) string: {
+	if(reference.index_of("://") as i):
+		if(_is_valid_scheme(reference[..i])): func <- reference.copy()
 	let origin = if(base.scheme.is_empty()): "" else: "${base.scheme}://${base.host}"
 	if(reference.starts_with("//")): func <- (if(base.scheme.is_empty()): "http" else: base.scheme.copy()) + ":" + reference
 	let base_path = if(base.raw_path.is_empty()): base.path.copy() else: base.raw_path.copy()
@@ -1389,7 +1622,7 @@ bind resolve_reference = fn(base: Url, reference: string) string: {
 	origin + _remove_dot_segments(dir + reference)
 }
 
-bind _last_slash = fn(s: string) int: {
+const _last_slash = fn(s: string) int: {
 	let at = -1
 	for(i in 0..s.len()): if(s.byte_at(i) == 47): at = i
 	at
@@ -1397,7 +1630,7 @@ bind _last_slash = fn(s: string) int: {
 
 // Removes `.` and `..` segments from an absolute path (RFC 3986 §5.2.4), leaving any query or
 // fragment untouched.
-bind _remove_dot_segments = fn(path: string) string: {
+const _remove_dot_segments = fn(path: string) string: {
 	let cut = path.len()
 	for(i in 0..path.len()): {
 		let b = path.byte_at(i)
@@ -1424,11 +1657,13 @@ bind _remove_dot_segments = fn(path: string) string: {
 	result + path[cut..]
 }
 
+const _uses_tls = fn(u: Url) bool: u.scheme == "https"
+
 // Sends one request over the network without following redirects.
-bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
+bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 	let u = parse_url(req.url):
 		default err(own e): func <- err(e.wrap("invalid request URL: ${req.url}"))
-	let is_tls = u.scheme == "https" or u.port == 443
+	let is_tls = _uses_tls(u)
 	let host = if(not u.hostname.is_empty()): u.hostname.copy() else: "127.0.0.1"
 	let port = if(u.port > 0): u.port
 	else if(is_tls): 443
@@ -1441,7 +1676,6 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 	}
 	if(mut_req.header("user-agent") == none): mut_req.set_header("User-Agent", "Lowlight-HTTP/1.0")
 	if(mut_req.header("accept") == none): mut_req.set_header("Accept", "*/*")
-	if(mut_req.header("connection") == none): mut_req.set_header("Connection", "close")
 	if(not mut_req.body.is_empty() and mut_req.header("content-length") == none): mut_req.set_header(
 		"Content-Length",
 		"${mut_req.body.len()}",
@@ -1449,12 +1683,30 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 	for(f in client.headers.fields()): if(not mut_req.headers.has(f.name)): mut_req.add_header(f.name, f.value)
 
 	let wire = mut_req.format()
+	let origin = "${if(is_tls): "https" else: "http"}://$host:$port"
+	if(client._conn.usable_for(origin)): {
+		let reader = client._conn.reader()
+		let sent = match(client._conn.send(wire)):
+			when value(_): true
+			default: false
+		if(sent): {
+			let result! = _client_read_response(&client, &reader, mut_req)
+			// Nothing came back before the connection ended: the server had given up on it.
+			if(not (reader.eof or reader.failed) or reader.received): func <- result!
+		}
+		client._conn = _Conn.closed()
+		if(not _is_repeatable(mut_req.method)): func <- err(
+			Error.coded("closed", "the server closed the connection before answering")
+		)
+	}
+	client._conn = _Conn.closed()
+
 	let stream = net.TcpStream.connect(host, port, client.timeout_ms):
 		when not_found(own e): func <- unreachable(e.wrap("connection failed"))
 		when refused(own e): func <- unreachable(e.wrap("connection failed"))
 		when timeout(own e): func <- timeout(e.wrap("connection failed"))
 		default err(own e): func <- err(e.wrap("connection failed"))
-
+	let raw_sess = unsafe null_ptr[u8]()
 	if(is_tls): {
 		let avail = unsafe sys_tls_available()
 		if(avail == 0): func <- err(
@@ -1462,73 +1714,79 @@ bind _client_round_trip = fn(client: Client, req: Request) RequestResult: {
 				"HTTPS requires libssl (OpenSSL 1.1 / 3.0), which could not be loaded dynamically"
 			)
 		)
-		let raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
+		raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
 		let is_null = unsafe (raw_sess == null_ptr[u8]())
 		if(is_null): func <- err(
 			Error.new("TLS handshake failed connecting to $host:$port")
 		)
-		let tls_sess = _TlsSession[_raw: raw_sess]
-
-		tls_sess.send(wire):
-			default err(own e): func <- err(e.wrap("failed to send HTTP request over TLS"))
-
-		let reader = _MessageReader.over_tls(tls_sess._raw)
-		let raw_resp = reader.read_message(mut_req.method, client.timeout_ms):
-			default err(own e): func <- _read_failure(own e, "failed to read HTTP response over TLS")
-		let resp = Response.parse(raw_resp):
-			default err(own e): func <- err(e.wrap("failed to parse HTTP response"))
-		value(own resp)
-	} else: {
-		stream.send(wire):
-			default err(own e): func <- err(e.wrap("failed to send HTTP request"))
-
-		let reader = _MessageReader.plain(stream.raw_fd())
-		let raw_resp = reader.read_message(mut_req.method, client.timeout_ms):
-			default err(own e): func <- _read_failure(own e, "failed to read HTTP response")
-		let resp = Response.parse(raw_resp):
-			default err(own e): func <- err(e.wrap("failed to parse HTTP response"))
-		value(own resp)
 	}
+	client._conn = _Conn[origin: own origin, stream?: own stream, tls: _TlsSession[_raw: raw_sess]]
+	client._conn.send(wire):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- err(e.wrap("failed to send HTTP request"))
+		}
+	let reader = client._conn.reader()
+	_client_read_response(&client, &reader, mut_req)
+}
+
+// Methods whose requests can be sent twice with the same effect as once (RFC 9110 §9.2.2).
+const _is_repeatable = fn(method: string) bool:
+	match(method):
+		when "GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE": true
+		default: false
+
+// Whether a `Connection` header value lists the option `close`.
+bind _says_close = fn(h: Headers) bool: {
+	for(v in h.values("connection")):
+		for(opt in v.split(",")): if(opt.trim().to_lower() == "close"): func <- true
+	false
+}
+
+// Reads the response to `req` from the client's connection, and closes the connection unless
+// another request can follow on it.
+bind _client_read_response = fn(client: &Client, reader: &_MessageReader, req: Request) RequestResult: {
+	let raw_resp = reader.read_message(req.method, client.timeout_ms):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- _read_failure(own e, "failed to read HTTP response")
+		}
+	let resp = Response.parse(raw_resp):
+		default err(own e): {
+			client._conn = _Conn.closed()
+			func <- err(e.wrap("failed to parse HTTP response"))
+		}
+	let keep = raw_resp.starts_with("HTTP/1.1 ") and resp.status_code >= 200 and not reader.eof and reader.buf.is_empty()
+	if(not keep or _says_close(req.headers) or _says_close(resp.headers)): client._conn = _Conn.closed()
+	value(own resp)
 }
 
 // A failure reading a response: `timeout` when the reader timed out, otherwise `err`.
 bind _read_failure = fn(e: own Error, context: string) RequestResult:
 	if(e.has_code("timeout")): timeout(e.wrap(context)) else: err(e.wrap(context))
-bind Client._send_method = fn(self, method: string, url: string, content_type?: ?string, body: string) RequestResult: {
+bind Client._send_method = fn(&self, method: string, url: string, content_type?: ?string, body: string) RequestResult: {
 	let req = Request.new(method, url, body)
 	if(content_type? as ct): req.set_header("Content-Type", ct)
 	self.do(req)
 }
 
 // Sends an HTTP `GET` request to `url` using this client's configuration.
-bind Client.get = fn(self, url: string) RequestResult: self._send_method("GET", url, none, "")
+bind Client.get = fn(&self, url: string) RequestResult: self._send_method("GET", url, none, "")
 
 // Sends an HTTP `POST` request with `content_type` and `body` to `url`.
-bind Client.post = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"POST",
-	url,
-	content_type,
-	body,
-)
+bind Client.post = fn(&self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("POST", url, content_type, body)
 
 // Sends an HTTP `PUT` request with `content_type` and `body` to `url`.
-bind Client.put = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"PUT",
-	url,
-	content_type,
-	body,
-)
+bind Client.put = fn(&self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("PUT", url, content_type, body)
 
 // Sends an HTTP `PATCH` request with `content_type` and `body` to `url`.
-bind Client.patch = fn(self, url: string, content_type: string, body: string) RequestResult: self._send_method(
-	"PATCH",
-	url,
-	content_type,
-	body,
-)
+bind Client.patch = fn(&self, url: string, content_type: string, body: string) RequestResult:
+	self._send_method("PATCH", url, content_type, body)
 
 // Sends an HTTP `DELETE` request to `url` using this client's configuration.
-bind Client.delete = fn(self, url: string) RequestResult: self._send_method(
+bind Client.delete = fn(&self, url: string) RequestResult: self._send_method(
 	"DELETE",
 	url,
 	none,
@@ -1645,22 +1903,35 @@ bind Server.listen = fn(&self) ListenResult: {
 		// An IPv6 address: `[addr]` or `[addr]:port`.
 		let close = self.addr.index_of("]") ?? func <- err(Error.new("invalid server address ${self.addr}"))
 		host = self.addr[1..close]
-		let rest = self.addr[close + 1..]
-		if(rest.starts_with(":")): port = parse_int(rest[1..]) ?? 8080
+		let rest = self.addr[close + 1..].trim()
+		if(rest.starts_with(":")): {
+			let p_str = rest[1..].trim()
+			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			port = p
+		} else if(not rest.is_empty()): {
+			func <- err(Error.coded("invalid_addr", "invalid server address ${self.addr}"))
+		}
 	} else if(not self.addr.is_empty()): {
 		let colon? = self.addr.index_of(":")
 		if(colon?): {
 			let h = self.addr[0..colon].trim()
 			if(not h.is_empty()): host = h
 			let p_str = self.addr[colon + 1..self.addr.len()].trim()
-			let p? = parse_int(p_str)
-			if(p? != none): port = p? ?? 8080
+			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			port = p
 		} else: {
-			let p? = parse_int(self.addr)
-			if(p? != none): port = p? ?? 8080 else: host = self.addr.copy()
+			let trimmed = self.addr.trim()
+			if(parse_int(trimmed) as p): {
+				if(p < 0 or p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${trimmed}"))
+				port = p
+			} else: host = self.addr.copy()
 		}
 	}
 
+	// Listening again replaces the old listener instead of leaking its socket.
+	self.close()
 	let sfd = net.raw_tcp_listen(host, port, 128)
 	if(sfd < 0): {
 		let code = os.last_errno()
@@ -1693,14 +1964,14 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 			default err(own e): {
 				if(e.has_code("malformed")): {
 					let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-					let _ = unsafe net.raw_send_all(conn_fd, bad.c_str(), bad.len())
+					let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
 				}
 				while <-
 			}
 		let req = Request.parse(raw_req):
 			default err(own e): {
 				let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-				let _ = unsafe net.raw_send_all(conn_fd, bad.c_str(), bad.len())
+				let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
 				while <-
 			}
 		req.remote_addr = remote.copy()
@@ -1713,7 +1984,7 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 		let close = client_closes or reader.buf.trim().is_empty()
 		if(close): resp.set_header("Connection", "close")
 		let wire = resp.format()
-		let sent = unsafe net.raw_send_all(conn_fd, wire.c_str(), wire.len())
+		let sent = unsafe net.raw_send_all_timeout(conn_fd, wire.c_str(), wire.len(), self.write_timeout_ms)
 		served = true
 		if(close or sent != 0): while <-
 	}
@@ -1774,19 +2045,19 @@ bind Server.serve = fn(&self, handler: cl(Request, &ResponseWriter), max_request
 
 // Returns the next accept-retry delay in milliseconds: 5 ms after the first failure, then
 // doubling, capped at 1 s.
-bind _next_accept_backoff = fn(prev_ms: int) int:
+const _next_accept_backoff = fn(prev_ms: int) int:
 	if(prev_ms <= 0): 5 else: min(prev_ms * 2, 1000)
 
 // Starts a [`Server`] bound to `addr` and serves requests indefinitely using `handler`.
-bind listen_and_serve = fn(addr: string, handler: cl(Request, &ResponseWriter)) Result[bool]: {
+bind listen_and_serve = fn(addr: string, handler: cl(Request, &ResponseWriter)) Status: {
 	let s = Server.new(addr)
 	s.serve(handler, 0):
 		default err(own e): func <- err(e.wrap("server error"))
-	value(true)
+	value
 }
 
 // Starts a [`Server`] bound to `addr` and dispatches requests through `mux`.
-bind listen_and_serve_mux = fn(addr: string, mux: ServeMux) Result[bool]: {
+bind listen_and_serve_mux = fn(addr: string, mux: ServeMux) Status: {
 	let mux_copy = mux.copy()
 	listen_and_serve(
 		addr,
@@ -2176,9 +2447,14 @@ bind test_http_resolve_reference = fn(): {
 	assert(resolve_reference(base, "setup") == "https://example.com:8443/docs/guide/setup", "relative path")
 	assert(resolve_reference(base, "../api/./list") == "https://example.com:8443/docs/api/list", "dot segments")
 	assert(resolve_reference(base, "?page=2") == "https://example.com:8443/docs/guide/intro?page=2", "query only")
+	let a = parse_url("http://a.test/x").unwrap()
+	assert(resolve_reference(a, "login?next=https://other.example") == "http://a.test/login?next=https://other.example", ":// in query")
+	assert(resolve_reference(a, "page#ref=https://other.example") == "http://a.test/page#ref=https://other.example", ":// in fragment")
+	assert(not _uses_tls(parse_url("http://host:443/").unwrap()), "http on port 443 stays plaintext")
+	assert(_uses_tls(parse_url("https://host:8443/").unwrap()), "https on non-443 uses TLS")
 }
 
-bind _fake_transport = fn(c: Client, r: Request) RequestResult: {
+bind _fake_transport = fn(c: &Client, r: Request) RequestResult: {
 	let resp = match(r.path):
 		when "/start": Response.new(302, "")
 		when "/second": Response.new(301, "")
@@ -2246,6 +2522,70 @@ bind test_http_ipv6 = fn(): {
 	assert(net.format_ipv6([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1]) == "::ffff:127.0.0.1", "IPv4-mapped")
 }
 
+comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+	@test_only
+	extern fork as _http_test_fork: fn() i32
+	@test_only
+	extern _exit as _http_test_exit: fn(code: i32)
+	@test_only
+	extern waitpid as _http_test_waitpid: fn(pid: i32, status: ptr[i32], options: i32) i32
+}
+
+// Runs a server in a child process and calls `use` with its port. The server takes one connection
+// per entry of `conns`, answers that many requests on it, and closes it without warning.
+@test_only
+bind _with_keep_alive_server = fn(conns: [int], use: cl(int)):
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let l = net.listen_tcp("127.0.0.1", 0): default: func <- // no loopback networking here
+		let pid = unsafe _http_test_fork()
+		if(pid == i32(0)): {
+			for(c, answers in conns): {
+				let conn = l.accept(5000): default: panic("the server got fewer connections than expected")
+				let reader = _MessageReader.plain(conn.raw_fd())
+				for(_ in 0..answers): {
+					let req = reader.read_message("", 5000) ?? ""
+					let body = "conn $c " + (req.split(" ").get(0) ?? "")
+					let _ = conn.send("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body") ?? 0
+				}
+			}
+			unsafe _http_test_exit(i32(0))
+		}
+		let port = l.port()
+		l.close()
+		use(port)
+		let st = i32(0)
+		let _ = unsafe _http_test_waitpid(pid, addr_of(st), i32(0))
+		assert(st == i32(0), "the server saw exactly the connections it expected")
+	}
+
+@test("http Client reuses one connection, and reconnects when the server closed it")
+bind test_http_client_keep_alive = fn(): {
+	_with_keep_alive_server([3], cl(port: int): {
+		let c = Client.new()
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		let r2 = c.post(url, "text/plain", "x"): default panic
+		let r3 = c.get(url): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 0 POST" and r3.body == "conn 0 GET")
+	})
+	_with_keep_alive_server([1, 1], cl(port: int): {
+		let c = Client.new()
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		time.sleep_ms(50)
+		let r2 = c.post(url, "text/plain", "x"): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 1 POST", "a closed connection is noticed before sending")
+	})
+	_with_keep_alive_server([1, 1], cl(port: int): {
+		let c = Client.new()
+		c.headers.set("Connection", "close")
+		let url = "http://127.0.0.1:$port/"
+		let r1 = c.get(url): default panic
+		let r2 = c.get(url): default panic
+		assert(r1.body == "conn 0 GET" and r2.body == "conn 1 GET", "Connection: close is respected")
+	})
+}
+
 @test("http Server answers pipelined requests and HEAD over a real connection")
 bind test_http_server_pipelining = fn(): {
 	let srv = Server.new("127.0.0.1:0")
@@ -2279,4 +2619,403 @@ bind test_http_server_remote_addr_ipv6 = fn(): {
 	let reader = _MessageReader.plain(conn.raw_fd())
 	let resp = Response.parse(reader.read_message("GET", 2000).unwrap()).unwrap()
 	assert(resp.body.starts_with("[::1]:"), "remote_addr is the bracketed IPv6 loopback")
+}
+
+@test("http incremental chunked streaming, repeated comma-split Content-Length, and size/overflow caps")
+bind test_http_phase6_hardening = fn(): {
+	// 1. Conflicting Content-Length vs agreeing comma-split repeated Content-Length.
+	let pair = net.socketpair().unwrap()
+	let reader = _MessageReader.plain(pair.second.raw_fd())
+	let ok_msg = "POST /ok HTTP/1.1\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\nhello"
+	let _ = pair.first.send(ok_msg) ?? 0
+	let parsed_ok = Request.parse(reader.read_message("", 2000).unwrap()).unwrap()
+	assert(parsed_ok.body == "hello", "repeated comma-split agreeing Content-Length parses cleanly")
+
+	let pair_bad = net.socketpair().unwrap()
+	let reader_bad = _MessageReader.plain(pair_bad.second.raw_fd())
+	let _ = pair_bad.first.send("POST /bad HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5, 6\r\n\r\nhello") ?? 0
+	assert(reader_bad.read_message("", 2000).is_err(), "conflicting comma-split Content-Length rejected")
+
+	// 2. Integer overflow Content-Length rejected immediately instead of wrapping around.
+	let pair_ovf = net.socketpair().unwrap()
+	let reader_ovf = _MessageReader.plain(pair_ovf.second.raw_fd())
+	let _ = pair_ovf.first.send("POST /ovf HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\nhi") ?? 0
+	assert(reader_ovf.read_message("", 2000).is_err(), "INT64_MAX Content-Length rejected cleanly")
+
+	// 3. Incremental multi-chunk streaming across separate socket sends with trailers.
+	let pair_stream = net.socketpair().unwrap()
+	let reader_stream = _MessageReader.plain(pair_stream.second.raw_fd())
+	let _ = pair_stream.first.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello") ?? 0
+	let _ = pair_stream.first.send("\r\n6\r\n world\r\n0\r\nX-Stream: ok\r\n\r\n") ?? 0
+	let streamed = Response.parse(reader_stream.read_message("GET", 2000).unwrap()).unwrap()
+	assert(streamed.body == "hello world", "incremental chunked body decoded cleanly")
+	assert(streamed.header("x-stream") == "ok", "chunked trailer preserved")
+
+	// 4. Oversized chunk size in Response.parse and _MessageReader.read_message rejected cleanly (overflow / _MAX_BODY_BYTES).
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err(), "overflow chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8000000000000000\r\nabc\r\n0\r\n\r\n").is_err(), "uint64 sign-bit chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_err(), "all-ones chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n").is_err(), "signed chunk size rejected")
+	assert(Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n").is_err(), "0x-prefixed chunk size rejected")
+
+	let pair_chunk_ovf = net.socketpair().unwrap()
+	let reader_chunk_ovf = _MessageReader.plain(pair_chunk_ovf.second.raw_fd())
+	let _ = pair_chunk_ovf.first.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n0\r\n\r\n") ?? 0
+	assert(reader_chunk_ovf.read_message("GET", 2000).is_err(), "reader INT64_MAX chunk size rejected cleanly")
+
+	let pair_cl_u64 = net.socketpair().unwrap()
+	let reader_cl_u64 = _MessageReader.plain(pair_cl_u64.second.raw_fd())
+	let _ = pair_cl_u64.first.send("POST /ovf2 HTTP/1.1\r\nContent-Length: 9223372036854775808\r\n\r\nhi") ?? 0
+	assert(reader_cl_u64.read_message("", 2000).is_err(), "reader >INT64_MAX Content-Length rejected cleanly")
+
+	let pair_cl_sign = net.socketpair().unwrap()
+	let reader_cl_sign = _MessageReader.plain(pair_cl_sign.second.raw_fd())
+	let _ = pair_cl_sign.first.send("POST /sign HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello") ?? 0
+	assert(reader_cl_sign.read_message("", 2000).is_err(), "signed Content-Length rejected cleanly")
+
+	// 5. Oversized header terminator missing (> 65536 bytes) rejected cleanly.
+	let big = ""
+	for(_ in 0..700): big.push("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+	assert(Request.parse("GET / HTTP/1.1\r\nX-Big: $big\r\n\r\n").is_err(), "oversized request headers rejected")
+}
+
+@test("http rejects malformed status codes and out-of-range URL ports and supports const pure helpers")
+bind test_http_phase8_validation_and_const = fn(): {
+	assert(Response.parse("HTTP/1.1 abc OK\r\n\r\n").is_err(), "M21 non-numeric status code rejected")
+	assert(Response.parse("HTTP/1.1 99 Low\r\n\r\n").is_err(), "M21 <100 status code rejected")
+	assert(Response.parse("HTTP/1.1 1000 High\r\n\r\n").is_err(), "M21 >999 status code rejected")
+	assert(parse_url("http://example.com:abc/").is_err(), "M21 non-numeric port rejected")
+	assert(parse_url("http://host:-1/").is_err(), "negative URL port rejected")
+	assert(parse_url("http://example.com:0/").is_err(), "M21 port 0 rejected")
+	assert(parse_url("http://example.com:70000/").is_err(), "M21 port >65535 rejected")
+	assert(parse_url("http://[::1]:99999/").is_err(), "M21 IPv6 port >65535 rejected")
+	let listen_is_err = fn(addr: string) bool: {
+		let srv = Server.new(addr)
+		let _ = srv.listen():
+			when err(_): func <- true
+			default: func <- false
+		false
+	}
+	assert(listen_is_err("127.0.0.1:abc"), "Server.listen non-numeric port rejected")
+	assert(listen_is_err("127.0.0.1:-1"), "Server.listen negative port rejected")
+	assert(listen_is_err("127.0.0.1:70000"), "Server.listen >65535 port rejected")
+	assert(listen_is_err("127.0.0.1:"), "Server.listen empty port rejected")
+	assert(listen_is_err("[::1]:abc"), "Server.listen IPv6 non-numeric port rejected")
+	assert(listen_is_err("[::1]:-1"), "Server.listen IPv6 negative port rejected")
+	assert(listen_is_err("-1"), "Server.listen bare negative port rejected")
+	const DEF_HTTPS = default_port("https")
+	const ENCODED = url_encode("a b")
+	const DECODED = url_decode("a+b%21")
+	const HDR_EQ = header_name_eq("Content-Type", "content-type")
+	const REDIR = is_redirect(302)
+	assert(DEF_HTTPS == 443 and ENCODED == "a%20b" and DECODED == "a b!" and HDR_EQ and REDIR, "L12 const pure http helpers")
+}
+
+@test("http Server enforces write_timeout_ms on stalled client")
+bind test_http_server_write_timeout = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	srv.write_timeout_ms = 50
+	let port = srv.listen() ?? -1
+	if(port <= 0): func <-     // no loopback networking available here
+	let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+		default: func <-
+	let req_sent = conn.send("GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") ?? 0
+	assert(req_sent > 0, "request sent")
+
+	// Do not read from `conn` so the 8 MiB response fills the loopback socket buffers and triggers write_timeout_ms.
+	let t0 = time.now_nanos()
+	let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): {
+		let _ = req.method.len()
+		let kb = ""
+		for(_ in 0..16): kb.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		let body = ""
+		for(_ in 0..8192): body.push(kb)
+		rw.write(body)
+	}, 2000) ?? false
+	let elapsed_ms = (time.now_nanos() - t0) / 1000000
+	assert(served, "serve_one completed after write timeout")
+	assert(elapsed_ms < 2500, "Server.write_timeout_ms bounded stalled response write (${elapsed_ms}ms)")
+}
+
+@test("http parsers return errors, never panic, on malformed input")
+bind test_http_malformed_input_never_panics = fn(): {
+	let bad = ""
+	bad.push_byte(u8(255))
+	bad.push_byte(u8(254))
+	let urls = [
+		"",
+		"#",
+		"://",
+		"http://",
+		"http://[",
+		"http://[]",
+		"http://[::1",
+		"http://@",
+		"http://:",
+		"http://h:",
+		"http://h:99999",
+		"http://h:-1",
+		"http://h:abc",
+		"http://[::1]x",
+		"http://[::1]:",
+		"http://[::1]:0",
+		"?",
+		"?&&=&=x",
+		"%",
+		"%%",
+		"%4",
+		"%zz",
+		"%ff%fe",
+		"http://a@b@c/",
+		"http://u:p:q@h/",
+		"http://h?",
+		"http://h#",
+		"HTTP://H",
+		"http://$bad/${bad}?$bad=$bad#$bad",
+		"http://[$bad]:1",
+		"/%c3",
+		"http:///",
+		"http://?",
+		"http://#",
+		"a://b://c",
+	]
+	for(u in urls): {
+		let _ = parse_url(u).is_err()
+		let _2 = url_decode(u)
+		let _3 = url_path_decode(u)
+		let _4 = url_encode(u)
+	}
+	let reqs = [
+		"",
+		"\r\n\r\n",
+		"\n\n",
+		" \r\n\r\n",
+		"GET\r\n\r\n",
+		"GET  HTTP/1.1\r\n\r\n",
+		"GET / HTTP/1.1\r\n: v\r\n\r\n",
+		"GET / HTTP/1.1\r\n \r\n\r\n",
+		"GET / HTTP/1.1\r\n\tx\r\n\r\n",
+		"GET http://[ HTTP/1.1\r\n\r\n",
+		"\r\r\n\r\n",
+		"\r\n\n",
+		"$bad $bad $bad\r\n$bad: $bad\r\n\r\n$bad",
+		"GET / HTTP/1.1\r\n\r",
+		"GET / HTTP/1.1\r\nA:\r\n\r\n",
+		"GET /\n\n",
+	]
+	for(r in reqs): {
+		let _ = Request.parse(r).is_err()
+		let _2 = Response.parse(r).is_err()
+	}
+	let heads = [
+		"HTTP/1.1\r\n\r\n",
+		"HTTP/1.1 abc\r\n\r\n",
+		"HTTP/1.1 99999999999999999999999 X\r\n\r\n",
+		"HTTP/1.1 -5 X\r\n\r\n",
+		"HTTP/1.1  200\r\n\r\n",
+	]
+	for(h in heads): {
+		let _ = Response.parse(h)
+	}
+	let chunks = [
+		"",
+		"zz\r\n",
+		"\r\n",
+		"5\r\nab",
+		"5\r\nabcdeX",
+		"3\r\nabc",
+		"3\r\nabc\r",
+		"ffffffffffffffff\r\n",
+		"fffffffffffffffff\r\n",
+		"7fffffffffffffff\r\nab\r\n",
+		"0\r\n",
+		"0\r\nX: y",
+		"0\r\n:\r\n\r\n",
+		"-1\r\n",
+		";\r\n",
+		"3;\r\nabc\r\n0\r\n\r\n",
+		"3\nabc\n0\n\n",
+		"3\r\nabc\r\r\n",
+		"0\r\n$bad\r\n\r\n",
+		"$bad\r\n",
+	]
+	for(c in chunks): {
+		let _ = _scan_chunked(c)
+		let _2 = Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$c").is_err()
+	}
+	let base = parse_url("https://example.com/a/b?q=1").unwrap()
+	let rel = parse_url("/").unwrap()
+	let refs = [
+		"",
+		"#",
+		"?",
+		"//",
+		"///",
+		"..",
+		"../../..",
+		"a/../../b",
+		"://x",
+		"1http://x",
+		"/..",
+		"/../",
+		"./",
+		".",
+		"?#",
+		bad.copy(),
+		"x?$bad#$bad",
+	]
+	for(r in refs): {
+		let _ = resolve_reference(base, r)
+		let _2 = resolve_reference(rel, r)
+	}
+	for(s in ["", " ", "HTTP/1.1", "HTTP/1.1 x", "HTTP/1.1 99999999999999999999999"]): {
+		let _ = _status_of(s)
+	}
+
+	let wires = [
+		"\r",
+		"\r\n",
+		"\n",
+		"\r\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: ,\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length:\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcX",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: y",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: ,\r\n\r\n",
+		"GET / HTTP/1.1\r\nTransfer-Encoding:\r\n\r\n",
+		"GET / HTTP/1.1\r\n",
+		"$bad\r\n\r\n",
+		"GET / HTTP/1.1\r\n bad\r\n\r\n",
+	]
+	for(method in ["", "GET", "HEAD"]):
+		for(w in wires): {
+			let pair = net.socketpair().unwrap()
+			let _ = pair.first.send(w) ?? 0
+			pair.first.close()
+			let reader = _MessageReader.plain(pair.second.raw_fd())
+			let _2 = reader.read_message(method, 500).is_err()
+			let _3 = reader.read_message(method, 500).is_err()
+		}
+	for(w in [
+		"HTTP/1.1\r\n\r\nbody",
+		"HTTP/1.1 abc\r\n\r\nxyz",
+		"X\r\n\r\n",
+		"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n",
+	]): {
+		let pair = net.socketpair().unwrap()
+		let _ = pair.first.send(w) ?? 0
+		pair.first.close()
+		let reader = _MessageReader.plain(pair.second.raw_fd())
+		let _2 = reader.read_message("GET", 500).is_err()
+	}
+
+	// Spot-check that the clearly invalid inputs above are reported as errors.
+	for(u in [
+		"http://[",
+		"http://[::1",
+		"http://h:99999",
+		"http://h:-1",
+		"http://h:abc",
+		"http://[::1]x",
+		"http://[::1]:0",
+	]): assert(parse_url(u).is_err(), "parse_url rejects $u")
+	for(r in [
+		"",
+		"\r\n\r\n",
+		"GET\r\n\r\n",
+		"GET / HTTP/1.1\r\n: v\r\n\r\n",
+		"GET / HTTP/1.1\r\n \r\n\r\n",
+		"GET / HTTP/1.1\r\n\r",
+	]): assert(Request.parse(r).is_err(), "Request.parse rejects")
+	for(h in heads): assert(Response.parse(h).is_err(), "Response.parse rejects")
+	for(c in [
+		"zz\r\n",
+		"-1\r\n",
+		";\r\n",
+		"fffffffffffffffff\r\n",
+		"7fffffffffffffff\r\nab\r\n",
+		"3\r\nabcX",
+	]): assert(
+		Response.parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$c").is_err(),
+		"bad chunk",
+	)
+	for(w in [
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc",
+		"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+		"GET / HTTP/1.1\r\n bad\r\n\r\n",
+	]): {
+		let pair = net.socketpair().unwrap()
+		let _ = pair.first.send(w) ?? 0
+		pair.first.close()
+		let reader = _MessageReader.plain(pair.second.raw_fd())
+		let got! = reader.read_message("", 500)
+		assert(got!.is_err(), "read_message rejects")
+	}
+}
+
+@test("http redirects drop credentials on a host change or an https-to-http downgrade")
+bind test_http_redirect_credentials = fn(): {
+	let u = fn(s: string) Url: parse_url(s): default panic
+	assert(_redirect_keeps_credentials(u("https://a.test/x"), u("https://a.test/y")), "same https host keeps them")
+	assert(_redirect_keeps_credentials(u("http://a.test/x"), u("https://a.test/y")), "an upgrade to https keeps them")
+	assert(not _redirect_keeps_credentials(u("https://a.test/x"), u("http://a.test/y")), "a downgrade to http drops them")
+	assert(not _redirect_keeps_credentials(u("https://a.test/x"), u("https://b.test/y")), "another host drops them")
+}
+
+@test("http Server.listen twice closes the first listener")
+bind test_http_listen_twice_closes_old = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	let p1 = srv.listen() ?? -1
+	if(p1 <= 0): func <- // no loopback networking available here
+	let first_fd = srv.listener_fd
+	let p2 = srv.listen() ?? -1
+	assert(p2 > 0, "second listen succeeds")
+	let refused = match(net.TcpStream.connect("127.0.0.1", p1, 500)):
+		when value(_): false
+		default: true
+	assert(refused or p1 == p2, "the first listener no longer accepts")
+	assert(srv.listener_fd >= 0, "listening on the new socket")
+	let _ = first_fd
+	srv.close()
+}
+
+@test("http Server answers malformed requests with 400 and keeps serving")
+bind test_http_server_rejects_malformed = fn(): {
+	let srv = Server.new("127.0.0.1:0")
+	let port = srv.listen() ?? -1
+	if(port <= 0): func <- // no loopback networking available here
+	for(wire in [
+		"garbage\r\n\r\n",
+		"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+		"GET / HTTP/1.1\r\nBad Name: v\r\n\r\n",
+		"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nContent-Length: 5\r\n\r\nhello",
+		"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	]): {
+		let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+			default: func <-
+		let sent = conn.send(wire) ?? 0
+		assert(sent > 0, "malformed request sent")
+		let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): rw.write(req.path), 2000) ?? false
+		let reply = conn.recv(4096, 2000) ?? ""
+		assert(reply.starts_with("HTTP/1.1 400 "), "malformed request gets 400 Bad Request")
+		let _ = served
+	}
+	let conn = net.TcpStream.connect("127.0.0.1", port, 2000):
+		default: func <-
+	let _ = conn.send("GET /ok HTTP/1.1\r\nHost: x\r\n\r\n") ?? 0
+	let served = srv.serve_one(fn(req: Request, rw: &ResponseWriter): rw.write(req.path), 2000) ?? false
+	assert(served, "server still serves after malformed requests")
+	assert((conn.recv(4096, 2000) ?? "").ends_with("/ok"), "well-formed request answered")
 }

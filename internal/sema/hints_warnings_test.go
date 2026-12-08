@@ -205,3 +205,73 @@ func TestCompilerHintsAndTypoSuggestions(t *testing.T) {
 		})
 	}
 }
+
+func TestUnusedImportWarning(t *testing.T) {
+	t.Run("unused_import_warns", func(t *testing.T) {
+		rep := checkSrcWithStd(t, `
+import "std/math"
+
+bind main = fn() int: 0
+`)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors:\n%s", rep.Format())
+		}
+		if !strings.Contains(rep.Format(), `unused import "math"`) {
+			t.Fatalf("expected unused import warning, got:\n%s", rep.Format())
+		}
+	})
+
+	t.Run("unused_aliased_import_warns_with_alias", func(t *testing.T) {
+		rep := checkSrcWithStd(t, `
+import "std/math" as m
+
+bind main = fn() int: 0
+`)
+		if rep.HasErrors() {
+			t.Fatalf("unexpected errors:\n%s", rep.Format())
+		}
+		if !strings.Contains(rep.Format(), `unused import "m"`) {
+			t.Fatalf("expected unused import warning for alias m, got:\n%s", rep.Format())
+		}
+	})
+
+	t.Run("used_as_value_no_warning", func(t *testing.T) {
+		rep := checkSrcWithStd(t, `
+import "std/math" as m
+
+bind main = fn(): {
+	let _ = m.sqrt(4.0)
+}
+`)
+		if rep.HasErrors() || strings.Contains(rep.Format(), "unused import") {
+			t.Fatalf("unexpected diagnostics:\n%s", rep.Format())
+		}
+	})
+
+	t.Run("used_as_type_no_warning", func(t *testing.T) {
+		rep := checkSrcWithStd(t, `
+import "std/time"
+
+bind main = fn(): {
+	let _: ?time.Duration = none
+}
+`)
+		if rep.HasErrors() || strings.Contains(rep.Format(), "unused import") {
+			t.Fatalf("unexpected diagnostics:\n%s", rep.Format())
+		}
+	})
+
+	t.Run("used_only_in_test_no_warning_in_nontest_mode", func(t *testing.T) {
+		rep := checkSrcWithStd(t, `
+import "std/test"
+
+bind main = fn() int: 0
+
+@test("uses test.assert_eq")
+bind t1 = fn(): test.assert_eq(1, 1)
+`)
+		if rep.HasErrors() || strings.Contains(rep.Format(), "unused import") {
+			t.Fatalf("unexpected diagnostics:\n%s", rep.Format())
+		}
+	})
+}

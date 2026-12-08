@@ -123,7 +123,7 @@ func (s *Site) Build(outDir string) ([]Problem, error) {
 			s.anchors[p.DocKey] = m
 		}
 		if p.Markdown != "" && p.Body == "" {
-			d := markdown.Render(p.Markdown, markdown.Options{})
+			d := markdown.Render(p.Markdown, markdown.Options{AllowRawHTML: true})
 			for _, h := range d.Headings {
 				if _, exists := m[h.ID]; !exists {
 					m[h.ID] = p.Path
@@ -149,8 +149,9 @@ func (s *Site) Build(outDir string) ([]Problem, error) {
 		}
 		page := p
 		d := markdown.Render(p.Markdown, markdown.Options{
-			Highlight:   Highlight,
-			RewriteLink: func(dest string) string { return s.rewriteLink(page, dest) },
+			AllowRawHTML: true, // site pages are authored in this repository
+			Highlight:    Highlight,
+			RewriteLink:  func(dest string) string { return s.rewriteLink(page, dest) },
 			ResolveRef: func(target string) (string, string, bool) {
 				if s.ResolveRef == nil {
 					return "", "", false
@@ -289,6 +290,10 @@ func (s *Site) rewriteLink(p *Page, dest string) string {
 			}
 			return withFrag(relURL(p.Path, s.docPage[repoRel]))
 		}
+	}
+	relTarget := path.Clean(path.Join(path.Dir(p.Path), target))
+	if pg, ok := s.byPath[relTarget]; ok {
+		return withFrag(relURL(p.Path, pg.Path))
 	}
 	if pg, ok := s.byPath[target]; ok {
 		return withFrag(relURL(p.Path, pg.Path))

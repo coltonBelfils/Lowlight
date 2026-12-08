@@ -19,25 +19,30 @@ import (
 // Drop sequences completely explicit before C11 emission.
 func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 	tc := newTypeCollector()
+	tc.skipTestOnly = !testMode
+	// skipFunc reports functions that only compile-time or test code can reach.
+	skipFunc := func(fi *sema.FuncInstance) bool {
+		return fi.ComptimeOnly || types.FindComptimeOnlyType(fi.Sig) != nil || (!testMode && fi.OnlyForTests())
+	}
 
 	// Seed type collector with declared & instantiated runtime types (omitting `@comptime_only`)
 	for _, en := range prog.Enums {
-		if !en.IsComptimeOnly {
+		if types.FindComptimeOnlyType(en) == nil {
 			tc.visit(en)
 		}
 	}
 	for _, dt := range prog.Distincts {
-		if !dt.IsComptimeOnly {
+		if types.FindComptimeOnlyType(dt) == nil {
 			tc.visit(dt)
 		}
 	}
 	for _, st := range prog.Structs {
-		if !st.IsComptimeOnly {
+		if types.FindComptimeOnlyType(st) == nil {
 			tc.visit(st)
 		}
 	}
 	for _, ifc := range prog.Interfaces {
-		if !ifc.IsComptimeOnly {
+		if types.FindComptimeOnlyType(ifc) == nil {
 			tc.visit(ifc)
 		}
 	}
@@ -54,7 +59,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		tc.visit(tv.Sym.Type)
 	}
 	for _, fi := range prog.Funcs {
-		if fi.ComptimeOnly {
+		if skipFunc(fi) {
 			continue
 		}
 		for _, p := range fi.Sig.Params {
@@ -63,7 +68,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		tc.visit(fi.Sig.Ret)
 	}
 	for _, li := range prog.Lambdas {
-		if li.ComptimeOnly {
+		if lambdaHasComptimeOnly(li) {
 			continue
 		}
 		tc.visit(li.Sig)
@@ -71,8 +76,13 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 			tc.visit(c.Type)
 		}
 	}
-	vtables := sortVTablesDeterministically(prog.VTables)
-	for _, vt := range vtables {
+	var vtables []*sema.VTableImpl
+	for _, vt := range sortVTablesDeterministically(prog.VTables) {
+		if vt == nil || types.FindComptimeOnlyType(vt.Concrete) != nil || types.FindComptimeOnlyType(vt.Iface) != nil ||
+			(!testMode && sema.TypeContainsTestOnly(vt.Concrete)) {
+			continue
+		}
+		vtables = append(vtables, vt)
 		tc.visit(vt.Concrete)
 		tc.visit(vt.Iface)
 	}
@@ -92,22 +102,22 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 	}
 	visitBodyMaps(prog.TopBodyMaps)
 	for _, st := range prog.Structs {
-		if !st.IsComptimeOnly {
+		if types.FindComptimeOnlyType(st) == nil {
 			visitBodyMaps(prog.StructBodyMaps[st])
 		}
 	}
 	for _, en := range prog.Enums {
-		if !en.IsComptimeOnly {
+		if types.FindComptimeOnlyType(en) == nil {
 			visitBodyMaps(prog.EnumBodyMaps[en])
 		}
 	}
 	for _, fi := range prog.Funcs {
-		if !fi.ComptimeOnly {
+		if !skipFunc(fi) {
 			visitBodyMaps(fi.BodyMaps)
 		}
 	}
 	for _, li := range prog.Lambdas {
-		if !li.ComptimeOnly {
+		if !lambdaHasComptimeOnly(li) {
 			visitBodyMaps(li.BodyMaps)
 		}
 	}
@@ -181,10 +191,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 
 	// 2. Lower all concrete & monomorphized functions/methods (omitting `@comptime_only`)
 	for _, fi := range prog.Funcs {
-		if fi.ComptimeOnly {
-			continue
-		}
-		if (fi.IsTest || fi.IsTestOnly) && !testMode {
+		if skipFunc(fi) {
 			continue
 		}
 		if fi.IsTest && prog.EntryPkg != nil && !prog.IsEntryPackageMod(fi.Mod) {
@@ -211,7 +218,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 			if loweredLambdas[li] {
 				continue
 			}
-			if li.ComptimeOnly && !registerThunk.usedLambdas[li] {
+			if lambdaHasComptimeOnly(li) && !registerThunk.usedLambdas[li] {
 				continue
 			}
 			loweredLambdas[li] = true
@@ -243,15 +250,44 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 // -----------------------------------------------------------------------------
 
 type mirScope struct {
-	targetID      int
-	breakLabel    string
-	continueLabel string
-	resultVar     *Local
-	hasValVar     *Local // non-nil in value-producing `for` loops to drop overwritten iteration values
-	loopElemTy    types.Type
-	isForNoElse   bool
-	isFunc        bool
-	ownedLocals   []*Local
+	targetID           int
+	breakLabel         string
+	continueLabel      string
+	resultVar          *Local
+	hasValVar          *Local // non-nil in value-producing `for` loops to drop overwritten iteration values
+	isCollecting       bool
+	isFixedCollect     bool
+	collectIterSlot    *Local // non-nil inside collecting `comptime for`: current iteration's item/field/elem slot
+	collectPushFlag    *Local // non-nil inside non-fixed collecting `comptime for`: true when iter yielded an element to push
+	collectUsedDefault *Local // non-nil inside struct-collecting `comptime for`: set true when bare `next <-` skips iteration
+	loopElemTy         types.Type
+	isForNoElse        bool
+	isFunc             bool
+	ownedLocals        []*Local
+
+	// breakFlag, when set, is assigned true by any break (`for <-` / `while <-` / labeled)
+	// that leaves this loop, so a following `else` can tell a break from normal completion.
+	breakFlag *Local
+
+	// heldTemps are statement temporaries of an enclosing expression that stay live while a
+	// nested match/`??`/`and`/`or` operand is lowered (see holdOuterTemps). An unwind that
+	// leaves this scope drops them; the normal path frees them at the statement's end.
+	heldTemps []*Local
+}
+
+func lambdaHasComptimeOnly(li *sema.LambdaInfo) bool {
+	if li == nil {
+		return true
+	}
+	if li.ComptimeOnly || types.FindComptimeOnlyType(li.Sig) != nil {
+		return true
+	}
+	for _, c := range li.Captures {
+		if types.FindComptimeOnlyType(c.Type) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 type funcLowerer struct {
@@ -260,6 +296,11 @@ type funcLowerer struct {
 	tc            *typeCollector
 	release       bool
 	registerThunk *thunkRegistry
+
+	// pendingLoopBreakFlag is handed to the loop scope lowerLoopDriver pushes for target
+	// pendingLoopBreakTarget (keyed so loops lowered inside the header can't take it).
+	pendingLoopBreakFlag   *Local
+	pendingLoopBreakTarget int
 
 	locals        []*Local
 	symLocals     map[*sema.Symbol]*Local
@@ -352,7 +393,12 @@ func lowerFuncInstance(
 		params = append(params, fl.callerFileLoc, fl.callerLineLoc, fl.callerColLoc)
 	}
 
-	fl.lowerFunctionBody(fi.Body, fi.Sig.Ret, fnScope)
+	if rt := mathRuntimeFunc(fi); rt != "" {
+		// Calls through a function value use the same instruction as direct calls.
+		fl.emit(&InstrReturn{Expr: &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: []Expr{NewLocalExpr(params[0])}, Typ: fi.Sig.Ret}})
+	} else {
+		fl.lowerFunctionBody(fi.Body, fi.Sig.Ret, fnScope)
+	}
 
 	pkgID := ""
 	if fi.Mod != nil && fi.Mod.Pkg != nil {
@@ -402,12 +448,18 @@ func lowerLambda(
 		To:   &types.Ptr{Elem: &types.Struct{CName: li.EnvCName}},
 	}
 	for _, capItem := range li.Captures {
-		fl.captureFields[capItem.OuterSym] = &ExprField{
+		field := &ExprField{
 			Base:      envTyped,
 			FieldName: capItem.CName,
 			Typ:       capItem.Type,
 			IsPtr:     true,
 		}
+		if capItem.Borrowed {
+			// A scoped closure's borrowed capture holds a pointer to the outer variable (§7.7).
+			fl.captureFields[capItem.OuterSym] = &ExprDeref{Ptr: field, Typ: capItem.Elem}
+			continue
+		}
+		fl.captureFields[capItem.OuterSym] = field
 	}
 
 	fnScope := fl.pushScope(li.FuncTargetID, "", "", nil, nil, true)
@@ -541,6 +593,106 @@ func (fl *funcLowerer) assignLocal(loc *Local, expr Expr) {
 	}
 }
 
+// holdOuterTemps takes the current statement temporaries out of fl.stmtTemps while a nested
+// operand (a match arm, a `??` fallback, the right side of `and`/`or`) is lowered: that
+// operand's own statements must not free them, since the enclosing expression still reads
+// them afterwards. They are parked on the innermost scope so an unwind out of the operand
+// (at any depth) frees them. The returned func restores them to fl.stmtTemps, followed by
+// whatever the operand left there.
+func (fl *funcLowerer) holdOuterTemps() (outer []*Local, restore func()) {
+	outer = fl.stmtTemps
+	fl.stmtTemps = nil
+	if len(outer) == 0 || len(fl.scopes) == 0 {
+		return outer, func() { fl.stmtTemps = append(outer, fl.stmtTemps...) }
+	}
+	sc := fl.scopes[len(fl.scopes)-1]
+	n := len(sc.heldTemps)
+	sc.heldTemps = append(sc.heldTemps, outer...)
+	return outer, func() {
+		sc.heldTemps = sc.heldTemps[:n]
+		fl.stmtTemps = append(outer, fl.stmtTemps...)
+	}
+}
+
+// holdLocal parks a non-plain local on the innermost scope's heldTemps until the returned
+// func runs, so unwinds that leave that scope drop it.
+func (fl *funcLowerer) holdLocal(loc *Local) (release func()) {
+	if loc == nil || loc.Type.IsPlain() || len(fl.scopes) == 0 {
+		return func() {}
+	}
+	sc := fl.scopes[len(fl.scopes)-1]
+	sc.heldTemps = append(sc.heldTemps, loc)
+	return func() {
+		for i := len(sc.heldTemps) - 1; i >= 0; i-- {
+			if sc.heldTemps[i] == loc {
+				sc.heldTemps = append(sc.heldTemps[:i], sc.heldTemps[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+// keepStmtTempsAlive takes the current statement temporaries out of fl.stmtTemps for a
+// construct whose header borrows from one of them (`for(x in make().xs)`, `match(make().f)`):
+// they stay parked on the innermost scope, so an unwind out of the body frees them, until the
+// returned func runs at the end of the construct and drops them.
+func (fl *funcLowerer) keepStmtTempsAlive() (finish func()) {
+	temps := fl.stmtTemps
+	fl.stmtTemps = nil
+	releases := make([]func(), 0, len(temps))
+	for _, t := range temps {
+		releases = append(releases, fl.holdLocal(t))
+	}
+	return func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+		for i := len(temps) - 1; i >= 0; i-- {
+			t := temps[i]
+			fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
+		}
+	}
+}
+
+// isTempProjection reports whether e reads a non-plain value in place out of a temporary
+// (`make_holder().xs`, `make().items[0]`): a field or element of something that is neither
+// addressable nor freshly produced by e itself. Its storage belongs to a statement
+// temporary, so a construct that keeps using it must borrow it and keep the temporary alive.
+func (fl *funcLowerer) isTempProjection(e ast.Expr) bool {
+	e = fl.unwrapASTWrappers(e)
+	inf := fl.info(e)
+	if inf == nil || inf.Type == nil || inf.Type.IsPlain() || inf.WrapOptional {
+		return false
+	}
+	switch e.(type) {
+	case *ast.MemberExpr, *ast.IndexExpr:
+	default:
+		return false
+	}
+	return !fl.isAddressable(e) && !fl.isFreshResourceRValue(e, inf)
+}
+
+// irPlaceAddr returns the address of an IR value expression that names storage (a local, a
+// field of one, an element, a deref), or nil when it is a computed value.
+func irPlaceAddr(e Expr, ty types.Type) Expr {
+	var isPlace func(Expr) bool
+	isPlace = func(x Expr) bool {
+		switch v := x.(type) {
+		case *ExprLocal:
+			return v.Local != nil && !v.Local.IsMutPtr
+		case *ExprField:
+			return v.IsPtr || isPlace(v.Base)
+		case *ExprIndex, *ExprDeref:
+			return true
+		}
+		return false
+	}
+	if !isPlace(e) {
+		return nil
+	}
+	return &ExprAddrOf{Place: e, Typ: &types.Ptr{Elem: ty}}
+}
+
 func (fl *funcLowerer) flushStmtTemps() {
 	if len(fl.stmtTemps) == 0 {
 		return
@@ -579,6 +731,10 @@ func (fl *funcLowerer) popScopeEmitDrops() {
 func (fl *funcLowerer) emitDropsDownTo(stopIdx int) {
 	for s := len(fl.scopes) - 1; s >= stopIdx; s-- {
 		sc := fl.scopes[s]
+		for i := len(sc.heldTemps) - 1; i >= 0; i-- {
+			t := sc.heldTemps[i]
+			fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
+		}
 		for i := len(sc.ownedLocals) - 1; i >= 0; i-- {
 			loc := sc.ownedLocals[i]
 			fl.emit(&InstrDrop{Var: loc, VarName: loc.CName, Type: loc.Type, MovedFlag: loc.MovedFlag})
@@ -715,7 +871,13 @@ func (fl *funcLowerer) lowerVarStmt(s *ast.VarStmt) {
 
 	if s.FallbackUnwind != nil {
 		// `let a = opt_expr ?? <unwind>` / `let a = res_expr ?? <unwind>`
-		fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", loc)
+		if elemTy := guardElemType(fl.info(s.Value).Type); elemTy != nil && !elemTy.Equals(loc.Type) {
+			unwrappedTmp := fl.allocSlot("_ll_coalesce_val", elemTy)
+			fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", unwrappedTmp)
+			fl.assignLocal(loc, fl.coerceUnpackedElem(NewLocalExpr(unwrappedTmp), elemTy, loc.Type))
+		} else {
+			fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_coalesce", loc)
+		}
 		if !sym.Type.IsPlain() {
 			cur := fl.scopes[len(fl.scopes)-1]
 			cur.ownedLocals = append(cur.ownedLocals, loc)
@@ -915,7 +1077,7 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		mapTy := fl.info(idx.Base).Type
 		if keyTy, valTy, isMap := types.MapKV(mapTy); isMap {
 			fl.tc.visit(mapTy)
-			mPtr := fl.lowerLValueAddr(idx.Base)
+			mPtr := fl.lowerLValueAddrMut(idx.Base)
 			kExpr := fl.lowerExprOwned(idx.Index, keyTy)
 			vExpr := fl.lowerExprOwned(s.Value, valTy)
 			fl.emit(&InstrExpr{Expr: fl.callMethod(mapTy, "insert",
@@ -926,14 +1088,26 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 			fl.flushStmtTemps()
 			return
 		}
+		// `c[k] = v` on a user-defined, interface-typed, or generic container is the call
+		// `c.must_set(k, own v)` or `c.insert(own k, own v)` that sema synthesized.
+		if call := fl.info(idx).IndexAssignCall; call != nil {
+			fl.lowerVoidExpr(call)
+			fl.flushStmtTemps()
+			return
+		}
 	}
 
 	targetTy := fl.info(s.Target).Type
 
 	if s.FallbackUnwind != nil {
-		unwrappedTmp := fl.allocSlot("_ll_asgn_val", guardElemType(fl.info(s.Value).Type))
+		elemTy := guardElemType(fl.info(s.Value).Type)
+		unwrappedTmp := fl.allocSlot("_ll_asgn_val", elemTy)
 		fl.lowerGuardedUnwrap(s.Value, s.FallbackUnwind, "_ll_asgn_opt", unwrappedTmp)
-		fl.assignToTargetLValue(s.Target, targetTy, NewLocalExpr(unwrappedTmp))
+		rhsExpr := fl.coerceUnpackedElem(NewLocalExpr(unwrappedTmp), elemTy, targetTy)
+		release := fl.holdLocal(unwrappedTmp)
+		fl.assignToTargetLValue(s.Target, targetTy, rhsExpr)
+		release()
+		fl.flushStmtTemps()
 		return
 	}
 
@@ -946,14 +1120,62 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		rhsTmp.NoZeroInit = targetTy.IsPlain()
 		fl.assignLocal(rhsTmp, valExpr)
 		fl.flushStmtTemps()
+		// The value is owned by rhsTmp until the store: an unwind while the target's
+		// address is evaluated (`xs[if(c): func <- else: i] = v`) must free it.
+		release := fl.holdLocal(rhsTmp)
 		fl.assignToTargetLValue(s.Target, targetTy, NewLocalExpr(rhsTmp))
+		release()
+		fl.flushStmtTemps()
 		return
 	}
 
 	// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
+	fi := fl.info(s.Target).OpMethod
+	if fi == nil || (len(fi.Sig.Params) > 0 && fi.Sig.Params[0].Mode != types.ModeMut) {
+		if dstPlace, ok := fl.lowerPackedDirectPlace(s.Target); ok {
+			rhsExpr := fl.lowerExprRead(s.Value)
+			if fi != nil {
+				ref := &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig}
+				rhs := EnsureExpr(rhsExpr, targetTy)
+				val := fl.allocSlot("_ll_opval", targetTy)
+				fl.assignLocal(val, &ExprCall{Callee: ref, Args: []Expr{dstPlace, rhs}, Typ: targetTy})
+				if !targetTy.IsPlain() {
+					tmpDrop := fl.allocSlot("_ll_opdrop", targetTy)
+					fl.assignLocal(tmpDrop, dstPlace)
+					fl.emit(&InstrAssign{Dst: dstPlace, Expr: NewLocalExpr(val)})
+					fl.emit(&InstrExpr{Expr: &ExprDrop{Ptr: &ExprAddrOf{Place: NewLocalExpr(tmpDrop), Typ: &types.Ptr{Elem: targetTy}}, ValType: targetTy}})
+				} else {
+					fl.emit(&InstrAssign{Dst: dstPlace, Expr: NewLocalExpr(val)})
+				}
+				fl.flushStmtTemps()
+				return
+			}
+			file, line := formatSpanLoc(s.Target)
+			binOp := compoundAssignBinOp(s.Op)
+			fl.emit(&InstrAssign{
+				Dst: dstPlace,
+				Expr: &ExprBinary{
+					Op:    binOp,
+					Left:  dstPlace,
+					Right: EnsureExpr(rhsExpr, targetTy),
+					Typ:   targetTy,
+					File:  file,
+					Line:  line,
+				},
+			})
+			fl.flushStmtTemps()
+			return
+		}
+	}
 	lhsPtr := fl.lowerLValueAddrMut(s.Target)
+	ptrTy := &types.Ptr{Elem: targetTy}
+	if _, isLoc := lhsPtr.(*ExprLocal); !isLoc {
+		dst := fl.allocSlot("_ll_cadst", ptrTy)
+		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
+		lhsPtr = NewLocalExpr(dst)
+	}
 	rhsExpr := fl.lowerExprRead(s.Value)
-	if fi := fl.info(s.Target).OpMethod; fi != nil {
+	if fi != nil {
 		fl.emitOperatorAssign(fi, targetTy, lhsPtr, rhsExpr)
 		fl.flushStmtTemps()
 		return
@@ -1041,7 +1263,384 @@ func (fl *funcLowerer) lowerUnpackAssignStmt(s *ast.AssignStmt) {
 		coerced := fl.coerceUnpackedElem(fieldExpr, elemTy, tgtTy)
 		elemTmp := fl.allocSlot("_ll_unpack_el", tgtTy)
 		fl.assignLocal(elemTmp, coerced)
+		release := fl.holdLocal(elemTmp)
 		fl.assignToTargetLValue(tgt, tgtTy, NewLocalExpr(elemTmp))
+		release()
+		fl.flushStmtTemps()
+	}
+}
+
+func (fl *funcLowerer) unwrapASTWrappers(e ast.Expr) ast.Expr {
+	for e != nil {
+		if ue, isUE := e.(*ast.UnsafeExpr); isUE {
+			e = ue.Expr
+			continue
+		}
+		if cx, isCX := e.(*ast.ComptimeExpr); isCX && (fl.bm == nil || fl.bm.ComptimeVals[cx] == nil) {
+			e = cx.Expr
+			continue
+		}
+		break
+	}
+	return e
+}
+
+func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
+	cur := fl.unwrapASTWrappers(e)
+	for cur != nil {
+		cur = fl.unwrapASTWrappers(cur)
+		switch v := cur.(type) {
+		case *ast.UnaryExpr:
+			if v.Op != token.KwOwn {
+				return false
+			}
+			cur = v.Operand
+		case *ast.MemberExpr:
+			inf := fl.info(v)
+			if inf == nil || inf.IsOptChain || inf.EnumVariant != nil {
+				return false
+			}
+			mBase := fl.resolvedMemberBase(v)
+			bInf := fl.info(mBase)
+			if bInf == nil || bInf.Type == nil {
+				return false
+			}
+			uBase := types.UnwrapDistinct(bInf.Type)
+			baseIsPtr := false
+			if p, ok := uBase.(*types.Ptr); ok {
+				uBase = types.UnwrapDistinct(p.Elem)
+				baseIsPtr = true
+			} else if r, ok := uBase.(*types.Ref); ok {
+				uBase = types.UnwrapDistinct(r.Elem)
+				baseIsPtr = true
+			}
+			if st, ok := uBase.(*types.Struct); ok && st.Packed {
+				return true
+			}
+			if baseIsPtr {
+				return false
+			}
+			cur = mBase
+		case *ast.CallExpr:
+			cInf := fl.info(v)
+			if cInf == nil || cInf.IsOptChain || cInf.MethodRecv == nil ||
+				(cInf.BuiltinName != "struct.field" && cInf.BuiltinName != "seq.elem" && cInf.BuiltinName != "enum.payload") {
+				return false
+			}
+			rInf := fl.info(cInf.MethodRecv)
+			if rInf == nil || rInf.Type == nil {
+				return false
+			}
+			uBase := types.UnwrapDistinct(rInf.Type)
+			baseIsPtr := false
+			if p, ok := uBase.(*types.Ptr); ok {
+				uBase = types.UnwrapDistinct(p.Elem)
+				baseIsPtr = true
+			} else if r, ok := uBase.(*types.Ref); ok {
+				uBase = types.UnwrapDistinct(r.Elem)
+				baseIsPtr = true
+			}
+			if st, ok := uBase.(*types.Struct); ok && st.Packed {
+				return true
+			}
+			if baseIsPtr {
+				return false
+			}
+			cur = cInf.MethodRecv
+		case *ast.IndexExpr:
+			bInf := fl.info(v.Base)
+			if bInf == nil || bInf.Type == nil {
+				return false
+			}
+			switch types.UnwrapDistinct(bInf.Type).(type) {
+			case *types.StackArray, *types.Tuple:
+				cur = v.Base
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func (fl *funcLowerer) lowerPackedDirectPlace(target ast.Expr) (Expr, bool) {
+	if !fl.involvesPackedStruct(target) {
+		return nil, false
+	}
+	return fl.buildPackedDirectPlace(target)
+}
+
+func (fl *funcLowerer) resolvedMemberBase(m *ast.MemberExpr) ast.Expr {
+	if m != nil {
+		if inf := fl.info(m); inf != nil && inf.ResolvedBase != nil {
+			return inf.ResolvedBase
+		}
+		return m.Base
+	}
+	return nil
+}
+
+func (fl *funcLowerer) resolvedMemberName(m *ast.MemberExpr) string {
+	if m != nil {
+		if inf := fl.info(m); inf != nil && inf.ResolvedField != "" {
+			return inf.ResolvedField
+		}
+		return m.Member
+	}
+	return ""
+}
+
+func (fl *funcLowerer) resolvedCallee(call *ast.CallExpr) ast.Expr {
+	if call != nil {
+		if inf := fl.info(call); inf != nil && inf.ResolvedCallee != nil {
+			return inf.ResolvedCallee
+		}
+		return call.Callee
+	}
+	return nil
+}
+
+func (fl *funcLowerer) buildPackedDirectPlace(expr ast.Expr) (Expr, bool) {
+	cur := fl.unwrapASTWrappers(expr)
+	switch v := cur.(type) {
+	case *ast.IdentExpr:
+		if sym := fl.info(v).Sym; sym != nil {
+			if loc, ok := fl.symLocals[sym]; ok {
+				if loc.IsMutPtr {
+					return &ExprDeref{Ptr: NewLocalExpr(loc), Typ: loc.Type}, true
+				}
+				return NewLocalExpr(loc), true
+			}
+		}
+		return nil, false
+
+	case *ast.UnaryExpr:
+		if v.Op == token.Star {
+			rawPtr := fl.lowerExprRead(v.Operand)
+			ptrTy := rawPtr.Type()
+			ptrSlot := fl.allocSlot("_ll_pptr", ptrTy)
+			fl.assignLocal(ptrSlot, rawPtr)
+			return &ExprDeref{Ptr: NewLocalExpr(ptrSlot), Typ: fl.info(v).Type}, true
+		}
+		return nil, false
+
+	case *ast.MemberExpr:
+		inf := fl.info(v)
+		if inf == nil || inf.IsOptChain || inf.EnumVariant != nil {
+			return nil, false
+		}
+		mBase := fl.resolvedMemberBase(v)
+		mName := fl.resolvedMemberName(v)
+		bInf := fl.info(mBase)
+		if bInf == nil || bInf.Type == nil {
+			return nil, false
+		}
+		uBase := types.UnwrapDistinct(bInf.Type)
+		isPtr := false
+		if p, ok := uBase.(*types.Ptr); ok {
+			isPtr = true
+			uBase = types.UnwrapDistinct(p.Elem)
+		} else if r, ok := uBase.(*types.Ref); ok {
+			isPtr = true
+			uBase = types.UnwrapDistinct(r.Elem)
+		}
+		if tup, isTup := uBase.(*types.Tuple); isTup {
+			fIdx := inf.TupleFieldIdx
+			if fIdx < 0 || fIdx >= len(tup.Elems) {
+				return nil, false
+			}
+			fName := fmt.Sprintf("_%d", fIdx)
+			if isPtr {
+				rawPtr := fl.lowerExprRead(mBase)
+				ptrSlot := fl.allocSlot("_ll_pb", bInf.Type)
+				fl.assignLocal(ptrSlot, rawPtr)
+				return &ExprField{Base: NewLocalExpr(ptrSlot), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true}, true
+			}
+			var basePlace Expr
+			baseIsPtr := false
+			if !fl.involvesPackedStruct(mBase) {
+				bPtr := fl.lowerLValueAddrMut(mBase)
+				ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+				fl.assignLocal(ptrSlot, bPtr)
+				basePlace = NewLocalExpr(ptrSlot)
+				baseIsPtr = true
+			} else {
+				var ok bool
+				basePlace, ok = fl.buildPackedDirectPlace(mBase)
+				if !ok {
+					return nil, false
+				}
+			}
+			return &ExprField{Base: basePlace, FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: baseIsPtr}, true
+		}
+		st, _ := uBase.(*types.Struct)
+		if st == nil {
+			return nil, false
+		}
+		sf, fIdx := st.FieldByName(mName)
+		if sf == nil {
+			return nil, false
+		}
+		if isPtr {
+			rawPtr := fl.lowerExprRead(mBase)
+			ptrSlot := fl.allocSlot("_ll_pb", bInf.Type)
+			fl.assignLocal(ptrSlot, rawPtr)
+			return &ExprField{Base: NewLocalExpr(ptrSlot), FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: true}, true
+		}
+		var basePlace Expr
+		baseIsPtr := false
+		if !fl.involvesPackedStruct(mBase) {
+			bPtr := fl.lowerLValueAddrMut(mBase)
+			ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+			fl.assignLocal(ptrSlot, bPtr)
+			basePlace = NewLocalExpr(ptrSlot)
+			baseIsPtr = true
+		} else {
+			var ok bool
+			basePlace, ok = fl.buildPackedDirectPlace(mBase)
+			if !ok {
+				return nil, false
+			}
+		}
+		return &ExprField{Base: basePlace, FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: baseIsPtr}, true
+
+	case *ast.IndexExpr:
+		bInf := fl.info(v.Base)
+		if bInf == nil || bInf.Type == nil {
+			return nil, false
+		}
+		uBase := types.UnwrapDistinct(bInf.Type)
+		if tup, isTup := uBase.(*types.Tuple); isTup {
+			fIdx := fl.info(v).TupleFieldIdx
+			if fIdx < 0 || fIdx >= len(tup.Elems) {
+				return nil, false
+			}
+			var basePlace Expr
+			baseIsPtr := false
+			if !fl.involvesPackedStruct(v.Base) {
+				bPtr := fl.lowerLValueAddrMut(v.Base)
+				ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+				fl.assignLocal(ptrSlot, bPtr)
+				basePlace = NewLocalExpr(ptrSlot)
+				baseIsPtr = true
+			} else {
+				var ok bool
+				basePlace, ok = fl.buildPackedDirectPlace(v.Base)
+				if !ok {
+					return nil, false
+				}
+			}
+			return &ExprField{Base: basePlace, FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: baseIsPtr}, true
+		}
+		arr, isArr := uBase.(*types.StackArray)
+		if !isArr {
+			return nil, false
+		}
+		var basePlace Expr
+		baseIsPtr := false
+		if !fl.involvesPackedStruct(v.Base) {
+			bPtr := fl.lowerLValueAddrMut(v.Base)
+			ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+			fl.assignLocal(ptrSlot, bPtr)
+			basePlace = NewLocalExpr(ptrSlot)
+			baseIsPtr = true
+		} else {
+			var ok bool
+			basePlace, ok = fl.buildPackedDirectPlace(v.Base)
+			if !ok {
+				return nil, false
+			}
+		}
+		idxVal := fl.lowerExprRead(v.Index)
+		file, line := formatSpanLoc(v)
+		lenExpr := NewLitInt(uint64(arr.Size), false, types.TypeInt)
+		idxSlot := fl.allocSlot("_ll_pai", types.TypeInt)
+		fl.assignLocal(idxSlot, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
+		dataPtr := &ExprField{Base: basePlace, FieldName: "data", Typ: &types.Ptr{Elem: arr.Elem}, IsPtr: baseIsPtr}
+		return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(idxSlot), Typ: arr.Elem}, true
+
+	case *ast.CallExpr:
+		cInf := fl.info(v)
+		if cInf == nil || cInf.IsOptChain || cInf.MethodRecv == nil {
+			return nil, false
+		}
+		rInf := fl.info(cInf.MethodRecv)
+		if rInf == nil || rInf.Type == nil {
+			return nil, false
+		}
+		uRecv := types.UnwrapDistinct(rInf.Type)
+		isPtr := false
+		if p, ok := uRecv.(*types.Ptr); ok {
+			isPtr = true
+			uRecv = types.UnwrapDistinct(p.Elem)
+		} else if r, ok := uRecv.(*types.Ref); ok {
+			isPtr = true
+			uRecv = types.UnwrapDistinct(r.Elem)
+		}
+		var basePlace Expr
+		baseIsPtr := false
+		if isPtr {
+			rawPtr := fl.lowerExprRead(cInf.MethodRecv)
+			ptrSlot := fl.allocSlot("_ll_pb", rInf.Type)
+			fl.assignLocal(ptrSlot, rawPtr)
+			basePlace = NewLocalExpr(ptrSlot)
+			baseIsPtr = true
+		} else if !fl.involvesPackedStruct(cInf.MethodRecv) {
+			bPtr := fl.lowerLValueAddrMut(cInf.MethodRecv)
+			ptrSlot := fl.allocSlot("_ll_pb", bPtr.Type())
+			fl.assignLocal(ptrSlot, bPtr)
+			basePlace = NewLocalExpr(ptrSlot)
+			baseIsPtr = true
+		} else {
+			var ok bool
+			basePlace, ok = fl.buildPackedDirectPlace(cInf.MethodRecv)
+			if !ok {
+				return nil, false
+			}
+		}
+		switch cInf.BuiltinName {
+		case "struct.field":
+			st, isSt := uRecv.(*types.Struct)
+			if !isSt {
+				return nil, false
+			}
+			sf, fIdx := st.FieldByName(cInf.ResolvedField)
+			if sf == nil && cInf.TupleFieldIdx >= 0 && cInf.TupleFieldIdx < len(st.Fields) {
+				sf = &st.Fields[cInf.TupleFieldIdx]
+				fIdx = cInf.TupleFieldIdx
+			}
+			if sf == nil {
+				return nil, false
+			}
+			return &ExprField{Base: basePlace, FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: baseIsPtr}, true
+		case "seq.elem":
+			fIdx := cInf.TupleFieldIdx
+			if tup, isTup := uRecv.(*types.Tuple); isTup && fIdx >= 0 && fIdx < len(tup.Elems) {
+				return &ExprField{Base: basePlace, FieldName: fmt.Sprintf("_%d", fIdx), FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: baseIsPtr}, true
+			}
+			if arr, isArr := uRecv.(*types.StackArray); isArr && fIdx >= 0 && int64(fIdx) < arr.Size {
+				dataPtr := &ExprField{Base: basePlace, FieldName: "data", Typ: &types.Ptr{Elem: arr.Elem}, IsPtr: baseIsPtr}
+				return &ExprIndex{Base: dataPtr, Index: NewLitInt(uint64(fIdx), false, types.TypeInt), Typ: arr.Elem}, true
+			}
+		case "enum.payload":
+			if en, isEn := uRecv.(*types.Enum); isEn && cInf.EnumVariant != nil {
+				valPlace := basePlace
+				if baseIsPtr {
+					valPlace = &ExprDeref{Ptr: basePlace, Typ: uRecv}
+				}
+				fl.emitEnumTagAssert(valPlace, en, cInf.EnumVariant, false, v)
+				return &ExprField{
+					Base:      &ExprField{Base: basePlace, FieldName: "data", IsPtr: baseIsPtr},
+					FieldName: cInf.EnumVariant.CName,
+					Typ:       cInf.EnumVariant.Payload,
+				}, true
+			}
+		}
+		return nil, false
+	default:
+		return nil, false
 	}
 }
 
@@ -1064,45 +1663,71 @@ func (fl *funcLowerer) assignToTargetLValue(target ast.Expr, targetTy types.Type
 			}
 		}
 	}
+	if dstPlace, ok := fl.lowerPackedDirectPlace(target); ok {
+		if !targetTy.IsPlain() && !isRawDeref {
+			oldSlot := fl.allocSlot("_ll_old", targetTy)
+			fl.assignLocal(oldSlot, dstPlace)
+			fl.emit(&InstrExpr{Expr: &ExprDrop{Ptr: &ExprAddrOf{Place: NewLocalExpr(oldSlot), Typ: &types.Ptr{Elem: targetTy}}, ValType: targetTy}})
+		}
+		fl.emit(&InstrAssign{Dst: dstPlace, Expr: EnsureExpr(newValExpr, targetTy)})
+		return
+	}
 	lhsPtr := fl.lowerLValueAddrMut(target)
 	if !targetTy.IsPlain() && !isRawDeref {
+		// The address is used twice (drop the old value, store the new one): evaluate it
+		// once so side effects in the place (`xs[next()] = v`) run once.
+		ptrTy := &types.Ptr{Elem: targetTy}
+		ptrSlot := fl.allocSlot("_ll_lhsp", ptrTy)
+		fl.assignLocal(ptrSlot, EnsureExpr(lhsPtr, ptrTy))
+		lhsPtr = NewLocalExpr(ptrSlot)
 		fl.emit(&InstrExpr{Expr: &ExprDrop{Ptr: EnsureExpr(lhsPtr, targetTy), ValType: targetTy}})
 	}
 	fl.emit(&InstrAssign{Dst: &ExprDeref{Ptr: EnsureExpr(lhsPtr, targetTy), Typ: targetTy}, Expr: EnsureExpr(newValExpr, targetTy)})
 }
 
-func (fl *funcLowerer) emitCompoundAssign(op token.Kind, ty types.Type, lhsPtr Expr, rhsExpr Expr, file string, line int) {
-	var binOp token.Kind
+func compoundAssignBinOp(op token.Kind) token.Kind {
 	switch op {
 	case token.PlusEq:
-		binOp = token.Plus
+		return token.Plus
 	case token.MinusEq:
-		binOp = token.Minus
+		return token.Minus
 	case token.StarEq:
-		binOp = token.Star
+		return token.Star
 	case token.SlashEq:
-		binOp = token.Slash
+		return token.Slash
 	case token.PercentEq:
-		binOp = token.Percent
+		return token.Percent
 	case token.AmpEq:
-		binOp = token.Amp
+		return token.Amp
 	case token.PipeEq:
-		binOp = token.Pipe
+		return token.Pipe
 	case token.CaretEq:
-		binOp = token.Caret
+		return token.Caret
 	case token.ShlEq:
-		binOp = token.Shl
+		return token.Shl
 	case token.ShrEq:
-		binOp = token.Shr
+		return token.Shr
 	default:
 		panic(fmt.Sprintf("unsupported compound assign op %v", op))
 	}
-	lhsDeref := &ExprDeref{Ptr: EnsureExpr(lhsPtr, ty), Typ: ty}
+}
+
+func (fl *funcLowerer) emitCompoundAssign(op token.Kind, ty types.Type, lhsPtr Expr, rhsExpr Expr, file string, line int) {
+	ptrTy := &types.Ptr{Elem: ty}
+	var ptrExpr Expr
+	if _, isLoc := lhsPtr.(*ExprLocal); isLoc {
+		ptrExpr = lhsPtr
+	} else {
+		dst := fl.allocSlot("_ll_cadst", ptrTy)
+		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
+		ptrExpr = NewLocalExpr(dst)
+	}
+	binOp := compoundAssignBinOp(op)
 	fl.emit(&InstrAssign{
-		Dst: lhsDeref,
+		Dst: &ExprDeref{Ptr: ptrExpr, Typ: ty},
 		Expr: &ExprBinary{
 			Op:    binOp,
-			Left:  lhsDeref,
+			Left:  &ExprDeref{Ptr: ptrExpr, Typ: ty},
 			Right: EnsureExpr(rhsExpr, ty),
 			Typ:   ty,
 			File:  file,
@@ -1131,30 +1756,71 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 	tgt := fl.scopes[targetIdx]
 
 	// 1. Evaluate unwind payload (if any) BEFORE dropping scopes along the jump path!
-	if u.Value != nil && tgt.resultVar != nil {
-		if tgt.hasValVar != nil {
-			// Target is a value-producing loop (`while <- val`):
-			elemTy := tgt.loopElemTy
-			needsWrap := tgt.isForNoElse
-			uInf := fl.info(u.Value)
-			if rawTy := uInf.Type; tgt.isForNoElse && ((rawTy != nil && rawTy.Equals(tgt.resultVar.Type)) || uInf.WrapOptional) {
-				elemTy = tgt.resultVar.Type
-				needsWrap = false
-			}
-			valExpr := fl.lowerExprOwned(u.Value, elemTy)
-			valTmp := fl.allocSlot("_ll_uval", elemTy)
-			fl.assignLocal(valTmp, valExpr)
-			fl.flushStmtTemps()
-
-			// Drop any prior iteration value held in `tgt.resultVar` before overwriting!
-			fl.storeLoopRunningResult(tgt, NewLocalExpr(valTmp), needsWrap)
-		} else {
-			destTy := tgt.resultVar.Type
+	if u.Value != nil {
+		if uinf.IsContinue && tgt.collectIterSlot != nil {
+			destTy := tgt.collectIterSlot.Type
 			valExpr := fl.lowerExprOwned(u.Value, destTy)
-			fl.assignLocal(tgt.resultVar, valExpr)
+			fl.assignLocal(tgt.collectIterSlot, valExpr)
+			if tgt.collectPushFlag != nil {
+				fl.emit(&InstrAssign{Dst: NewLocalExpr(tgt.collectPushFlag), Expr: NewLitBool(true)})
+			}
+			fl.flushStmtTemps()
+		} else if tgt.resultVar != nil {
+			if tgt.hasValVar != nil {
+				// Target is a value-producing loop (`while <- val`):
+				elemTy := tgt.loopElemTy
+				needsWrap := tgt.isForNoElse
+				uInf := fl.info(u.Value)
+				if rawTy := uInf.Type; tgt.isForNoElse && ((rawTy != nil && rawTy.Equals(tgt.resultVar.Type)) || uInf.WrapOptional) {
+					elemTy = tgt.resultVar.Type
+					needsWrap = false
+				}
+				valExpr := fl.lowerExprOwned(u.Value, elemTy)
+				valTmp := fl.allocSlot("_ll_uval", elemTy)
+				fl.assignLocal(valTmp, valExpr)
+				fl.flushStmtTemps()
+
+				// Drop any prior iteration value held in `tgt.resultVar` before overwriting!
+				fl.storeLoopRunningResult(tgt, NewLocalExpr(valTmp), needsWrap)
+			} else if uinf.IsContinue && tgt.isCollecting && !tgt.isFixedCollect && tgt.loopElemTy != nil {
+				// `next <- v` in a runtime collecting `for`: collect v, then continue (LOW-269).
+				elemTy := tgt.loopElemTy
+				valTmp := fl.allocSlot("_ll_nextval", elemTy)
+				fl.assignLocal(valTmp, fl.lowerExprOwned(u.Value, elemTy))
+				fl.flushStmtTemps()
+				fl.emitPushToCol(tgt.resultVar, NewLocalExpr(valTmp), elemTy, u.Value)
+			} else if !uinf.IsContinue && tgt.isCollecting && !tgt.isFixedCollect {
+				destTy := tgt.resultVar.Type
+				valExpr := fl.lowerExprOwned(u.Value, destTy)
+				colTmp := fl.allocSlot("_ll_brkcol", destTy)
+				fl.assignLocal(colTmp, valExpr)
+				fl.flushStmtTemps()
+				if !destTy.IsPlain() {
+					fl.emit(&InstrDrop{
+						Var:       tgt.resultVar,
+						VarName:   tgt.resultVar.CName,
+						Type:      destTy,
+						MovedFlag: tgt.resultVar.MovedFlag,
+					})
+				}
+				fl.assignLocal(tgt.resultVar, NewLocalExpr(colTmp))
+				if tgt.resultVar.MovedLocal != nil {
+					fl.emit(&InstrAssign{Dst: NewLocalExpr(tgt.resultVar.MovedLocal), Expr: NewLitBool(false)})
+				}
+			} else {
+				destTy := tgt.resultVar.Type
+				valExpr := fl.lowerExprOwned(u.Value, destTy)
+				fl.assignLocal(tgt.resultVar, valExpr)
+				fl.flushStmtTemps()
+			}
+		} else {
+			fl.lowerVoidExpr(u.Value)
 			fl.flushStmtTemps()
 		}
 	} else {
+		if uinf.IsContinue && uinf.IsStructFieldDefault && tgt.collectUsedDefault != nil {
+			fl.emit(&InstrAssign{Dst: NewLocalExpr(tgt.collectUsedDefault), Expr: NewLitBool(true)})
+		}
 		fl.flushStmtTemps()
 	}
 
@@ -1180,6 +1846,9 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 
 	// Break / block / if / match / label exit: drop all scopes down to `targetIdx` inclusive,
 	// because `tgt.breakLabel` sits immediately AFTER `tgt` has exited!
+	if tgt.breakFlag != nil {
+		fl.emit(&InstrAssign{Dst: NewLocalExpr(tgt.breakFlag), Expr: NewLitBool(true)})
+	}
 	fl.emitDropsDownTo(targetIdx)
 	fl.usedLabels[tgt.breakLabel] = true
 	fl.emit(&InstrGoto{Label: tgt.breakLabel})
@@ -1354,7 +2023,19 @@ func lowerStaticData(sd *sema.StaticData, tc *typeCollector, reg *thunkRegistry)
 			if reg != nil && reg.usedLambdas != nil {
 				reg.usedLambdas[sd.Lambda] = true
 			}
-			sv.FnEntry = sd.Lambda.CName
+			fnTy, hasFnTy := types.UnwrapDistinct(sd.Type).(*types.Func)
+			isExtern := (sd.Lambda.Sig != nil && sd.Lambda.Sig.Extern) || (hasFnTy && fnTy.Extern)
+			if isExtern && reg != nil {
+				cbTy := sd.Lambda.Sig
+				if hasFnTy {
+					cbTy = fnTy
+				}
+				sv.FnEntry = reg.cCallback(sd.Lambda.CName, cbTy)
+			} else if isExtern {
+				sv.FnEntry = sd.Lambda.CName
+			} else {
+				sv.FnEntry = sd.Lambda.CName + "_entry"
+			}
 		}
 	}
 	return sv

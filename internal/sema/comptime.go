@@ -2,11 +2,13 @@ package sema
 
 import (
 	"fmt"
+	"io"
 	"math"
-	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"lowlight/internal/ast"
@@ -16,12 +18,16 @@ import (
 )
 
 const (
-	defaultComptimeStepLimit = 1_000_000
-	defaultComptimeMaxDepth  = 1024
-	defaultComptimeMaxMem    = 64 * 1024 * 1024 // 64 MB
-	maxComptimeGoDepth       = 8192
-	maxComptimeValueDepth    = 256
-	ctValMemCost             = 232
+	defaultComptimeStepLimit    = 1_000_000
+	defaultComptimeMaxDepth     = 1024
+	defaultComptimeMaxMem       = 64 * 1024 * 1024 // 64 MB
+	defaultIDEComptimeStepLimit   = 100_000
+	defaultIDEComptimeMaxMem      = 8 * 1024 * 1024 // 8 MB
+	defaultIDEComptimeMaxUnroll   = 256
+	defaultIDEComptimeWallTimeout = 250 * time.Millisecond
+	maxComptimeGoDepth          = 8192
+	maxComptimeValueDepth       = 256
+	ctValMemCost                = 232
 )
 
 type ctKind int
@@ -51,10 +57,17 @@ type ctMapEntry struct {
 	val *ctVal
 }
 
+type ctReflectMeta struct {
+	TargetType types.Type
+	Index      int
+	Kind       string // "field", "variant", or "elem"
+}
+
 type ctStructBox struct {
 	ty         *types.Struct
 	fields     map[string]*ctVal
 	fieldOrder []string
+	refl       *ctReflectMeta
 }
 
 type ctListBox struct {
@@ -82,12 +95,14 @@ type ctHeapAlloc struct {
 }
 
 type ctPtr struct {
-	alloc    *ctHeapAlloc
-	byteOff  int64
-	elemSize int64
-	elemTy   types.Type
-	place    *ctPlace
-	castTy   types.Type
+	alloc      *ctHeapAlloc
+	byteOff    int64
+	elemSize   int64
+	elemTy     types.Type
+	place      *ctPlace
+	castTy     types.Type
+	stackAddr  uint64
+	frameAlive *bool
 }
 
 type ctTupleBox struct {
@@ -144,10 +159,12 @@ type ctVal struct {
 }
 
 type ctSlot struct {
-	val      *ctVal
-	ty       types.Type
-	moved    bool
-	refPlace *ctPlace // non-nil when bound to a `&T` / `&self` reference parameter
+	val        *ctVal
+	ty         types.Type
+	moved      bool
+	refPlace   *ctPlace // non-nil when bound to a `&T` / `&self` reference parameter
+	addr       uint64
+	frameAlive *bool
 }
 
 func (sl *ctSlot) getVal(span diag.Span, name string) (*ctVal, ctSignal) {
@@ -179,8 +196,10 @@ func (sl *ctSlot) setVal(nv *ctVal) ctSignal {
 }
 
 type ctPlace struct {
-	get func() (*ctVal, ctSignal)
-	set func(*ctVal) ctSignal
+	get        func() (*ctVal, ctSignal)
+	set        func(*ctVal) ctSignal
+	addr       uint64
+	frameAlive *bool
 }
 
 type ctArg struct {
@@ -225,19 +244,34 @@ type ctSignal struct {
 	targetID   int
 	label      string
 	isContinue bool
+	isDefault  bool
+	isTimeout  bool
+	isIDECap   bool
+	liftedIdx  int
 	val        *ctVal
 	errMsg     string
 	errSpan    diag.Span
 	trace      []ctFrame
 }
 
-func okSig() ctSignal { return ctSignal{} }
+func okSig() ctSignal { return ctSignal{liftedIdx: -1} }
 
 func abortSig(span diag.Span, format string, args ...any) ctSignal {
 	return ctSignal{
-		kind:    sigAbort,
-		errMsg:  fmt.Sprintf(format, args...),
-		errSpan: span,
+		kind:      sigAbort,
+		liftedIdx: -1,
+		errMsg:    fmt.Sprintf(format, args...),
+		errSpan:   span,
+	}
+}
+
+func timeoutSig(span diag.Span, limit time.Duration) ctSignal {
+	return ctSignal{
+		kind:      sigAbort,
+		isTimeout: true,
+		liftedIdx: -1,
+		errSpan:   span,
+		errMsg:    fmt.Sprintf("compile-time evaluation exceeded IDE time budget (%s); skipped in IDE mode", limit.Round(time.Millisecond)),
 	}
 }
 
@@ -251,18 +285,28 @@ type ctFrame struct {
 	callSpan diag.Span
 	locals   map[*Symbol]*ctSlot
 	captures map[*Symbol]*ctSlot
+	alive    *bool
 }
 
 type ctState struct {
-	a            *Analyzer
-	rootMod      *Module
-	stepLimit    int
-	steps        int
-	depth        int
-	goDepth      int
-	memBytes     int64
-	memLimit     int64
-	frames       []ctFrame
+	a                 *Analyzer
+	rootMod           *Module
+	stepLimit         int
+	explicitStepLimit bool
+	ideStepCapped     bool
+	steps             int
+	depth             int
+	goDepth           int
+	memBytes          int64
+	memLimit          int64
+	explicitMemLimit  bool
+	ideMemCapped      bool
+	stackSeq          uint64
+	subSeq            uint64
+	subAddrs          map[string]uint64
+	deadline          time.Time
+	wallLimit         time.Duration
+	frames            []ctFrame
 	// scopeStack tracks local symbols whose custom Drop needs to run on block exit.
 	dropScopes [][]dropEntry
 }
@@ -274,37 +318,167 @@ type dropEntry struct {
 }
 
 func newCtState(a *Analyzer, rootMod *Module, stepLimit int) *ctState {
+	explicitStep := stepLimit > 0
 	if stepLimit <= 0 {
 		stepLimit = defaultComptimeStepLimit
 	}
+	memLimit := int64(defaultComptimeMaxMem)
+	ideStepCapped := false
+	ideMemCapped := false
+	var deadline time.Time
+	var wallLimit time.Duration
+	if a != nil && a.ideMode {
+		if stepLimit > defaultIDEComptimeStepLimit {
+			stepLimit = defaultIDEComptimeStepLimit
+			ideStepCapped = true
+		}
+		if memLimit > defaultIDEComptimeMaxMem {
+			memLimit = defaultIDEComptimeMaxMem
+			ideMemCapped = true
+		}
+		if a.ideTimeout >= 0 {
+			wallLimit = a.ideTimeout
+			if wallLimit == 0 {
+				wallLimit = defaultIDEComptimeWallTimeout
+			}
+			deadline = time.Now().Add(wallLimit)
+		}
+	}
 	return &ctState{
-		a:         a,
-		rootMod:   rootMod,
-		stepLimit: stepLimit,
-		memLimit:  defaultComptimeMaxMem,
+		a:                 a,
+		rootMod:           rootMod,
+		stepLimit:         stepLimit,
+		explicitStepLimit: explicitStep,
+		ideStepCapped:     ideStepCapped,
+		memLimit:          memLimit,
+		ideMemCapped:      ideMemCapped,
+		deadline:          deadline,
+		wallLimit:         wallLimit,
 	}
 }
 
+func newFrameAlive() *bool {
+	b := true
+	return &b
+}
+
+func frameAlivePtr(fr *ctFrame) *bool {
+	if fr == nil {
+		return nil
+	}
+	return fr.alive
+}
+
+func (s *ctState) nextStackAddr() uint64 {
+	s.stackSeq++
+	return uint64(0x700000000000) + s.stackSeq*uint64(0x1000)
+}
+
+func (s *ctState) slotAddr(sl *ctSlot) uint64 {
+	if sl == nil {
+		return 0
+	}
+	if sl.addr == 0 {
+		sl.addr = s.nextStackAddr()
+	}
+	return sl.addr
+}
+
+func addInt64Checked(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func mulInt64Checked(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return 0, false
+	}
+	res := a * b
+	if res/b != a {
+		return 0, false
+	}
+	return res, true
+}
+
+func formatComptimeMemSize(bytes int64) string {
+	if bytes >= 1024*1024 && bytes%(1024*1024) == 0 {
+		return fmt.Sprintf("%d MB", bytes/(1024*1024))
+	}
+	if bytes >= 1024 && bytes%1024 == 0 {
+		return fmt.Sprintf("%d KB", bytes/1024)
+	}
+	return fmt.Sprintf("%d B", bytes)
+}
+
+func (s *ctState) chargeBulkSteps(n int64, span diag.Span) ctSignal {
+	if !s.deadline.IsZero() && time.Now().After(s.deadline) {
+		return timeoutSig(span, s.wallLimit)
+	}
+	if n <= 0 {
+		return okSig()
+	}
+	cost64 := (n-1)/64 + 1
+	rem := int64(s.stepLimit - s.steps)
+	if rem < 0 {
+		rem = 0
+	}
+	if cost64 > rem {
+		s.steps = s.stepLimit + 1
+		return ctSignal{
+			kind:      sigAbort,
+			isIDECap:  s.ideStepCapped,
+			liftedIdx: -1,
+			errSpan:   span,
+			errMsg:    fmt.Sprintf("compile-time execution exceeded step limit (%d steps; increase with `@comptime_limit(steps: N)`)", s.stepLimit),
+		}
+	}
+	s.steps += int(cost64)
+	return okSig()
+}
+
 func (s *ctState) step(span diag.Span) ctSignal {
+	if !s.deadline.IsZero() && (s.steps&63) == 0 && time.Now().After(s.deadline) {
+		return timeoutSig(span, s.wallLimit)
+	}
 	s.steps++
 	if s.steps > s.stepLimit {
-		return abortSig(span, "compile-time execution exceeded step limit (%d steps; increase with `@comptime_limit(steps: N)`)", s.stepLimit)
+		return ctSignal{
+			kind:      sigAbort,
+			isIDECap:  s.ideStepCapped,
+			liftedIdx: -1,
+			errSpan:   span,
+			errMsg:    fmt.Sprintf("compile-time execution exceeded step limit (%d steps; increase with `@comptime_limit(steps: N)`)", s.stepLimit),
+		}
 	}
 	return okSig()
 }
 
 func (s *ctState) allocMem(bytes int64, span diag.Span) ctSignal {
+	if !s.deadline.IsZero() && time.Now().After(s.deadline) {
+		return timeoutSig(span, s.wallLimit)
+	}
 	if bytes <= 0 {
 		return okSig()
 	}
 	limit := s.memLimit
-	if limit <= 0 {
+	if !s.explicitMemLimit && limit <= 0 {
 		limit = defaultComptimeMaxMem
 	}
-	s.memBytes += bytes
-	if s.memBytes > limit {
-		return abortSig(span, "compile-time execution exceeded memory budget (%d MB; increase with `@comptime_limit(memory: N)`)", limit/(1024*1024))
+	if limit <= 0 || bytes > limit || bytes > limit-s.memBytes {
+		return ctSignal{
+			kind:      sigAbort,
+			isIDECap:  s.ideMemCapped,
+			liftedIdx: -1,
+			errSpan:   span,
+			errMsg:    fmt.Sprintf("compile-time execution exceeded memory budget (%s; increase with `@comptime_limit(memory: N)`)", formatComptimeMemSize(limit)),
+		}
 	}
+	s.memBytes += bytes
 	return okSig()
 }
 
@@ -350,7 +524,7 @@ func (s *ctState) estimateValBytes(v *ctVal, depth int) int64 {
 			// Buffer bytes already tracked via ctHeapAlloc.
 			return s.a.typeSize(types.TypeString)
 		}
-		return s.a.typeSize(types.TypeString) + int64(len(v.s))
+		return s.a.typeSize(types.TypeString) + int64(len(ctStringStr(v)))
 	case ctList:
 		if v.list == nil {
 			return 24
@@ -483,12 +657,23 @@ func (s *ctState) unwindInfoFor(uw *ast.UnwindStmt) *UnwindInfo {
 	return nil
 }
 
-func isStdLibFile(file string) bool {
-	if file == "" {
+func (s *ctState) isStdLibFile(file string) bool {
+	if file == "" || s == nil || s.a == nil || s.a.Prog == nil || s.a.Prog.StdDir == "" {
 		return false
 	}
-	slashed := filepath.ToSlash(file)
-	return strings.Contains(slashed, "/std/") || strings.HasPrefix(slashed, "std/")
+	stdDir := filepath.Clean(s.a.Prog.StdDir)
+	cleanFile := filepath.Clean(file)
+	if cleanFile == stdDir {
+		return true
+	}
+	return strings.HasPrefix(cleanFile, stdDir+string(filepath.Separator))
+}
+
+func (s *ctState) isStdFrame(fr ctFrame) bool {
+	if fr.mod != nil && fr.mod.Pkg != nil && fr.mod.Pkg.IsStd {
+		return true
+	}
+	return s.isStdLibFile(fr.callSpan.Start.File)
 }
 
 func ctFrameDisplayName(fr ctFrame) string {
@@ -517,12 +702,14 @@ func (s *ctState) reportAbort(sig ctSignal, rootSpan diag.Span) {
 	primarySpan := origSpan
 	var related []diag.RelatedInfo
 
-	// If execution aborted inside std/, lift the primary diagnostic span to the innermost
-	// user call site when one exists so editor red squiggles land in user code.
+	// If execution aborted inside std/ (or was lifted via @track_caller), lift or trim
+	// redundant frames so editor diagnostics point cleanly at user code without duplicate notes.
 	emitTop := len(frames) - 1
-	if isStdLibFile(origSpan.Start.File) {
+	if sig.liftedIdx >= 0 && sig.liftedIdx < len(frames) {
+		emitTop = sig.liftedIdx - 1
+	} else if s.isStdLibFile(origSpan.Start.File) || (len(frames) > 0 && s.isStdFrame(frames[len(frames)-1])) {
 		for i := len(frames) - 1; i >= 0; i-- {
-			if frames[i].callSpan.Start.File != "" && !isStdLibFile(frames[i].callSpan.Start.File) {
+			if frames[i].callSpan.Start.File != "" && !s.isStdFrame(frames[i]) {
 				primarySpan = frames[i].callSpan
 				related = append(related, diag.RelatedInfo{
 					Span:    origSpan,
@@ -551,37 +738,51 @@ func (s *ctState) reportAbort(sig ctSignal, rootSpan diag.Span) {
 			}
 		}
 		callee := ctFrameDisplayName(fr)
-		caller := ctFrameDisplayName(frames[i-runCount])
-		var msg string
-		if fr.callSpan.Start.File != "" {
-			msg = fmt.Sprintf("called from `%s` (while executing `%s`)", caller, callee)
-		} else {
-			msg = fmt.Sprintf("in `%s`", callee)
+		outerCaller := ctFrameDisplayName(frames[i-runCount])
+		formatCallMsg := func(callerName string, span diag.Span) string {
+			if span.Start.File != "" {
+				return fmt.Sprintf("called from `%s` (while executing `%s`)", callerName, callee)
+			}
+			return fmt.Sprintf("in `%s`", callee)
 		}
-		related = append(related, diag.RelatedInfo{
-			Span:    fr.callSpan,
-			Message: msg,
-		})
-		notesEmitted++
-		if runCount > 2 {
+		if runCount == 1 {
 			related = append(related, diag.RelatedInfo{
-				Span:    frames[i-runCount+1].callSpan,
-				Message: fmt.Sprintf("... %d more calls to `%s` ...", runCount-1, callee),
+				Span:    fr.callSpan,
+				Message: formatCallMsg(outerCaller, fr.callSpan),
 			})
 			notesEmitted++
-		} else if runCount == 2 {
-			innerCaller := ctFrameDisplayName(frames[i-2])
+		} else {
+			innerCaller := ctFrameDisplayName(frames[i-1])
 			related = append(related, diag.RelatedInfo{
-				Span:    frames[i-1].callSpan,
-				Message: fmt.Sprintf("called from `%s` (while executing `%s`)", innerCaller, callee),
+				Span:    fr.callSpan,
+				Message: formatCallMsg(innerCaller, fr.callSpan),
 			})
 			notesEmitted++
+			if runCount > 2 && notesEmitted < maxTraceNotes {
+				related = append(related, diag.RelatedInfo{
+					Span:    frames[i-1].callSpan,
+					Message: fmt.Sprintf("... %d more calls to `%s` ...", runCount-2, callee),
+				})
+				notesEmitted++
+			}
+			if notesEmitted < maxTraceNotes {
+				entryFrame := frames[i-runCount+1]
+				related = append(related, diag.RelatedInfo{
+					Span:    entryFrame.callSpan,
+					Message: formatCallMsg(outerCaller, entryFrame.callSpan),
+				})
+				notesEmitted++
+			}
 		}
 		i -= runCount
 	}
 
+	sev := diag.Error
+	if (sig.isTimeout || sig.isIDECap) && s.a != nil && s.a.ideMode {
+		sev = diag.Warning
+	}
 	s.a.Rep.Report(diag.Diagnostic{
-		Severity: diag.Error,
+		Severity: sev,
 		Span:     primarySpan,
 		Message:  sig.errMsg,
 		Related:  related,
@@ -660,8 +861,42 @@ func newCtChar(ch rune) *ctVal {
 	return &ctVal{kind: ctChar, ty: types.TypeChar, ch: ch}
 }
 
+func ctStringStr(v *ctVal) string {
+	if v == nil {
+		return ""
+	}
+	if v.sAlloc != nil && !v.sAlloc.freed && len(v.sAlloc.bytes) > 0 {
+		off := int(v.sOff)
+		n := len(v.s)
+		if off >= 0 && off+n <= len(v.sAlloc.bytes) {
+			return string(v.sAlloc.bytes[off : off+n])
+		}
+	}
+	return v.s
+}
+
 func newCtString(s string) *ctVal {
 	return &ctVal{kind: ctString, ty: types.TypeString, s: s}
+}
+
+func (s *ctState) newOwnedCtString(str string, span diag.Span) (*ctVal, ctSignal) {
+	if str == "" {
+		return newCtString(""), okSig()
+	}
+	buf := make([]byte, len(str)+1)
+	copy(buf, str)
+	al, sig := s.newBytesAlloc(buf, false, span)
+	if sig.kind != sigNone {
+		return nil, sig
+	}
+	return &ctVal{
+		kind:   ctString,
+		ty:     types.TypeString,
+		s:      str,
+		sAlloc: al,
+		sOff:   0,
+		sCap:   int64(len(buf)),
+	}, okSig()
 }
 
 func newCtVoid() *ctVal {
@@ -673,9 +908,6 @@ func newCtNone(ty types.Type) *ctVal {
 }
 
 func newCtSome(ty types.Type, inner *ctVal) *ctVal {
-	if inner != nil && inner.kind == ctOpt {
-		return inner
-	}
 	return &ctVal{kind: ctOpt, ty: ty, hasOpt: true, optElem: inner}
 }
 
@@ -774,7 +1006,7 @@ func (v *ctVal) cloneWithDepth(depth int) *ctVal {
 			fields[k] = fv.cloneWithDepth(depth + 1)
 		}
 		order := append([]string(nil), v.st.fieldOrder...)
-		return &ctVal{kind: ctStruct, ty: v.ty, st: &ctStructBox{ty: v.st.ty, fields: fields, fieldOrder: order}}
+		return &ctVal{kind: ctStruct, ty: v.ty, st: &ctStructBox{ty: v.st.ty, fields: fields, fieldOrder: order, refl: v.st.refl}}
 	case ctSet:
 		elems := make([]*ctVal, len(v.set.elems))
 		for i, el := range v.set.elems {
@@ -867,12 +1099,131 @@ func (v *ctVal) equals(a *Analyzer, other *ctVal) bool {
 	return v.equalsDepth(a, other, 0)
 }
 
+func asCtList(v *ctVal) (elems []*ctVal, rawBytes []byte, ok bool) {
+	if v == nil {
+		return nil, nil, false
+	}
+	if v.kind == ctList && v.list != nil {
+		return v.list.elems, nil, true
+	}
+	if v.kind == ctStruct && v.st != nil && v.st.ty != nil && v.st.ty.Lang == "list" {
+		if bs, _, okB := listStructBytes(v); okB {
+			return nil, bs, true
+		}
+		if el, okE := listStructElems(v); okE {
+			return el, nil, true
+		}
+	}
+	return nil, nil, false
+}
+
+func asCtSet(v *ctVal) ([]*ctVal, bool) {
+	if v == nil {
+		return nil, false
+	}
+	if v.kind == ctSet && v.set != nil {
+		return v.set.elems, true
+	}
+	if v.kind == ctStruct && v.st != nil && v.st.ty != nil && v.st.ty.Lang == "set" {
+		return setStructElems(v)
+	}
+	return nil, false
+}
+
+func asCtMap(v *ctVal) ([]ctMapEntry, bool) {
+	if v == nil {
+		return nil, false
+	}
+	if v.kind == ctMap && v.m != nil {
+		return v.m.entries, true
+	}
+	if v.kind == ctStruct && v.st != nil && v.st.ty != nil && v.st.ty.Lang == "map" {
+		return mapStructEntries(v)
+	}
+	return nil, false
+}
+
 func (v *ctVal) equalsDepth(a *Analyzer, other *ctVal, depth int) bool {
 	if depth >= maxComptimeValueDepth {
 		return v == other
 	}
 	if v == nil || other == nil {
 		return v == other
+	}
+	if le1, lb1, ok1 := asCtList(v); ok1 {
+		if le2, lb2, ok2 := asCtList(other); ok2 {
+			if lb1 != nil && lb2 != nil {
+				return string(lb1) == string(lb2)
+			}
+			n1 := len(le1)
+			if lb1 != nil {
+				n1 = len(lb1)
+			}
+			n2 := len(le2)
+			if lb2 != nil {
+				n2 = len(lb2)
+			}
+			if n1 != n2 {
+				return false
+			}
+			for i := 0; i < n1; i++ {
+				var e1, e2 *ctVal
+				if lb1 != nil {
+					e1 = newCtInt(uint64(lb1[i]), types.TypeU8)
+				} else {
+					e1 = le1[i]
+				}
+				if lb2 != nil {
+					e2 = newCtInt(uint64(lb2[i]), types.TypeU8)
+				} else {
+					e2 = le2[i]
+				}
+				if !e1.equalsDepth(a, e2, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if se1, ok1 := asCtSet(v); ok1 {
+		if se2, ok2 := asCtSet(other); ok2 {
+			if len(se1) != len(se2) {
+				return false
+			}
+			for _, el := range se1 {
+				found := false
+				for _, oel := range se2 {
+					if el.equalsDepth(a, oel, depth+1) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	if me1, ok1 := asCtMap(v); ok1 {
+		if me2, ok2 := asCtMap(other); ok2 {
+			if len(me1) != len(me2) {
+				return false
+			}
+			for _, e := range me1 {
+				found := false
+				for _, oe := range me2 {
+					if e.key.equalsDepth(a, oe.key, depth+1) && e.val.equalsDepth(a, oe.val, depth+1) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
+			}
+			return true
+		}
 	}
 	if v.kind != other.kind {
 		// Support `T == ?T` when `WrapOptional` wrapped one side before compare.
@@ -896,7 +1247,7 @@ func (v *ctVal) equalsDepth(a *Analyzer, other *ctVal, depth int) bool {
 	case ctChar:
 		return v.ch == other.ch
 	case ctString:
-		return v.s == other.s
+		return ctStringStr(v) == ctStringStr(other)
 	case ctOpt:
 		if !v.hasOpt || !other.hasOpt {
 			return !v.hasOpt && !other.hasOpt
@@ -955,6 +1306,7 @@ func (v *ctVal) equalsDepth(a *Analyzer, other *ctVal, depth int) bool {
 				(other.ptrVal == nil || (other.ptrVal.alloc == nil && other.ptrVal.place == nil))
 		}
 		return v.ptrVal.alloc == other.ptrVal.alloc &&
+			v.ptrVal.stackAddr == other.ptrVal.stackAddr &&
 			v.ptrVal.byteOff == other.ptrVal.byteOff &&
 			v.ptrVal.place == other.ptrVal.place
 	case ctSet:
@@ -995,73 +1347,107 @@ func (v *ctVal) equalsDepth(a *Analyzer, other *ctVal, depth int) bool {
 	return false
 }
 
-func (v *ctVal) cmpVal(other *ctVal) int {
+func containsNaNDepth(v *ctVal, depth int) bool {
+	if v == nil || depth >= maxComptimeValueDepth {
+		return false
+	}
+	switch v.kind {
+	case ctFloat:
+		return math.IsNaN(v.f)
+	case ctTuple:
+		if v.tup != nil {
+			for _, el := range v.tup.elems {
+				if containsNaNDepth(el, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (v *ctVal) cmpValOk(other *ctVal) (int, bool) {
 	if v == nil || other == nil {
-		return 0
+		return 0, true
 	}
 	switch v.kind {
 	case ctInt:
 		if v.prim != nil && !v.prim.IsSignedInt() {
 			if v.u < other.u {
-				return -1
+				return -1, true
 			}
 			if v.u > other.u {
-				return 1
+				return 1, true
 			}
-			return 0
+			return 0, true
 		}
 		l, r := v.asInt64(), other.asInt64()
 		if l < r {
-			return -1
+			return -1, true
 		}
 		if l > r {
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
 	case ctFloat:
+		if math.IsNaN(v.f) || math.IsNaN(other.f) {
+			return 0, false
+		}
 		if v.f < other.f {
-			return -1
+			return -1, true
 		}
 		if v.f > other.f {
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
 	case ctChar:
 		if v.ch < other.ch {
-			return -1
+			return -1, true
 		}
 		if v.ch > other.ch {
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
 	case ctBool:
 		if v.b == other.b {
-			return 0
+			return 0, true
 		}
 		if !v.b {
-			return -1
+			return -1, true
 		}
-		return 1
+		return 1, true
 	case ctString:
-		return strings.Compare(v.s, other.s)
+		return strings.Compare(ctStringStr(v), ctStringStr(other)), true
 	case ctEnum:
 		l, r := v.asInt64(), other.asInt64()
 		if l < r {
-			return -1
+			return -1, true
 		}
 		if l > r {
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
 	case ctTuple:
+		if containsNaNDepth(v, 0) || containsNaNDepth(other, 0) {
+			return 0, false
+		}
 		for i := 0; i < len(v.tup.elems) && i < len(other.tup.elems); i++ {
-			if c := v.tup.elems[i].cmpVal(other.tup.elems[i]); c != 0 {
-				return c
+			c, ok := v.tup.elems[i].cmpValOk(other.tup.elems[i])
+			if !ok {
+				return 0, false
+			}
+			if c != 0 {
+				return c, true
 			}
 		}
-		return 0
+		return 0, true
 	}
-	return 0
+	return 0, true
+}
+
+func (v *ctVal) cmpVal(other *ctVal) int {
+	c, _ := v.cmpValOk(other)
+	return c
 }
 
 func splitMix64(x uint64) uint64 {
@@ -1077,6 +1463,19 @@ func (v *ctVal) hash() uint64 {
 func (v *ctVal) hashWithDepth(depth int) uint64 {
 	if v == nil || depth >= maxComptimeValueDepth {
 		return 0
+	}
+	if elems, rawBytes, ok := asCtList(v); ok {
+		var h uint64
+		if rawBytes != nil {
+			for _, b := range rawBytes {
+				h ^= splitMix64(uint64(b)) + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2)
+			}
+			return h
+		}
+		for _, el := range elems {
+			h ^= el.hashWithDepth(depth+1) + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2)
+		}
+		return h
 	}
 	switch v.kind {
 	case ctInt:
@@ -1098,10 +1497,11 @@ func (v *ctVal) hashWithDepth(depth int) uint64 {
 	case ctChar:
 		return splitMix64(uint64(v.ch))
 	case ctString:
+		sv := ctStringStr(v)
 		var h uint64 = 14695981039346656037
 		const prime uint64 = 1099511628211
-		for i := 0; i < len(v.s); i++ {
-			h = (h ^ uint64(v.s[i])) * prime
+		for i := 0; i < len(sv); i++ {
+			h = (h ^ uint64(sv[i])) * prime
 		}
 		return h
 	case ctEnum:
@@ -1150,6 +1550,9 @@ func (v *ctVal) toString() string {
 		}
 		return strconv.FormatInt(v.asInt64(), 10)
 	case ctFloat:
+		if v.prim != nil && v.prim.Kind == types.PrimF32 {
+			return strconv.FormatFloat(float64(float32(v.f)), 'g', -1, 32)
+		}
 		return strconv.FormatFloat(v.f, 'g', -1, 64)
 	case ctBool:
 		if v.b {
@@ -1159,7 +1562,7 @@ func (v *ctVal) toString() string {
 	case ctChar:
 		return string(v.ch)
 	case ctString:
-		return v.s
+		return ctStringStr(v)
 	case ctOpt:
 		if !v.hasOpt {
 			return "none"
@@ -1228,6 +1631,179 @@ func (v *ctVal) toString() string {
 	return "<value>"
 }
 
+const maxComptimePreviewDepth = 6
+const maxComptimePreviewItems = 12
+
+// FormatComptimeValPreview formats an opaque compile-time value (typically stored in
+// `Symbol.ConstVal` or `BodyMaps.ComptimeVals`) into a concise, single-line IDE hover string.
+func FormatComptimeValPreview(val any, maxLen int) string {
+	cv, ok := val.(*ctVal)
+	if !ok || cv == nil {
+		return ""
+	}
+	if maxLen <= 0 {
+		maxLen = 120
+	}
+	s := cv.previewString(0, maxComptimePreviewItems)
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		if maxLen > 3 {
+			return string(runes[:maxLen-3]) + "..."
+		}
+		return string(runes[:maxLen])
+	}
+	return s
+}
+
+// FormatComptimeExprValPreview returns a concise hover preview for an evaluated
+// compile-time expression recorded in `bm.ComptimeVals`, if available.
+func FormatComptimeExprValPreview(bm *BodyMaps, e ast.Expr, maxLen int) string {
+	if bm == nil || e == nil || bm.ComptimeVals == nil {
+		return ""
+	}
+	cv, ok := bm.ComptimeVals[e]
+	if !ok || cv == nil {
+		return ""
+	}
+	return FormatComptimeValPreview(cv, maxLen)
+}
+
+// FormatIntrinsicHoverValue computes target-aware compile-time intrinsic results
+// (`size_of`, `align_of`, `is_plain`) for LSP hover previews.
+func FormatIntrinsicHoverValue(prog *CheckedProgram, name string, ty types.Type) string {
+	if prog == nil || ty == nil {
+		return ""
+	}
+	a := &Analyzer{
+		Prog:   prog,
+		target: prog.Target,
+		Rep:    diag.NewReporter(),
+	}
+	switch name {
+	case "size_of", "type.size_of":
+		return strconv.FormatInt(a.typeSize(ty), 10)
+	case "align_of", "type.align_of":
+		return strconv.FormatInt(a.typeAlign(ty), 10)
+	case "is_plain", "type.is_plain":
+		if ty.IsPlain() {
+			return "true"
+		}
+		return "false"
+	default:
+		return ""
+	}
+}
+
+func (v *ctVal) previewString(depth, maxItems int) string {
+	if v == nil {
+		return ""
+	}
+	if depth > maxComptimePreviewDepth {
+		return "..."
+	}
+	previewSeq := func(elems []*ctVal, open, close string) string {
+		limit := len(elems)
+		truncated := false
+		if limit > maxItems {
+			limit = maxItems
+			truncated = true
+		}
+		parts := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			parts = append(parts, elems[i].previewString(depth+1, maxItems))
+		}
+		if truncated {
+			parts = append(parts, fmt.Sprintf("... (%d total)", len(elems)))
+		}
+		return open + strings.Join(parts, ", ") + close
+	}
+	switch v.kind {
+	case ctVoid:
+		return "void"
+	case ctChar:
+		return strconv.QuoteRune(v.ch)
+	case ctString:
+		q := strconv.Quote(ctStringStr(v))
+		if len(q) > 64 {
+			q = q[:60] + "...\""
+		}
+		return q
+	case ctRange:
+		if v.rng != nil {
+			op := ".."
+			if v.rng.inclusive {
+				op = "..="
+			}
+			if v.rng.prim != nil && !v.rng.prim.IsSignedInt() {
+				return fmt.Sprintf("%d%s%d", v.rng.low, op, v.rng.high)
+			}
+			return fmt.Sprintf("%d%s%d", int64(v.rng.low), op, int64(v.rng.high))
+		}
+	case ctFn:
+		if v.fn != nil {
+			return "fn " + v.fn.Name
+		}
+		return "<fn>"
+	case ctOpt:
+		if !v.hasOpt {
+			return "none"
+		}
+		return v.optElem.previewString(depth+1, maxItems)
+	case ctEnum:
+		if v.en != nil && v.variantIdx >= 0 && v.variantIdx < len(v.en.Variants) {
+			vr := v.en.Variants[v.variantIdx]
+			if v.payload != nil {
+				return fmt.Sprintf("%s.%s(%s)", v.en.Name, vr.Name, v.payload.previewString(depth+1, maxItems))
+			}
+			return v.en.Name + "." + vr.Name
+		}
+	case ctList:
+		return previewSeq(v.list.elems, "[", "]")
+	case ctArray:
+		return previewSeq(v.arr.elems, "[", "]")
+	case ctTuple:
+		return previewSeq(v.tup.elems, "+[", "]")
+	case ctStruct:
+		if v.st != nil && v.st.ty != nil && v.st.ty.Lang == "list" {
+			if elems, ok := listStructElems(v); ok {
+				return previewSeq(elems, "[", "]")
+			}
+		}
+		if v.st != nil && v.st.ty != nil {
+			parts := make([]string, 0, len(v.st.fieldOrder))
+			for i, k := range v.st.fieldOrder {
+				if i >= maxItems {
+					parts = append(parts, fmt.Sprintf("... (%d fields)", len(v.st.fieldOrder)))
+					break
+				}
+				parts = append(parts, k+": "+v.st.fields[k].previewString(depth+1, maxItems))
+			}
+			return v.st.ty.Name + "[" + strings.Join(parts, ", ") + "]"
+		}
+	case ctSet:
+		return previewSeq(v.set.elems, "#[", "]")
+	case ctMap:
+		limit := len(v.m.entries)
+		truncated := false
+		if limit > maxItems {
+			limit = maxItems
+			truncated = true
+		}
+		parts := make([]string, 0, limit+1)
+		for i := 0; i < limit; i++ {
+			e := v.m.entries[i]
+			parts = append(parts, e.key.previewString(depth+1, maxItems)+": "+e.val.previewString(depth+1, maxItems))
+		}
+		if truncated {
+			parts = append(parts, fmt.Sprintf("... (%d entries)", len(v.m.entries)))
+		}
+		return "#[" + strings.Join(parts, ", ") + "]"
+	}
+	return v.toString()
+}
+
 // -----------------------------------------------------------------------------
 // Simulated Heap, Pointers & Raw Memory Helpers (`std/core` comptime execution)
 // -----------------------------------------------------------------------------
@@ -1241,7 +1817,10 @@ func (v *ctVal) ptrAddr() uint64 {
 		return p.alloc.baseAddr + uint64(p.byteOff)
 	}
 	if p.place != nil {
-		return uint64(0x70000000) + uint64(p.byteOff)
+		if p.stackAddr != 0 {
+			return p.stackAddr + uint64(p.byteOff)
+		}
+		return uint64(0x700000000000) + uint64(p.byteOff)
 	}
 	return 0
 }
@@ -1269,13 +1848,14 @@ func listStructBytes(v *ctVal) ([]byte, *ctHeapAlloc, bool) {
 		return nil, nil, false
 	}
 	al := dataV.ptrVal.alloc
-	if !al.isBytes {
+	if !al.isBytes || al.elemTy == nil || !isByteElemType(al.elemTy) {
 		return nil, nil, false
 	}
-	base := int(dataV.ptrVal.byteOff)
-	if base < 0 || base+int(n) > len(al.bytes) {
+	base64 := dataV.ptrVal.byteOff
+	if base64 < 0 || n > int64(len(al.bytes)) || base64 > int64(len(al.bytes))-n {
 		return nil, nil, false
 	}
+	base := int(base64)
 	return al.bytes[base : base+int(n)], al, true
 }
 
@@ -1352,11 +1932,7 @@ func setStructElems(v *ctVal) ([]*ctVal, bool) {
 }
 
 func arrayStructElems(v *ctVal) ([]*ctVal, bool) {
-	if v == nil || v.kind != ctStruct || v.st == nil || v.st.ty == nil {
-		return nil, false
-	}
-	name := v.st.ty.Name
-	if name != "Array" && !strings.HasPrefix(name, "Array[") {
+	if v == nil || v.kind != ctStruct || v.st == nil || v.st.ty == nil || v.st.ty.Lang != "array" {
 		return nil, false
 	}
 	dataV := v.st.fields["data"]
@@ -1461,10 +2037,25 @@ func (s *ctState) newHeapAlloc(elemTy types.Type, count int64, zeroInit bool, sp
 		return nil, abortSig(span, "negative allocation count (%d) at compile time", count)
 	}
 	if isByteElemType(elemTy) {
-		return s.newBytesAlloc(make([]byte, count), false, span)
+		if sig := s.allocMem(count, span); sig.kind != sigNone {
+			return nil, sig
+		}
+		id, addr := s.nextAllocIDAddr()
+		return &ctHeapAlloc{
+			id:           id,
+			baseAddr:     addr,
+			elemTy:       types.TypeU8,
+			elemSize:     1,
+			isBytes:      true,
+			bytes:        make([]byte, count),
+			chargedBytes: count,
+		}, okSig()
 	}
 	elemSize := s.simElemSize(elemTy)
-	charge := count * elemSize
+	charge, okMul := mulInt64Checked(count, elemSize)
+	if !okMul {
+		return nil, abortSig(span, "compile-time allocation size overflow (%d * %d)", count, elemSize)
+	}
 	if sig := s.allocMem(charge, span); sig.kind != sigNone {
 		return nil, sig
 	}
@@ -1579,11 +2170,13 @@ func (s *ctState) materializeStringVal(v *ctVal, span diag.Span) (*ctVal, ctSign
 		return v, okSig()
 	}
 	if v.sAlloc == nil {
-		alloc, sig := s.newBytesAlloc(append([]byte(nil), v.s...), v.sCap == 0, span)
+		sv := ctStringStr(v)
+		alloc, sig := s.newBytesAlloc(append([]byte(nil), sv...), v.sCap == 0, span)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
 		cp := *v
+		cp.s = sv
 		cp.sAlloc = alloc
 		cp.sOff = 0
 		return &cp, okSig()
@@ -1609,7 +2202,7 @@ func (s *ctState) stringToRawStruct(v *ctVal, rawTy types.Type, span diag.Span) 
 	}
 	fields := map[string]*ctVal{
 		"data": dataPtr,
-		"len":  newCtSignedInt(int64(len(mv.s)), types.TypeInt),
+		"len":  newCtSignedInt(int64(len(ctStringStr(mv))), types.TypeInt),
 		"cap":  newCtSignedInt(mv.sCap, types.TypeInt),
 	}
 	return &ctVal{
@@ -1702,28 +2295,57 @@ func (s *ctState) castReadVal(src *ctVal, dstTy types.Type, span diag.Span) (*ct
 	return src, okSig()
 }
 
-func (s *ctState) castWriteVal(nv *ctVal, cur *ctVal, castTy types.Type, span diag.Span) (*ctVal, ctSignal) {
+func (s *ctState) castWriteVal(nv *ctVal, cur *ctVal, targetElemTy types.Type, castTy types.Type, span diag.Span) (*ctVal, ctSignal) {
 	if nv == nil || castTy == nil {
 		return nv, okSig()
 	}
-	if cur != nil && cur.kind == ctString && s.isStringRawType(castTy) {
+	if ((cur != nil && cur.kind == ctString) || types.UnderlyingPrimitive(targetElemTy) == types.TypeString) && s.isStringRawType(castTy) {
 		return s.rawStructToString(nv, span)
 	}
-	if cur != nil && cur.kind == ctInt {
-		if nv.kind == ctFloat {
-			if nv.prim == types.TypeF32 {
-				return newCtInt(uint64(math.Float32bits(float32(nv.f))), cur.prim), okSig()
+	var dstPrim *types.Primitive
+	if cur != nil && cur.prim != nil {
+		dstPrim = cur.prim
+	} else {
+		dstPrim = types.UnderlyingPrimitive(targetElemTy)
+	}
+	if dstPrim != nil {
+		switch {
+		case dstPrim.IsInteger():
+			if nv.kind == ctFloat {
+				if nv.prim != nil && nv.prim.Kind == types.PrimF32 {
+					return newCtInt(uint64(math.Float32bits(float32(nv.f))), dstPrim), okSig()
+				}
+				return newCtInt(math.Float64bits(nv.f), dstPrim), okSig()
 			}
-			return newCtInt(math.Float64bits(nv.f), cur.prim), okSig()
+			if nv.kind == ctInt {
+				return newCtInt(nv.u, dstPrim), okSig()
+			}
+		case dstPrim.Kind == types.PrimF32 || dstPrim.Kind == types.PrimF64:
+			if nv.kind == ctInt {
+				if dstPrim.Kind == types.PrimF32 {
+					return newCtFloat(float64(math.Float32frombits(uint32(nv.u))), dstPrim), okSig()
+				}
+				return newCtFloat(math.Float64frombits(nv.u), dstPrim), okSig()
+			}
+			if nv.kind == ctFloat {
+				return newCtFloat(nv.f, dstPrim), okSig()
+			}
 		}
 	}
 	return nv, okSig()
 }
 
 func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
+	if sig := s.step(span); sig.kind != sigNone {
+		return ctPlace{}, sig
+	}
 	if pv == nil || (pv.alloc == nil && pv.place == nil) {
 		return ctPlace{}, abortSig(span, "null pointer dereference at compile time")
 	}
+	if pv.frameAlive != nil && !*pv.frameAlive {
+		return ctPlace{}, abortSig(span, "use-after-return dereferencing stack pointer at compile time")
+	}
+	frameAlive := pv.frameAlive
 	if pv.place != nil && pv.alloc == nil {
 		if pv.byteOff != 0 {
 			return ctPlace{}, abortSig(span, "out-of-bounds offset (%d) on stack pointer at compile time", pv.byteOff)
@@ -1732,6 +2354,9 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 		castTy := pv.castTy
 		return ctPlace{
 			get: func() (*ctVal, ctSignal) {
+				if frameAlive != nil && !*frameAlive {
+					return nil, abortSig(span, "use-after-return reading stack pointer at compile time")
+				}
 				v, sig := targetPlace.get()
 				if sig.kind != sigNone {
 					return nil, sig
@@ -1742,12 +2367,15 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 				return v, okSig()
 			},
 			set: func(nv *ctVal) ctSignal {
+				if frameAlive != nil && !*frameAlive {
+					return abortSig(span, "use-after-return writing stack pointer at compile time")
+				}
 				if castTy != nil {
 					cur, sig := targetPlace.get()
 					if sig.kind != sigNone {
 						return sig
 					}
-					conv, sig := s.castWriteVal(nv, cur, castTy, span)
+					conv, sig := s.castWriteVal(nv, cur, pv.elemTy, castTy, span)
 					if sig.kind != sigNone {
 						return sig
 					}
@@ -1755,6 +2383,8 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 				}
 				return targetPlace.set(nv)
 			},
+			addr:       pv.stackAddr,
+			frameAlive: frameAlive,
 		}, okSig()
 	}
 	// If place points to a ctString AND castTy is _StringRaw, prefer the string place so `_StringRaw` mutations write back to the string!
@@ -1763,6 +2393,9 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 		castTy := pv.castTy
 		return ctPlace{
 			get: func() (*ctVal, ctSignal) {
+				if frameAlive != nil && !*frameAlive {
+					return nil, abortSig(span, "use-after-return reading stack pointer at compile time")
+				}
 				v, sig := targetPlace.get()
 				if sig.kind != sigNone {
 					return nil, sig
@@ -1770,16 +2403,21 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 				return s.castReadVal(v, castTy, span)
 			},
 			set: func(nv *ctVal) ctSignal {
+				if frameAlive != nil && !*frameAlive {
+					return abortSig(span, "use-after-return writing stack pointer at compile time")
+				}
 				cur, sig := targetPlace.get()
 				if sig.kind != sigNone {
 					return sig
 				}
-				conv, sig := s.castWriteVal(nv, cur, castTy, span)
+				conv, sig := s.castWriteVal(nv, cur, pv.elemTy, castTy, span)
 				if sig.kind != sigNone {
 					return sig
 				}
 				return targetPlace.set(conv)
 			},
+			addr:       pv.stackAddr,
+			frameAlive: frameAlive,
 		}, okSig()
 	}
 	al := pv.alloc
@@ -1791,7 +2429,7 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 		return ctPlace{}, abortSig(span, "use-after-free: dereferencing freed compile-time heap pointer")
 	}
 	if al.isBytes {
-		if off < 0 || off+elemSize > int64(len(al.bytes)) {
+		if off < 0 || elemSize < 0 || off > int64(len(al.bytes)) || elemSize > int64(len(al.bytes))-off {
 			return ctPlace{}, abortSig(span, "compile-time pointer byte offset %d out of bounds (len %d)", off, len(al.bytes))
 		}
 		p := types.UnderlyingPrimitive(elemTy)
@@ -1829,6 +2467,7 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 					al.bytes[off] = b
 					return okSig()
 				},
+				addr: al.baseAddr + uint64(off),
 			}, okSig()
 		}
 		return ctPlace{}, abortSig(span, "unsupported multi-byte pointer dereference `%v` on byte buffer at compile time", elemTy)
@@ -1861,9 +2500,19 @@ func (s *ctState) ptrDerefPlace(pv *ctPtr, span diag.Span) (ctPlace, ctSignal) {
 			if al.readOnly {
 				return abortSig(span, "cannot mutate read-only compile-time heap memory")
 			}
+			if castTy != nil {
+				cur := al.cells[idx]
+				conv, sig := s.castWriteVal(nv, cur, pv.elemTy, castTy, span)
+				if sig.kind != sigNone {
+					return sig
+				}
+				al.cells[idx] = conv
+				return okSig()
+			}
 			al.cells[idx] = nv
 			return okSig()
 		},
+		addr: al.baseAddr + uint64(off),
 	}, okSig()
 }
 
@@ -1912,6 +2561,10 @@ func (s *ctState) makeListStruct(listTy types.Type, elems []*ctVal, span diag.Sp
 }
 
 func (s *ctState) makeByteListStruct(data []byte, span diag.Span) (*ctVal, ctSignal) {
+	return s.makeByteListStructOwned(data, true, span)
+}
+
+func (s *ctState) makeByteListStructOwned(data []byte, clone bool, span diag.Span) (*ctVal, ctSignal) {
 	if s.a.Prog.GenStructList == nil {
 		elems := make([]*ctVal, len(data))
 		for i, b := range data {
@@ -1928,8 +2581,11 @@ func (s *ctState) makeByteListStruct(data []byte, span diag.Span) (*ctVal, ctSig
 	if n == 0 {
 		ptr = &ctPtr{elemTy: types.TypeU8, elemSize: 1}
 	} else {
-		buf := make([]byte, len(data))
-		copy(buf, data)
+		buf := data
+		if clone {
+			buf = make([]byte, len(data))
+			copy(buf, data)
+		}
 		al, sig := s.newBytesAlloc(buf, false, span)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -2037,7 +2693,10 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 				set: func(nv *ctVal) ctSignal { cur = nv; return okSig() },
 			}
 			_, sig := s.callFuncInstance(dropFn, []ctArg{{place: &pl}}, span)
-			return sig
+			if sig.kind != sigNone {
+				return sig
+			}
+			return s.dropValue(dt.Base, cur, span)
 		}
 		return s.dropValue(dt.Base, val, span)
 	}
@@ -2096,6 +2755,14 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 		if val.kind == ctArray && val.arr != nil && !t.Elem.IsPlain() {
 			for i := len(val.arr.elems) - 1; i >= 0; i-- {
 				if sig := s.dropValue(t.Elem, val.arr.elems[i], span); sig.kind != sigNone {
+					return sig
+				}
+			}
+		}
+	case *types.Vector:
+		if val.kind == ctList && val.list != nil && !t.Elem.IsPlain() {
+			for i := len(val.list.elems) - 1; i >= 0; i-- {
+				if sig := s.dropValue(t.Elem, val.list.elems[i], span); sig.kind != sigNone {
 					return sig
 				}
 			}
@@ -2254,6 +2921,194 @@ func ctValSharesRefsDepth(v *ctVal, liveVals map[*ctVal]bool, liveAllocs map[*ct
 	return false
 }
 
+func collectCtAllocRefsDepth(v *ctVal, allocs map[*ctHeapAlloc]bool, depth int) {
+	if v == nil || depth >= maxComptimeValueDepth {
+		return
+	}
+	switch v.kind {
+	case ctString:
+		if v.sAlloc != nil && !v.sAlloc.freed && !v.sAlloc.readOnly && v.sCap > 0 {
+			allocs[v.sAlloc] = true
+		}
+	case ctPointer:
+		if v.ptrVal != nil && v.ptrVal.alloc != nil && !v.ptrVal.alloc.freed {
+			allocs[v.ptrVal.alloc] = true
+		}
+	case ctOpt:
+		if v.hasOpt {
+			collectCtAllocRefsDepth(v.optElem, allocs, depth+1)
+		}
+	case ctEnum:
+		collectCtAllocRefsDepth(v.payload, allocs, depth+1)
+	case ctTuple:
+		if v.tup != nil {
+			for _, el := range v.tup.elems {
+				collectCtAllocRefsDepth(el, allocs, depth+1)
+			}
+		}
+	case ctArray:
+		if v.arr != nil {
+			for _, el := range v.arr.elems {
+				collectCtAllocRefsDepth(el, allocs, depth+1)
+			}
+		}
+	case ctList:
+		if v.list != nil {
+			for _, el := range v.list.elems {
+				collectCtAllocRefsDepth(el, allocs, depth+1)
+			}
+		}
+	case ctSet:
+		if v.set != nil {
+			for _, el := range v.set.elems {
+				collectCtAllocRefsDepth(el, allocs, depth+1)
+			}
+		}
+	case ctMap:
+		if v.m != nil {
+			for _, ent := range v.m.entries {
+				collectCtAllocRefsDepth(ent.key, allocs, depth+1)
+				collectCtAllocRefsDepth(ent.val, allocs, depth+1)
+			}
+		}
+	case ctStruct:
+		if v.st != nil {
+			for _, fv := range v.st.fields {
+				collectCtAllocRefsDepth(fv, allocs, depth+1)
+			}
+		}
+	}
+}
+
+func (s *ctState) detachSharedStringsDepth(v *ctVal, deadAllocs map[*ctHeapAlloc]bool, span diag.Span, depth int) (*ctVal, ctSignal) {
+	if v == nil || len(deadAllocs) == 0 || depth >= maxComptimeValueDepth {
+		return v, okSig()
+	}
+	switch v.kind {
+	case ctString:
+		if v.sAlloc != nil && deadAllocs[v.sAlloc] && !v.sAlloc.readOnly && v.sCap > 0 {
+			sv := ctStringStr(v)
+			buf := make([]byte, len(sv)+1)
+			copy(buf, sv)
+			al, sig := s.newBytesAlloc(buf, false, span)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			cp := *v
+			cp.s = sv
+			cp.sAlloc = al
+			cp.sOff = 0
+			cp.sCap = int64(len(buf))
+			return &cp, okSig()
+		}
+	case ctOpt:
+		if v.hasOpt {
+			el, sig := s.detachSharedStringsDepth(v.optElem, deadAllocs, span, depth+1)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			v.optElem = el
+		}
+	case ctEnum:
+		p, sig := s.detachSharedStringsDepth(v.payload, deadAllocs, span, depth+1)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		v.payload = p
+	case ctTuple:
+		if v.tup != nil {
+			for i, el := range v.tup.elems {
+				d, sig := s.detachSharedStringsDepth(el, deadAllocs, span, depth+1)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				v.tup.elems[i] = d
+			}
+		}
+	case ctArray:
+		if v.arr != nil {
+			for i, el := range v.arr.elems {
+				d, sig := s.detachSharedStringsDepth(el, deadAllocs, span, depth+1)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				v.arr.elems[i] = d
+			}
+		}
+	case ctList:
+		if v.list != nil {
+			for i, el := range v.list.elems {
+				d, sig := s.detachSharedStringsDepth(el, deadAllocs, span, depth+1)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				v.list.elems[i] = d
+			}
+		}
+	case ctStruct:
+		if v.st != nil {
+			for k, fv := range v.st.fields {
+				d, sig := s.detachSharedStringsDepth(fv, deadAllocs, span, depth+1)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				v.st.fields[k] = d
+			}
+		}
+	}
+	return v, okSig()
+}
+
+func (s *ctState) prepareOverwriteAndDropOld(oldTy types.Type, oldVal, incoming *ctVal, span diag.Span) (*ctVal, ctSignal) {
+	cloned := incoming.clone()
+	if oldVal == nil || oldTy == nil || oldTy.IsPlain() {
+		return cloned, okSig()
+	}
+	oldAllocs := make(map[*ctHeapAlloc]bool)
+	collectCtAllocRefsDepth(oldVal, oldAllocs, 0)
+	if len(oldAllocs) > 0 {
+		detached, sig := s.detachSharedStringsDepth(cloned, oldAllocs, span, 0)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		cloned = detached
+	}
+	if dsig := s.dropValue(oldTy, oldVal, span); dsig.kind != sigNone {
+		return nil, dsig
+	}
+	return cloned, okSig()
+}
+
+func (s *ctState) dropTargetBeforeOverwrite(tgt ast.Expr, pl ctPlace, incoming *ctVal, span diag.Span) (*ctVal, ctSignal) {
+	if id, isId := tgt.(*ast.IdentExpr); isId {
+		if inf := s.infoFor(id); inf != nil && inf.Sym != nil {
+			if sl, ok := s.lookupSlot(inf.Sym); ok && sl.refPlace == nil {
+				oldVal := sl.val
+				if sl.moved {
+					oldVal = nil
+				}
+				sl.moved = false
+				return s.prepareOverwriteAndDropOld(sl.ty, oldVal, incoming, span)
+			}
+		}
+	}
+	var tgtTy types.Type
+	if inf := s.infoFor(tgt); inf != nil {
+		tgtTy = inf.Type
+	}
+	if tgtTy == nil || tgtTy.IsPlain() {
+		return incoming.clone(), okSig()
+	}
+	oldV, gsig := pl.get()
+	if gsig.kind != sigNone {
+		if gsig.kind == sigAbort && strings.Contains(gsig.errMsg, "uninitialized") {
+			return incoming.clone(), okSig()
+		}
+		return nil, gsig
+	}
+	return s.prepareOverwriteAndDropOld(tgtTy, oldV, incoming, span)
+}
+
 func (s *ctState) sharesLiveSlotAlloc(val *ctVal) bool {
 	if val == nil {
 		return false
@@ -2285,7 +3140,18 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 	}
 	if tv.Sym.ConstVal != nil {
 		if cv, ok := tv.Sym.ConstVal.(*ctVal); ok {
+			a.propagateSymEmbeds(tv.Sym)
 			return cv, true
+		}
+	}
+	if a.ideMode {
+		if cached, ok := a.lookupCachedPkgConst(tv); ok {
+			tv.Sym.ConstVal = cached
+			if cached.kind == ctInt {
+				tv.Sym.IsConstInt = true
+				tv.Sym.ConstIntVal = cached.asInt64()
+			}
+			return cached, true
 		}
 	}
 	if a.comptimeEvalActive == nil {
@@ -2332,7 +3198,13 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 	limit := tv.Sym.ComptimeLimit
 	st := newCtState(a, tv.Mod, limit)
 	if tv.Sym.ComptimeMemLimit > 0 {
-		st.memLimit = tv.Sym.ComptimeMemLimit
+		memLim := tv.Sym.ComptimeMemLimit
+		if a != nil && a.ideMode && memLim > defaultIDEComptimeMaxMem {
+			memLim = defaultIDEComptimeMaxMem
+			st.ideMemCapped = true
+		}
+		st.memLimit = memLim
+		st.explicitMemLimit = true
 	}
 	st.frames = []ctFrame{{
 		rootName: "const " + tv.Sym.Name,
@@ -2340,8 +3212,24 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 		bm:       a.Prog.TopBodyMaps,
 		callSpan: tv.Decl.Span,
 		locals:   make(map[*Symbol]*ctSlot),
+		alive:    newFrameAlive(),
 	}}
+	errsBefore := a.errorCount()
+	prevEmbeds := a.activeTopVarEmbeds
+	prevAttempted := a.activeTopVarAttempted
+	var localEmbeds []EmbeddedFileInfo
+	var localAttempted []string
+	a.activeTopVarEmbeds = &localEmbeds
+	a.activeTopVarAttempted = &localAttempted
 	val, sig := st.evalExpr(tv.Decl.Value)
+	a.activeTopVarEmbeds = prevEmbeds
+	a.activeTopVarAttempted = prevAttempted
+	if prevEmbeds != nil && len(localEmbeds) > 0 {
+		*prevEmbeds = append(*prevEmbeds, localEmbeds...)
+	}
+	if prevAttempted != nil && len(localAttempted) > 0 {
+		*prevAttempted = append(*prevAttempted, localAttempted...)
+	}
 	if sig.kind == sigAbort {
 		st.reportAbort(sig, tv.Decl.Value.GetSpan())
 		return nil, false
@@ -2360,6 +3248,11 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 		}
 	}
 	freezeCtVal(val)
+	tv.Sym.ConstEmbeds = dedupeEmbeddedInfos(localEmbeds)
+	tv.Sym.ConstAttemptedEmbeds = dedupeStrings(localAttempted)
+	if a.ideMode && a.errorCount() == errsBefore {
+		a.storeCachedPkgConst(tv, val, localEmbeds, localAttempted)
+	}
 	tv.Sym.ConstVal = val
 	if val != nil && val.kind == ctInt {
 		tv.Sym.IsConstInt = true
@@ -2373,7 +3266,14 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 // (boxed ?T is allowed only when `none`; Map, Set, Arena, ref[T], ptr[T], cl, and custom Drop
 // structs are rejected).
 func (a *Analyzer) validateCrossesToRuntime(val *ctVal, ty types.Type) string {
-	return a.validateCrossVal(val, ty, make(map[types.Type]bool))
+	return a.validateCrossVal(val, ty, make(map[types.Type]bool), make(map[*ctVal]bool), 0)
+}
+
+func (a *Analyzer) structHasCustomDrop(t *types.Struct) bool {
+	if t == nil {
+		return false
+	}
+	return t.HasCustomDrop || (a.Prog != nil && a.Prog.LookupConcreteMethod(t, "drop") != nil)
 }
 
 func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool) string {
@@ -2387,13 +3287,18 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 		return ""
 	}
 	switch t := ty.(type) {
-	case *types.Primitive, *types.Interface:
+	case *types.Primitive:
 		return ""
+	case *types.Interface:
+		return fmt.Sprintf("interface type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Distinct:
 		if a.Prog != nil && a.Prog.LookupConcreteMethod(t, "drop") != nil {
 			return fmt.Sprintf("value of type %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
 		}
-		return a.validateCrossTypeOnly(t.Base, seen)
+		seen[ty] = true
+		msg := a.validateCrossTypeOnly(t.Base, seen)
+		delete(seen, ty)
+		return msg
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Ref:
@@ -2408,28 +3313,44 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 		}
 		return ""
 	case *types.Optional:
-		if !t.IsBoxed() {
-			return a.validateCrossTypeOnly(t.Elem, seen)
-		}
-		return ""
+		seen[ty] = true
+		msg := a.validateCrossTypeOnly(t.Elem, seen)
+		delete(seen, ty)
+		return msg
 	case *types.Vector:
 		seen[ty] = true
 		msg := a.validateCrossTypeOnly(t.Elem, seen)
 		delete(seen, ty)
 		return msg
 	case *types.StackArray:
-		return a.validateCrossTypeOnly(t.Elem, seen)
+		seen[ty] = true
+		msg := a.validateCrossTypeOnly(t.Elem, seen)
+		delete(seen, ty)
+		return msg
 	case *types.Tuple:
+		seen[ty] = true
 		for _, el := range t.Elems {
 			if msg := a.validateCrossTypeOnly(el, seen); msg != "" {
+				delete(seen, ty)
 				return msg
 			}
 		}
+		delete(seen, ty)
 		return ""
 	case *types.Enum:
 		if a.Prog != nil && a.Prog.LookupConcreteMethod(t, "drop") != nil {
 			return fmt.Sprintf("type %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
 		}
+		seen[ty] = true
+		for _, vr := range t.Variants {
+			if vr.Kind == types.VariantTuple && vr.Payload != nil {
+				if msg := a.validateCrossTypeOnly(vr.Payload, seen); msg != "" {
+					delete(seen, ty)
+					return msg
+				}
+			}
+		}
+		delete(seen, ty)
 		return ""
 	case *types.Struct:
 		if types.IsArena(t) || t.Lang == "arena" {
@@ -2451,7 +3372,8 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 		case "string", "range":
 			return ""
 		}
-		if t.HasCustomDrop {
+		a.ensureStructFieldsForLayout(t, diag.Span{})
+		if a.structHasCustomDrop(t) {
 			return fmt.Sprintf("struct %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
 		}
 		seen[ty] = true
@@ -2467,19 +3389,33 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 	return ""
 }
 
-func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Type]bool) string {
+func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Type]bool, activeVals map[*ctVal]bool, depth int) string {
 	if ty == nil || ty == types.TypeInvalid {
 		return ""
+	}
+	if depth > maxComptimeValueDepth {
+		return fmt.Sprintf("compile-time value nesting depth exceeded (%d) while crossing type %s to runtime", maxComptimeValueDepth, ty.String())
 	}
 	if ctTy := types.FindComptimeOnlyType(ty); ctTy != nil {
 		return fmt.Sprintf("`@comptime_only` type %s cannot cross from compile time to runtime", ctTy.String())
 	}
+	if val == nil {
+		return a.validateCrossTypeOnly(ty, seen)
+	}
+	if activeVals[val] {
+		return ""
+	}
+	activeVals[val] = true
+	defer delete(activeVals, val)
+
 	switch t := ty.(type) {
+	case *types.Interface:
+		return fmt.Sprintf("interface value of type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Distinct:
 		if a.Prog != nil && a.Prog.LookupConcreteMethod(t, "drop") != nil {
 			return fmt.Sprintf("value of type %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
 		}
-		return a.validateCrossVal(val, t.Base, seen)
+		return a.validateCrossVal(val, t.Base, seen, activeVals, depth+1)
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Ref:
@@ -2489,38 +3425,42 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 	case *types.Set:
 		return fmt.Sprintf("set type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
 	case *types.Func:
-		if t.Closure || (val != nil && val.lambda != nil && val.lambda.Sig != nil && val.lambda.Sig.Closure) {
+		if t.Closure || len(val.captures) > 0 ||
+			(val.lambda != nil && (val.lambda.ComptimeOnly || len(val.lambda.Captures) > 0 || (val.lambda.Sig != nil && val.lambda.Sig.Closure) || (val.lambda.Lit != nil && val.lambda.Lit.Closure))) {
 			return fmt.Sprintf("closure value of type %s cannot cross from compile time to runtime", ty.String())
 		}
-		if val != nil && val.fn != nil && val.fn.ComptimeOnly {
+		if val.fn != nil && val.fn.ComptimeOnly {
 			return fmt.Sprintf("`@comptime_only` function %q cannot cross from compile time to runtime", val.fn.Name)
 		}
 		return ""
 	case *types.Optional:
-		if val == nil || !val.hasOpt {
-			// `none` is allowed for both value optionals and boxed optionals (except non-boxed still safe).
-			return ""
+		if val.kind == ctOpt && !val.hasOpt {
+			return a.validateCrossTypeOnly(t.Elem, seen)
 		}
 		if t.IsBoxed() {
 			return fmt.Sprintf("non-none boxed optional value of type %s cannot cross from compile time to runtime", ty.String())
 		}
-		return a.validateCrossVal(val.optElem, t.Elem, seen)
+		elemVal := val
+		if val.kind == ctOpt {
+			elemVal = val.optElem
+		}
+		return a.validateCrossVal(elemVal, t.Elem, seen, activeVals, depth+1)
 	case *types.Vector:
-		if val != nil && val.kind == ctList && val.list != nil && len(val.list.elems) > 0 {
+		if val.kind == ctList && val.list != nil && len(val.list.elems) > 0 {
 			for _, el := range val.list.elems {
-				if msg := a.validateCrossVal(el, t.Elem, seen); msg != "" {
+				if msg := a.validateCrossVal(el, t.Elem, seen, activeVals, depth+1); msg != "" {
 					return msg
 				}
 			}
 			return ""
 		}
-		if val != nil && val.kind == ctStruct {
+		if val.kind == ctStruct {
 			if _, _, ok := listStructBytes(val); ok {
-				return ""
+				return a.validateCrossTypeOnly(t.Elem, seen)
 			}
 			if elems, ok := listStructElems(val); ok && len(elems) > 0 {
 				for _, el := range elems {
-					if msg := a.validateCrossVal(el, t.Elem, seen); msg != "" {
+					if msg := a.validateCrossVal(el, t.Elem, seen, activeVals, depth+1); msg != "" {
 						return msg
 					}
 				}
@@ -2529,9 +3469,9 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 		}
 		return a.validateCrossTypeOnly(t.Elem, seen)
 	case *types.StackArray:
-		if val != nil && val.kind == ctArray && val.arr != nil && len(val.arr.elems) > 0 {
+		if val.kind == ctArray && val.arr != nil && len(val.arr.elems) > 0 {
 			for _, el := range val.arr.elems {
-				if msg := a.validateCrossVal(el, t.Elem, seen); msg != "" {
+				if msg := a.validateCrossVal(el, t.Elem, seen, activeVals, depth+1); msg != "" {
 					return msg
 				}
 			}
@@ -2541,22 +3481,22 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 	case *types.Tuple:
 		for i, elTy := range t.Elems {
 			var elVal *ctVal
-			if val != nil && val.kind == ctTuple && val.tup != nil && i < len(val.tup.elems) {
+			if val.kind == ctTuple && val.tup != nil && i < len(val.tup.elems) {
 				elVal = val.tup.elems[i]
 			}
-			if msg := a.validateCrossVal(elVal, elTy, seen); msg != "" {
+			if msg := a.validateCrossVal(elVal, elTy, seen, activeVals, depth+1); msg != "" {
 				return msg
 			}
 		}
 		return ""
 	case *types.Enum:
-		if a.Prog != nil && a.Prog.LookupConcreteMethod(t, "drop") != nil {
-			return fmt.Sprintf("type %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
+		if msg := a.validateCrossTypeOnly(t, seen); msg != "" {
+			return msg
 		}
-		if t.IsTagged && val != nil && val.kind == ctEnum && val.variantIdx >= 0 && val.variantIdx < len(t.Variants) {
+		if t.IsTagged && val.kind == ctEnum && val.variantIdx >= 0 && val.variantIdx < len(t.Variants) {
 			vr := t.Variants[val.variantIdx]
 			if vr.Kind == types.VariantTuple && vr.Payload != nil {
-				return a.validateCrossVal(val.payload, vr.Payload, seen)
+				return a.validateCrossVal(val.payload, vr.Payload, seen, activeVals, depth+1)
 			}
 		}
 		return ""
@@ -2574,21 +3514,21 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 			if len(t.TypeArgs) == 1 {
 				elemTy = t.TypeArgs[0]
 			}
-			if val != nil && val.kind == ctList && val.list != nil && len(val.list.elems) > 0 {
+			if val.kind == ctList && val.list != nil && len(val.list.elems) > 0 {
 				for _, el := range val.list.elems {
-					if msg := a.validateCrossVal(el, elemTy, seen); msg != "" {
+					if msg := a.validateCrossVal(el, elemTy, seen, activeVals, depth+1); msg != "" {
 						return msg
 					}
 				}
 				return ""
 			}
-			if val != nil && val.kind == ctStruct {
+			if val.kind == ctStruct {
 				if _, _, ok := listStructBytes(val); ok {
-					return ""
+					return a.validateCrossTypeOnly(elemTy, seen)
 				}
 				if elems, ok := listStructElems(val); ok && len(elems) > 0 {
 					for _, el := range elems {
-						if msg := a.validateCrossVal(el, elemTy, seen); msg != "" {
+						if msg := a.validateCrossVal(el, elemTy, seen, activeVals, depth+1); msg != "" {
 							return msg
 						}
 					}
@@ -2599,15 +3539,16 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 		case "string", "range":
 			return ""
 		}
-		if t.HasCustomDrop {
+		a.ensureStructFieldsForLayout(t, diag.Span{})
+		if a.structHasCustomDrop(t) {
 			return fmt.Sprintf("struct %s with custom `Drop` cannot cross from compile time to runtime", ty.String())
 		}
 		for _, f := range t.Fields {
 			var fVal *ctVal
-			if val != nil && val.kind == ctStruct && val.st != nil {
+			if val.kind == ctStruct && val.st != nil {
 				fVal = val.st.fields[f.Name]
 			}
-			if msg := a.validateCrossVal(fVal, f.Type, seen); msg != "" {
+			if msg := a.validateCrossVal(fVal, f.Type, seen, activeVals, depth+1); msg != "" {
 				return msg
 			}
 		}
@@ -2621,18 +3562,34 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 const MaxComptimeUnrollIters = 1024
 
 func (a *Analyzer) newCheckerCtState(fc *funcChecker, span diag.Span, stepLimit int) *ctState {
-	if stepLimit <= 0 && fc.curFn != nil && fc.curFn.ComptimeLimit > 0 {
-		stepLimit = fc.curFn.ComptimeLimit
+	if stepLimit <= 0 {
+		if fc.curFn != nil && fc.curFn.ComptimeLimit > 0 {
+			stepLimit = fc.curFn.ComptimeLimit
+		} else if fc.curTopVar != nil && fc.curTopVar.Sym != nil && fc.curTopVar.Sym.ComptimeLimit > 0 {
+			stepLimit = fc.curTopVar.Sym.ComptimeLimit
+		}
 	}
 	st := newCtState(a, fc.mod, stepLimit)
+	memLim := int64(0)
 	if fc.curFn != nil && fc.curFn.ComptimeMemLimit > 0 {
-		st.memLimit = fc.curFn.ComptimeMemLimit
+		memLim = fc.curFn.ComptimeMemLimit
+	} else if fc.curTopVar != nil && fc.curTopVar.Sym != nil && fc.curTopVar.Sym.ComptimeMemLimit > 0 {
+		memLim = fc.curTopVar.Sym.ComptimeMemLimit
 	}
+	if memLim > 0 {
+		if a != nil && a.ideMode && memLim > defaultIDEComptimeMaxMem {
+			memLim = defaultIDEComptimeMaxMem
+			st.ideMemCapped = true
+		}
+		st.memLimit = memLim
+		st.explicitMemLimit = true
+	}
+	alive := newFrameAlive()
 	locals := make(map[*Symbol]*ctSlot)
 	// Seed any already-evaluated local `const` / unrolled bindings in scope.
 	if a.curBM != nil {
 		for sym, cv := range a.curBM.ConstVarVals {
-			locals[sym] = &ctSlot{val: cv, ty: sym.Type}
+			locals[sym] = &ctSlot{val: cv, ty: sym.Type, frameAlive: alive}
 		}
 	}
 	rootName := "<comptime>"
@@ -2646,6 +3603,7 @@ func (a *Analyzer) newCheckerCtState(fc *funcChecker, span diag.Span, stepLimit 
 		subst:    fc.subst,
 		callSpan: span,
 		locals:   locals,
+		alive:    alive,
 	}}
 	return st
 }
@@ -2725,35 +3683,66 @@ type comptimeForItem struct {
 	itemVal *ctVal
 }
 
-func expandComptimeRangeItems(loV, hiV *ctVal, inclusive bool, maxIters int, span diag.Span) ([]comptimeForItem, ctSignal) {
+func stepCharRange(lo, hi rune, inclusive bool, fn func(ch rune) (bool, ctSignal)) ctSignal {
+	cur := lo
+	if cur < 0 {
+		cur = 0
+	}
+	for {
+		if cur >= 0xD800 && cur <= 0xDFFF {
+			cur = 0xE000
+		}
+		if cur > utf8.MaxRune {
+			break
+		}
+		if inclusive {
+			if cur > hi {
+				break
+			}
+		} else if cur >= hi {
+			break
+		}
+		cont, sig := fn(cur)
+		if sig.kind != sigNone {
+			return sig
+		}
+		if !cont || cur == hi || cur >= utf8.MaxRune {
+			break
+		}
+		cur++
+	}
+	return okSig()
+}
+
+func expandComptimeRangeItems(loV, hiV *ctVal, inclusive bool, maxIters int, ideCapped bool, deadline time.Time, wallLimit time.Duration, span diag.Span) ([]comptimeForItem, ctSignal) {
 	if maxIters <= 0 {
 		maxIters = MaxComptimeUnrollIters
 	}
 	var out []comptimeForItem
 	addItem := func(v *ctVal) ctSignal {
+		if !deadline.IsZero() && (len(out)&63) == 0 && time.Now().After(deadline) {
+			return timeoutSig(span, wallLimit)
+		}
 		if len(out) >= maxIters {
-			return abortSig(span, "compile-time `for` loop exceeds unroll limit of %d iterations (reduce the range or use a runtime `for` loop)", maxIters)
+			return ctSignal{
+				kind:      sigAbort,
+				isIDECap:  ideCapped,
+				liftedIdx: -1,
+				errSpan:   span,
+				errMsg:    fmt.Sprintf("compile-time `for` loop exceeds unroll limit of %d iterations (reduce the range or use a runtime `for` loop)", maxIters),
+			}
 		}
 		out = append(out, comptimeForItem{idxVal: v})
 		return okSig()
 	}
 	if loV.kind == ctChar {
-		lo, hi := loV.ch, hiV.ch
-		for cur := lo; ; {
-			if inclusive {
-				if cur > hi {
-					break
-				}
-			} else if cur >= hi {
-				break
+		if sig := stepCharRange(loV.ch, hiV.ch, inclusive, func(ch rune) (bool, ctSignal) {
+			if sig := addItem(newCtChar(ch)); sig.kind != sigNone {
+				return false, sig
 			}
-			if sig := addItem(newCtChar(cur)); sig.kind != sigNone {
-				return nil, sig
-			}
-			if cur == hi {
-				break
-			}
-			cur++
+			return true, okSig()
+		}); sig.kind != sigNone {
+			return nil, sig
 		}
 		return out, okSig()
 	}
@@ -2801,7 +3790,7 @@ func expandComptimeRangeItems(loV, hiV *ctVal, inclusive bool, maxIters int, spa
 	return out, okSig()
 }
 
-func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, sym2 *Symbol, maxIters int) ([]comptimeForItem, bool) {
+func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, sym2 *Symbol, maxIters int, ideUnrollCapped bool) ([]comptimeForItem, bool) {
 	if fe == nil || fc == nil {
 		return nil, false
 	}
@@ -2811,11 +3800,15 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 	st := a.newCheckerCtState(fc, fe.Span, 0)
 	checkLimit := func(n int) bool {
 		if n > maxIters {
-			a.Rep.ErrorWithHint(
-				fe.Span,
-				fmt.Sprintf("compile-time `for` loop has %d iterations, exceeding unroll limit of %d", n, maxIters),
-				"reduce the compile-time collection/range size, annotate the function with `@comptime_limit(...)`, or use a runtime `for` loop",
-			)
+			if ideUnrollCapped {
+				a.Rep.Warnf(fe.Span, "IDE compile-time `for` loop has %d iterations, exceeding analysis limit of %d", n, maxIters)
+			} else {
+				a.Rep.ErrorWithHint(
+					fe.Span,
+					fmt.Sprintf("compile-time `for` loop has %d iterations, exceeding unroll limit of %d", n, maxIters),
+					"reduce the compile-time collection/range size, annotate the function with `@comptime_limit(...)`, or use a runtime `for` loop",
+				)
+			}
 			return false
 		}
 		return true
@@ -2841,7 +3834,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 			}
 			return nil, false
 		}
-		items, rsig := expandComptimeRangeItems(loV, hiV, fe.Inclusive, maxIters, fe.Span)
+		items, rsig := expandComptimeRangeItems(loV, hiV, fe.Inclusive, maxIters, ideUnrollCapped, st.deadline, st.wallLimit, fe.Span)
 		if rsig.kind == sigAbort {
 			st.reportAbort(rsig, fe.Span)
 			return nil, false
@@ -2913,7 +3906,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 			return buildSliceItems(colV.arr.elems)
 		case ctString:
 			var out []comptimeForItem
-			for byteOff, ch := range colV.s {
+			for byteOff, ch := range ctStringStr(colV) {
 				if !checkLimit(len(out) + 1) {
 					return nil, false
 				}
@@ -2947,7 +3940,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 				loV = newCtChar(rune(colV.rng.low))
 				hiV = newCtChar(rune(colV.rng.high))
 			}
-			items, rsig := expandComptimeRangeItems(loV, hiV, colV.rng.inclusive, maxIters, fe.Span)
+			items, rsig := expandComptimeRangeItems(loV, hiV, colV.rng.inclusive, maxIters, ideUnrollCapped, st.deadline, st.wallLimit, fe.Span)
 			if rsig.kind == sigAbort {
 				st.reportAbort(rsig, fe.Span)
 				return nil, false
@@ -2980,6 +3973,10 @@ func (a *Analyzer) evalConstInt(mod *Module, e ast.Expr) (int64, bool) {
 }
 
 func (a *Analyzer) evalConstIntWithSubst(mod *Module, e ast.Expr, subst map[string]types.Type) (int64, bool) {
+	return a.evalConstIntWithState(mod, e, subst, nil)
+}
+
+func (a *Analyzer) evalConstIntWithState(mod *Module, e ast.Expr, subst map[string]types.Type, caller *ctState) (int64, bool) {
 	if e == nil {
 		return 0, false
 	}
@@ -3005,14 +4002,71 @@ func (a *Analyzer) evalConstIntWithSubst(mod *Module, e ast.Expr, subst map[stri
 		a.curBM = prevBM
 		return 0, false
 	}
-	st := newCtState(a, mod, 0)
+	stepLimit := 0
+	if caller != nil {
+		if !caller.deadline.IsZero() && time.Now().After(caller.deadline) {
+			st := newCtState(a, mod, 1)
+			st.reportAbort(timeoutSig(e.GetSpan(), caller.wallLimit), e.GetSpan())
+			a.curBM = prevBM
+			return 0, false
+		}
+		rem := caller.stepLimit - caller.steps
+		if rem <= 0 {
+			st := newCtState(a, mod, 1)
+			st.steps = 2
+			st.ideStepCapped = caller.ideStepCapped
+			st.reportAbort(ctSignal{
+				kind:      sigAbort,
+				isIDECap:  caller.ideStepCapped,
+				liftedIdx: -1,
+				errSpan:   e.GetSpan(),
+				errMsg:    fmt.Sprintf("compile-time execution exceeded step limit (%d steps; increase with `@comptime_limit(steps: N)`)", caller.stepLimit),
+			}, e.GetSpan())
+			a.curBM = prevBM
+			return 0, false
+		}
+		remMem := caller.memLimit - caller.memBytes
+		if remMem <= 0 {
+			st := newCtState(a, mod, 1)
+			st.ideMemCapped = caller.ideMemCapped
+			st.reportAbort(ctSignal{
+				kind:      sigAbort,
+				isIDECap:  caller.ideMemCapped,
+				liftedIdx: -1,
+				errSpan:   e.GetSpan(),
+				errMsg:    fmt.Sprintf("compile-time execution exceeded memory budget (%s; increase with `@comptime_limit(memory: N)`)", formatComptimeMemSize(caller.memLimit)),
+			}, e.GetSpan())
+			a.curBM = prevBM
+			return 0, false
+		}
+		stepLimit = rem
+	}
+	st := newCtState(a, mod, stepLimit)
+	if caller != nil {
+		remMem := caller.memLimit - caller.memBytes
+		if remMem < 0 {
+			remMem = 0
+		}
+		st.memLimit = remMem
+		st.explicitMemLimit = caller.explicitMemLimit
+		st.ideStepCapped = caller.ideStepCapped
+		st.ideMemCapped = caller.ideMemCapped
+		st.deadline = caller.deadline
+		st.wallLimit = caller.wallLimit
+	}
 	st.frames = []ctFrame{{
 		mod:      mod,
 		bm:       a.curBM,
+		subst:    subst,
 		callSpan: e.GetSpan(),
 		locals:   make(map[*Symbol]*ctSlot),
+		alive:    newFrameAlive(),
 	}}
 	val, sig := st.evalExpr(e)
+	if caller != nil {
+		caller.steps += st.steps
+		caller.memBytes += st.memBytes
+	}
 	a.curBM = prevBM
 	if sig.kind == sigAbort {
 		st.reportAbort(sig, e.GetSpan())
@@ -3021,7 +4075,11 @@ func (a *Analyzer) evalConstIntWithSubst(mod *Module, e ast.Expr, subst map[stri
 	if sig.kind != sigNone || val == nil {
 		return 0, false
 	}
-	if val.kind != ctInt && val.kind != ctChar {
+	if val.kind != ctInt {
+		return 0, false
+	}
+	if val.kind == ctInt && val.prim != nil && !val.prim.IsSignedInt() && val.u > math.MaxInt64 {
+		a.Rep.Errorf(e.GetSpan(), "unsigned integer constant %d overflows signed `int` constant expression", val.u)
 		return 0, false
 	}
 	return val.asInt64(), true
@@ -3063,19 +4121,26 @@ func (a *Analyzer) evalSimpleConstInt(mod *Module, e ast.Expr) (int64, bool) {
 func (a *Analyzer) evalSimpleConstIntWithSubst(mod *Module, e ast.Expr, subst map[string]types.Type) (int64, bool) {
 	switch v := e.(type) {
 	case *ast.IntLit:
-		return int64(v.Val), true
-	case *ast.CharLit:
+		if v.Val > math.MaxInt64 {
+			return 0, false
+		}
 		return int64(v.Val), true
 	case *ast.IdentExpr:
 		if subst != nil {
 			if sub, ok := subst[v.Name]; ok {
 				if cv, isCV := sub.(*types.ConstValue); isCV && cv.Kind == types.ConstInt {
+					if cv.ConstType != nil && !cv.ConstType.Equals(types.TypeInt) {
+						return 0, false
+					}
 					return cv.IntVal, true
 				}
 				return 0, false
 			}
 		}
 		if sym := a.lookupTopSymbol(mod, "", v.Name); sym != nil && sym.IsConstInt {
+			if sym.Type != nil && !sym.Type.Equals(types.TypeInt) {
+				return 0, false
+			}
 			return sym.ConstIntVal, true
 		}
 		return 0, false
@@ -3083,6 +4148,9 @@ func (a *Analyzer) evalSimpleConstIntWithSubst(mod *Module, e ast.Expr, subst ma
 		if !v.QuestDot && !v.MemberHasOpt && len(v.BaseTypeArgs) == 0 {
 			if modId, ok := v.Base.(*ast.IdentExpr); ok && !modId.IsOpt {
 				if sym := a.lookupTopSymbol(mod, modId.Name, v.Member); sym != nil && sym.IsConstInt {
+					if sym.Type != nil && !sym.Type.Equals(types.TypeInt) {
+						return 0, false
+					}
 					return sym.ConstIntVal, true
 				}
 			}
@@ -3096,6 +4164,8 @@ func (a *Analyzer) evalSimpleConstIntWithSubst(mod *Module, e ast.Expr, subst ma
 			return 0, false
 		}
 		switch v.Op {
+		case token.Plus:
+			return sub, true
 		case token.Minus:
 			return -sub, true
 		case token.Tilde:
@@ -3197,6 +4267,7 @@ func (a *Analyzer) ensureFuncCheckedForComptime(fi *FuncInstance, callSpan diag.
 		}
 		a.inBodyPass = prevInBody
 		a.curBM = prevBM
+		a.propagateConstGenericDowngrades()
 	}
 }
 
@@ -3459,13 +4530,17 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 			set: func(nv *ctVal) ctSignal {
 				return sl.setVal(nv)
 			},
+			addr:       s.slotAddr(sl),
+			frameAlive: sl.frameAlive,
 		}, okSig()
 
 	case *ast.MemberExpr:
-		baseInf := s.infoFor(v.Base)
+		mBase := s.a.resolvedMemberBase(v)
+		mName := MemberFieldName(v, s.infoFor(v))
+		baseInf := s.infoFor(mBase)
 		if baseInf != nil {
 			if _, isPtr := baseInf.Type.(*types.Ptr); isPtr {
-				pv, sig := s.evalExpr(v.Base)
+				pv, sig := s.evalExpr(mBase)
 				if sig.kind != sigNone {
 					return ctPlace{}, sig
 				}
@@ -3491,23 +4566,29 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 							return s1
 						}
 						if bv.kind == ctStruct && bv.st != nil {
-							bv.st.fields[v.Member] = nv
+							bv.st.fields[mName] = nv
 							return dp.set(bv)
 						}
 						if bv.kind == ctTuple && bv.tup != nil && inf != nil && inf.TupleFieldIdx < len(bv.tup.elems) {
 							bv.tup.elems[inf.TupleFieldIdx] = nv
 							return dp.set(bv)
 						}
-						return abortSig(v.Span, "cannot assign field %q at compile time", v.Member)
+						return abortSig(v.Span, "cannot assign field %q at compile time", mName)
 					},
+					addr:       s.subPlaceAddr(dp.addr, "m:"+mName, uint64(s.memberAddrOffset(baseInf.Type, mName, inf))),
+					frameAlive: dp.frameAlive,
 				}, okSig()
 			}
 		}
-		basePlace, sig := s.evalPlace(v.Base)
+		basePlace, sig := s.evalPlace(mBase)
 		if sig.kind != sigNone {
 			return ctPlace{}, sig
 		}
 		inf := s.infoFor(v)
+		var baseTy types.Type
+		if baseInf != nil {
+			baseTy = baseInf.Type
+		}
 		return ctPlace{
 			get: func() (*ctVal, ctSignal) {
 				bv, s1 := basePlace.get()
@@ -3522,15 +4603,17 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 					return s1
 				}
 				if bv.kind == ctStruct && bv.st != nil {
-					bv.st.fields[v.Member] = nv
+					bv.st.fields[mName] = nv
 					return basePlace.set(bv)
 				}
 				if bv.kind == ctTuple && bv.tup != nil && inf != nil && inf.TupleFieldIdx < len(bv.tup.elems) {
 					bv.tup.elems[inf.TupleFieldIdx] = nv
 					return basePlace.set(bv)
 				}
-				return abortSig(v.Span, "cannot assign field %q at compile time", v.Member)
+				return abortSig(v.Span, "cannot assign field %q at compile time", mName)
 			},
+			addr:       s.subPlaceAddr(basePlace.addr, "m:"+mName, uint64(s.memberAddrOffset(baseTy, mName, inf))),
+			frameAlive: basePlace.frameAlive,
 		}, okSig()
 
 	case *ast.IndexExpr:
@@ -3549,12 +4632,25 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 					return ctPlace{}, abortSig(v.Span, "cannot index null pointer at compile time")
 				}
 				idx := idxVal.asInt64()
+				if pv.ptrVal.alloc == nil && idx != 0 {
+					return ctPlace{}, abortSig(v.Span, "pointer indexing on non-heap address at compile time")
+				}
+				delta, okMul := mulInt64Checked(idx, pv.ptrVal.elemSize)
+				if !okMul {
+					return ctPlace{}, abortSig(v.Span, "pointer index offset overflow at compile time")
+				}
+				newOff, okAdd := addInt64Checked(pv.ptrVal.byteOff, delta)
+				if !okAdd {
+					return ctPlace{}, abortSig(v.Span, "pointer byte offset overflow at compile time")
+				}
 				elemPtr := &ctPtr{
-					alloc:    pv.ptrVal.alloc,
-					byteOff:  pv.ptrVal.byteOff + idx*pv.ptrVal.elemSize,
-					elemSize: pv.ptrVal.elemSize,
-					elemTy:   pv.ptrVal.elemTy,
-					castTy:   pv.ptrVal.castTy,
+					alloc:      pv.ptrVal.alloc,
+					byteOff:    newOff,
+					elemSize:   pv.ptrVal.elemSize,
+					elemTy:     pv.ptrVal.elemTy,
+					castTy:     pv.ptrVal.castTy,
+					stackAddr:  pv.ptrVal.stackAddr,
+					frameAlive: pv.ptrVal.frameAlive,
 				}
 				if idx == 0 {
 					elemPtr.place = pv.ptrVal.place
@@ -3569,6 +4665,10 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 		idxVal, sig := s.evalExpr(v.Index)
 		if sig.kind != sigNone {
 			return ctPlace{}, sig
+		}
+		elemOff := uint64(0)
+		if idxVal != nil {
+			elemOff = uint64(idxVal.asInt64() * 8)
 		}
 		return ctPlace{
 			get: func() (*ctVal, ctSignal) {
@@ -3585,9 +4685,238 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 				}
 				return s.evalIndexSet(bv, idxVal, nv, v.Span)
 			},
+			addr:       basePlace.addr + elemOff,
+			frameAlive: basePlace.frameAlive,
 		}, okSig()
+
+	case *ast.CallExpr:
+		inf := s.infoFor(v)
+		if inf != nil && !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+			if mem, isMem := s.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
+				basePlace, sig := s.evalDerefBasePlace(s.a.resolvedMemberBase(mem), v.Span)
+				if sig.kind != sigNone {
+					return ctPlace{}, sig
+				}
+				fieldName := inf.ResolvedField
+				elemIdx := inf.TupleFieldIdx
+				builtin := inf.BuiltinName
+				enumVar := inf.EnumVariant
+				return ctPlace{
+					get: func() (*ctVal, ctSignal) {
+						bv, s1 := basePlace.get()
+						if s1.kind != sigNone {
+							return nil, s1
+						}
+						bv, s1 = s.derefCtVal(bv, v.Span)
+						if s1.kind != sigNone {
+							return nil, s1
+						}
+						switch builtin {
+						case "struct.field":
+							return s.readStructFieldCtVal(bv, fieldName, inf.Type, v.Span)
+						case "enum.payload":
+							return s.readEnumPayloadCtVal(bv, elemIdx, enumVar, v.Span)
+						default:
+							return s.readSeqElemCtVal(bv, elemIdx, v.Span)
+						}
+					},
+					set: func(nv *ctVal) ctSignal {
+						bv, s1 := basePlace.get()
+						if s1.kind != sigNone {
+							return s1
+						}
+						targetPlace := basePlace
+						hops := 0
+						for bv != nil && bv.kind == ctPointer {
+							hops++
+							if hops > maxComptimePointerHops {
+								return abortSig(v.Span, "compile-time pointer dereference chain exceeded %d hops", maxComptimePointerHops)
+							}
+							if bv.ptrVal == nil {
+								return abortSig(v.Span, "cannot dereference nil pointer/reference at compile time")
+							}
+							dp, s2 := s.ptrDerefPlace(bv.ptrVal, v.Span)
+							if s2.kind != sigNone {
+								return s2
+							}
+							targetPlace = dp
+							bv, s1 = targetPlace.get()
+							if s1.kind != sigNone {
+								return s1
+							}
+						}
+						if builtin == "enum.payload" {
+							if bv == nil || bv.kind != ctEnum {
+								return abortSig(v.Span, "cannot assign variant payload on non-enum at compile time")
+							}
+							if bv.variantIdx != elemIdx {
+								return abortSig(v.Span, "variant payload assignment failed: active variant mismatch")
+							}
+							bv.payload = nv
+							return targetPlace.set(bv)
+						}
+						if builtin == "struct.field" {
+							if bv != nil && bv.kind == ctStruct && bv.st != nil {
+								bv.st.fields[fieldName] = nv
+								return targetPlace.set(bv)
+							}
+							return abortSig(v.Span, "cannot assign field %q at compile time", fieldName)
+						}
+						if bv != nil && bv.kind == ctTuple && bv.tup != nil && elemIdx >= 0 && elemIdx < len(bv.tup.elems) {
+							bv.tup.elems[elemIdx] = nv
+							return targetPlace.set(bv)
+						}
+						if bv != nil && bv.kind == ctArray && bv.arr != nil && elemIdx >= 0 && elemIdx < len(bv.arr.elems) {
+							bv.arr.elems[elemIdx] = nv
+							if bv.arr.alloc != nil && elemIdx < len(bv.arr.alloc.cells) {
+								bv.arr.alloc.cells[elemIdx] = nv
+							}
+							return targetPlace.set(bv)
+						}
+						return abortSig(v.Span, "cannot assign element %d at compile time", elemIdx)
+					},
+					addr:       s.subPlaceAddr(basePlace.addr, fmt.Sprintf("%s:%s:%d", builtin, fieldName, elemIdx), uint64(elemIdx*8+8)),
+					frameAlive: basePlace.frameAlive,
+				}, okSig()
+			}
+		}
 	}
 	return ctPlace{}, abortSig(e.GetSpan(), "expression is not an addressable place at compile time")
+}
+
+const maxComptimePointerHops = 256
+
+func (s *ctState) subPlaceAddr(baseAddr uint64, tag string, _ uint64) uint64 {
+	if baseAddr == 0 {
+		return 0
+	}
+	if s.subAddrs == nil {
+		s.subAddrs = make(map[string]uint64)
+	}
+	key := fmt.Sprintf("%x:%s", baseAddr, tag)
+	if a, ok := s.subAddrs[key]; ok {
+		return a
+	}
+	s.subSeq += 8
+	a := uint64(0x600000000000) + s.subSeq
+	s.subAddrs[key] = a
+	return a
+}
+
+func (s *ctState) memberAddrOffset(baseTy types.Type, member string, inf *ExprInfo) int64 {
+	for {
+		switch v := baseTy.(type) {
+		case *types.Ptr:
+			baseTy = v.Elem
+		case *types.Ref:
+			baseTy = v.Elem
+		case *types.Distinct:
+			baseTy = v.Base
+		default:
+			goto done
+		}
+	}
+done:
+	if _, isTup := baseTy.(*types.Tuple); isTup && inf != nil {
+		return int64(inf.TupleFieldIdx+1) * 8
+	}
+	if st, ok := baseTy.(*types.Struct); ok && st != nil {
+		for i, f := range st.Fields {
+			if f.Name == member {
+				return int64(i+1) * 8
+			}
+		}
+	}
+	return 8
+}
+
+func (s *ctState) evalDerefBasePlace(base ast.Expr, span diag.Span) (ctPlace, ctSignal) {
+	baseInf := s.infoFor(base)
+	if baseInf != nil {
+		switch baseInf.Type.(type) {
+		case *types.Ptr, *types.Ref:
+			pv, sig := s.evalExpr(base)
+			if sig.kind != sigNone {
+				return ctPlace{}, sig
+			}
+			if pv != nil && pv.kind == ctPointer && pv.ptrVal != nil {
+				return s.ptrDerefPlace(pv.ptrVal, span)
+			}
+			if pv == nil || pv.kind == ctPointer {
+				return ctPlace{}, abortSig(span, "cannot dereference nil pointer/reference at compile time")
+			}
+			// `ModeMut` ref param (`&self`) already dereferences via `refPlace` inside `evalExpr`;
+			// fall through to `evalPlace(base)` so writes go back through `refPlace`.
+		}
+	}
+	return s.evalPlace(base)
+}
+
+func (s *ctState) derefCtVal(bv *ctVal, span diag.Span) (*ctVal, ctSignal) {
+	hops := 0
+	for bv != nil && bv.kind == ctPointer {
+		hops++
+		if hops > maxComptimePointerHops {
+			return nil, abortSig(span, "compile-time pointer dereference chain exceeded %d hops", maxComptimePointerHops)
+		}
+		if bv.ptrVal == nil {
+			return nil, abortSig(span, "cannot dereference nil pointer/reference at compile time")
+		}
+		dp, sig := s.ptrDerefPlace(bv.ptrVal, span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		var s2 ctSignal
+		bv, s2 = dp.get()
+		if s2.kind != sigNone {
+			return nil, s2
+		}
+	}
+	return bv, okSig()
+}
+
+func (s *ctState) readStructFieldCtVal(bv *ctVal, fieldName string, expectTy types.Type, span diag.Span) (*ctVal, ctSignal) {
+	if bv != nil && bv.kind == ctStruct && bv.st != nil {
+		if fv, ok := bv.st.fields[fieldName]; ok && fv != nil {
+			return fv, okSig()
+		}
+		return newCtNone(expectTy), okSig()
+	}
+	return nil, abortSig(span, "cannot access field %q at compile time", fieldName)
+}
+
+func (s *ctState) readEnumPayloadCtVal(bv *ctVal, variantIdx int, vr *types.EnumVariant, span diag.Span) (*ctVal, ctSignal) {
+	if bv == nil || bv.kind != ctEnum {
+		return nil, abortSig(span, "cannot access variant payload on non-enum at compile time")
+	}
+	if bv.variantIdx != variantIdx {
+		vname := fmt.Sprintf("#%d", bv.variantIdx)
+		if bv.en != nil && bv.variantIdx >= 0 && bv.variantIdx < len(bv.en.Variants) {
+			vname = bv.en.Variants[bv.variantIdx].Name
+		}
+		want := fmt.Sprintf("#%d", variantIdx)
+		if vr != nil {
+			want = vr.Name
+		}
+		return nil, abortSig(span, "variant payload access failed: expected %q, got %q", want, vname)
+	}
+	return bv.payload, okSig()
+}
+
+func (s *ctState) readSeqElemCtVal(bv *ctVal, idx int, span diag.Span) (*ctVal, ctSignal) {
+	if bv != nil && bv.kind == ctTuple && bv.tup != nil {
+		if idx >= 0 && idx < len(bv.tup.elems) {
+			return bv.tup.elems[idx], okSig()
+		}
+		return nil, abortSig(span, "tuple index %d out of bounds (len %d)", idx, len(bv.tup.elems))
+	}
+	if bv != nil && bv.kind == ctArray && bv.arr != nil {
+		if idx >= 0 && idx < len(bv.arr.elems) {
+			return bv.arr.elems[idx], okSig()
+		}
+		return nil, abortSig(span, "array index %d out of bounds (len %d)", idx, len(bv.arr.elems))
+	}
+	return nil, abortSig(span, "cannot access element %d on %T at compile time", idx, bv)
 }
 
 func (s *ctState) curMod() *Module {
@@ -3781,12 +5110,16 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 			size = arr.Size
 		} else {
 			var okSz bool
-			size, okSz = s.a.evalConstIntWithSubst(s.curMod(), v.Count, s.curSubst())
+			size, okSz = s.a.evalConstIntWithState(s.curMod(), v.Count, s.curSubst(), s)
 			if !okSz || size <= 0 {
 				return nil, abortSig(v.Count.GetSpan(), "stack array size in `[N: ...]` must be positive")
 			}
 		}
-		if sig := s.allocMem(size*s.simElemSize(elemTy), v.Span); sig.kind != sigNone {
+		arrMem, okMul := mulInt64Checked(size, s.simElemSize(elemTy))
+		if !okMul {
+			return nil, abortSig(v.Span, "stack array size overflow in compile-time allocation")
+		}
+		if sig := s.allocMem(arrMem, v.Span); sig.kind != sigNone {
 			return nil, sig
 		}
 		elems := make([]*ctVal, size)
@@ -3994,6 +5327,14 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return wrap(val), okSig()
 
 	case *ast.IndexExpr:
+		// `c[k]` on a map or an `Indexable` / `KeyIndexable` type is the checker's `c.must_get(k)`.
+		if inf := s.infoFor(v); inf != nil && inf.IndexCall != nil {
+			val, sig := s.evalExpr(inf.IndexCall)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			return wrap(val), okSig()
+		}
 		bv, sig := s.evalExpr(v.Base)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -4084,6 +5425,7 @@ func (s *ctState) evalIdent(v *ast.IdentExpr) (*ctVal, ctSignal) {
 		}
 		if sym.ConstVal != nil {
 			if cv, ok := sym.ConstVal.(*ctVal); ok {
+				s.a.propagateSymEmbeds(sym)
 				return cv.clone(), okSig()
 			}
 		}
@@ -4131,6 +5473,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 			}
 			if sym.ConstVal != nil {
 				if cv, ok := sym.ConstVal.(*ctVal); ok {
+					s.a.propagateSymEmbeds(sym)
 					return cv.clone(), okSig()
 				}
 			}
@@ -4143,14 +5486,17 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 			}
 		}
 	}
+	mBase := s.a.resolvedMemberBase(m)
+	hasBaseTypeArgs := len(m.BaseTypeArgs) > 0 && mBase == m.Base
+
 	// Handle `comp.TARGET` directly (including in Pass 1A / top-level `comptime if` conditions).
-	if baseId, isId := m.Base.(*ast.IdentExpr); isId && !baseId.IsOpt && !m.QuestDot && !m.MemberHasOpt && len(m.BaseTypeArgs) == 0 && baseId.Name == "comp" && m.Member == "TARGET" {
+	if baseId, isId := mBase.(*ast.IdentExpr); isId && !baseId.IsOpt && !m.QuestDot && !m.MemberHasOpt && !hasBaseTypeArgs && baseId.Name == "comp" && m.Member == "TARGET" {
 		if tv := s.a.buildTargetCtVal(); tv != nil {
 			return tv.clone(), okSig()
 		}
 	}
 	// Handle `comp.TargetOs.darwin`, `comp.TargetArch.amd64`, `comp.Endian.little` in pre-body Pass 1 evaluation.
-	if baseMem, isBM := m.Base.(*ast.MemberExpr); isBM && !baseMem.QuestDot && !baseMem.MemberHasOpt && len(baseMem.BaseTypeArgs) == 0 {
+	if baseMem, isBM := mBase.(*ast.MemberExpr); isBM && !baseMem.QuestDot && !baseMem.MemberHasOpt && len(baseMem.BaseTypeArgs) == 0 {
 		if compId, isId := baseMem.Base.(*ast.IdentExpr); isId && !compId.IsOpt && compId.Name == "comp" {
 			if t, ok := s.a.Prog.CompTypes[baseMem.Member]; ok {
 				if en, isEn := t.(*types.Enum); isEn {
@@ -4164,13 +5510,14 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 		}
 	}
 	// Try module.CONST lookup when infoFor didn't record Sym (pre-body Pass 1C/1A).
-	if baseId, isId := m.Base.(*ast.IdentExpr); isId && !baseId.IsOpt && !m.QuestDot && !m.MemberHasOpt && len(m.BaseTypeArgs) == 0 {
+	if baseId, isId := mBase.(*ast.IdentExpr); isId && !baseId.IsOpt && !m.QuestDot && !m.MemberHasOpt && !hasBaseTypeArgs {
 		if sym := s.a.lookupTopSymbol(s.curMod(), baseId.Name, m.Member); sym != nil {
 			if sym.FuncInst != nil {
 				return &ctVal{kind: ctFn, ty: sym.Type, fn: sym.FuncInst}, okSig()
 			}
 			if sym.ConstVal != nil {
 				if cv, ok := sym.ConstVal.(*ctVal); ok {
+					s.a.propagateSymEmbeds(sym)
 					return cv.clone(), okSig()
 				}
 			}
@@ -4184,7 +5531,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 		}
 	}
 
-	bv, sig := s.evalExpr(m.Base)
+	bv, sig := s.evalExpr(mBase)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
@@ -4199,9 +5546,10 @@ func (s *ctState) extractMember(bv *ctVal, m *ast.MemberExpr, inf *ExprInfo) (*c
 		if !bv.hasOpt {
 			return newCtNone(inf.Type), okSig()
 		}
-		res, sig := s.extractMember(bv.optElem, &ast.MemberExpr{Base: m.Base, Member: m.Member, Span: m.Span}, &ExprInfo{
+		res, sig := s.extractMember(bv.optElem, &ast.MemberExpr{Base: s.a.resolvedMemberBase(m), Member: m.Member, Span: m.Span}, &ExprInfo{
 			Type:          inf.Type,
 			TupleFieldIdx: inf.TupleFieldIdx,
+			ResolvedField: inf.ResolvedField,
 		})
 		if sig.kind != sigNone {
 			return nil, sig
@@ -4249,7 +5597,7 @@ func (s *ctState) extractMember(bv *ctVal, m *ast.MemberExpr, inf *ExprInfo) (*c
 		}
 	}
 	if bv.kind == ctStruct && bv.st != nil {
-		if fv, ok := bv.st.fields[m.Member]; ok {
+		if fv, ok := bv.st.fields[MemberFieldName(m, inf)]; ok {
 			return fv, okSig()
 		}
 		// Optional omitted fields default to none.
@@ -4299,29 +5647,15 @@ func (s *ctState) evalStructLit(sl *ast.StructLit, inf *ExprInfo) (*ctVal, ctSig
 	}
 
 	// Evaluate default field expressions and optional defaults (`none`) for omitted fields.
-	decl := s.a.Prog.StructDecls[st]
-	mod := s.a.Prog.StructMods[st]
-	bm := s.a.Prog.StructBodyMaps[st]
 	for i, sf := range st.Fields {
 		if provided[sf.Name] {
 			continue
 		}
-		if sf.HasDefault && decl != nil && i < len(decl.Fields) && decl.Fields[i].Default != nil {
-			s.frames = append(s.frames, ctFrame{
-				mod:      mod,
-				bm:       bm,
-				callSpan: decl.Fields[i].Default.GetSpan(),
-				locals:   make(map[*Symbol]*ctSlot),
-			})
-			defVal, sig := s.evalExpr(decl.Fields[i].Default)
-			s.frames = s.frames[:len(s.frames)-1]
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			fields[sf.Name] = defVal.clone().wrapResult(sf.Type)
-		} else {
-			fields[sf.Name] = newCtNone(sf.Type)
+		dv, sig := s.evalStructDefaultOrNone(st, i)
+		if sig.kind != sigNone {
+			return nil, sig
 		}
+		fields[sf.Name] = dv
 	}
 	if sig := s.allocMem(int64(len(order))*24, sl.Span); sig.kind != sigNone {
 		return nil, sig
@@ -4333,10 +5667,38 @@ func (s *ctState) evalStructLit(sl *ast.StructLit, inf *ExprInfo) (*ctVal, ctSig
 	}, okSig()
 }
 
+func (s *ctState) evalStructDefaultOrNone(st *types.Struct, idx int) (*ctVal, ctSignal) {
+	if st == nil || idx < 0 || idx >= len(st.Fields) {
+		return nil, okSig()
+	}
+	sf := st.Fields[idx]
+	decl := s.a.Prog.StructDecls[st]
+	if sf.HasDefault && decl != nil && idx < len(decl.Fields) && decl.Fields[idx].Default != nil {
+		mod := s.a.Prog.StructMods[st]
+		bm := s.a.Prog.StructBodyMaps[st]
+		s.frames = append(s.frames, ctFrame{
+			mod:      mod,
+			bm:       bm,
+			callSpan: decl.Fields[idx].Default.GetSpan(),
+			locals:   make(map[*Symbol]*ctSlot),
+		})
+		defVal, sig := s.evalExpr(decl.Fields[idx].Default)
+		s.frames = s.frames[:len(s.frames)-1]
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		return defVal.clone().wrapResult(sf.Type), okSig()
+	}
+	return newCtNone(sf.Type), okSig()
+}
+
 func (s *ctState) evalUnary(u *ast.UnaryExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 	if u.Op == token.Minus {
 		if lit, isLit := u.Operand.(*ast.IntLit); isLit {
-			p := types.UnderlyingPrimitive(inf.Type)
+			var p *types.Primitive
+			if inf != nil && inf.Type != nil {
+				p = types.UnderlyingPrimitive(inf.Type)
+			}
 			if p == nil || !p.IsInteger() {
 				p = types.TypeInt
 			}
@@ -4446,30 +5808,64 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 	}
 
 	switch b.Op {
-	case token.Eq:
-		return newCtBool(lv.equals(s.a, rv)), okSig()
-	case token.Neq:
-		return newCtBool(!lv.equals(s.a, rv)), okSig()
-	case token.Lt:
-		if lv.kind == ctFloat && (math.IsNaN(lv.f) || math.IsNaN(rv.f)) {
+	case token.Eq, token.Neq:
+		isNoneCmp := false
+		if _, rNone := b.Right.(*ast.NoneLit); rNone {
+			isNoneCmp = true
+		} else if _, lNone := b.Left.(*ast.NoneLit); lNone {
+			isNoneCmp = true
+		}
+		if !isNoneCmp {
+			cmpTy := s.binaryLeftOrWrappedType(b, lv)
+			if handled, eq, sig := s.evalMethodEq(cmpTy, lv, rv, b.Span); handled || sig.kind != sigNone {
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				if b.Op == token.Neq {
+					eq = !eq
+				}
+				return newCtBool(eq), okSig()
+			}
+		}
+		eq := lv.equals(s.a, rv)
+		if b.Op == token.Neq {
+			eq = !eq
+		}
+		return newCtBool(eq), okSig()
+	case token.Lt, token.Lte, token.Gt, token.Gte:
+		if containsNaNDepth(lv, 0) || containsNaNDepth(rv, 0) {
 			return newCtBool(false), okSig()
 		}
-		return newCtBool(lv.cmpVal(rv) < 0), okSig()
-	case token.Lte:
-		if lv.kind == ctFloat && (math.IsNaN(lv.f) || math.IsNaN(rv.f)) {
+		lty := s.binaryLeftType(b, lv)
+		if handled, c, sig := s.evalMethodCmp(lty, lv, rv, b.Span); handled || sig.kind != sigNone {
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			switch b.Op {
+			case token.Lt:
+				return newCtBool(c < 0), okSig()
+			case token.Lte:
+				return newCtBool(c <= 0), okSig()
+			case token.Gt:
+				return newCtBool(c > 0), okSig()
+			case token.Gte:
+				return newCtBool(c >= 0), okSig()
+			}
+		}
+		c, okCmp := lv.cmpValOk(rv)
+		if !okCmp {
 			return newCtBool(false), okSig()
 		}
-		return newCtBool(lv.cmpVal(rv) <= 0), okSig()
-	case token.Gt:
-		if lv.kind == ctFloat && (math.IsNaN(lv.f) || math.IsNaN(rv.f)) {
-			return newCtBool(false), okSig()
+		switch b.Op {
+		case token.Lt:
+			return newCtBool(c < 0), okSig()
+		case token.Lte:
+			return newCtBool(c <= 0), okSig()
+		case token.Gt:
+			return newCtBool(c > 0), okSig()
+		case token.Gte:
+			return newCtBool(c >= 0), okSig()
 		}
-		return newCtBool(lv.cmpVal(rv) > 0), okSig()
-	case token.Gte:
-		if lv.kind == ctFloat && (math.IsNaN(lv.f) || math.IsNaN(rv.f)) {
-			return newCtBool(false), okSig()
-		}
-		return newCtBool(lv.cmpVal(rv) >= 0), okSig()
 	}
 
 	if lv.kind == ctFloat {
@@ -4479,13 +5875,88 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 		return s.evalIntBinary(b.Op, lv, rv, b.Span)
 	}
 	if lv.kind == ctString && b.Op == token.Plus {
-		out := lv.s + rv.s
-		if sig := s.allocMem(ctValMemCost+int64(len(out)), b.Span); sig.kind != sigNone {
-			return nil, sig
-		}
-		return newCtString(out), okSig()
+		out := ctStringStr(lv) + ctStringStr(rv)
+		return s.newOwnedCtString(out, b.Span)
 	}
 	return nil, abortSig(b.Span, "unsupported binary operator `%s` at compile time", b.Op.String())
+}
+
+func (s *ctState) binaryLeftType(b *ast.BinaryExpr, lv *ctVal) types.Type {
+	if lInf := s.infoFor(b.Left); lInf != nil && lInf.Type != nil {
+		return lInf.Type
+	}
+	if lv != nil {
+		return lv.ty
+	}
+	return nil
+}
+
+func (s *ctState) binaryLeftOrWrappedType(b *ast.BinaryExpr, lv *ctVal) types.Type {
+	if lInf := s.infoFor(b.Left); lInf != nil && lInf.Type != nil {
+		if lInf.WrapOptional {
+			if rInf := s.infoFor(b.Right); rInf != nil && rInf.Type != nil {
+				return rInf.Type
+			}
+		}
+		return lInf.Type
+	}
+	if lv != nil {
+		return lv.ty
+	}
+	return nil
+}
+
+func (s *ctState) evalMethodEq(ty types.Type, lv, rv *ctVal, span diag.Span) (bool, bool, ctSignal) {
+	if ty == nil || s.a == nil || s.a.Prog == nil {
+		return false, false, okSig()
+	}
+	if p, isPrim := ty.(*types.Primitive); isPrim && p.Kind != types.PrimString {
+		return false, false, okSig()
+	}
+	if en, isEn := ty.(*types.Enum); isEn && !en.IsTagged && s.a.isCompBuiltinEnum(en) {
+		return false, false, okSig()
+	}
+	if eqM := s.a.Prog.LookupConcreteMethod(ty, "eq"); eqM != nil {
+		res, sig := s.callFuncInstance(eqM, valArgs(lv, rv), span)
+		if sig.kind != sigNone {
+			return true, false, sig
+		}
+		return true, res.b, okSig()
+	}
+	if cmpM := s.a.Prog.LookupConcreteMethod(ty, "cmp"); cmpM != nil {
+		res, sig := s.callFuncInstance(cmpM, valArgs(lv, rv), span)
+		if sig.kind != sigNone {
+			return true, false, sig
+		}
+		return true, res.asInt64() == 0, okSig()
+	}
+	if d, isDist := ty.(*types.Distinct); isDist {
+		return s.evalMethodEq(d.Base, lv, rv, span)
+	}
+	return false, false, okSig()
+}
+
+func (s *ctState) evalMethodCmp(ty types.Type, lv, rv *ctVal, span diag.Span) (bool, int64, ctSignal) {
+	if ty == nil || s.a == nil || s.a.Prog == nil {
+		return false, 0, okSig()
+	}
+	if p, isPrim := ty.(*types.Primitive); isPrim && p.Kind != types.PrimString {
+		return false, 0, okSig()
+	}
+	if en, isEn := ty.(*types.Enum); isEn && !en.IsTagged {
+		return false, 0, okSig()
+	}
+	if cmpM := s.a.Prog.LookupConcreteMethod(ty, "cmp"); cmpM != nil {
+		res, sig := s.callFuncInstance(cmpM, valArgs(lv, rv), span)
+		if sig.kind != sigNone {
+			return true, 0, sig
+		}
+		return true, res.asInt64(), okSig()
+	}
+	if d, isDist := ty.(*types.Distinct); isDist {
+		return s.evalMethodCmp(d.Base, lv, rv, span)
+	}
+	return false, 0, okSig()
 }
 
 func (s *ctState) evalFloatBinary(op token.Kind, lv, rv *ctVal, span diag.Span) (*ctVal, ctSignal) {
@@ -4722,6 +6193,7 @@ func (s *ctState) evalStmt(st ast.Stmt) (*ctVal, ctSignal) {
 			targetKind: uwi.TargetKind,
 			targetID:   uwi.TargetID,
 			isContinue: uwi.IsContinue,
+			isDefault:  uwi.IsStructFieldDefault,
 			val:        val,
 		}
 	case *ast.DeclStmt:
@@ -4731,7 +6203,7 @@ func (s *ctState) evalStmt(st ast.Stmt) (*ctVal, ctSignal) {
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		if val != nil && !isCtLvalueExpr(v.Expr) && !s.sharesLiveSlotAlloc(val) {
+		if val != nil && !s.isCtLvalueExpr(v.Expr) && !s.sharesLiveSlotAlloc(val) {
 			if dsig := s.dropValue(val.ty, val, v.Span); dsig.kind != sigNone {
 				return nil, dsig
 			}
@@ -4791,7 +6263,7 @@ func (s *ctState) evalVarStmt(vs *ast.VarStmt) (*ctVal, ctSignal) {
 			if vs.IsConst {
 				freezeCtVal(el)
 			}
-			sl := &ctSlot{val: el, ty: sym.Type}
+			sl := &ctSlot{val: el, ty: sym.Type, frameAlive: frameAlivePtr(fr)}
 			if fr != nil {
 				fr.locals[sym] = sl
 			}
@@ -4817,7 +6289,7 @@ func (s *ctState) evalVarStmt(vs *ast.VarStmt) (*ctVal, ctSignal) {
 	if vs.IsConst {
 		freezeCtVal(stored)
 	}
-	sl := &ctSlot{val: stored, ty: sym.Type}
+	sl := &ctSlot{val: stored, ty: sym.Type, frameAlive: frameAlivePtr(fr)}
 	if fr != nil {
 		fr.locals[sym] = sl
 	}
@@ -4848,6 +6320,41 @@ func unwrapFallbackOrUnwind(val *ctVal, _ *ast.UnwindStmt, _ *ctState) (*ctVal, 
 }
 
 func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
+	// `c[k] = v` on a user-defined, interface-typed, or generic container is the checker's
+	// `c.must_set(k, own v)` / `c.insert(own k, own v)` call.
+	if idx, isIdx := as.Target.(*ast.IndexExpr); isIdx {
+		if inf := s.infoFor(idx); inf != nil && inf.IndexAssignCall != nil {
+			if _, sig := s.evalExpr(inf.IndexAssignCall); sig.kind != sigNone {
+				return nil, sig
+			}
+			return newCtVoid(), okSig()
+		}
+		// Built-in `m[k] = v` is `m.insert(own k, own v)`, as at run time.
+		if as.Op == token.Assign && as.FallbackUnwind == nil {
+			if baseInf := s.infoFor(idx.Base); baseInf != nil {
+				if _, isMap := types.CollView(baseInf.Type).(*types.Map); isMap {
+					if insFn := s.a.LookupMethod(baseInf.Type, "insert", nil, as.Span); insFn != nil {
+						pl, sig := s.evalPlace(idx.Base)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						kv, sig := s.evalExpr(idx.Index)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						vv, sig := s.evalExpr(as.Value)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						if _, sig := s.callFuncInstance(insFn, []ctArg{{place: &pl}, {val: kv.clone()}, {val: vv.clone()}}, as.Span); sig.kind != sigNone {
+							return nil, sig
+						}
+						return newCtVoid(), okSig()
+					}
+				}
+			}
+		}
+	}
 	if as.IsUnpack {
 		val, sig := s.evalExpr(as.Value)
 		if sig.kind != sigNone {
@@ -4866,6 +6373,12 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		}
 		for i, tgt := range as.UnpackTargets {
 			if id, isId := tgt.(*ast.IdentExpr); isId && id.Name == "_" {
+				if i < len(val.tup.elems) && val.tup.elems[i] != nil {
+					elem := val.tup.elems[i]
+					if sig := s.dropValue(elem.ty, elem, as.Span); sig.kind != sigNone {
+						return nil, sig
+					}
+				}
 				continue
 			}
 			pl, sig := s.evalPlace(tgt)
@@ -4877,7 +6390,11 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 				if sig := s.allocCloneMem(elem, as.Span); sig.kind != sigNone {
 					return nil, sig
 				}
-				if sig := pl.set(elem.clone()); sig.kind != sigNone {
+				toStore, sig := s.dropTargetBeforeOverwrite(tgt, pl, elem, as.Span)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				if sig := pl.set(toStore); sig.kind != sigNone {
 					return nil, sig
 				}
 			}
@@ -4906,32 +6423,11 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		if sig := s.allocCloneMem(val, as.Span); sig.kind != sigNone {
 			return nil, sig
 		}
-		if id, isId := as.Target.(*ast.IdentExpr); isId {
-			if inf := s.infoFor(id); inf != nil && inf.Sym != nil {
-				if sl, ok := s.lookupSlot(inf.Sym); ok && sl.refPlace == nil {
-					if !sl.moved && sl.val != nil && sl.ty != nil && !sl.ty.IsPlain() {
-						if dsig := s.dropValue(sl.ty, sl.val, as.Span); dsig.kind != sigNone {
-							return nil, dsig
-						}
-					}
-					sl.moved = false
-				}
-			}
-		} else if tgtInf := s.infoFor(as.Target); tgtInf != nil && tgtInf.Type != nil && !tgtInf.Type.IsPlain() {
-			// Safe non-pointer field overwrite drops old value first.
-			if me, isMem := as.Target.(*ast.MemberExpr); isMem {
-				baseInf := s.infoFor(me.Base)
-				_, isPtr := baseInf.Type.(*types.Ptr)
-				if baseInf == nil || !isPtr {
-					if oldV, gsig := pl.get(); gsig.kind == sigNone && oldV != nil {
-						if dsig := s.dropValue(tgtInf.Type, oldV, as.Span); dsig.kind != sigNone {
-							return nil, dsig
-						}
-					}
-				}
-			}
+		toStore, sig := s.dropTargetBeforeOverwrite(as.Target, pl, val, as.Span)
+		if sig.kind != sigNone {
+			return nil, sig
 		}
-		return newCtVoid(), pl.set(val.clone())
+		return newCtVoid(), pl.set(toStore)
 	}
 
 	// Compound assignment
@@ -4955,7 +6451,11 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		return newCtVoid(), pl.set(res.clone())
+		toStore, sig := s.dropTargetBeforeOverwrite(as.Target, pl, res, as.Span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		return newCtVoid(), pl.set(toStore)
 	}
 
 	var binOp token.Kind
@@ -4990,14 +6490,20 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 	} else if cur.kind == ctInt {
 		nextVal, sig = s.evalIntBinary(binOp, cur, rhs, as.Span)
 	} else if cur.kind == ctString && binOp == token.Plus {
-		out := cur.s + rhs.s
-		sig = s.allocMem(ctValMemCost+int64(len(out)), as.Span)
-		nextVal = newCtString(out)
+		out := ctStringStr(cur) + ctStringStr(rhs)
+		nextVal, sig = s.newOwnedCtString(out, as.Span)
 	} else {
 		return nil, abortSig(as.Span, "unsupported compound assignment on %v", cur.ty)
 	}
 	if sig.kind != sigNone {
 		return nil, sig
+	}
+	if cur.kind == ctString && binOp == token.Plus {
+		toStore, dsig := s.dropTargetBeforeOverwrite(as.Target, pl, nextVal, as.Span)
+		if dsig.kind != sigNone {
+			return nil, dsig
+		}
+		return newCtVoid(), pl.set(toStore)
 	}
 	return newCtVoid(), pl.set(nextVal)
 }
@@ -5016,14 +6522,22 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 			case 0:
 				s.pushDropScope()
 				res, sig = s.evalExpr(ie.Then)
-				if dsig := s.popDropScope(ie.Then.GetSpan()); dsig.kind == sigAbort {
+				dsig := s.popDropScope(ie.Then.GetSpan())
+				if sig.kind == sigAbort {
+					return nil, sig
+				}
+				if dsig.kind == sigAbort {
 					return nil, dsig
 				}
 			case 2:
 				if ie.Else != nil {
 					s.pushDropScope()
 					res, sig = s.evalExpr(ie.Else)
-					if dsig := s.popDropScope(ie.Else.GetSpan()); dsig.kind == sigAbort {
+					dsig := s.popDropScope(ie.Else.GetSpan())
+					if sig.kind == sigAbort {
+						return nil, sig
+					}
+					if dsig.kind == sigAbort {
 						return nil, dsig
 					}
 				}
@@ -5044,9 +6558,55 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 	var unwrapSym *Symbol
 	var originSlot *ctSlot
 	var boundVal *ctVal
+	var variantRefPlace *ctPlace
 
 	if fr != nil && fr.bm != nil {
 		unwrapSym = fr.bm.IfUnwrapSyms[ie]
+	}
+
+	bindMutUnwrapPlace := func(targetPlace ctPlace, name string, span diag.Span) (bool, *ctPlace, ctSignal) {
+		condVal, gsig := targetPlace.get()
+		if gsig.kind != sigNone {
+			return false, nil, gsig
+		}
+		isOpt := condVal != nil && condVal.kind == ctOpt && condVal.hasOpt
+		isRes := condVal != nil && condVal.kind == ctEnum && types.AsResult(condVal.ty) != nil && condVal.variantIdx == 0
+		if !isOpt && !isRes {
+			return false, nil, okSig()
+		}
+		rp := ctPlace{
+			get: func() (*ctVal, ctSignal) {
+				cur, s1 := targetPlace.get()
+				if s1.kind != sigNone {
+					return nil, s1
+				}
+				if cur != nil && cur.kind == ctOpt && cur.hasOpt {
+					return cur.optElem, okSig()
+				}
+				if cur != nil && cur.kind == ctEnum && types.AsResult(cur.ty) != nil && cur.variantIdx == 0 {
+					return cur.payload, okSig()
+				}
+				return nil, abortSig(span, "missing unwrapped value in mutable `if as &%s`", name)
+			},
+			set: func(nv *ctVal) ctSignal {
+				cur, s1 := targetPlace.get()
+				if s1.kind != sigNone {
+					return s1
+				}
+				if cur != nil && cur.kind == ctOpt && cur.hasOpt {
+					cur.optElem = nv
+					return targetPlace.set(cur)
+				}
+				if cur != nil && cur.kind == ctEnum && types.AsResult(cur.ty) != nil && cur.variantIdx == 0 {
+					cur.payload = nv
+					return targetPlace.set(cur)
+				}
+				return abortSig(span, "cannot write unwrapped value in mutable `if as &%s`", name)
+			},
+			addr:       targetPlace.addr,
+			frameAlive: targetPlace.frameAlive,
+		}
+		return true, &rp, okSig()
 	}
 
 	switch ie.CondKind {
@@ -5057,29 +6617,36 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 				originSlot, _ = s.lookupSlot(origSym)
 			}
 		}
-		var condVal *ctVal
-		if originSlot != nil {
-			condVal = originSlot.val
+		if ie.MutUnwrap && originSlot != nil {
+			var tp ctPlace
+			if originSlot.refPlace != nil {
+				tp = *originSlot.refPlace
+			} else {
+				tp = ctPlace{
+					get:        func() (*ctVal, ctSignal) { return originSlot.getVal(ie.Cond.GetSpan(), ie.OptVar) },
+					set:        func(nv *ctVal) ctSignal { return originSlot.setVal(nv) },
+					addr:       s.slotAddr(originSlot),
+					frameAlive: originSlot.frameAlive,
+				}
+			}
+			ok, rp, rsig := bindMutUnwrapPlace(tp, ie.OptVar, ie.Cond.GetSpan())
+			if rsig.kind != sigNone {
+				return nil, rsig
+			}
+			if ok {
+				takeThen = true
+				variantRefPlace = rp
+			}
 		} else {
-			sym := s.a.lookupTopSymbol(s.curMod(), "", ie.OptVar)
-			if sym != nil && sym.ConstVal != nil {
-				condVal, _ = sym.ConstVal.(*ctVal)
-			}
-		}
-		if condVal != nil && condVal.kind == ctOpt && condVal.hasOpt {
-			takeThen = true
-			boundVal = condVal.optElem
-		}
-
-	case ast.IfCondOptBind:
-		if ie.MutUnwrap {
-			pl, sig := s.evalPlace(ie.Cond)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			condVal, sig := pl.get()
-			if sig.kind != sigNone {
-				return nil, sig
+			var condVal *ctVal
+			if originSlot != nil {
+				condVal = originSlot.val
+			} else {
+				sym := s.a.lookupTopSymbol(s.curMod(), "", ie.OptVar)
+				if sym != nil && sym.ConstVal != nil {
+					s.a.propagateSymEmbeds(sym)
+					condVal, _ = sym.ConstVal.(*ctVal)
+				}
 			}
 			if condVal != nil && condVal.kind == ctOpt && condVal.hasOpt {
 				takeThen = true
@@ -5087,6 +6654,115 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 			} else if condVal != nil && condVal.kind == ctEnum && types.AsResult(condVal.ty) != nil && condVal.variantIdx == 0 {
 				takeThen = true
 				boundVal = condVal.payload
+			}
+		}
+
+	case ast.IfCondOptBind:
+		var condCall *ast.CallExpr
+		ce := ie.Cond
+		for ce != nil {
+			if ue, ok := ce.(*ast.UnsafeExpr); ok {
+				ce = ue.Expr
+				continue
+			}
+			if cx, ok := ce.(*ast.ComptimeExpr); ok {
+				ce = cx.Expr
+				continue
+			}
+			if c, ok := ce.(*ast.CallExpr); ok {
+				condCall = c
+			}
+			break
+		}
+		if condCall != nil {
+			if cInf := s.infoFor(condCall); cInf != nil && !cInf.IsOptChain && cInf.BuiltinName == "enum.as_variant" {
+				if ie.MutUnwrap {
+					enumPlace, sig := s.evalDerefBasePlace(cInf.MethodRecv, ie.Cond.GetSpan())
+					if sig.kind != sigNone {
+						return nil, sig
+					}
+					bv, sig := enumPlace.get()
+					if sig.kind != sigNone {
+						return nil, sig
+					}
+					targetPlace := enumPlace
+					hops := 0
+					for bv != nil && bv.kind == ctPointer {
+						hops++
+						if hops > maxComptimePointerHops {
+							return nil, abortSig(ie.Cond.GetSpan(), "compile-time pointer dereference chain exceeded %d hops", maxComptimePointerHops)
+						}
+						if bv.ptrVal == nil {
+							return nil, abortSig(ie.Cond.GetSpan(), "cannot dereference nil reference in `as_variant`")
+						}
+						dp, s2 := s.ptrDerefPlace(bv.ptrVal, ie.Cond.GetSpan())
+						if s2.kind != sigNone {
+							return nil, s2
+						}
+						targetPlace = dp
+						bv, sig = targetPlace.get()
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+					}
+					if bv != nil && bv.kind == ctEnum && bv.variantIdx == cInf.TupleFieldIdx {
+						takeThen = true
+						boundVal = bv.payload
+						vIdx := cInf.TupleFieldIdx
+						vr := cInf.EnumVariant
+						rp := ctPlace{
+							get: func() (*ctVal, ctSignal) {
+								cur, s1 := targetPlace.get()
+								if s1.kind != sigNone {
+									return nil, s1
+								}
+								return s.readEnumPayloadCtVal(cur, vIdx, vr, ie.Then.GetSpan())
+							},
+							set: func(nv *ctVal) ctSignal {
+								cur, s1 := targetPlace.get()
+								if s1.kind != sigNone {
+									return s1
+								}
+								if cur == nil || cur.kind != ctEnum || cur.variantIdx != vIdx {
+									return abortSig(ie.Then.GetSpan(), "cannot assign payload of mismatched enum variant")
+								}
+								cur.payload = nv
+								return targetPlace.set(cur)
+							},
+							addr:       targetPlace.addr,
+							frameAlive: targetPlace.frameAlive,
+						}
+						variantRefPlace = &rp
+					}
+				} else {
+					bv, sig := s.evalExpr(cInf.MethodRecv)
+					if sig.kind != sigNone {
+						return nil, sig
+					}
+					bv, sig = s.derefCtVal(bv, ie.Cond.GetSpan())
+					if sig.kind != sigNone {
+						return nil, sig
+					}
+					if bv != nil && bv.kind == ctEnum && bv.variantIdx == cInf.TupleFieldIdx {
+						takeThen = true
+						boundVal = bv.payload.clone()
+					}
+				}
+				break
+			}
+		}
+		if ie.MutUnwrap {
+			pl, sig := s.evalPlace(ie.Cond)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			ok, rp, rsig := bindMutUnwrapPlace(pl, ie.OptVar, ie.Cond.GetSpan())
+			if rsig.kind != sigNone {
+				return nil, rsig
+			}
+			if ok {
+				takeThen = true
+				variantRefPlace = rp
 			}
 		} else {
 			condVal, sig := s.evalExpr(ie.Cond)
@@ -5116,26 +6792,30 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 	if takeThen {
 		s.pushDropScope()
 		if unwrapSym != nil && fr != nil {
-			if ie.MutUnwrap && originSlot != nil {
-				// Share element value directly for `&x` mut unwrap, sync back on pop if scalar.
-				fr.locals[unwrapSym] = &ctSlot{val: boundVal, ty: unwrapSym.Type}
+			if variantRefPlace != nil {
+				fr.locals[unwrapSym] = &ctSlot{ty: unwrapSym.Type, refPlace: variantRefPlace, frameAlive: fr.alive}
 			} else {
-				fr.locals[unwrapSym] = &ctSlot{val: boundVal, ty: unwrapSym.Type}
+				fr.locals[unwrapSym] = &ctSlot{val: boundVal, ty: unwrapSym.Type, frameAlive: fr.alive}
 			}
 		}
 		res, sig = s.evalExpr(ie.Then)
-		if unwrapSym != nil && ie.MutUnwrap && fr != nil {
-			if sl := fr.locals[unwrapSym]; sl != nil && sl.val != nil && originSlot != nil && originSlot.val != nil {
-				if originSlot.val.kind == ctOpt {
-					originSlot.val.optElem = sl.val
-				}
-			}
+		dsig := s.popDropScope(ie.Then.GetSpan())
+		if sig.kind == sigAbort {
+			return nil, sig
 		}
-		if dsig := s.popDropScope(ie.Then.GetSpan()); dsig.kind == sigAbort {
+		if dsig.kind == sigAbort {
 			return nil, dsig
 		}
 	} else if ie.Else != nil {
+		s.pushDropScope()
 		res, sig = s.evalExpr(ie.Else)
+		dsig := s.popDropScope(ie.Else.GetSpan())
+		if sig.kind == sigAbort {
+			return nil, sig
+		}
+		if dsig.kind == sigAbort {
+			return nil, dsig
+		}
 	}
 
 	if sig.kind == sigUnwind && inf != nil && sig.targetID == inf.TargetID {
@@ -5160,6 +6840,155 @@ type loopEval struct {
 	elseExpr   ast.Expr
 	span       diag.Span
 	isFor      bool
+}
+
+func (s *ctState) evalFixedCollectUnrolledFor(le loopEval, uf *UnrolledFor, targetID int, fr *ctFrame) (*ctVal, ctSignal) {
+	slotCount := len(uf.Iters)
+	if uf.CollectStruct != nil {
+		slotCount = len(uf.CollectStruct.Fields)
+	} else if uf.CollectTuple != nil {
+		slotCount = len(uf.CollectTuple.Elems)
+	} else if uf.CollectArray != nil {
+		slotCount = int(uf.CollectArray.Size)
+	}
+	fixedVals := make([]*ctVal, slotCount)
+	fixedFilled := make([]bool, slotCount)
+	var filledOrder []int
+
+	dropPopulated := func(span diag.Span) ctSignal {
+		for i := len(filledOrder) - 1; i >= 0; i-- {
+			idx := filledOrder[i]
+			if !fixedFilled[idx] || fixedVals[idx] == nil {
+				continue
+			}
+			var elemTy types.Type
+			switch {
+			case uf.CollectStruct != nil && idx < len(uf.CollectStruct.Fields):
+				elemTy = uf.CollectStruct.Fields[idx].Type
+			case uf.CollectTuple != nil && idx < len(uf.CollectTuple.Elems):
+				elemTy = uf.CollectTuple.Elems[idx]
+			case uf.CollectArray != nil:
+				elemTy = uf.CollectArray.Elem
+			}
+			if dsig := s.dropValue(elemTy, fixedVals[idx], span); dsig.kind != sigNone {
+				return dsig
+			}
+			fixedFilled[idx] = false
+			fixedVals[idx] = nil
+		}
+		return okSig()
+	}
+
+	for _, it := range uf.Iters {
+		if sig := s.step(le.span); sig.kind != sigNone {
+			_ = dropPopulated(le.span)
+			return nil, sig
+		}
+		if it.IdxSym != nil && it.IdxVal != nil {
+			fr.locals[it.IdxSym] = &ctSlot{val: it.IdxVal.clone(), ty: it.IdxSym.Type, frameAlive: fr.alive}
+		}
+		if it.ItemSym != nil && it.ItemVal != nil {
+			fr.locals[it.ItemSym] = &ctSlot{val: it.ItemVal.clone(), ty: it.ItemSym.Type, frameAlive: fr.alive}
+		}
+		s.pushDropScope()
+		val, bsig := s.evalExpr(it.Body)
+		dsig := s.popDropScope(it.Body.GetSpan())
+		if bsig.kind == sigAbort {
+			_ = dropPopulated(it.Body.GetSpan())
+			return nil, bsig
+		}
+		if dsig.kind == sigAbort {
+			_ = dropPopulated(it.Body.GetSpan())
+			return nil, dsig
+		}
+		if bsig.kind == sigUnwind {
+			if bsig.targetID == targetID {
+				if bsig.isContinue {
+					var storeVal *ctVal
+					if bsig.isDefault && uf.CollectStruct != nil {
+						dv, defSig := s.evalStructDefaultOrNone(uf.CollectStruct, it.TargetIdx)
+						if defSig.kind != sigNone {
+							_ = dropPopulated(it.Body.GetSpan())
+							return nil, defSig
+						}
+						storeVal = dv
+					} else if bsig.val != nil {
+						storeVal = bsig.val.clone()
+					}
+					if it.TargetIdx >= 0 && it.TargetIdx < len(fixedVals) {
+						fixedVals[it.TargetIdx] = storeVal
+						fixedFilled[it.TargetIdx] = true
+						filledOrder = append(filledOrder, it.TargetIdx)
+					}
+					continue
+				}
+				if ds := dropPopulated(it.Body.GetSpan()); ds.kind != sigNone {
+					return nil, ds
+				}
+				if bsig.val != nil {
+					return bsig.val, okSig()
+				}
+				return newCtVoid(), okSig()
+			}
+			_ = dropPopulated(it.Body.GetSpan())
+			return nil, bsig
+		}
+		if dsig.kind == sigUnwind {
+			_ = dropPopulated(it.Body.GetSpan())
+			return nil, dsig
+		}
+		if it.TargetIdx >= 0 && it.TargetIdx < len(fixedVals) && val != nil {
+			fixedVals[it.TargetIdx] = val.clone()
+			fixedFilled[it.TargetIdx] = true
+			filledOrder = append(filledOrder, it.TargetIdx)
+		}
+	}
+
+	switch {
+	case uf.CollectStruct != nil:
+		st := uf.CollectStruct
+		fields := make(map[string]*ctVal, len(st.Fields))
+		order := make([]string, len(st.Fields))
+		for i, sf := range st.Fields {
+			order[i] = sf.Name
+			if i < len(fixedVals) && fixedFilled[i] && fixedVals[i] != nil {
+				fields[sf.Name] = fixedVals[i]
+			} else {
+				dv, defSig := s.evalStructDefaultOrNone(st, i)
+				if defSig.kind != sigNone {
+					_ = dropPopulated(le.span)
+					return nil, defSig
+				}
+				fields[sf.Name] = dv
+			}
+		}
+		if sig := s.allocMem(int64(len(order))*24, le.span); sig.kind != sigNone {
+			_ = dropPopulated(le.span)
+			return nil, sig
+		}
+		resTy := le.evalType
+		if resTy == nil {
+			resTy = st
+		}
+		return &ctVal{
+			kind: ctStruct,
+			ty:   resTy,
+			st:   &ctStructBox{ty: st, fields: fields, fieldOrder: order},
+		}, okSig()
+	case uf.CollectTuple != nil:
+		resTy := le.evalType
+		if resTy == nil {
+			resTy = uf.CollectTuple
+		}
+		return &ctVal{kind: ctTuple, ty: resTy, tup: &ctTupleBox{elems: fixedVals}}, okSig()
+	case uf.CollectArray != nil:
+		resTy := le.evalType
+		if resTy == nil {
+			resTy = uf.CollectArray
+		}
+		return &ctVal{kind: ctArray, ty: resTy, arr: &ctArrayBox{elems: fixedVals, elemTy: uf.CollectArray.Elem}}, okSig()
+	}
+	return newCtVoid(), okSig()
 }
 
 func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
@@ -5258,6 +7087,9 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 		if bsig.kind == sigUnwind {
 			if bsig.targetID == targetID {
 				if bsig.isContinue {
+					if bsig.val != nil {
+						appendCollected(bsig.val)
+					}
 					return false, nil, okSig()
 				}
 				return true, bsig.val, okSig()
@@ -5274,17 +7106,51 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 	broken := false
 	var breakVal *ctVal
 
+	finishLoop := func() (*ctVal, ctSignal) {
+		if collecting {
+			if broken && breakVal != nil {
+				return breakVal, okSig()
+			}
+			isEmpty := len(collected) == 0 && (collectMap == nil || len(collectMap.entries) == 0) && (collectSet == nil || len(collectSet.elems) == 0)
+			if !broken && isEmpty && le.elseExpr != nil {
+				switch types.CollView(le.evalType).(type) {
+				case *types.Vector, *types.Set, *types.Map:
+					return s.evalExpr(le.elseExpr)
+				}
+			}
+			if !broken && le.elseExpr != nil {
+				if _, esig := s.evalExpr(le.elseExpr); esig.kind != sigNone {
+					return nil, esig
+				}
+			}
+			return finishCollected()
+		}
+		if broken {
+			if breakVal != nil {
+				return breakVal, okSig()
+			}
+			return newCtVoid(), okSig()
+		}
+		if le.elseExpr != nil {
+			return s.evalExpr(le.elseExpr)
+		}
+		return newCtVoid(), okSig()
+	}
+
 	if fe, ok := le.expr.(*ast.ForExpr); ok && fr != nil && fr.bm != nil {
 		if uf, hasUF := fr.bm.ComptimeForUnrolls[fe]; hasUF && uf != nil {
+			if uf.CollectStruct != nil || uf.CollectTuple != nil || uf.CollectArray != nil {
+				return s.evalFixedCollectUnrolledFor(le, uf, targetID, fr)
+			}
 			for _, it := range uf.Iters {
 				if sig := s.step(le.span); sig.kind != sigNone {
 					return nil, sig
 				}
 				if it.IdxSym != nil && it.IdxVal != nil {
-					fr.locals[it.IdxSym] = &ctSlot{val: it.IdxVal.clone(), ty: it.IdxSym.Type}
+					fr.locals[it.IdxSym] = &ctSlot{val: it.IdxVal.clone(), ty: it.IdxSym.Type, frameAlive: fr.alive}
 				}
 				if it.ItemSym != nil && it.ItemVal != nil {
-					fr.locals[it.ItemSym] = &ctSlot{val: it.ItemVal.clone(), ty: it.ItemSym.Type}
+					fr.locals[it.ItemSym] = &ctSlot{val: it.ItemVal.clone(), ty: it.ItemSym.Type, frameAlive: fr.alive}
 				}
 				s.pushDropScope()
 				val, bsig := s.evalExpr(it.Body)
@@ -5298,6 +7164,9 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 				if bsig.kind == sigUnwind {
 					if bsig.targetID == targetID {
 						if bsig.isContinue {
+							if bsig.val != nil {
+								appendCollected(bsig.val)
+							}
 							continue
 						}
 						broken = true
@@ -5311,29 +7180,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 				}
 				appendCollected(val)
 			}
-			if collecting {
-				if broken && breakVal != nil {
-					return breakVal, okSig()
-				}
-				isEmpty := len(collected) == 0 && (collectMap == nil || len(collectMap.entries) == 0) && (collectSet == nil || len(collectSet.elems) == 0)
-				if isEmpty && le.elseExpr != nil {
-					switch types.CollView(le.evalType).(type) {
-					case *types.Vector, *types.Set, *types.Map:
-						return s.evalExpr(le.elseExpr)
-					}
-				}
-				return finishCollected()
-			}
-			if broken {
-				if breakVal != nil {
-					return breakVal, okSig()
-				}
-				return newCtVoid(), okSig()
-			}
-			if le.elseExpr != nil {
-				return s.evalExpr(le.elseExpr)
-			}
-			return newCtVoid(), okSig()
+			return finishLoop()
 		}
 	}
 
@@ -5386,10 +7233,10 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 					return nil, sig
 				}
 				if syms[1] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt}
-					fr.locals[syms[1]] = &ctSlot{val: colV.list.elems[i], ty: syms[1].Type}
+					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt, frameAlive: fr.alive}
+					fr.locals[syms[1]] = &ctSlot{val: colV.list.elems[i], ty: syms[1].Type, frameAlive: fr.alive}
 				} else if syms[0] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: colV.list.elems[i], ty: syms[0].Type}
+					fr.locals[syms[0]] = &ctSlot{val: colV.list.elems[i], ty: syms[0].Type, frameAlive: fr.alive}
 				}
 				br, bv, bsig := runBody()
 				if bsig.kind != sigNone {
@@ -5407,10 +7254,10 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 					return nil, sig
 				}
 				if syms[1] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt}
-					fr.locals[syms[1]] = &ctSlot{val: colV.arr.elems[i], ty: syms[1].Type}
+					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt, frameAlive: fr.alive}
+					fr.locals[syms[1]] = &ctSlot{val: colV.arr.elems[i], ty: syms[1].Type, frameAlive: fr.alive}
 				} else if syms[0] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: colV.arr.elems[i], ty: syms[0].Type}
+					fr.locals[syms[0]] = &ctSlot{val: colV.arr.elems[i], ty: syms[0].Type, frameAlive: fr.alive}
 				}
 				br, bv, bsig := runBody()
 				if bsig.kind != sigNone {
@@ -5423,15 +7270,15 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 				}
 			}
 		case ctString:
-			for byteOff, ch := range colV.s {
+			for byteOff, ch := range ctStringStr(colV) {
 				if sig := s.step(le.span); sig.kind != sigNone {
 					return nil, sig
 				}
 				if syms[1] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(byteOff), types.TypeInt), ty: types.TypeInt}
-					fr.locals[syms[1]] = &ctSlot{val: newCtChar(ch), ty: types.TypeChar}
+					fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(byteOff), types.TypeInt), ty: types.TypeInt, frameAlive: fr.alive}
+					fr.locals[syms[1]] = &ctSlot{val: newCtChar(ch), ty: types.TypeChar, frameAlive: fr.alive}
 				} else if syms[0] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: newCtChar(ch), ty: types.TypeChar}
+					fr.locals[syms[0]] = &ctSlot{val: newCtChar(ch), ty: types.TypeChar, frameAlive: fr.alive}
 				}
 				br, bv, bsig := runBody()
 				if bsig.kind != sigNone {
@@ -5449,7 +7296,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 					return nil, sig
 				}
 				if syms[0] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: el, ty: syms[0].Type}
+					fr.locals[syms[0]] = &ctSlot{val: el, ty: syms[0].Type, frameAlive: fr.alive}
 				}
 				br, bv, bsig := runBody()
 				if bsig.kind != sigNone {
@@ -5467,16 +7314,17 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 					return nil, sig
 				}
 				if syms[1] != nil && fr != nil {
-					fr.locals[syms[0]] = &ctSlot{val: ent.key, ty: syms[0].Type}
-					fr.locals[syms[1]] = &ctSlot{val: ent.val, ty: syms[1].Type}
+					fr.locals[syms[0]] = &ctSlot{val: ent.key, ty: syms[0].Type, frameAlive: fr.alive}
+					fr.locals[syms[1]] = &ctSlot{val: ent.val, ty: syms[1].Type, frameAlive: fr.alive}
 				} else if syms[0] != nil && fr != nil {
 					// Entry struct (`MapEntry[K, V][key: k, value: v]`)
 					if entrySt, ok := syms[0].Type.(*types.Struct); ok {
 						fields := map[string]*ctVal{"key": ent.key, "value": ent.val}
 						order := []string{"key", "value"}
 						fr.locals[syms[0]] = &ctSlot{
-							val: &ctVal{kind: ctStruct, ty: entrySt, st: &ctStructBox{ty: entrySt, fields: fields, fieldOrder: order}},
-							ty:  entrySt,
+							val:        &ctVal{kind: ctStruct, ty: entrySt, st: &ctStructBox{ty: entrySt, fields: fields, fieldOrder: order}},
+							ty:         entrySt,
+							frameAlive: fr.alive,
 						}
 					}
 				}
@@ -5507,10 +7355,10 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 						return nil, sig
 					}
 					if syms[1] != nil && fr != nil {
-						fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt}
-						fr.locals[syms[1]] = &ctSlot{val: elems[i], ty: syms[1].Type}
+						fr.locals[syms[0]] = &ctSlot{val: newCtSignedInt(int64(i), types.TypeInt), ty: types.TypeInt, frameAlive: fr.alive}
+						fr.locals[syms[1]] = &ctSlot{val: elems[i], ty: syms[1].Type, frameAlive: fr.alive}
 					} else if syms[0] != nil && fr != nil {
-						fr.locals[syms[0]] = &ctSlot{val: elems[i], ty: syms[0].Type}
+						fr.locals[syms[0]] = &ctSlot{val: elems[i], ty: syms[0].Type, frameAlive: fr.alive}
 					}
 					br, bv, bsig := runBody()
 					if bsig.kind != sigNone {
@@ -5528,7 +7376,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 						return nil, sig
 					}
 					if syms[0] != nil && fr != nil {
-						fr.locals[syms[0]] = &ctSlot{val: el, ty: syms[0].Type}
+						fr.locals[syms[0]] = &ctSlot{val: el, ty: syms[0].Type, frameAlive: fr.alive}
 					}
 					br, bv, bsig := runBody()
 					if bsig.kind != sigNone {
@@ -5546,15 +7394,16 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 						return nil, sig
 					}
 					if syms[1] != nil && fr != nil {
-						fr.locals[syms[0]] = &ctSlot{val: ent.key, ty: syms[0].Type}
-						fr.locals[syms[1]] = &ctSlot{val: ent.val, ty: syms[1].Type}
+						fr.locals[syms[0]] = &ctSlot{val: ent.key, ty: syms[0].Type, frameAlive: fr.alive}
+						fr.locals[syms[1]] = &ctSlot{val: ent.val, ty: syms[1].Type, frameAlive: fr.alive}
 					} else if syms[0] != nil && fr != nil {
 						if entrySt, ok := syms[0].Type.(*types.Struct); ok {
 							fields := map[string]*ctVal{"key": ent.key, "value": ent.val}
 							order := []string{"key", "value"}
 							fr.locals[syms[0]] = &ctSlot{
-								val: &ctVal{kind: ctStruct, ty: entrySt, st: &ctStructBox{ty: entrySt, fields: fields, fieldOrder: order}},
-								ty:  entrySt,
+								val:        &ctVal{kind: ctStruct, ty: entrySt, st: &ctStructBox{ty: entrySt, fields: fields, fieldOrder: order}},
+								ty:         entrySt,
+								frameAlive: fr.alive,
 							}
 						}
 					}
@@ -5576,16 +7425,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 		}
 	}
 
-	if broken {
-		if breakVal != nil {
-			return breakVal, okSig()
-		}
-		return newCtVoid(), okSig()
-	}
-	if le.elseExpr != nil {
-		return s.evalExpr(le.elseExpr)
-	}
-	return finishCollected()
+	return finishLoop()
 }
 
 func (s *ctState) runIntRangeLoop(
@@ -5599,32 +7439,24 @@ func (s *ctState) runIntRangeLoop(
 	breakVal **ctVal,
 ) ctSignal {
 	if loV.kind == ctChar {
-		lo, hi := loV.ch, hiV.ch
-		for cur := lo; ; cur++ {
-			if inclusive {
-				if cur > hi {
-					break
-				}
-			} else if cur >= hi {
-				break
-			}
+		return stepCharRange(loV.ch, hiV.ch, inclusive, func(cur rune) (bool, ctSignal) {
 			if sig := s.step(span); sig.kind != sigNone {
-				return sig
+				return false, sig
 			}
 			if sym != nil && fr != nil {
-				fr.locals[sym] = &ctSlot{val: newCtChar(cur), ty: types.TypeChar}
+				fr.locals[sym] = &ctSlot{val: newCtChar(cur), ty: types.TypeChar, frameAlive: fr.alive}
 			}
 			br, bv, bsig := runBody()
 			if bsig.kind != sigNone {
-				return bsig
+				return false, bsig
 			}
 			if br {
 				*broken = true
 				*breakVal = bv
-				return okSig()
+				return false, okSig()
 			}
-		}
-		return okSig()
+			return true, okSig()
+		})
 	}
 
 	p := loV.prim
@@ -5645,7 +7477,7 @@ func (s *ctState) runIntRangeLoop(
 				return sig
 			}
 			if sym != nil && fr != nil {
-				fr.locals[sym] = &ctSlot{val: newCtInt(cur, p), ty: p}
+				fr.locals[sym] = &ctSlot{val: newCtInt(cur, p), ty: p, frameAlive: fr.alive}
 			}
 			br, bv, bsig := runBody()
 			if bsig.kind != sigNone {
@@ -5677,7 +7509,7 @@ func (s *ctState) runIntRangeLoop(
 			return sig
 		}
 		if sym != nil && fr != nil {
-			fr.locals[sym] = &ctSlot{val: newCtSignedInt(cur, p), ty: p}
+			fr.locals[sym] = &ctSlot{val: newCtSignedInt(cur, p), ty: p, frameAlive: fr.alive}
 		}
 		br, bv, bsig := runBody()
 		if bsig.kind != sigNone {
@@ -5706,6 +7538,31 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		if armIdx, ok := fr.bm.ComptimeMatchArm[me]; ok && armIdx >= 0 && armIdx < len(arms) {
 			arm := arms[armIdx]
 			s.pushDropScope()
+			boundSyms := make(map[*Symbol]bool)
+			for _, mc := range arm.Cases {
+				for _, pat := range mc.Patterns {
+					var psyms []*Symbol
+					switch p := pat.(type) {
+					case *ast.VariantPattern:
+						psyms = fr.bm.PatternSyms[p]
+					case *ast.MethodPattern:
+						if vp := fr.bm.BareVariantPatterns[p]; vp != nil {
+							psyms = fr.bm.PatternSyms[vp]
+						}
+					}
+					for _, sym := range psyms {
+						if sym == nil || boundSyms[sym] {
+							continue
+						}
+						if cv, hasCV := fr.bm.ConstVarVals[sym]; hasCV && cv != nil {
+							boundSyms[sym] = true
+							sl := &ctSlot{val: cv.clone(), ty: sym.Type, frameAlive: fr.alive}
+							fr.locals[sym] = sl
+							s.registerDropLocal(sym, sl, sym.Type)
+						}
+					}
+				}
+			}
 			res, bsig := s.evalExpr(arm.Body)
 			dsig := s.popDropScope(arm.Body.GetSpan())
 			if bsig.kind == sigAbort {
@@ -5735,7 +7592,11 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 			// Bare `default:`
 			s.pushDropScope()
 			res, sig := s.evalExpr(arm.Body)
-			if dsig := s.popDropScope(arm.Body.GetSpan()); dsig.kind == sigAbort {
+			dsig := s.popDropScope(arm.Body.GetSpan())
+			if sig.kind == sigAbort {
+				return nil, sig
+			}
+			if dsig.kind == sigAbort {
 				return nil, dsig
 			}
 			if sig.kind == sigUnwind && inf != nil && sig.targetID == inf.TargetID {
@@ -5752,6 +7613,9 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				s.pushDropScope()
 				if fr != nil {
 					for sym, sl := range bindings {
+						if sl != nil && sl.frameAlive == nil {
+							sl.frameAlive = fr.alive
+						}
 						fr.locals[sym] = sl
 						s.registerDropLocal(sym, sl, sym.Type)
 					}
@@ -5822,8 +7686,11 @@ func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symb
 			if sig.kind != sigNone {
 				return false, sig
 			}
-			cLo := scrut.cmpVal(loV)
-			cHi := scrut.cmpVal(hiV)
+			cLo, okLo := scrut.cmpValOk(loV)
+			cHi, okHi := scrut.cmpValOk(hiV)
+			if !okLo || !okHi {
+				return false, okSig()
+			}
 			if re.Inclusive {
 				return cLo >= 0 && cHi <= 0, okSig()
 			}
@@ -6027,7 +7894,7 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		argStart := 0
 		if inf.MethodRecv != nil {
 			argStart = 1
-			if inf.MethodRecvMode == types.ModeRead && len(args) > 0 && args[0].val != nil && !isCtLvalueExpr(inf.MethodRecv) {
+			if inf.MethodRecvMode == types.ModeRead && len(args) > 0 && args[0].val != nil && !s.isCtLvalueExpr(inf.MethodRecv) {
 				tempDrops = append(tempDrops, struct {
 					val  *ctVal
 					span diag.Span
@@ -6044,7 +7911,7 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				return nil, sig
 			}
 			args = append(args, av)
-			if mode == types.ModeRead && av.val != nil && !isCtLvalueExpr(aExpr) {
+			if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
 				tempDrops = append(tempDrops, struct {
 					val  *ctVal
 					span diag.Span
@@ -6069,13 +7936,19 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		return res, okSig()
 
 	case CallClosureValue:
-		fv, sig := s.evalExpr(call.Callee)
+		calleeExpr := s.a.resolvedCallee(call)
+		fv, sig := s.evalExpr(calleeExpr)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
 		if fv == nil || fv.kind != ctFn {
 			return nil, abortSig(call.Span, "invalid function value at compile time")
 		}
+		var tempDrops []struct {
+			val  *ctVal
+			span diag.Span
+		}
+		var res *ctVal
 		if fv.fn != nil {
 			if !s.isCallable(fv.fn) {
 				return nil, abortSig(call.Span, "cannot call runtime-only function %q through pointer at compile time", fv.fn.Name)
@@ -6086,35 +7959,60 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				if i < len(fv.fn.Sig.Params) {
 					mode = fv.fn.Sig.Params[i].Mode
 				}
-				av, sig := s.evalCallArg(aExpr, mode)
-				if sig.kind != sigNone {
-					return nil, sig
+				av, asig := s.evalCallArg(aExpr, mode)
+				if asig.kind != sigNone {
+					return nil, asig
 				}
 				args[i] = av
+				if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
+					tempDrops = append(tempDrops, struct {
+						val  *ctVal
+						span diag.Span
+					}{val: av.val, span: aExpr.GetSpan()})
+				}
 			}
-			return s.callFuncInstance(fv.fn, args, call.Span)
-		}
-		if fv.lambda != nil {
+			res, sig = s.callFuncInstance(fv.fn, args, call.Span)
+		} else if fv.lambda != nil {
 			args := make([]ctArg, len(call.Args))
 			for i, aExpr := range call.Args {
 				mode := types.ModeRead
 				if fv.lambda.Sig != nil && i < len(fv.lambda.Sig.Params) {
 					mode = fv.lambda.Sig.Params[i].Mode
 				}
-				av, sig := s.evalCallArg(aExpr, mode)
-				if sig.kind != sigNone {
-					return nil, sig
+				av, asig := s.evalCallArg(aExpr, mode)
+				if asig.kind != sigNone {
+					return nil, asig
 				}
 				args[i] = av
+				if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
+					tempDrops = append(tempDrops, struct {
+						val  *ctVal
+						span diag.Span
+					}{val: av.val, span: aExpr.GetSpan()})
+				}
 			}
-			return s.callLambda(fv.lambda, fv.captures, args, call.Span)
+			res, sig = s.callLambda(fv.lambda, fv.captures, args, call.Span)
+		} else {
+			return nil, abortSig(call.Span, "invalid function value at compile time")
 		}
+		for _, td := range tempDrops {
+			if s.sharesLiveSlotAlloc(td.val) {
+				continue
+			}
+			if dsig := s.dropValue(td.val.ty, td.val, td.span); dsig.kind != sigNone && sig.kind == sigNone {
+				return nil, dsig
+			}
+		}
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		return res, okSig()
 	}
 
 	return nil, abortSig(call.Span, "unsupported call kind %v at compile time", inf.CallKind)
 }
 
-func isCtLvalueExpr(e ast.Expr) bool {
+func (s *ctState) isCtLvalueExpr(e ast.Expr) bool {
 	for e != nil {
 		switch v := e.(type) {
 		case *ast.ComptimeExpr:
@@ -6125,6 +8023,22 @@ func isCtLvalueExpr(e ast.Expr) bool {
 			return true
 		case *ast.UnaryExpr:
 			return v.Op == token.Star || v.Op == token.Amp
+		case *ast.CallExpr:
+			if s != nil {
+				if inf := s.infoFor(v); inf != nil && !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+					if mem, isMem := s.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
+						mBase := s.a.resolvedMemberBase(mem)
+						if bInf := s.infoFor(mBase); bInf != nil {
+							switch bInf.Type.(type) {
+							case *types.Ptr, *types.Ref:
+								return true
+							}
+						}
+						return s.isCtLvalueExpr(mBase)
+					}
+				}
+			}
+			return false
 		default:
 			return false
 		}
@@ -6146,11 +8060,9 @@ func (s *ctState) evalCallArg(aExpr ast.Expr, mode types.ParamMode) (ctArg, ctSi
 	}
 	if mode == types.ModeOwn {
 		v = v.clone()
-		if id, isId := aExpr.(*ast.IdentExpr); isId {
-			if inf := s.infoFor(id); inf != nil && inf.MovedLocal != nil {
-				if sl, ok := s.lookupSlot(inf.MovedLocal); ok {
-					sl.moved = true
-				}
+		if inf := s.infoFor(aExpr); inf != nil && inf.MovedLocal != nil {
+			if sl, ok := s.lookupSlot(inf.MovedLocal); ok {
+				sl.moved = true
 			}
 		}
 	}
@@ -6166,26 +8078,78 @@ func (s *ctState) callFuncInstance(fi *FuncInstance, argList []ctArg, callSpan d
 		return nil, abortSig(callSpan, "cannot call runtime-only function %q at compile time", fi.Name)
 	}
 
-	s.depth++
-	prevLimit := s.stepLimit
-	prevSteps := s.steps
-	hasOverrideLimit := fi.ComptimeLimit > 0
-	if hasOverrideLimit {
-		s.steps = 0
-		s.stepLimit = fi.ComptimeLimit
-	}
 	prevMemLimit := s.memLimit
-	hasMemOverride := fi.ComptimeMemLimit > 0 && fi.ComptimeMemLimit > s.memLimit
-	if hasMemOverride {
-		s.memLimit = fi.ComptimeMemLimit
+	prevExplicitMem := s.explicitMemLimit
+	prevMemCapped := s.ideMemCapped
+	if fi.ComptimeMemLimit > 0 {
+		fnMemLimit := fi.ComptimeMemLimit
+		fnMemCapped := false
+		if s.a != nil && s.a.ideMode && fnMemLimit > defaultIDEComptimeMaxMem {
+			fnMemLimit = defaultIDEComptimeMaxMem
+			fnMemCapped = true
+		}
+		if !s.explicitMemLimit && fnMemLimit > s.memLimit {
+			s.memLimit = fnMemLimit
+			s.explicitMemLimit = true
+			s.ideMemCapped = fnMemCapped
+		} else if fnMemLimit < s.memLimit {
+			if fnMemLimit < s.memBytes {
+				return nil, ctSignal{
+					kind:      sigAbort,
+					isIDECap:  fnMemCapped,
+					liftedIdx: -1,
+					errSpan:   callSpan,
+					errMsg: fmt.Sprintf("compile-time call to %q exceeds function memory limit (%s in use, limit %s)",
+						fi.Name, formatComptimeMemSize(s.memBytes), formatComptimeMemSize(fnMemLimit)),
+				}
+			}
+			s.memLimit = fnMemLimit
+			s.explicitMemLimit = true
+			s.ideMemCapped = fnMemCapped
+		}
 	}
+
+	s.depth++
+	stepsAtEntry := s.steps
+	prevLimit := s.stepLimit
+	prevExplicitStep := s.explicitStepLimit
+	prevStepCapped := s.ideStepCapped
+	raisedStepLimit := false
+	if fi.ComptimeLimit > 0 {
+		fnLimit := fi.ComptimeLimit
+		fnStepCapped := false
+		if s.a != nil && s.a.ideMode && fnLimit > defaultIDEComptimeStepLimit {
+			fnLimit = defaultIDEComptimeStepLimit
+			fnStepCapped = true
+		}
+		if !s.explicitStepLimit && fnLimit > s.stepLimit {
+			s.stepLimit = stepsAtEntry + fnLimit
+			if s.stepLimit < fnLimit {
+				s.stepLimit = math.MaxInt
+			}
+			s.explicitStepLimit = true
+			s.ideStepCapped = fnStepCapped
+			raisedStepLimit = true
+		} else {
+			rem := s.stepLimit - s.steps
+			if rem < 0 {
+				rem = 0
+			}
+			if fnLimit < rem {
+				s.stepLimit = s.steps + fnLimit
+				s.explicitStepLimit = true
+				s.ideStepCapped = fnStepCapped
+			}
+		}
+	}
+	alive := newFrameAlive()
 	locals := make(map[*Symbol]*ctSlot, len(fi.ParamSyms))
 	for i, ps := range fi.ParamSyms {
 		if ps != nil && i < len(argList) {
 			if argList[i].place != nil {
-				locals[ps] = &ctSlot{ty: ps.Type, refPlace: argList[i].place}
+				locals[ps] = &ctSlot{ty: ps.Type, refPlace: argList[i].place, frameAlive: alive}
 			} else {
-				locals[ps] = &ctSlot{val: argList[i].val, ty: ps.Type}
+				locals[ps] = &ctSlot{val: argList[i].val, ty: ps.Type, frameAlive: alive}
 			}
 		}
 	}
@@ -6195,16 +8159,28 @@ func (s *ctState) callFuncInstance(fi *FuncInstance, argList []ctArg, callSpan d
 		bm:       fi.BodyMaps,
 		callSpan: callSpan,
 		locals:   locals,
+		alive:    alive,
 	})
 	defer func() {
+		*alive = false
 		s.frames = s.frames[:len(s.frames)-1]
-		if hasOverrideLimit {
+		if raisedStepLimit && s.steps > prevLimit {
+			remAtEntry := prevLimit - stepsAtEntry
+			if remAtEntry < 0 {
+				remAtEntry = 0
+			}
+			s.stepLimit = s.steps + remAtEntry
+			if s.stepLimit < s.steps {
+				s.stepLimit = math.MaxInt
+			}
+		} else {
 			s.stepLimit = prevLimit
-			s.steps = prevSteps + 1
 		}
-		if hasMemOverride {
-			s.memLimit = prevMemLimit
-		}
+		s.explicitStepLimit = prevExplicitStep
+		s.ideStepCapped = prevStepCapped
+		s.memLimit = prevMemLimit
+		s.explicitMemLimit = prevExplicitMem
+		s.ideMemCapped = prevMemCapped
 		s.depth--
 	}()
 
@@ -6231,7 +8207,9 @@ func (s *ctState) callFuncInstance(fi *FuncInstance, argList []ctArg, callSpan d
 	if sig.kind == sigUnwind && sig.targetKind == ast.UnwindFunc {
 		if fi.BodyMaps != nil && sig.targetID == fi.FuncTargetID {
 			if sig.val != nil {
-				return sig.val.clone().wrapResult(fi.Sig.Ret), okSig()
+				out := sig.val.clone().wrapResult(fi.Sig.Ret)
+				s.preserveDescriptorMeta(fi, argList, out)
+				return out, okSig()
 			}
 			return newCtVoid(), okSig()
 		}
@@ -6243,7 +8221,24 @@ func (s *ctState) callFuncInstance(fi *FuncInstance, argList []ctArg, callSpan d
 	if val != nil && fi.Sig != nil {
 		val = val.wrapResult(fi.Sig.Ret)
 	}
+	s.preserveDescriptorMeta(fi, argList, val)
 	return val, okSig()
+}
+
+func (s *ctState) preserveDescriptorMeta(fi *FuncInstance, argList []ctArg, res *ctVal) {
+	if fi == nil || res == nil || res.kind != ctStruct || res.st == nil || !fi.IsMethod || fi.IsStaticAssoc || len(argList) != 1 {
+		return
+	}
+	isDescCopy := fi.RecvType == s.a.Prog.StructFieldInfo ||
+		fi.RecvType == s.a.Prog.StructVariantInfo ||
+		fi.RecvType == s.a.Prog.StructElemInfo ||
+		fi.RecvType == s.a.Prog.StructDistinctInfo
+	if !isDescCopy || !strings.HasSuffix(fi.Name, ".copy") {
+		return
+	}
+	if sv := argList[0].val; sv != nil && sv.kind == ctStruct && sv.st != nil && sv.st.refl != nil {
+		res.st.refl = sv.st.refl
+	}
 }
 
 func (s *ctState) callLambda(lam *LambdaInfo, captures map[*Symbol]*ctSlot, argList []ctArg, callSpan diag.Span) (*ctVal, ctSignal) {
@@ -6251,13 +8246,14 @@ func (s *ctState) callLambda(lam *LambdaInfo, captures map[*Symbol]*ctSlot, argL
 		return nil, abortSig(callSpan, "compile-time call stack depth exceeded (%d) in closure", defaultComptimeMaxDepth)
 	}
 	s.depth++
+	alive := newFrameAlive()
 	locals := make(map[*Symbol]*ctSlot, len(lam.ParamSyms))
 	for i, ps := range lam.ParamSyms {
 		if ps != nil && i < len(argList) {
 			if argList[i].place != nil {
-				locals[ps] = &ctSlot{ty: ps.Type, refPlace: argList[i].place}
+				locals[ps] = &ctSlot{ty: ps.Type, refPlace: argList[i].place, frameAlive: alive}
 			} else {
-				locals[ps] = &ctSlot{val: argList[i].val, ty: ps.Type}
+				locals[ps] = &ctSlot{val: argList[i].val, ty: ps.Type, frameAlive: alive}
 			}
 		}
 	}
@@ -6268,13 +8264,22 @@ func (s *ctState) callLambda(lam *LambdaInfo, captures map[*Symbol]*ctSlot, argL
 		callSpan: callSpan,
 		locals:   locals,
 		captures: captures,
+		alive:    alive,
 	})
 	defer func() {
+		*alive = false
 		s.frames = s.frames[:len(s.frames)-1]
 		s.depth--
 	}()
 
 	s.pushDropScope()
+	if lam.Sig != nil {
+		for i, ps := range lam.ParamSyms {
+			if ps != nil && i < len(lam.Sig.Params) && lam.Sig.Params[i].Mode == types.ModeOwn {
+				s.registerDropLocal(ps, locals[ps], ps.Type)
+			}
+		}
+	}
 	val, sig := s.evalExpr(lam.Lit.Body)
 	dsig := s.popDropScope(lam.Lit.Body.GetSpan())
 	if sig.kind == sigAbort {
@@ -6480,21 +8485,32 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if sig.kind != sigNone {
 			return nil, sig
 		}
+		if pl.frameAlive != nil && !*pl.frameAlive {
+			return nil, abortSig(call.Span, "use-after-return taking address of stack variable at compile time")
+		}
 		cur, gsig := pl.get()
 		if gsig.kind == sigNone && cur != nil && cur.kind == ctString {
 			mv, msig := s.materializeStringVal(cur, call.Span)
 			if msig.kind != sigNone {
 				return nil, msig
 			}
-			_ = pl.set(mv)
+			if ssig := pl.set(mv); ssig.kind != sigNone {
+				return nil, ssig
+			}
+		}
+		sa := pl.addr
+		if sa == 0 {
+			sa = s.subPlaceAddr(1, fmt.Sprintf("const:%s:%d:%d", call.Args[0].GetSpan().Start.File, call.Args[0].GetSpan().Start.Line, call.Args[0].GetSpan().Start.Col), 0)
 		}
 		return &ctVal{
 			kind: ctPointer,
 			ty:   inf.Type,
 			ptrVal: &ctPtr{
-				elemTy:   inf.IntrinsicType,
-				elemSize: s.simElemSize(inf.IntrinsicType),
-				place:    &pl,
+				elemTy:     inf.IntrinsicType,
+				elemSize:   s.simElemSize(inf.IntrinsicType),
+				place:      &pl,
+				stackAddr:  sa,
+				frameAlive: pl.frameAlive,
 			},
 		}, okSig()
 
@@ -6515,6 +8531,9 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			return nil, abortSig(call.Span, "null pointer arithmetic in `ptr_add` at compile time")
 		}
 		p := pv.ptrVal
+		if p.frameAlive != nil && !*p.frameAlive {
+			return nil, abortSig(call.Span, "`ptr_add` use-after-return on stack pointer at compile time")
+		}
 		if p.alloc == nil {
 			if off == 0 {
 				return pv, okSig()
@@ -6524,8 +8543,16 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if p.alloc.freed {
 			return nil, abortSig(call.Span, "`ptr_add` on freed pointer at compile time")
 		}
+		delta, okMul := mulInt64Checked(off, p.elemSize)
+		if !okMul {
+			return nil, abortSig(call.Span, "`ptr_add` byte offset overflow (%d * %d)", off, p.elemSize)
+		}
+		newOff, okAdd := addInt64Checked(p.byteOff, delta)
+		if !okAdd {
+			return nil, abortSig(call.Span, "`ptr_add` byte offset overflow")
+		}
 		cp := *p
-		cp.byteOff += off * p.elemSize
+		cp.byteOff = newOff
 		if off != 0 {
 			cp.place = nil
 		}
@@ -6616,10 +8643,16 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if cnt == 0 {
 			return newCtVoid(), okSig()
 		}
+		if sig := s.chargeBulkSteps(cnt, call.Span); sig.kind != sigNone {
+			return nil, sig
+		}
 		if dstV == nil || dstV.ptrVal == nil || srcV == nil || srcV.ptrVal == nil {
 			return nil, abortSig(call.Span, "`copy_bytes` null pointer at compile time")
 		}
 		dp, sp := dstV.ptrVal, srcV.ptrVal
+		if (dp.frameAlive != nil && !*dp.frameAlive) || (sp.frameAlive != nil && !*sp.frameAlive) {
+			return nil, abortSig(call.Span, "`copy_bytes` use-after-return at compile time")
+		}
 		if dp.alloc == nil || sp.alloc == nil {
 			return nil, abortSig(call.Span, "`copy_bytes` requires allocated buffer pointers at compile time")
 		}
@@ -6630,8 +8663,8 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			return nil, abortSig(call.Span, "`copy_bytes` into read-only buffer at compile time")
 		}
 		if dp.alloc.isBytes && sp.alloc.isBytes {
-			if dp.byteOff < 0 || dp.byteOff+cnt > int64(len(dp.alloc.bytes)) ||
-				sp.byteOff < 0 || sp.byteOff+cnt > int64(len(sp.alloc.bytes)) {
+			if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff ||
+				sp.byteOff < 0 || sp.byteOff > int64(len(sp.alloc.bytes)) || cnt > int64(len(sp.alloc.bytes))-sp.byteOff {
 				return nil, abortSig(call.Span, "`copy_bytes` out of bounds (%d bytes)", cnt)
 			}
 			copy(dp.alloc.bytes[dp.byteOff:dp.byteOff+cnt], sp.alloc.bytes[sp.byteOff:sp.byteOff+cnt])
@@ -6639,13 +8672,14 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		if !dp.alloc.isBytes && !sp.alloc.isBytes && dp.alloc.elemSize == sp.alloc.elemSize && dp.alloc.elemSize > 0 {
 			es := dp.alloc.elemSize
-			if dp.byteOff%es != 0 || sp.byteOff%es != 0 || cnt%es != 0 {
+			if dp.byteOff < 0 || sp.byteOff < 0 || dp.byteOff%es != 0 || sp.byteOff%es != 0 || cnt%es != 0 {
 				return nil, abortSig(call.Span, "`copy_bytes` unaligned structured copy at compile time")
 			}
 			dIdx := dp.byteOff / es
 			sIdx := sp.byteOff / es
 			nEl := cnt / es
-			if dIdx < 0 || dIdx+nEl > int64(len(dp.alloc.cells)) || sIdx < 0 || sIdx+nEl > int64(len(sp.alloc.cells)) {
+			if dIdx < 0 || dIdx > int64(len(dp.alloc.cells)) || nEl > int64(len(dp.alloc.cells))-dIdx ||
+				sIdx < 0 || sIdx > int64(len(sp.alloc.cells)) || nEl > int64(len(sp.alloc.cells))-sIdx {
 				return nil, abortSig(call.Span, "`copy_bytes` structured copy out of bounds")
 			}
 			tmp := make([]*ctVal, nEl)
@@ -6677,10 +8711,16 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if cnt == 0 {
 			return newCtVoid(), okSig()
 		}
+		if sig := s.chargeBulkSteps(cnt, call.Span); sig.kind != sigNone {
+			return nil, sig
+		}
 		if dstV == nil || dstV.ptrVal == nil {
 			return nil, abortSig(call.Span, "`zero_bytes` null pointer at compile time")
 		}
 		dp := dstV.ptrVal
+		if dp.frameAlive != nil && !*dp.frameAlive {
+			return nil, abortSig(call.Span, "`zero_bytes` use-after-return at compile time")
+		}
 		if dp.alloc != nil {
 			if dp.alloc.freed {
 				return nil, abortSig(call.Span, "`zero_bytes` use-after-free at compile time")
@@ -6689,17 +8729,17 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 				return nil, abortSig(call.Span, "`zero_bytes` on read-only buffer at compile time")
 			}
 			if dp.alloc.isBytes {
-				if dp.byteOff < 0 || dp.byteOff+cnt > int64(len(dp.alloc.bytes)) {
+				if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff {
 					return nil, abortSig(call.Span, "`zero_bytes` out of bounds (%d bytes)", cnt)
 				}
 				clear(dp.alloc.bytes[dp.byteOff : dp.byteOff+cnt])
 				return newCtVoid(), okSig()
 			}
 			es := dp.alloc.elemSize
-			if es > 0 && dp.byteOff%es == 0 && cnt%es == 0 {
+			if es > 0 && dp.byteOff >= 0 && dp.byteOff%es == 0 && cnt%es == 0 {
 				dIdx := dp.byteOff / es
 				nEl := cnt / es
-				if dIdx < 0 || dIdx+nEl > int64(len(dp.alloc.cells)) {
+				if dIdx < 0 || dIdx > int64(len(dp.alloc.cells)) || nEl > int64(len(dp.alloc.cells))-dIdx {
 					return nil, abortSig(call.Span, "`zero_bytes` structured zero out of bounds")
 				}
 				for i := int64(0); i < nEl; i++ {
@@ -6740,10 +8780,16 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if cnt == 0 {
 			return newCtVoid(), okSig()
 		}
+		if sig := s.chargeBulkSteps(cnt, call.Span); sig.kind != sigNone {
+			return nil, sig
+		}
 		if dstV == nil || dstV.ptrVal == nil || dstV.ptrVal.alloc == nil {
 			return nil, abortSig(call.Span, "`fill_bytes` requires allocated buffer pointer at compile time")
 		}
 		dp := dstV.ptrVal
+		if dp.frameAlive != nil && !*dp.frameAlive {
+			return nil, abortSig(call.Span, "`fill_bytes` use-after-return at compile time")
+		}
 		if dp.alloc.freed {
 			return nil, abortSig(call.Span, "`fill_bytes` use-after-free at compile time")
 		}
@@ -6752,7 +8798,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		bv := byte(valV.asUint64())
 		if dp.alloc.isBytes {
-			if dp.byteOff < 0 || dp.byteOff+cnt > int64(len(dp.alloc.bytes)) {
+			if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff {
 				return nil, abortSig(call.Span, "`fill_bytes` out of bounds (%d bytes)", cnt)
 			}
 			for i := dp.byteOff; i < dp.byteOff+cnt; i++ {
@@ -6760,10 +8806,10 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			}
 			return newCtVoid(), okSig()
 		}
-		if bv == 0 && dp.alloc.elemSize > 0 && dp.byteOff%dp.alloc.elemSize == 0 && cnt%dp.alloc.elemSize == 0 {
+		if bv == 0 && dp.alloc.elemSize > 0 && dp.byteOff >= 0 && dp.byteOff%dp.alloc.elemSize == 0 && cnt%dp.alloc.elemSize == 0 {
 			dIdx := dp.byteOff / dp.alloc.elemSize
 			nEl := cnt / dp.alloc.elemSize
-			if dIdx >= 0 && dIdx+nEl <= int64(len(dp.alloc.cells)) {
+			if dIdx >= 0 && dIdx <= int64(len(dp.alloc.cells)) && nEl <= int64(len(dp.alloc.cells))-dIdx {
 				for i := int64(0); i < nEl; i++ {
 					dp.alloc.cells[dIdx+i] = s.zeroCtVal(dp.alloc.elemTy)
 				}
@@ -6771,6 +8817,12 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			}
 		}
 		return nil, abortSig(call.Span, "`fill_bytes` non-zero fill on structured buffer at compile time")
+
+	case "forget":
+		if _, sig := s.evalCallArg(call.Args[0], types.ModeOwn); sig.kind != sigNone {
+			return nil, sig
+		}
+		return newCtVoid(), okSig()
 
 	default:
 		return nil, abortSig(call.Span, "raw memory/system intrinsic `%s` is forbidden at compile time", inf.BuiltinName)
@@ -6798,25 +8850,49 @@ func evalSymlinksBestEffort(p string) (string, bool) {
 	}
 }
 
+func equalPathOS(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func foldPathForComparison(p string) string {
+	c := filepath.Clean(p)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
 func (a *Analyzer) lookupEmbedOverlay(joined, canonicalTarget string) (string, bool) {
 	if a == nil || len(a.overlays) == 0 {
 		return "", false
 	}
 	cleanJoined := filepath.Clean(joined)
 	cleanCanon := filepath.Clean(canonicalTarget)
-	if v, ok := a.overlays[cleanCanon]; ok {
-		return v, true
+	if canonicalTarget != "" {
+		if v, ok := a.overlays[cleanCanon]; ok {
+			return v, true
+		}
 	}
 	if v, ok := a.overlays[cleanJoined]; ok {
 		return v, true
 	}
 	for k, v := range a.overlays {
 		cleanK := filepath.Clean(k)
-		if cleanK == cleanJoined || cleanK == cleanCanon {
+		if equalPathOS(cleanK, cleanJoined) {
 			return v, true
 		}
-		if canonK, ok := evalSymlinksBestEffort(cleanK); ok && canonK == cleanCanon {
-			return v, true
+		if canonicalTarget != "" {
+			if equalPathOS(cleanK, cleanCanon) {
+				return v, true
+			}
+			if canonK, ok := evalSymlinksBestEffort(cleanK); ok && equalPathOS(canonK, cleanCanon) {
+				return v, true
+			}
 		}
 	}
 	return "", false
@@ -6882,28 +8958,13 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 	remaining := limit - s.memBytes
 
 	var canonicalTarget string
-	var diskInfo os.FileInfo
 	realTarget, symErr := filepath.EvalSymlinks(joined)
 	if symErr == nil {
 		canonicalTarget = filepath.Clean(realTarget)
 		if !isWithinSandboxDir(realRoot, canonicalTarget) {
 			return nil, abortSig(call.Span, "`comp.%s`: symlink %q escapes package sandbox %q", builtinName, rawPath, absRoot)
 		}
-		info, statErr := os.Stat(canonicalTarget)
-		if statErr != nil {
-			return nil, abortSig(call.Span, "`comp.%s`: cannot stat %q: %v", builtinName, rawPath, statErr)
-		}
-		if info.IsDir() {
-			return nil, abortSig(call.Span, "`comp.%s`: %q is a directory, expected a file", builtinName, rawPath)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, abortSig(call.Span, "`comp.%s`: %q is not a regular file", builtinName, rawPath)
-		}
-		diskInfo = info
 	} else {
-		if !os.IsNotExist(symErr) {
-			return nil, abortSig(call.Span, "`comp.%s`: cannot open %q: %v", builtinName, rawPath, symErr)
-		}
 		canon, ok := evalSymlinksBestEffort(joined)
 		if !ok {
 			return nil, abortSig(call.Span, "`comp.%s`: cannot open %q: %v", builtinName, rawPath, symErr)
@@ -6914,10 +8975,17 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 		canonicalTarget = canon
 	}
 
+	embedMemSig := func(size int64) ctSignal {
+		sig := abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %s; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, size, remaining, formatComptimeMemSize(limit))
+		sig.isIDECap = s.ideMemCapped
+		return sig
+	}
+
 	var data []byte
 	if ov, hasOv := s.a.lookupEmbedOverlay(joined, canonicalTarget); hasOv {
-		if int64(len(ov)) > remaining {
-			return nil, abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %d MB; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, len(ov), remaining, limit/(1024*1024))
+		if remaining < 0 || int64(len(ov)) > remaining {
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, embedMemSig(int64(len(ov)))
 		}
 		data = []byte(ov)
 	} else {
@@ -6925,26 +8993,63 @@ func (s *ctState) evalCompEmbed(call *ast.CallExpr, asBytes bool) (*ctVal, ctSig
 			s.a.recordAttemptedEmbed(canonicalTarget)
 			return nil, abortSig(call.Span, "`comp.%s`: cannot open %q: %v", builtinName, rawPath, symErr)
 		}
-		if diskInfo.Size() > remaining {
-			return nil, abortSig(call.Span, "`comp.%s`: file %q (%d bytes) exceeds remaining compile-time memory budget (%d bytes remaining of %d MB; increase with `@comptime_limit(memory: N)`)", builtinName, rawPath, diskInfo.Size(), remaining, limit/(1024*1024))
+		f, openErr := openReadNoFollow(canonicalTarget)
+		if openErr != nil {
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, abortSig(call.Span, "`comp.%s`: cannot open %q: %v", builtinName, rawPath, openErr)
 		}
-		var readErr error
-		data, readErr = os.ReadFile(canonicalTarget)
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, abortSig(call.Span, "`comp.%s`: cannot stat %q: %v", builtinName, rawPath, statErr)
+		}
+		if info.IsDir() {
+			_ = f.Close()
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, abortSig(call.Span, "`comp.%s`: %q is a directory, expected a file", builtinName, rawPath)
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, abortSig(call.Span, "`comp.%s`: %q is not a regular file", builtinName, rawPath)
+		}
+		if remaining < 0 || info.Size() > remaining {
+			_ = f.Close()
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, embedMemSig(info.Size())
+		}
+		readData, readErr := io.ReadAll(io.LimitReader(f, remaining+1))
+		_ = f.Close()
 		if readErr != nil {
+			s.a.recordAttemptedEmbed(canonicalTarget)
 			return nil, abortSig(call.Span, "`comp.%s`: failed reading %q: %v", builtinName, rawPath, readErr)
 		}
+		if int64(len(readData)) > remaining {
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, embedMemSig(int64(len(readData)))
+		}
+		data = readData
 	}
-	s.a.recordEmbeddedFile(canonicalTarget, data)
 
 	if asBytes {
-		return s.makeByteListStruct(data, call.Span)
+		res, bsig := s.makeByteListStructOwned(data, false, call.Span)
+		if bsig.kind != sigNone {
+			s.a.recordAttemptedEmbed(canonicalTarget)
+			return nil, bsig
+		}
+		s.a.recordEmbeddedFile(canonicalTarget, data)
+		return res, okSig()
 	}
 	if !utf8.Valid(data) {
+		s.a.recordAttemptedEmbed(canonicalTarget)
 		return nil, abortSig(call.Span, "`comp.embed_str`: %q is not valid UTF-8 (use `comp.embed_bytes` for binary data)", rawPath)
 	}
 	if sig := s.allocMem(int64(len(data)), call.Span); sig.kind != sigNone {
+		s.a.recordAttemptedEmbed(canonicalTarget)
 		return nil, sig
 	}
+	s.a.recordEmbeddedFile(canonicalTarget, data)
 	return newCtString(string(data)), okSig()
 }
 
@@ -6957,6 +9062,7 @@ func (s *ctState) resolveEmbedModuleAndRoot(callFile string) (baseDir, allowedRo
 			absCall = cleanCall
 		}
 		absCall = filepath.Clean(absCall)
+		canonCall, canonCallOk := evalSymlinksBestEffort(absCall)
 		if s.a != nil && s.a.Prog != nil {
 			for _, m := range s.a.Prog.Modules {
 				if m == nil || m.Path == "" {
@@ -6967,15 +9073,25 @@ func (s *ctState) resolveEmbedModuleAndRoot(callFile string) (baseDir, allowedRo
 				if mErr != nil {
 					mAbs = mClean
 				}
-				if mClean == cleanCall || filepath.Clean(mAbs) == absCall {
+				if equalPathOS(mClean, cleanCall) || equalPathOS(mAbs, absCall) {
 					mod = m
 					break
 				}
+				if canonCallOk {
+					if mCanon, ok := evalSymlinksBestEffort(mAbs); ok && equalPathOS(mCanon, canonCall) {
+						mod = m
+						break
+					}
+				}
 			}
 		}
+		if mod == nil {
+			// Fail closed when a non-empty caller path does not match any module
+			// in the checked program rather than inheriting s.rootMod's sandbox.
+			return "", ""
+		}
 		baseDir = filepath.Dir(absCall)
-	}
-	if mod == nil {
+	} else {
 		mod = s.rootMod
 	}
 	if mod != nil {
@@ -7023,8 +9139,14 @@ func isWithinSandboxDir(rootDir, targetPath string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	absRoot = filepath.Clean(absRoot)
-	absTarget = filepath.Clean(absTarget)
+	if canonRoot, ok := evalSymlinksBestEffort(absRoot); ok {
+		absRoot = canonRoot
+	}
+	if canonTarget, ok := evalSymlinksBestEffort(absTarget); ok {
+		absTarget = canonTarget
+	}
+	absRoot = foldPathForComparison(absRoot)
+	absTarget = foldPathForComparison(absTarget)
 	rel, err := filepath.Rel(absRoot, absTarget)
 	if err != nil {
 		return false
@@ -7035,17 +9157,19 @@ func isWithinSandboxDir(rootDir, targetPath string) bool {
 	return true
 }
 
-func (s *ctState) resolveCallerLocationSpan(callSpan diag.Span) diag.Span {
+func (s *ctState) resolveCallerLocationSpan(callSpan diag.Span) (diag.Span, int) {
 	sp := callSpan
+	liftedIdx := -1
 	for i := len(s.frames) - 1; i >= 0; i-- {
 		fr := s.frames[i]
 		if fr.fi != nil && fr.fi.TrackCaller && fr.callSpan.Start.File != "" {
 			sp = fr.callSpan
+			liftedIdx = i
 			continue
 		}
 		break
 	}
-	return sp
+	return sp, liftedIdx
 }
 
 func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal) {
@@ -7055,15 +9179,17 @@ func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		sp := s.resolveCallerLocationSpan(call.Span)
-		return nil, abortSig(sp, "%s", mv.s)
+		sp, liftedIdx := s.resolveCallerLocationSpan(call.Span)
+		ab := abortSig(sp, "%s", ctStringStr(mv))
+		ab.liftedIdx = liftedIdx
+		return nil, ab
 
 	case "comp.log":
 		mv, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, _ := s.resolveCallerLocationSpan(call.Span)
 		msg, msig := s.valToString(mv, call.Args[0].GetSpan())
 		if msig.kind != sigNone {
 			return nil, msig
@@ -7079,17 +9205,49 @@ func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 	case "comp.embed_bytes":
 		return s.evalCompEmbed(call, true)
 
+	case "comp.type_name":
+		if inf.IntrinsicType == nil {
+			return newCtString(""), okSig()
+		}
+		return newCtString(inf.IntrinsicType.String()), okSig()
+
+	case "comp.kind_of":
+		return s.evalCompKindOf(inf.IntrinsicType, call.Span)
+
+	case "comp.fields_of":
+		return s.evalCompFieldsOf(inf.IntrinsicType, call.Span)
+
+	case "comp.variants_of":
+		return s.evalCompVariantsOf(inf.IntrinsicType, call.Span)
+
+	case "comp.elems_of":
+		return s.evalCompElemsOf(inf.IntrinsicType, call.Span)
+
+	case "comp.underlying_of":
+		return s.evalCompUnderlyingOf(inf.IntrinsicType, call.Span)
+
+	case "comp.attrs_of":
+		return s.evalCompAttrsOf(inf.IntrinsicType, call.Span)
+
+	case "comp.implements":
+		if inf.IntrinsicType == nil || inf.ResolvedIface == nil {
+			return newCtBool(false), okSig()
+		}
+		return newCtBool(s.a.ImplementsInterface(inf.IntrinsicType, inf.ResolvedIface)), okSig()
+
 	case "panic":
 		mv, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, liftedIdx := s.resolveCallerLocationSpan(call.Span)
 		msg, msig := s.valToString(mv, call.Args[0].GetSpan())
 		if msig.kind != sigNone {
 			return nil, msig
 		}
-		return nil, abortSig(sp, "compile-time panic: %s", msg)
+		ab := abortSig(sp, "compile-time panic: %s", msg)
+		ab.liftedIdx = liftedIdx
+		return nil, ab
 
 	case "assert":
 		cv, sig := s.evalExpr(call.Args[0])
@@ -7103,27 +9261,29 @@ func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 				if sig.kind != sigNone {
 					return nil, sig
 				}
-				msg = mv.s
+				msg = ctStringStr(mv)
 			}
-			sp := s.resolveCallerLocationSpan(call.Span)
-			return nil, abortSig(sp, "compile-time assertion failed: %s", msg)
+			sp, liftedIdx := s.resolveCallerLocationSpan(call.Span)
+			ab := abortSig(sp, "compile-time assertion failed: %s", msg)
+			ab.liftedIdx = liftedIdx
+			return nil, ab
 		}
 		return newCtVoid(), okSig()
 
 	case "caller_location":
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, _ := s.resolveCallerLocationSpan(call.Span)
 		return newCtString(fmt.Sprintf("%s:%d:%d", sp.Start.File, sp.Start.Line, sp.Start.Col)), okSig()
 
 	case "caller_file":
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, _ := s.resolveCallerLocationSpan(call.Span)
 		return newCtString(sp.Start.File), okSig()
 
 	case "caller_line":
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, _ := s.resolveCallerLocationSpan(call.Span)
 		return newCtSignedInt(int64(sp.Start.Line), types.TypeInt), okSig()
 
 	case "caller_col":
-		sp := s.resolveCallerLocationSpan(call.Span)
+		sp, _ := s.resolveCallerLocationSpan(call.Span)
 		return newCtSignedInt(int64(sp.Start.Col), types.TypeInt), okSig()
 
 	case "abs":
@@ -7149,46 +9309,95 @@ func (s *ctState) evalBuiltinFuncCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		cmp := lv.cmpVal(rv)
+		if lv != nil && lv.kind == ctFloat && math.IsNaN(lv.f) {
+			return lv.clone(), okSig()
+		}
+		if rv != nil && rv.kind == ctFloat && math.IsNaN(rv.f) {
+			return rv.clone(), okSig()
+		}
+		cmp, okCmp := lv.cmpValOk(rv)
+		if !okCmp {
+			return rv.clone(), okSig()
+		}
 		if (inf.BuiltinName == "min" && cmp <= 0) || (inf.BuiltinName == "max" && cmp >= 0) {
 			return lv.clone(), okSig()
 		}
 		return rv.clone(), okSig()
+
+	case "variant_index":
+		ev, sig := s.evalExpr(call.Args[0])
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		ev, sig = s.derefCtVal(ev, call.Args[0].GetSpan())
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		if ev == nil || ev.kind != ctEnum {
+			return nil, abortSig(call.Span, "`variant_index` requires an enum or result value at compile time")
+		}
+		return newCtSignedInt(int64(ev.variantIdx), types.TypeInt), okSig()
+
+	case "make_variant":
+		en := inf.EnumType
+		vr := inf.EnumVariant
+		idx := inf.TupleFieldIdx
+		if en == nil || vr == nil {
+			return nil, abortSig(call.Span, "unresolved enum or variant in `make_variant`")
+		}
+		var payload *ctVal
+		if vr.Kind == types.VariantTuple && vr.Payload != nil && len(call.Args) >= 2 {
+			av, sig := s.evalCallArg(call.Args[1], types.ModeOwn)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			pv, sig := av.getVal(call.Args[1].GetSpan())
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			payload = pv.clone().wrapResult(vr.Payload)
+		}
+		return &ctVal{kind: ctEnum, ty: en, en: en, variantIdx: idx, payload: payload}, okSig()
 
 	default:
 		return nil, abortSig(call.Span, "host I/O / OS builtin `%s` cannot run at compile time", inf.BuiltinName)
 	}
 }
 
-func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal) {
-	av, sig := s.evalExpr(call.Args[0])
-	if sig.kind != sigNone {
-		return nil, sig
+func floatToIntChecked(f float64, p *types.Primitive, span diag.Span) (*ctVal, ctSignal) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, abortSig(span, "compile-time cannot convert non-finite float %v to `%s`", f, p.String())
 	}
-	target := inf.Type
-	if dist, ok := target.(*types.Distinct); ok {
-		if underlying := av.ty; underlying != nil && underlying.Equals(dist.Base) {
-			cp := av.clone()
-			cp.ty = dist
-			return cp, okSig()
+	tf := math.Trunc(f)
+	bits := primBitWidth(p)
+	if p.IsSignedInt() {
+		if bits == 64 {
+			if tf < -9223372036854775808.0 || tf >= 9223372036854775808.0 {
+				return nil, abortSig(span, "compile-time float %v out of range for `%s`", f, p.String())
+			}
+			return newCtSignedInt(int64(tf), p), okSig()
 		}
-		// Distinct unwrap or underlying cast
-		cp := av.clone()
-		cp.ty = target
-		return cp, okSig()
-	}
-	if _, isPrim := target.(*types.Primitive); isPrim && av.ty != nil {
-		if d, isDist := av.ty.(*types.Distinct); isDist && d.Base.Equals(target) {
-			cp := av.clone()
-			cp.ty = target
-			return cp, okSig()
+		minVal := -(int64(1) << uint(bits-1))
+		maxVal := (int64(1) << uint(bits-1)) - 1
+		if tf < float64(minVal) || tf > float64(maxVal) {
+			return nil, abortSig(span, "compile-time float %v out of range for `%s`", f, p.String())
 		}
+		return newCtSignedInt(int64(tf), p), okSig()
 	}
+	if bits == 64 {
+		if tf < 0 || tf >= 18446744073709551616.0 {
+			return nil, abortSig(span, "compile-time float %v out of range for `%s`", f, p.String())
+		}
+		return newCtInt(uint64(tf), p), okSig()
+	}
+	maxU := (uint64(1) << uint(bits)) - 1
+	if tf < 0 || tf > float64(maxU) {
+		return nil, abortSig(span, "compile-time float %v out of range for `%s`", f, p.String())
+	}
+	return newCtInt(uint64(tf), p), okSig()
+}
 
-	p := types.UnderlyingPrimitive(target)
-	if p == nil {
-		return av.clone(), okSig()
-	}
+func (s *ctState) convertCtValToPrim(av *ctVal, p *types.Primitive, span diag.Span) (*ctVal, ctSignal) {
 	if p.Kind == types.PrimChar {
 		var code int64
 		switch av.kind {
@@ -7196,7 +9405,7 @@ func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 			if av.prim != nil && !av.prim.IsSignedInt() {
 				u := av.asUint64()
 				if u > utf8.MaxRune {
-					return nil, abortSig(call.Span, "invalid char code point %d at compile time", u)
+					return nil, abortSig(span, "invalid char code point %d at compile time", u)
 				}
 				code = int64(u)
 			} else {
@@ -7205,10 +9414,10 @@ func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 		case ctChar:
 			return av.clone(), okSig()
 		default:
-			return nil, abortSig(call.Span, "cannot convert %v to `char`", av.ty)
+			return nil, abortSig(span, "cannot convert %v to `char`", av.ty)
 		}
 		if code < 0 || code > utf8.MaxRune || (code >= 0xD800 && code <= 0xDFFF) {
-			return nil, abortSig(call.Span, "invalid char code point %d at compile time", code)
+			return nil, abortSig(span, "invalid char code point %d at compile time", code)
 		}
 		return newCtChar(rune(code)), okSig()
 	}
@@ -7225,7 +9434,10 @@ func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 				f = float64(av.asInt64())
 			}
 		default:
-			return nil, abortSig(call.Span, "cannot convert %v to float", av.ty)
+			return nil, abortSig(span, "cannot convert %v to float", av.ty)
+		}
+		if p.Kind == types.PrimF32 {
+			f = float64(float32(f))
 		}
 		return newCtFloat(f, p), okSig()
 	}
@@ -7238,10 +9450,7 @@ func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 			}
 			return newCtInt(av.asUint64(), p), okSig()
 		case ctFloat:
-			if p.IsSignedInt() {
-				return newCtSignedInt(int64(av.f), p), okSig()
-			}
-			return newCtInt(uint64(av.f), p), okSig()
+			return floatToIntChecked(av.f, p, span)
 		case ctChar:
 			return newCtSignedInt(int64(av.ch), p), okSig()
 		case ctEnum:
@@ -7254,6 +9463,36 @@ func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal
 		}
 	}
 	return av.clone(), okSig()
+}
+
+func (s *ctState) evalTypeConvertCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal) {
+	av, sig := s.evalExpr(call.Args[0])
+	if sig.kind != sigNone {
+		return nil, sig
+	}
+	target := inf.Type
+	if dist, ok := target.(*types.Distinct); ok {
+		baseTarget := types.UnwrapDistinct(dist)
+		var out *ctVal
+		if p, isPrim := baseTarget.(*types.Primitive); isPrim {
+			var csig ctSignal
+			out, csig = s.convertCtValToPrim(av, p, call.Span)
+			if csig.kind != sigNone {
+				return nil, csig
+			}
+		} else {
+			out = av.clone()
+		}
+		out.ty = dist
+		return out, okSig()
+	}
+	p := types.UnderlyingPrimitive(target)
+	if p == nil {
+		cp := av.clone()
+		cp.ty = target
+		return cp, okSig()
+	}
+	return s.convertCtValToPrim(av, p, call.Span)
 }
 
 func (s *ctState) formatFloat(val float64, prim *types.Primitive, span diag.Span) (string, ctSignal) {
@@ -7271,7 +9510,7 @@ func (s *ctState) formatFloat(val float64, prim *types.Primitive, span diag.Span
 				return "", sig
 			}
 			if res != nil && res.kind == ctString {
-				return res.s, okSig()
+				return ctStringStr(res), okSig()
 			}
 		}
 	}
@@ -7310,7 +9549,7 @@ func (s *ctState) valToStringDepth(v *ctVal, span diag.Span, depth int) (string,
 				return "", sig
 			}
 			if res != nil && res.kind == ctString {
-				return res.s, okSig()
+				return ctStringStr(res), okSig()
 			}
 		}
 	}
@@ -7402,43 +9641,6 @@ func (s *ctState) valToStringDepth(v *ctVal, span diag.Span, depth int) (string,
 
 func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 	if inf.MethodRecvMode == types.ModeMut {
-		pl, sig := s.evalPlace(inf.MethodRecv)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		rv, sig := pl.get()
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		switch inf.BuiltinName {
-		case "vec.push":
-			av, sig := s.evalCallArg(call.Args[0], types.ModeOwn)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			val, sig := av.getVal(call.Span)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			rv.list.elems = append(rv.list.elems, val)
-			if sig := s.allocMem(ctValMemCost, call.Span); sig.kind != sigNone {
-				return nil, sig
-			}
-			return newCtVoid(), okSig()
-		case "vec.pop":
-			if len(rv.list.elems) == 0 {
-				return newCtNone(inf.Type), okSig()
-			}
-			last := rv.list.elems[len(rv.list.elems)-1]
-			rv.list.elems = rv.list.elems[:len(rv.list.elems)-1]
-			return newCtSome(inf.Type, last), okSig()
-		case "vec.clear":
-			rv.list.elems = rv.list.elems[:0]
-			return newCtVoid(), okSig()
-		case "vec.reserve":
-			_, sig := s.evalExpr(call.Args[0])
-			return newCtVoid(), sig
-		}
 		return nil, abortSig(call.Span, "unsupported mutating builtin method %q", inf.BuiltinName)
 	}
 
@@ -7470,56 +9672,18 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 	case "f32.to_bits":
 		res = newCtInt(uint64(math.Float32bits(float32(rv.f))), types.TypeU32)
 	case "string.len":
-		res = newCtSignedInt(int64(len(rv.s)), types.TypeInt)
+		res = newCtSignedInt(int64(len(ctStringStr(rv))), types.TypeInt)
 	case "string.byte_at":
 		iv, s1 := s.evalExpr(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
 		idx := iv.asInt64()
-		if idx < 0 || idx >= int64(len(rv.s)) {
-			return nil, abortSig(call.Span, "compile-time `string.byte_at` index %d out of bounds (len %d)", idx, len(rv.s))
+		rs := ctStringStr(rv)
+		if idx < 0 || idx >= int64(len(rs)) {
+			return nil, abortSig(call.Span, "compile-time `string.byte_at` index %d out of bounds (len %d)", idx, len(rs))
 		}
-		res = newCtInt(uint64(rv.s[idx]), types.TypeU8)
-	case "vec.len":
-		res = newCtSignedInt(int64(len(rv.list.elems)), types.TypeInt)
-	case "vec.cap":
-		res = newCtSignedInt(int64(cap(rv.list.elems)), types.TypeInt)
-	case "vec.is_empty":
-		res = newCtBool(len(rv.list.elems) == 0)
-	case "vec.get":
-		iv, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		idx := iv.asInt64()
-		if idx < 0 || idx >= int64(len(rv.list.elems)) {
-			return newCtNone(inf.Type), okSig()
-		}
-		res = newCtSome(inf.Type, rv.list.elems[idx].clone())
-	case "vec.contains":
-		needle, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		found := false
-		for _, el := range rv.list.elems {
-			if el.equals(s.a, needle) {
-				found = true
-				break
-			}
-		}
-		res = newCtBool(found)
-	case "vec.join":
-		sep, s1 := s.evalExpr(call.Args[0])
-		if s1.kind != sigNone {
-			return nil, s1
-		}
-		parts := make([]string, len(rv.list.elems))
-		for i, el := range rv.list.elems {
-			parts[i] = el.s
-		}
-		res = newCtString(strings.Join(parts, sep.s))
+		res = newCtInt(uint64(rs[idx]), types.TypeU8)
 	case "arr.len":
 		res = newCtSignedInt(int64(len(rv.arr.elems)), types.TypeInt)
 	case "arr.is_empty":
@@ -7539,6 +9703,9 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		if s1.kind != sigNone {
 			return nil, s1
 		}
+		if sig := s.chargeBulkSteps(int64(len(rv.arr.elems)), call.Span); sig.kind != sigNone {
+			return nil, sig
+		}
 		found := false
 		for _, el := range rv.arr.elems {
 			if el.equals(s.a, needle) {
@@ -7547,6 +9714,104 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 			}
 		}
 		res = newCtBool(found)
+	case "comp_field.has_attr", "comp_variant.has_attr":
+		nv, s1 := s.evalExpr(call.Args[0])
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		_, ok := findCompAttrByName(rv, ctStringStr(nv))
+		res = newCtBool(ok)
+	case "comp_field.attr", "comp_variant.attr":
+		nv, s1 := s.evalExpr(call.Args[0])
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		if match, ok := findCompAttrByName(rv, ctStringStr(nv)); ok && match != nil {
+			res = newCtSome(inf.Type, match.clone())
+		} else {
+			res = newCtNone(inf.Type)
+		}
+	case "comp_field.implements":
+		res, sig = s.evalDescriptorImplements(rv, inf.ResolvedIface, "field", call.Span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+	case "comp_variant.payload_implements":
+		res, sig = s.evalDescriptorImplements(rv, inf.ResolvedIface, "variant", call.Span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+	case "comp_elem.implements":
+		res, sig = s.evalDescriptorImplements(rv, inf.ResolvedIface, "elem", call.Span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+	case "comp_distinct.implements":
+		res, sig = s.evalDescriptorImplements(rv, inf.ResolvedIface, "distinct", call.Span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+	case "distinct.underlying":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		if dv == nil {
+			return nil, abortSig(call.Span, "nil value in `distinct.underlying()`")
+		}
+		res = dv.clone()
+		if inf.IntrinsicType != nil {
+			res.ty = inf.IntrinsicType
+		} else if dt, isDt := dv.ty.(*types.Distinct); isDt {
+			res.ty = dt.Base
+		}
+	case "struct.field":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		res, s1 = s.readStructFieldCtVal(dv, inf.ResolvedField, inf.Type, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+	case "seq.elem":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		res, s1 = s.readSeqElemCtVal(dv, inf.TupleFieldIdx, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+	case "enum.is_variant":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		res = newCtBool(dv != nil && dv.kind == ctEnum && dv.variantIdx == inf.TupleFieldIdx)
+	case "enum.payload":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		res, s1 = s.readEnumPayloadCtVal(dv, inf.TupleFieldIdx, inf.EnumVariant, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+	case "enum.as_variant":
+		dv, s1 := s.derefCtVal(rv, call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		if dv != nil && dv.kind == ctEnum && dv.variantIdx == inf.TupleFieldIdx {
+			if _, isPayOpt := inf.EnumVariant.Payload.(*types.Optional); isPayOpt {
+				res = dv.payload.clone()
+			} else {
+				res = newCtSome(inf.Type, dv.payload.clone())
+			}
+		} else {
+			res = newCtNone(inf.Type)
+		}
 	default:
 		return nil, abortSig(call.Span, "unsupported builtin method %q at compile time", inf.BuiltinName)
 	}
@@ -7554,6 +9819,85 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		return newCtSome(inf.Type, res), okSig()
 	}
 	return res, okSig()
+}
+
+func findCompAttrByName(desc *ctVal, name string) (*ctVal, bool) {
+	if desc == nil || desc.kind != ctStruct || desc.st == nil {
+		return nil, false
+	}
+	attrsVal := desc.st.fields["attrs"]
+	if attrsVal == nil {
+		return nil, false
+	}
+	var attrs []*ctVal
+	if elems, ok := listStructElems(attrsVal); ok {
+		attrs = elems
+	} else if attrsVal.kind == ctList && attrsVal.list != nil {
+		attrs = attrsVal.list.elems
+	}
+	for _, a := range attrs {
+		if a != nil && a.kind == ctStruct && a.st != nil {
+			if nv := a.st.fields["name"]; nv != nil && ctStringStr(nv) == name {
+				return a, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (s *ctState) evalDescriptorImplements(rv *ctVal, ifc *types.Interface, expectKind string, span diag.Span) (*ctVal, ctSignal) {
+	if ifc == nil {
+		return newCtBool(false), okSig()
+	}
+	if rv == nil || rv.kind != ctStruct || rv.st == nil || rv.st.refl == nil || rv.st.refl.TargetType == nil {
+		return nil, abortSig(span, "descriptor value is missing compiler reflection metadata (use values from `comp.*_of[T]()`)")
+	}
+	if rv.st.refl.Kind != expectKind {
+		return nil, abortSig(span, "invalid descriptor kind %q (expected %q)", rv.st.refl.Kind, expectKind)
+	}
+	targetTy := rv.st.refl.TargetType
+	idx := rv.st.refl.Index
+	var memberTy types.Type
+	switch expectKind {
+	case "distinct":
+		dt, ok := targetTy.(*types.Distinct)
+		if !ok {
+			return nil, abortSig(span, "invalid `DistinctInfo` target type %s", targetTy.String())
+		}
+		memberTy = dt.Base
+	case "field":
+		st, ok := targetTy.(*types.Struct)
+		if !ok || idx < 0 || idx >= len(st.Fields) {
+			return nil, abortSig(span, "invalid `FieldInfo` index %d for type %s", idx, targetTy.String())
+		}
+		memberTy = st.Fields[idx].Type
+	case "variant":
+		en, ok := targetTy.(*types.Enum)
+		if !ok || idx < 0 || idx >= len(en.Variants) {
+			return nil, abortSig(span, "invalid `VariantInfo` index %d for type %s", idx, targetTy.String())
+		}
+		vr := en.Variants[idx]
+		if vr.Kind != types.VariantTuple || vr.Payload == nil {
+			return newCtBool(false), okSig()
+		}
+		memberTy = vr.Payload
+	case "elem":
+		switch t := targetTy.(type) {
+		case *types.Tuple:
+			if idx < 0 || idx >= len(t.Elems) {
+				return nil, abortSig(span, "invalid `ElemInfo` index %d for tuple %s", idx, targetTy.String())
+			}
+			memberTy = t.Elems[idx]
+		case *types.StackArray:
+			if int64(idx) < 0 || int64(idx) >= t.Size {
+				return nil, abortSig(span, "invalid `ElemInfo` index %d for array %s", idx, targetTy.String())
+			}
+			memberTy = t.Elem
+		default:
+			return nil, abortSig(span, "invalid `ElemInfo` target type %s", targetTy.String())
+		}
+	}
+	return newCtBool(s.a.ImplementsInterface(memberTy, ifc)), okSig()
 }
 
 func (s *ctState) evalIndexGet(bv, iv *ctVal, span diag.Span) (*ctVal, ctSignal) {
@@ -7591,8 +9935,19 @@ func (s *ctState) evalIndexGet(bv, iv *ctVal, span diag.Span) (*ctVal, ctSignal)
 		if bv.ptrVal == nil {
 			return nil, abortSig(span, "null pointer index at compile time")
 		}
+		if bv.ptrVal.alloc == nil && idx != 0 {
+			return nil, abortSig(span, "pointer indexing on non-heap address at compile time")
+		}
+		delta, okMul := mulInt64Checked(idx, bv.ptrVal.elemSize)
+		if !okMul {
+			return nil, abortSig(span, "pointer index offset overflow at compile time")
+		}
+		newOff, okAdd := addInt64Checked(bv.ptrVal.byteOff, delta)
+		if !okAdd {
+			return nil, abortSig(span, "pointer byte offset overflow at compile time")
+		}
 		ep := *bv.ptrVal
-		ep.byteOff += idx * ep.elemSize
+		ep.byteOff = newOff
 		if idx != 0 {
 			ep.place = nil
 		}
@@ -7615,10 +9970,11 @@ func (s *ctState) evalIndexGet(bv, iv *ctVal, span diag.Span) (*ctVal, ctSignal)
 		return bv.arr.elems[idx], okSig()
 	case ctString:
 		idx := iv.asInt64()
-		if idx < 0 || idx >= int64(len(bv.s)) {
-			return nil, abortSig(span, "compile-time string byte index %d out of bounds (len %d)", idx, len(bv.s))
+		bs := ctStringStr(bv)
+		if idx < 0 || idx >= int64(len(bs)) {
+			return nil, abortSig(span, "compile-time string byte index %d out of bounds (len %d)", idx, len(bs))
 		}
-		return newCtInt(uint64(bv.s[idx]), types.TypeU8), okSig()
+		return newCtInt(uint64(bs[idx]), types.TypeU8), okSig()
 	case ctMap:
 		for _, ent := range bv.m.entries {
 			if ent.key.equals(s.a, iv) {
@@ -7718,7 +10074,15 @@ func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 				return okSig()
 			}
 			if elems, ok := listStructElems(bv); ok {
-				elems[idx] = nv
+				var elemTy types.Type
+				if len(bv.st.ty.TypeArgs) == 1 {
+					elemTy = bv.st.ty.TypeArgs[0]
+				}
+				toStore, sig := s.prepareOverwriteAndDropOld(elemTy, elems[idx], nv, span)
+				if sig.kind != sigNone {
+					return sig
+				}
+				elems[idx] = toStore
 				return okSig()
 			}
 		}
@@ -7727,8 +10091,19 @@ func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 		if bv.ptrVal == nil {
 			return abortSig(span, "null pointer index assignment at compile time")
 		}
+		if bv.ptrVal.alloc == nil && idx != 0 {
+			return abortSig(span, "pointer indexing on non-heap address at compile time")
+		}
+		delta, okMul := mulInt64Checked(idx, bv.ptrVal.elemSize)
+		if !okMul {
+			return abortSig(span, "pointer index offset overflow at compile time")
+		}
+		newOff, okAdd := addInt64Checked(bv.ptrVal.byteOff, delta)
+		if !okAdd {
+			return abortSig(span, "pointer byte offset overflow at compile time")
+		}
 		ep := *bv.ptrVal
-		ep.byteOff += idx * ep.elemSize
+		ep.byteOff = newOff
 		if idx != 0 {
 			ep.place = nil
 		}
@@ -7742,14 +10117,22 @@ func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 		if idx < 0 || idx >= int64(len(bv.list.elems)) {
 			return abortSig(span, "compile-time list index %d out of bounds (len %d)", idx, len(bv.list.elems))
 		}
-		bv.list.elems[idx] = nv
+		toStore, sig := s.prepareOverwriteAndDropOld(bv.list.elemTy, bv.list.elems[idx], nv, span)
+		if sig.kind != sigNone {
+			return sig
+		}
+		bv.list.elems[idx] = toStore
 		return okSig()
 	case ctArray:
 		idx := iv.asInt64()
 		if idx < 0 || idx >= int64(len(bv.arr.elems)) {
 			return abortSig(span, "compile-time array index %d out of bounds (len %d)", idx, len(bv.arr.elems))
 		}
-		bv.arr.elems[idx] = nv
+		toStore, sig := s.prepareOverwriteAndDropOld(bv.arr.elemTy, bv.arr.elems[idx], nv, span)
+		if sig.kind != sigNone {
+			return sig
+		}
+		bv.arr.elems[idx] = toStore
 		return okSig()
 	}
 	return abortSig(span, "cannot assign index on type %v at compile time", bv.ty)
@@ -7759,7 +10142,10 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 	var total int64
 	switch bv.kind {
 	case ctString:
-		total = int64(len(bv.s))
+		if bv.sAlloc != nil && bv.sAlloc.freed {
+			return nil, abortSig(span, "use-after-free slicing compile-time string")
+		}
+		total = int64(len(ctStringStr(bv)))
 	case ctList:
 		total = int64(len(bv.list.elems))
 	case ctArray:
@@ -7783,6 +10169,9 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 	if hiPtr != nil {
 		hi = *hiPtr
 		if inclusive {
+			if hi == math.MaxInt64 {
+				return nil, abortSig(span, "compile-time inclusive slice range [%d..=%d] out of bounds (len %d)", lo, hi, total)
+			}
 			hi++
 		}
 	}
@@ -7791,20 +10180,18 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 	}
 	switch bv.kind {
 	case ctString:
-		sub := bv.s[lo:hi]
+		bs := ctStringStr(bv)
+		if utf8.ValidString(bs) && ((lo < total && !utf8.RuneStart(bs[lo])) || (hi < total && !utf8.RuneStart(bs[hi]))) {
+			return nil, abortSig(span, "compile-time string slice [%d..%d] splits a UTF-8 code point", lo, hi)
+		}
+		sub := bs[lo:hi]
 		if borrowAsView || hi == lo {
 			if bv.sAlloc != nil && !bv.sAlloc.freed {
 				return &ctVal{kind: ctString, ty: types.TypeString, s: sub, sAlloc: bv.sAlloc, sOff: bv.sOff + lo, sCap: 0}, okSig()
 			}
 			return newCtString(sub), okSig()
 		}
-		buf := make([]byte, len(sub)+1)
-		copy(buf, sub)
-		al, sig := s.newBytesAlloc(buf, false, span)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		return &ctVal{kind: ctString, ty: types.TypeString, s: sub, sAlloc: al, sOff: 0, sCap: int64(len(buf))}, okSig()
+		return s.newOwnedCtString(sub, span)
 	case ctList:
 		if sig := s.allocMem((hi-lo)*ctValMemCost, span); sig.kind != sigNone {
 			return nil, sig
@@ -7833,7 +10220,15 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 			var slicePtr *ctPtr
 			if dv := bv.st.fields["data"]; dv != nil && dv.kind == ctPointer && dv.ptrVal != nil {
 				p := *dv.ptrVal
-				p.byteOff += lo * p.elemSize
+				delta, okMul := mulInt64Checked(lo, p.elemSize)
+				if !okMul {
+					return nil, abortSig(span, "slice byte offset overflow at compile time")
+				}
+				newOff, okAdd := addInt64Checked(p.byteOff, delta)
+				if !okAdd {
+					return nil, abortSig(span, "slice byte offset overflow at compile time")
+				}
+				p.byteOff = newOff
 				p.place = nil
 				slicePtr = &p
 			} else {
@@ -7850,10 +10245,16 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 				st:   &ctStructBox{ty: bv.st.ty, fields: fields, fieldOrder: []string{"data", "len", "cap"}},
 			}, okSig()
 		}
+		if sig := s.chargeBulkSteps(hi-lo, span); sig.kind != sigNone {
+			return nil, sig
+		}
 		if bs, _, ok := listStructBytes(bv); ok {
 			return s.makeByteListStruct(bs[lo:hi], span)
 		}
 		elems, _ := listStructElems(bv)
+		if sig := s.allocMem((hi-lo)*ctValMemCost, span); sig.kind != sigNone {
+			return nil, sig
+		}
 		out := make([]*ctVal, hi-lo)
 		for i := lo; i < hi; i++ {
 			out[i-lo] = elems[i].clone()
@@ -7981,7 +10382,39 @@ func ExportStaticData(raw any, expectedTy types.Type) *StaticData {
 	if !ok || cv == nil {
 		return nil
 	}
-	return exportCtVal(cv, expectedTy)
+	sd := exportCtVal(cv, expectedTy)
+	if sd == nil || staticDataHasNonNoneBoxedOpt(sd) {
+		return nil
+	}
+	return sd
+}
+
+func staticDataHasNonNoneBoxedOpt(sd *StaticData) bool {
+	if sd == nil {
+		return false
+	}
+	if sd.Kind == StaticOpt {
+		if opt, ok := types.UnwrapDistinct(sd.Type).(*types.Optional); ok && opt.IsBoxed() && sd.HasOpt {
+			return true
+		}
+		if staticDataHasNonNoneBoxedOpt(sd.OptElem) {
+			return true
+		}
+	}
+	if staticDataHasNonNoneBoxedOpt(sd.Payload) {
+		return true
+	}
+	for _, el := range sd.Elems {
+		if staticDataHasNonNoneBoxedOpt(el) {
+			return true
+		}
+	}
+	for _, f := range sd.Fields {
+		if staticDataHasNonNoneBoxedOpt(f) {
+			return true
+		}
+	}
+	return false
 }
 
 func exportCtVal(cv *ctVal, expectedTy types.Type) *StaticData {
@@ -8047,7 +10480,7 @@ func exportCtVal(cv *ctVal, expectedTy types.Type) *StaticData {
 	case ctChar:
 		return &StaticData{Kind: StaticChar, Type: ty, Char: cv.ch}
 	case ctString:
-		return &StaticData{Kind: StaticString, Type: ty, Str: cv.s}
+		return &StaticData{Kind: StaticString, Type: ty, Str: ctStringStr(cv)}
 	case ctList:
 		var elemTy types.Type
 		switch ct := effTy.(type) {
@@ -8203,6 +10636,22 @@ func ctValToConstValue(v *ctVal, expectedTy types.Type) *types.ConstValue {
 	if v == nil || expectedTy == nil {
 		return nil
 	}
+	if dt, isDist := expectedTy.(*types.Distinct); isDist {
+		baseCV := ctValToConstValue(v, dt.Base)
+		if baseCV == nil {
+			return nil
+		}
+		cp := *baseCV
+		cp.ConstType = dt
+		if cp.CtVal != nil {
+			if ctv, ok := cp.CtVal.(*ctVal); ok && ctv != nil {
+				ctCopy := ctv.clone()
+				ctCopy.ty = dt
+				cp.CtVal = ctCopy
+			}
+		}
+		return &cp
+	}
 	switch et := expectedTy.(type) {
 	case *types.Primitive:
 		if et.IsInteger() {
@@ -8226,8 +10675,9 @@ func ctValToConstValue(v *ctVal, expectedTy types.Type) *types.ConstValue {
 			return cv
 		}
 		if et.Kind == types.PrimString {
-			cv := types.NewConstString(v.s)
-			cv.CtVal = newCtString(v.s)
+			sv := ctStringStr(v)
+			cv := types.NewConstString(sv)
+			cv.CtVal = newCtString(sv)
 			return cv
 		}
 	case *types.Enum:
@@ -8239,6 +10689,288 @@ func ctValToConstValue(v *ctVal, expectedTy types.Type) *types.ConstValue {
 		}
 	}
 	return nil
+}
+
+func (s *ctState) evalCompKindOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	en := s.a.Prog.EnumTypeKind
+	if en == nil {
+		return nil, abortSig(span, "`comp.TypeKind` is not available")
+	}
+	variantName := ""
+	switch v := ty.(type) {
+	case *types.Primitive:
+		if v.Kind == types.PrimString {
+			variantName = "string_kind"
+		} else {
+			variantName = "primitive_kind"
+		}
+	case *types.Optional:
+		variantName = "optional_kind"
+	case *types.Vector:
+		variantName = "list_kind"
+	case *types.StackArray:
+		variantName = "array_kind"
+	case *types.Set:
+		variantName = "set_kind"
+	case *types.Map:
+		variantName = "map_kind"
+	case *types.Tuple:
+		variantName = "tuple_kind"
+	case *types.Struct:
+		switch v.Lang {
+		case "list":
+			variantName = "list_kind"
+		case "array":
+			variantName = "array_kind"
+		case "set":
+			variantName = "set_kind"
+		case "map":
+			variantName = "map_kind"
+		case "range":
+			variantName = "range_kind"
+		case "arena":
+			variantName = "arena_kind"
+		default:
+			variantName = "struct_kind"
+		}
+	case *types.Enum:
+		switch {
+		case v.IsResult:
+			variantName = "result_kind"
+		case v.IsTagged:
+			variantName = "tagged_union_kind"
+		default:
+			variantName = "tag_enum_kind"
+		}
+	case *types.Distinct:
+		variantName = "distinct_kind"
+	case *types.Interface:
+		variantName = "interface_kind"
+	case *types.Func:
+		switch {
+		case v.Closure:
+			variantName = "cl_kind"
+		case v.Extern:
+			variantName = "extern_fn_kind"
+		default:
+			variantName = "fn_kind"
+		}
+	case *types.Ptr:
+		variantName = "ptr_kind"
+	case *types.Ref:
+		variantName = "ref_kind"
+	default:
+		return nil, abortSig(span, "`comp.kind_of` unsupported type %v", ty)
+	}
+	for idx, vr := range en.Variants {
+		if vr.Name == variantName {
+			return &ctVal{kind: ctEnum, ty: en, en: en, variantIdx: idx}, okSig()
+		}
+	}
+	return nil, abortSig(span, "missing variant %q in `comp.TypeKind`", variantName)
+}
+
+func (s *ctState) evalCompAttrList(attrs []types.Attribute, span diag.Span) (*ctVal, ctSignal) {
+	attrSt := s.a.Prog.StructAttrInfo
+	if attrSt == nil {
+		return nil, abortSig(span, "`comp.AttrInfo` is not available")
+	}
+	strListTy := &types.Vector{Elem: types.TypeString}
+	attrListTy := &types.Vector{Elem: attrSt}
+	elems := make([]*ctVal, 0, len(attrs))
+	for _, a := range attrs {
+		argVals := make([]*ctVal, len(a.Args))
+		for i, arg := range a.Args {
+			argVals[i] = newCtString(arg)
+		}
+		argsList, sig := s.makeListStruct(strListTy, argVals, span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		elems = append(elems, &ctVal{
+			kind: ctStruct,
+			ty:   attrSt,
+			st: &ctStructBox{
+				ty: attrSt,
+				fields: map[string]*ctVal{
+					"name": newCtString(a.Name),
+					"args": argsList,
+				},
+				fieldOrder: []string{"name", "args"},
+			},
+		})
+	}
+	return s.makeListStruct(attrListTy, elems, span)
+}
+
+func (s *ctState) evalCompFieldsOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	fieldSt := s.a.Prog.StructFieldInfo
+	st, ok := ty.(*types.Struct)
+	if fieldSt == nil || !ok || !isFieldInspectableStruct(st) {
+		return nil, abortSig(span, "`comp.fields_of` requires a struct type")
+	}
+	if !s.a.ensureStructFieldsForLayout(st, span) {
+		return nil, abortSig(span, "cyclic dependency resolving fields of %s", st.String())
+	}
+	elems := make([]*ctVal, 0, len(st.Fields))
+	for idx, f := range st.Fields {
+		attrsVal, sig := s.evalCompAttrList(f.Attributes, span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		_, isOpt := f.Type.(*types.Optional)
+		isOpt = isOpt || strings.HasSuffix(f.Name, "?")
+		isPub := IsExported(strings.TrimSuffix(f.Name, "?"))
+		elems = append(elems, &ctVal{
+			kind: ctStruct,
+			ty:   fieldSt,
+			st: &ctStructBox{
+				ty: fieldSt,
+				fields: map[string]*ctVal{
+					"name":        newCtString(f.Name),
+					"type_name":   newCtString(f.Type.String()),
+					"is_opt":      newCtBool(isOpt),
+					"is_public":   newCtBool(isPub),
+					"has_default": newCtBool(f.HasDefault),
+					"attrs":       attrsVal,
+				},
+				fieldOrder: []string{"name", "type_name", "is_opt", "is_public", "has_default", "attrs"},
+				refl:       &ctReflectMeta{TargetType: st, Index: idx, Kind: "field"},
+			},
+		})
+	}
+	return s.makeListStruct(&types.Vector{Elem: fieldSt}, elems, span)
+}
+
+func (s *ctState) evalCompVariantsOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	varSt := s.a.Prog.StructVariantInfo
+	en, ok := ty.(*types.Enum)
+	if varSt == nil || !ok {
+		return nil, abortSig(span, "`comp.variants_of` requires an enum or result type")
+	}
+	optIntTy := types.NewOptional(types.TypeInt)
+	elems := make([]*ctVal, 0, len(en.Variants))
+	for idx, vr := range en.Variants {
+		attrsVal, sig := s.evalCompAttrList(vr.Attributes, span)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		var tagVal *ctVal
+		if !en.IsTagged && !en.IsResult {
+			tagVal = newCtSome(optIntTy, newCtSignedInt(vr.Value, types.TypeInt))
+		} else {
+			tagVal = newCtNone(optIntTy)
+		}
+		hasPayload := vr.Kind == types.VariantTuple && vr.Payload != nil
+		elems = append(elems, &ctVal{
+			kind: ctStruct,
+			ty:   varSt,
+			st: &ctStructBox{
+				ty: varSt,
+				fields: map[string]*ctVal{
+					"name":        newCtString(vr.Name),
+					"index":       newCtSignedInt(int64(idx), types.TypeInt),
+					"tag_value?":  tagVal,
+					"has_payload": newCtBool(hasPayload),
+					"is_public":   newCtBool(IsExported(vr.Name)),
+					"attrs":       attrsVal,
+				},
+				fieldOrder: []string{"name", "index", "tag_value?", "has_payload", "is_public", "attrs"},
+				refl:       &ctReflectMeta{TargetType: en, Index: idx, Kind: "variant"},
+			},
+		})
+	}
+	return s.makeListStruct(&types.Vector{Elem: varSt}, elems, span)
+}
+
+func (s *ctState) evalCompElemsOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	elemSt := s.a.Prog.StructElemInfo
+	if elemSt == nil {
+		return nil, abortSig(span, "`comp.ElemInfo` is not available")
+	}
+	var elemTypes []types.Type
+	charged := false
+	switch v := ty.(type) {
+	case *types.Tuple:
+		elemTypes = v.Elems
+	case *types.StackArray:
+		if v.Size < 0 {
+			return nil, abortSig(span, "invalid negative array size %d in `comp.elems_of`", v.Size)
+		}
+		if sig := s.chargeBulkSteps(v.Size, span); sig.kind != sigNone {
+			return nil, sig
+		}
+		if sig := s.allocMem(v.Size*ctValMemCost, span); sig.kind != sigNone {
+			return nil, sig
+		}
+		charged = true
+		elemTypes = make([]types.Type, v.Size)
+		for i := range elemTypes {
+			elemTypes[i] = v.Elem
+		}
+	default:
+		return nil, abortSig(span, "`comp.elems_of` requires a tuple or fixed array `[N: T]`")
+	}
+	if !charged && len(elemTypes) > 0 {
+		if sig := s.chargeBulkSteps(int64(len(elemTypes)), span); sig.kind != sigNone {
+			return nil, sig
+		}
+		if sig := s.allocMem(int64(len(elemTypes))*ctValMemCost, span); sig.kind != sigNone {
+			return nil, sig
+		}
+	}
+	elems := make([]*ctVal, 0, len(elemTypes))
+	for idx, et := range elemTypes {
+		elems = append(elems, &ctVal{
+			kind: ctStruct,
+			ty:   elemSt,
+			st: &ctStructBox{
+				ty: elemSt,
+				fields: map[string]*ctVal{
+					"index":     newCtSignedInt(int64(idx), types.TypeInt),
+					"type_name": newCtString(et.String()),
+				},
+				fieldOrder: []string{"index", "type_name"},
+				refl:       &ctReflectMeta{TargetType: ty, Index: idx, Kind: "elem"},
+			},
+		})
+	}
+	return s.makeListStruct(&types.Vector{Elem: elemSt}, elems, span)
+}
+
+func (s *ctState) evalCompUnderlyingOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	distSt := s.a.Prog.StructDistinctInfo
+	dt, ok := ty.(*types.Distinct)
+	if distSt == nil || !ok {
+		return nil, abortSig(span, "`comp.underlying_of` requires a distinct type")
+	}
+	return &ctVal{
+		kind: ctStruct,
+		ty:   distSt,
+		st: &ctStructBox{
+			ty: distSt,
+			fields: map[string]*ctVal{
+				"type_name": newCtString(dt.Base.String()),
+			},
+			fieldOrder: []string{"type_name"},
+			refl:       &ctReflectMeta{TargetType: dt, Kind: "distinct"},
+		},
+	}, okSig()
+}
+
+func (s *ctState) evalCompAttrsOf(ty types.Type, span diag.Span) (*ctVal, ctSignal) {
+	var attrs []types.Attribute
+	switch v := ty.(type) {
+	case *types.Struct:
+		attrs = v.Attributes
+	case *types.Enum:
+		attrs = v.Attributes
+	case *types.Distinct:
+		attrs = v.Attributes
+	case *types.Interface:
+		attrs = v.Attributes
+	}
+	return s.evalCompAttrList(attrs, span)
 }
 
 func (a *Analyzer) buildTargetCtVal() *ctVal {

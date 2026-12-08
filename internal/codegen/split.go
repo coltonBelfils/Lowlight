@@ -8,7 +8,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// UnitMode selects standalone vs two-phase split compilation emission (`SPECIFICATION.md §12.6`).
+// UnitMode selects standalone vs two-phase split compilation emission (`SPECIFICATION.md §14.7`).
 type UnitMode int
 
 const (
@@ -38,13 +38,15 @@ type SplitUnits struct {
 func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 	pkgOrder, pkgFuncs, allPkgFuncs := partitionPackageFunctions(prog)
 	if len(pkgOrder) == 0 {
-		return SplitUnits{LinkUnit: EmitLLVM(prog)}
+		return SplitUnits{LinkUnit: PruneLLVM(EmitLLVM(prog))}
 	}
 
 	var units []PackageUnit
+	crossRefs := make(map[string]bool)
 	for _, pkg := range pkgOrder {
 		fset := pkgFuncs[pkg.ID]
 		subProg := buildPackageSubProgram(prog, pkg, fset, false)
+		noteCrossUnitRefs(subProg, fset, crossRefs)
 		g := newLLVMEmitter(subProg)
 		g.unitMode = UnitPackage
 		g.defineFuncs = fset
@@ -52,7 +54,7 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 		units = append(units, PackageUnit{
 			PkgID:  pkg.ID,
 			PkgTag: pkg.Tag,
-			Source: g.sb.String(),
+			Source: PruneLLVM(g.sb.String()),
 		})
 	}
 
@@ -65,11 +67,12 @@ func EmitLLVMSplit(prog *ir.Program) SplitUnits {
 	lg := newLLVMEmitter(prog)
 	lg.unitMode = UnitLinkMain
 	lg.defineFuncs = linkFuncs
+	lg.crossUnitRefs = crossRefs
 	lg.emitAll()
 
 	return SplitUnits{
 		PackageUnits: units,
-		LinkUnit:     lg.sb.String(),
+		LinkUnit:     PruneLLVM(lg.sb.String()),
 	}
 }
 
@@ -82,9 +85,11 @@ func EmitCSplit(prog *ir.Program) SplitUnits {
 	}
 
 	var units []PackageUnit
+	crossRefs := make(map[string]bool)
 	for _, pkg := range pkgOrder {
 		fset := pkgFuncs[pkg.ID]
 		subProg := buildPackageSubProgram(prog, pkg, fset, true)
+		noteCrossUnitRefs(subProg, fset, crossRefs)
 		g := newCEmitter(subProg, UnitPackage, fset)
 		g.emitAll()
 		units = append(units, PackageUnit{
@@ -101,12 +106,42 @@ func EmitCSplit(prog *ir.Program) SplitUnits {
 		}
 	}
 	lg := newCEmitter(prog, UnitLinkMain, linkFuncs)
+	lg.crossUnitRefs = crossRefs
 	lg.emitAll()
 
 	return SplitUnits{
 		PackageUnits: units,
 		LinkUnit:     lg.sb.String(),
 	}
+}
+
+// noteCrossUnitRefs records in refs every function a package unit uses but does not define.
+// Those are defined in another unit, so they must keep external linkage there.
+func noteCrossUnitRefs(sub *ir.Program, defined map[string]bool, refs map[string]bool) {
+	for _, fn := range sub.Funcs {
+		if !defined[fn.CName] {
+			refs[fn.CName] = true
+		}
+	}
+}
+
+// funcIsUnitLocal reports whether fn, defined in a unit of the given mode, can get internal
+// (LLVM) / static (C11) linkage, which lets clang inline it and drop it when unused.
+//
+// A standalone unit is the whole program, so every Lowlight function is local to it. In a split
+// build, package units keep external linkage: other units may call them, and their cached objects
+// must not depend on who does. The link unit's functions are local unless a package unit uses them.
+func funcIsUnitLocal(fn *ir.Function, mode UnitMode, crossUnitRefs map[string]bool) bool {
+	if fn.CName == "main" {
+		return false
+	}
+	switch mode {
+	case UnitStandalone:
+		return true
+	case UnitLinkMain:
+		return !crossUnitRefs[fn.CName]
+	}
+	return false
 }
 
 func newCEmitter(prog *ir.Program, mode UnitMode, defineFuncs map[string]bool) *cEmitter {
@@ -251,6 +286,9 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 		if t == nil || t == types.TypeInvalid || t == types.TypeVoid || t == types.TypeNever {
 			return
 		}
+		if types.FindComptimeOnlyType(t) != nil {
+			return
+		}
 		if _, isTP := t.(*types.TypeParamVar); isTP {
 			return
 		}
@@ -286,7 +324,7 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 				}
 			}
 		case *types.Struct:
-			if (v.Name == "List" || strings.HasPrefix(v.Name, "List[")) && len(v.TypeArgs) == 1 {
+			if v.Lang == "list" && len(v.TypeArgs) == 1 {
 				markType(&types.Vector{Elem: v.TypeArgs[0]})
 			}
 			for _, f := range v.Fields {
@@ -390,9 +428,11 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 				}
 				markType(st.FuncType)
 			}
-			if li, ok := lambdaByCName[sv.FnEntry]; ok {
+			baseName := strings.TrimSuffix(sv.FnEntry, "_entry")
+			if li, ok := lambdaByCName[baseName]; ok {
 				usedLambdas[li.CName] = true
 				markFuncProto(li.CName)
+				markType(li.Sig)
 			}
 		}
 	}
@@ -481,11 +521,6 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			for _, el := range v.Elems {
 				walkExpr(el)
 			}
-		case *ir.ExprConstructVector:
-			markType(v.VecType)
-			for _, el := range v.Elems {
-				walkExpr(el)
-			}
 		case *ir.ExprConstructTuple:
 			markType(v.TupleType)
 			for _, el := range v.Elems {
@@ -543,8 +578,12 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			markType(v.IfcType)
 			markType(v.ConcreteType)
 			walkExpr(v.Value)
+			// Lowering leaves VTable nil; both backends name the instance from the
+			// concrete and interface types, so collect it the same way (LOW-42).
 			if v.VTable != nil {
 				usedVTables[ir.VTableInstanceName(v.VTable.Concrete, v.VTable.Iface)] = true
+			} else if v.IfcType != nil && v.ConcreteType != nil {
+				usedVTables[ir.VTableInstanceName(v.ConcreteType, v.IfcType)] = true
 			}
 		case *ir.ExprAlloc:
 			markType(v.AllocType)
@@ -585,10 +624,6 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 		case *ir.ExprHash:
 			markType(v.ValType)
 			walkExpr(v.Val)
-		case *ir.ExprVecPush:
-			markType(v.VecType)
-			walkExpr(v.VecPtr)
-			walkExpr(v.Item)
 		}
 	}
 

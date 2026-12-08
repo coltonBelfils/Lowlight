@@ -106,6 +106,9 @@ func declRegion(src string, lo, hi int) (int, int) {
 		last--
 	}
 	end := starts[last] + len(lines[last])
+	if end < hi {
+		end = hi
+	}
 	if end > len(src) {
 		end = len(src)
 	}
@@ -178,6 +181,7 @@ func applyEditsToSource(src string, edits []TextEdit) string {
 
 func (s *Server) computeCodeActions(filePath string, src string, params CodeActionParams) []CodeAction {
 	uri := PathToURI(filePath)
+	prog := s.getOrCheckProgram(filePath, src) // also brings latestDiags up to date
 	diags := params.Context.Diagnostics
 	latest := s.latestDiagnosticsFor(filePath)
 	if len(diags) == 0 {
@@ -200,7 +204,6 @@ func (s *Server) computeCodeActions(filePath string, src string, params CodeActi
 		}
 	}
 
-	prog := s.getOrCheckProgram(filePath, src)
 	mod := findModuleForPath(prog, filePath)
 	ind := detectFileIndent(filePath, src)
 
@@ -973,7 +976,7 @@ func (s *Server) collectAutoImportQuickFixes(
 func importInsertionPosition(src string, mod *sema.Module) Position {
 	lastImpLine := -1
 	if mod != nil && mod.File != nil {
-		for _, d := range mod.File.Decls {
+		for _, d := range mod.ActiveDecls() {
 			if imp, ok := d.(*ast.ImportDecl); ok && imp.Span.End.Line > 0 {
 				if imp.Span.End.Line > lastImpLine {
 					lastImpLine = imp.Span.End.Line
@@ -991,47 +994,57 @@ func importInsertionPosition(src string, mod *sema.Module) Position {
 }
 
 func fileExportsSymbol(af *ast.File, name string) bool {
-	if !sema.IsExported(name) {
+	if af == nil || !sema.IsExported(name) {
 		return false
 	}
-	for _, d := range af.Decls {
-		switch v := d.(type) {
-		case *ast.StructDecl:
-			if v.Name == name {
-				return true
-			}
-		case *ast.EnumDecl:
-			if v.Name == name {
-				return true
-			}
-		case *ast.InterfaceDecl:
-			if v.Name == name {
-				return true
-			}
-		case *ast.DistinctTypeDecl:
-			if v.Name == name {
-				return true
-			}
-		case *ast.ExternFnDecl:
-			n := v.Name
-			if v.Alias != "" {
-				n = v.Alias
-			}
-			if n == name {
-				return true
-			}
-		case *ast.VarDecl:
-			if v.Name == name {
-				for _, attr := range v.Attributes {
-					if attr.Name == "test" {
-						return false
+	var walk func(decls []ast.Decl) bool
+	walk = func(decls []ast.Decl) bool {
+		for _, d := range decls {
+			switch v := d.(type) {
+			case *ast.StructDecl:
+				if v.Name == name {
+					return true
+				}
+			case *ast.EnumDecl:
+				if v.Name == name {
+					return true
+				}
+			case *ast.InterfaceDecl:
+				if v.Name == name {
+					return true
+				}
+			case *ast.DistinctTypeDecl:
+				if v.Name == name {
+					return true
+				}
+			case *ast.ExternFnDecl:
+				n := v.Name
+				if v.Alias != "" {
+					n = v.Alias
+				}
+				if n == name {
+					return true
+				}
+			case *ast.VarDecl:
+				if v.Name == name {
+					for _, attr := range v.Attributes {
+						if attr.Name == "test" {
+							return false
+						}
+					}
+					return true
+				}
+			case *ast.TopComptimeIfDecl:
+				for cur := v; cur != nil; cur = cur.ElseIf {
+					if walk(cur.ThenDecls) || walk(cur.ElseDecls) {
+						return true
 					}
 				}
-				return true
 			}
 		}
+		return false
 	}
-	return false
+	return walk(af.Decls)
 }
 
 func (s *Server) collectInterfaceQuickFixFromDiag(
@@ -1103,7 +1116,7 @@ func (s *Server) collectProactiveGenerators(
 	}
 
 	// 2. Declaration-level generators (`define ... struct/enum/distinct/interface`, `bind ...`)
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		dRng := SpanToLSP(src, d.GetSpan())
 		if !rangesOverlap(dRng, cursor) && cursor.Start.Line != d.GetSpan().Start.Line-1 {
 			continue
@@ -1114,7 +1127,7 @@ func (s *Server) collectProactiveGenerators(
 			if decl.Doc == "" {
 				addAction(buildDocCommentAction(uri, src, decl.Span, decl.Attributes, decl.Name, nil, ""))
 			}
-			if !hasTypeMethodDecl(mod.File, decl.Name, "new") {
+			if !hasTypeMethodDecl(mod, decl.Name, "new") {
 				if act, ok := buildStructConstructorAction(uri, src, ind, prog, mod, decl); ok {
 					addAction(act)
 				}
@@ -1193,7 +1206,7 @@ func (s *Server) collectProactiveGenerators(
 			}
 
 		case *ast.VarDecl:
-			if decl.Doc == "" && decl.IsBind {
+			if decl.Doc == "" && (decl.IsBind || decl.IsConst) {
 				if fl, ok := decl.Value.(*ast.FuncLit); ok {
 					isTest := false
 					for _, a := range decl.Attributes {
@@ -1279,11 +1292,11 @@ func lookupInterfaceType(prog *sema.CheckedProgram, mod *sema.Module, name strin
 	return nil
 }
 
-func hasTypeMethodDecl(f *ast.File, typeName, methName string) bool {
-	if f == nil {
+func hasTypeMethodDecl(mod *sema.Module, typeName, methName string) bool {
+	if mod == nil || mod.File == nil {
 		return false
 	}
-	for _, d := range f.Decls {
+	for _, d := range mod.ActiveDecls() {
 		if md, ok := d.(*ast.MethodDecl); ok && md.RecvType == typeName && md.Name == methName {
 			return true
 		}
@@ -1327,7 +1340,7 @@ func typeDeclEndLine(mod *sema.Module, typeName string) int {
 		return 0
 	}
 	lastLine := 0
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		end := 0
 		switch decl := d.(type) {
 		case *ast.StructDecl:
@@ -1401,7 +1414,7 @@ func buildImplementInterfaceAction(
 
 	var stubs []string
 	for _, m := range ifc.Methods {
-		if hasTypeMethodDecl(mod.File, typeName, m.Name) {
+		if hasTypeMethodDecl(mod, typeName, m.Name) {
 			continue
 		}
 		var params []string
@@ -1528,6 +1541,10 @@ func (s *Server) buildPopulateStructLitAction(
 						walk(s.Value)
 					case *ast.UnwindStmt:
 						walk(s.Value)
+					case *ast.DeclStmt:
+						if vd, ok := s.Decl.(*ast.VarDecl); ok {
+							walk(vd.Value)
+						}
 					case *ast.ExprStmt:
 						walk(s.Expr)
 					}
@@ -1535,10 +1552,17 @@ func (s *Server) buildPopulateStructLitAction(
 				walk(v.Tail)
 			case *ast.StmtBodyExpr:
 				switch s := v.Stmt.(type) {
+				case *ast.VarStmt:
+					walk(s.Value)
 				case *ast.AssignStmt:
+					walk(s.Target)
 					walk(s.Value)
 				case *ast.UnwindStmt:
 					walk(s.Value)
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok {
+						walk(vd.Value)
+					}
 				case *ast.ExprStmt:
 					walk(s.Expr)
 				}
@@ -1596,12 +1620,14 @@ func (s *Server) buildPopulateStructLitAction(
 				walk(v.Operand)
 			case *ast.UnsafeExpr:
 				walk(v.Expr)
+			case *ast.ComptimeExpr:
+				walk(v.Expr)
 			}
 		}
 		walk(e)
 	}
 
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		if !spanContainsOffset(d.GetSpan(), off) {
 			continue
 		}
@@ -1703,7 +1729,22 @@ func (s *Server) buildPopulateStructLitAction(
 			parts = append(parts, fn+": panic(\"todo\")")
 		}
 		insPos = closePos
-		inner := strings.TrimSpace(src[litStart+strings.IndexByte(litText, '[')+1 : litEnd-1])
+		// The field list's `[` follows any type arguments: in `Box[int][]` the first `[` opens
+		// the type-argument list.
+		openOff := -1
+		if n := len(foundLit.TypeArgs); n > 0 {
+			if end := foundLit.TypeArgs[n-1].GetSpan().End.Offset - litStart; end >= 0 && end <= len(litText) {
+				if i := strings.IndexByte(litText[end:], '['); i >= 0 {
+					openOff = end + i
+				}
+			}
+		} else {
+			openOff = strings.IndexByte(litText, '[')
+		}
+		if openOff < 0 || litStart+openOff+1 > litEnd-1 {
+			return CodeAction{}, false
+		}
+		inner := strings.TrimSpace(src[litStart+openOff+1 : litEnd-1])
 		if inner == "" {
 			newText = strings.Join(parts, ", ")
 		} else if strings.HasSuffix(inner, ",") {
@@ -1810,7 +1851,7 @@ func (s *Server) collectRefactorActions(
 		declEnd  Position
 	}
 	var enclosing *funcCtx
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		sp := d.GetSpan()
 		if selStart < sp.Start.Offset || selEnd > sp.End.Offset {
 			continue
@@ -1997,6 +2038,10 @@ func exprRootSym(bm *sema.BodyMaps, e ast.Expr) *sema.Symbol {
 			e = v.Base
 		case *ast.UnaryExpr:
 			e = v.Operand
+		case *ast.UnsafeExpr:
+			e = v.Expr
+		case *ast.ComptimeExpr:
+			e = v.Expr
 		default:
 			return nil
 		}
@@ -2046,6 +2091,10 @@ func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) b
 			}
 		case *ast.UnwindStmt:
 			walkExpr(s.Value)
+		case *ast.DeclStmt:
+			if vd, ok := s.Decl.(*ast.VarDecl); ok {
+				walkExpr(vd.Value)
+			}
 		case *ast.ExprStmt:
 			walkExpr(s.Expr)
 		}
@@ -2063,6 +2112,8 @@ func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) b
 		case *ast.StmtBodyExpr:
 			walkStmt(v.Stmt)
 		case *ast.UnsafeExpr:
+			walkExpr(v.Expr)
+		case *ast.ComptimeExpr:
 			walkExpr(v.Expr)
 		case *ast.UnaryExpr:
 			if v.Op == token.Amp && exprRootSym(bm, v.Operand) == target {
@@ -2338,6 +2389,10 @@ func (s *Server) tryToggleBlockBracesAction(uri, src, ind string, body ast.Expr,
 					if walk(s.Value) {
 						return true
 					}
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok && walk(vd.Value) {
+						return true
+					}
 				case *ast.ExprStmt:
 					if walk(s.Expr) {
 						return true
@@ -2345,6 +2400,10 @@ func (s *Server) tryToggleBlockBracesAction(uri, src, ind string, body ast.Expr,
 				}
 			}
 			return walk(v.Tail)
+		case *ast.UnsafeExpr:
+			return walk(v.Expr)
+		case *ast.ComptimeExpr:
+			return walk(v.Expr)
 		case *ast.IfExpr:
 			if v.Then != nil && spanContainsOffset(v.Then.GetSpan(), off) {
 				if walk(v.Then) {
@@ -2416,9 +2475,17 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 					walk(es.Expr)
 				} else if vs, ok := st.(*ast.VarStmt); ok {
 					walk(vs.Value)
+				} else if ds, ok := st.(*ast.DeclStmt); ok {
+					if vd, ok := ds.Decl.(*ast.VarDecl); ok {
+						walk(vd.Value)
+					}
 				}
 			}
 			walk(v.Tail)
+		case *ast.UnsafeExpr:
+			walk(v.Expr)
+		case *ast.ComptimeExpr:
+			walk(v.Expr)
 		case *ast.IfExpr:
 			walk(v.Then)
 			walk(v.Else)
@@ -2452,6 +2519,11 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 		return
 	}
 
+	// A binary condition's span starts and ends at its operands, so for `if((a == 1) and (b == 2))`
+	// it covers `a == 1) and (b == 2`. Take the text between the `if(` parentheses instead.
+	if inner, ok := ifConditionSpan(src, found.Span.Start.Offset, csp); ok {
+		csp = inner
+	}
 	newCond := invertConditionText(found.Cond, src, src[csp.Start.Offset:csp.End.Offset])
 	thenTxt := src[tsp.Start.Offset:tsp.End.Offset]
 	elseTxt := src[esp.Start.Offset:esp.End.Offset]
@@ -2466,6 +2538,50 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 		Kind:  "refactor.rewrite",
 		Edit:  &WorkspaceEdit{Changes: map[string][]TextEdit{uri: edits}},
 	})
+}
+
+// ifConditionSpan returns the span strictly inside the parentheses of the `if(...)` starting at
+// ifStart, provided it contains the parsed condition span csp.
+func ifConditionSpan(src string, ifStart int, csp diag.Span) (diag.Span, bool) {
+	if ifStart < 0 || ifStart > len(src) || csp.Start.Offset < ifStart {
+		return csp, false
+	}
+	open := strings.IndexByte(src[ifStart:csp.Start.Offset], '(')
+	if open < 0 {
+		return csp, false
+	}
+	open += ifStart
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				if i < csp.End.Offset {
+					return csp, false
+				}
+				inner := csp
+				inner.Start = offsetToDiagPos(src, csp.Start.File, open+1)
+				inner.End = offsetToDiagPos(src, csp.Start.File, i)
+				return inner, true
+			}
+		case '"', '\'':
+			q := src[i]
+			for i++; i < len(src) && src[i] != q; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return csp, false
+}
+
+func offsetToDiagPos(src, file string, off int) diag.Pos {
+	lineStart := strings.LastIndexByte(src[:off], '\n') + 1
+	return diag.Pos{File: file, Offset: off, Line: strings.Count(src[:off], "\n") + 1, Col: off - lineStart + 1}
 }
 
 func invertConditionText(cond ast.Expr, src, rawCond string) string {
@@ -2499,10 +2615,39 @@ func invertConditionText(cond ast.Expr, src, rawCond string) string {
 			}
 		}
 	}
-	if strings.ContainsAny(rawCond, " ") && !strings.HasPrefix(rawCond, "(") {
+	if strings.ContainsAny(rawCond, " ") && !wrappedInParens(rawCond) {
 		return "not (" + rawCond + ")"
 	}
 	return "not " + rawCond
+}
+
+// wrappedInParens reports whether s is a single parenthesized group: `(a == 1)` is, but
+// `(a == 1) and (b == 2)` is not.
+func wrappedInParens(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 2 || s[0] != '(' || s[len(s)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && i != len(s)-1 {
+				return false
+			}
+		case '"', '\'':
+			q := s[i]
+			for i++; i < len(s) && s[i] != q; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	return depth == 0
 }
 
 func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selStart, selEnd int, addAction func(CodeAction)) {
@@ -2541,6 +2686,8 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 		case *ast.UnaryExpr:
 			return findExactExpr(v.Operand)
 		case *ast.UnsafeExpr:
+			return findExactExpr(v.Expr)
+		case *ast.ComptimeExpr:
 			return findExactExpr(v.Expr)
 		case *ast.MemberExpr:
 			return findExactExpr(v.Base)
@@ -2600,6 +2747,14 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 				targetStmt = st
 				return true
 			}
+		case *ast.DeclStmt:
+			if vd, ok := vs.Decl.(*ast.VarDecl); ok {
+				if r := findExactExpr(vd.Value); r != nil {
+					targetExpr = r
+					targetStmt = st
+					return true
+				}
+			}
 		case *ast.ExprStmt:
 			if r := findExactExpr(vs.Expr); r != nil {
 				targetExpr = r
@@ -2629,6 +2784,10 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 					if walkBlk(s.Value) {
 						return true
 					}
+				case *ast.DeclStmt:
+					if vd, ok := s.Decl.(*ast.VarDecl); ok && walkBlk(vd.Value) {
+						return true
+					}
 				}
 			}
 			if blk.Tail != nil {
@@ -2643,6 +2802,10 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 			}
 		}
 		switch v := e.(type) {
+		case *ast.UnsafeExpr:
+			return walkBlk(v.Expr)
+		case *ast.ComptimeExpr:
+			return walkBlk(v.Expr)
 		case *ast.IfExpr:
 			return walkBlk(v.Then) || walkBlk(v.Else)
 		case *ast.ForExpr:

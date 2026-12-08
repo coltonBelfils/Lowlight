@@ -1,9 +1,11 @@
 package docgen
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,15 +22,17 @@ type Options struct {
 	OutputDir   string
 	Format      string // "html" (default) or "md"
 	CheckLinks  bool
+	CheckPanics bool // report public functions that can panic but lack a `# Panics` doc section
 	ProjectRoot string
 }
 
 // Result summarizes a docgen run.
 type Result struct {
-	ModulesCount int
-	SymbolsCount int
-	BrokenLinks  []BrokenLink
-	OutputDir    string
+	ModulesCount  int
+	SymbolsCount  int
+	BrokenLinks   []BrokenLink
+	MissingPanics []MissingPanicsDoc // filled only when Options.CheckPanics is set
+	OutputDir     string
 }
 
 // Generate parses/typechecks all Lowlight files in opts.Paths, checks intra-doc links,
@@ -63,8 +67,15 @@ func Generate(opts Options) (*Result, error) {
 		OutputDir:    opts.OutputDir,
 	}
 
+	if opts.CheckPanics {
+		res.MissingPanics = idx.LintPanics(requestedSet)
+	}
+
 	if opts.CheckLinks && len(broken) > 0 {
 		return res, fmt.Errorf("found %d unresolved intra-doc link(s)", len(broken))
+	}
+	if len(res.MissingPanics) > 0 {
+		return res, fmt.Errorf("found %d public function(s) that can panic without a `# Panics` doc section", len(res.MissingPanics))
 	}
 
 	if opts.OutputDir != "" {
@@ -92,7 +103,7 @@ type Loaded struct {
 }
 
 // Load collects the .ll files under paths (skipping tests, hidden directories, editors/,
-// vendor/, node_modules/, and docs/), type-checks them tolerantly, and indexes every
+// vendor/, node_modules/, docs/, build/, and files git ignores), type-checks them tolerantly, and indexes every
 // documented declaration.
 func Load(paths []string, projectRoot string) (*Loaded, error) {
 	files, rootDir, err := collectInputFiles(paths, projectRoot)
@@ -110,11 +121,61 @@ func Load(paths []string, projectRoot string) (*Loaded, error) {
 		}
 		overlays[f] = string(raw)
 	}
-	// Run tolerant semantic analysis starting from the first file, passing all files as overlays
-	// and also indexing every requested file directly so disconnected modules are all documented.
-	rep := diag.NewReporter()
-	prog := sema.CheckForIDE(files[0], overlays, rootDir, rep)
-	idx := BuildSymbolIndex(rootDir, prog, files, overlays)
+	// Run tolerant semantic analysis across all requested files so disconnected modules
+	// receive full semantic analysis and active `comptime if` declarations are resolved.
+	var primary *sema.CheckedProgram
+	seenMod := make(map[string]bool)
+	seenFunc := make(map[string]bool)
+	var allMods []*sema.Module
+	var allFuncs []*sema.FuncInstance
+	for _, f := range files {
+		abs, absErr := filepath.Abs(f)
+		if absErr != nil {
+			abs = f
+		}
+		if seenMod[abs] {
+			continue
+		}
+		rep := diag.NewReporter()
+		p := sema.CheckForIDE(f, overlays, rootDir, rep)
+		if primary == nil {
+			primary = p
+		}
+		if p != nil {
+			for _, m := range p.Modules {
+				if m == nil {
+					continue
+				}
+				mAbs, mErr := filepath.Abs(m.Path)
+				if mErr != nil {
+					mAbs = m.Path
+				}
+				if !seenMod[mAbs] {
+					seenMod[mAbs] = true
+					allMods = append(allMods, m)
+				}
+			}
+			for _, fi := range p.Funcs {
+				if fi == nil {
+					continue
+				}
+				key := fmt.Sprintf("%s:%d:%d:%s", fi.DeclSpan.Start.File, fi.DeclSpan.Start.Offset, fi.DeclSpan.End.Offset, fi.CName)
+				if !seenFunc[key] {
+					seenFunc[key] = true
+					allFuncs = append(allFuncs, fi)
+				}
+			}
+		}
+	}
+	if primary != nil {
+		if len(allMods) > 0 {
+			primary.Modules = allMods
+		}
+		if len(allFuncs) > 0 {
+			primary.Funcs = allFuncs
+		}
+	}
+	idx := BuildSymbolIndex(rootDir, primary, files, overlays)
 	return &Loaded{Files: files, RootDir: rootDir, Overlays: overlays, Index: idx}, nil
 }
 
@@ -140,13 +201,14 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 			}
 			continue
 		}
+		var walked []string
 		err = filepath.WalkDir(abs, func(fp string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
 				base := d.Name()
-				if (strings.HasPrefix(base, ".") && base != ".") || base == "vendor" || base == "editors" || base == "node_modules" || base == "docs" {
+				if fp != abs && skipDocDir(base) {
 					return filepath.SkipDir
 				}
 				return nil
@@ -159,15 +221,19 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 				if filepath.Base(fp) == "json.ll" && filepath.Base(filepath.Dir(fp)) == "std" {
 					return nil
 				}
-				if !seen[fp] {
-					seen[fp] = true
-					files = append(files, fp)
-				}
+				walked = append(walked, fp)
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, "", err
+		}
+		ignored := gitIgnored(abs, walked)
+		for _, fp := range walked {
+			if !seen[fp] && !ignored[fp] {
+				seen[fp] = true
+				files = append(files, fp)
+			}
 		}
 	}
 	sort.Strings(files)
@@ -182,6 +248,53 @@ func collectInputFiles(paths []string, projectRoot string) ([]string, string, er
 		}
 	}
 	return files, root, nil
+}
+
+// skipDocDir reports whether a directory found while walking an input directory holds
+// no documentable sources: hidden, vendored, generated, or build output.
+func skipDocDir(base string) bool {
+	if strings.HasPrefix(base, ".") {
+		return true
+	}
+	switch base {
+	case "vendor", "editors", "node_modules", "docs", "build":
+		return true
+	}
+	return false
+}
+
+// gitIgnored returns the subset of files (paths under dir) that git ignores.
+// Outside a git work tree, or without git on PATH, nothing is ignored.
+func gitIgnored(dir string, files []string) map[string]bool {
+	ignored := make(map[string]bool)
+	if len(files) == 0 {
+		return ignored
+	}
+	// Pass paths relative to dir: git resolves its work tree through symlinks (macOS
+	// /var -> /private/var), so absolute inputs can look like they are outside it.
+	byRel := make(map[string]string, len(files))
+	var in bytes.Buffer
+	for _, f := range files {
+		rel, err := filepath.Rel(dir, f)
+		if err != nil {
+			continue
+		}
+		byRel[rel] = f
+		in.WriteString(rel)
+		in.WriteByte(0)
+	}
+	cmd := exec.Command("git", "-C", dir, "check-ignore", "-z", "--stdin")
+	cmd.Stdin = &in
+	out, _ := cmd.Output() // exit 1: nothing ignored; 128: not a repo.
+	for _, p := range bytes.Split(out, []byte{0}) {
+		if len(p) == 0 {
+			continue
+		}
+		if f, ok := byRel[string(p)]; ok {
+			ignored[f] = true
+		}
+	}
+	return ignored
 }
 
 func detectRootForFiles(files []string) string {
@@ -280,73 +393,91 @@ func (idx *SymbolIndex) ValidateLinks(targetMods map[string]bool) []BrokenLink {
 		}
 		checkText(p, modLine, ModuleDisplayName(idx.RootDir, p), "", nil, f.Doc)
 
-		for _, d := range f.Decls {
-			switch v := d.(type) {
-			case *ast.StructDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				tps := tpSet(v.TypeParams, "Self")
-				line := v.Span.Start.Line
-				if v.DocSpan.Start.Line > 0 {
-					line = v.DocSpan.Start.Line
-				}
-				checkText(p, line, v.Name, v.Name, tps, v.Doc)
-				for _, fld := range v.Fields {
-					if !strings.HasPrefix(fld.Name, "_") {
-						checkText(p, fld.Span.Start.Line, v.Name+"."+fld.Name, v.Name, tps, fld.Doc)
+		var walkDecls func(decls []ast.Decl)
+		walkDecls = func(decls []ast.Decl) {
+			for _, d := range decls {
+				switch v := d.(type) {
+				case *ast.StructDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
 					}
+					tps := tpSet(v.TypeParams, "Self")
+					line := v.Span.Start.Line
+					if v.DocSpan.Start.Line > 0 {
+						line = v.DocSpan.Start.Line
+					}
+					checkText(p, line, v.Name, v.Name, tps, v.Doc)
+					for _, fld := range v.Fields {
+						if !strings.HasPrefix(fld.Name, "_") {
+							checkText(p, fld.Span.Start.Line, v.Name+"."+fld.Name, v.Name, tps, fld.Doc)
+						}
+					}
+				case *ast.EnumDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
+					}
+					tps := tpSet(v.TypeParams, "Self")
+					line := v.Span.Start.Line
+					if v.DocSpan.Start.Line > 0 {
+						line = v.DocSpan.Start.Line
+					}
+					checkText(p, line, v.Name, v.Name, tps, v.Doc)
+					for _, ev := range v.Variants {
+						checkText(p, ev.Span.Start.Line, v.Name+"."+ev.Name, v.Name, tps, ev.Doc)
+					}
+				case *ast.InterfaceDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
+					}
+					tps := tpSet(v.TypeParams, "Self")
+					line := v.Span.Start.Line
+					if v.DocSpan.Start.Line > 0 {
+						line = v.DocSpan.Start.Line
+					}
+					checkText(p, line, v.Name, v.Name, tps, v.Doc)
+					for _, m := range v.Methods {
+						checkText(p, m.Span.Start.Line, v.Name+"."+m.Name, v.Name, tps, m.Doc)
+					}
+				case *ast.DistinctTypeDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
+					}
+					line := v.Span.Start.Line
+					if v.DocSpan.Start.Line > 0 {
+						line = v.DocSpan.Start.Line
+					}
+					checkText(p, line, v.Name, v.Name, map[string]bool{"Self": true}, v.Doc)
+				case *ast.ExternFnDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
+					}
+					checkText(p, v.Span.Start.Line, v.Name, "", nil, v.Doc)
+				case *ast.MethodDecl:
+					if isPrivateOrTestOnly(v.Name, v.Attributes) || strings.HasPrefix(v.RecvType, "_") {
+						continue
+					}
+					tps := tpSet(v.TypeParams, v.RecvTypeParams...)
+					tps["Self"] = true
+					checkText(p, v.Span.Start.Line, v.RecvType+"."+v.Name, v.RecvType, tps, v.Doc)
+				case *ast.VarDecl:
+					if (!v.IsBind && !v.IsConst) || isPrivateOrTestOnly(v.Name, v.Attributes) {
+						continue
+					}
+					tps := tpSet(v.TypeParams)
+					checkText(p, v.Span.Start.Line, v.Name, "", tps, v.Doc)
+				case *ast.TopComptimeIfDecl:
+					walkDecls(v.ThenDecls)
+					if v.ElseIf != nil {
+						walkDecls([]ast.Decl{v.ElseIf})
+					}
+					walkDecls(v.ElseDecls)
 				}
-			case *ast.EnumDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				tps := tpSet(v.TypeParams, "Self")
-				line := v.Span.Start.Line
-				if v.DocSpan.Start.Line > 0 {
-					line = v.DocSpan.Start.Line
-				}
-				checkText(p, line, v.Name, v.Name, tps, v.Doc)
-				for _, ev := range v.Variants {
-					checkText(p, ev.Span.Start.Line, v.Name+"."+ev.Name, v.Name, tps, ev.Doc)
-				}
-			case *ast.InterfaceDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				tps := tpSet(v.TypeParams, "Self")
-				line := v.Span.Start.Line
-				if v.DocSpan.Start.Line > 0 {
-					line = v.DocSpan.Start.Line
-				}
-				checkText(p, line, v.Name, v.Name, tps, v.Doc)
-				for _, m := range v.Methods {
-					checkText(p, m.Span.Start.Line, v.Name+"."+m.Name, v.Name, tps, m.Doc)
-				}
-			case *ast.DistinctTypeDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				checkText(p, v.Span.Start.Line, v.Name, v.Name, map[string]bool{"Self": true}, v.Doc)
-			case *ast.ExternFnDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				checkText(p, v.Span.Start.Line, v.Name, "", nil, v.Doc)
-			case *ast.MethodDecl:
-				if isPrivateOrTestOnly(v.Name, v.Attributes) || strings.HasPrefix(v.RecvType, "_") {
-					continue
-				}
-				tps := tpSet(v.TypeParams, v.RecvTypeParams...)
-				tps["Self"] = true
-				checkText(p, v.Span.Start.Line, v.RecvType+"."+v.Name, v.RecvType, tps, v.Doc)
-			case *ast.VarDecl:
-				if !v.IsBind || isPrivateOrTestOnly(v.Name, v.Attributes) {
-					continue
-				}
-				tps := tpSet(v.TypeParams)
-				checkText(p, v.Span.Start.Line, v.Name, "", tps, v.Doc)
 			}
+		}
+		if active, hasActive := idx.ActiveDecls[p]; hasActive {
+			walkDecls(active)
+		} else {
+			walkDecls(f.Decls)
 		}
 	}
 	return broken

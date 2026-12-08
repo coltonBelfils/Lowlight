@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -34,7 +33,7 @@ func (s *Server) findTestsInDocument(filePath string, src string) []TestCaseInfo
 	}
 
 	var tests []TestCaseInfo
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		switch decl := d.(type) {
 		case *ast.VarDecl:
 			isTest := false
@@ -101,7 +100,7 @@ func (s *Server) findMainInDocument(filePath string, src string) *TestCaseInfo {
 	if mod == nil || mod.File == nil {
 		return nil
 	}
-	for _, d := range mod.File.Decls {
+	for _, d := range mod.ActiveDecls() {
 		if vd, ok := d.(*ast.VarDecl); ok && vd.Name == "main" {
 			line := vd.Span.Start.Line - 1
 			if line < 0 {
@@ -412,7 +411,7 @@ func (s *Server) computeCodeLenses(filePath string, src string) []CodeLens {
 	prog := s.getOrCheckProgram(filePath, src)
 	mod := findModuleForPath(prog, filePath)
 	if mod != nil && mod.File != nil {
-		for _, d := range mod.File.Decls {
+		for _, d := range mod.ActiveDecls() {
 			switch decl := d.(type) {
 			case *ast.InterfaceDecl:
 				line := decl.Span.Start.Line - 1
@@ -570,7 +569,7 @@ func (s *Server) computeTestCodeActions(filePath string, src string, cursor Rang
 	mod := findModuleForPath(prog, filePath)
 	if mod != nil && mod.File != nil {
 		ind := detectFileIndent(filePath, src)
-		for _, d := range mod.File.Decls {
+		for _, d := range mod.ActiveDecls() {
 			switch decl := d.(type) {
 			case *ast.VarDecl:
 				if decl.Name == "main" || decl.Name == "test_main" {
@@ -652,12 +651,20 @@ func (s *Server) executeTestCommand(cmd string, rawArgs []json.RawMessage) (any,
 		Targets:     []string{filePath},
 		ProjectRoot: projectRoot,
 		TestMode:    true,
+		TestFilter:  testName,
 	}
 
-	var outBuf bytes.Buffer
-	code, err := driver.Test(opts, &outBuf, &outBuf)
+	// Separate buffers: the test driver may write stdout and stderr from different goroutines.
+	var outBuf, errBuf bytes.Buffer
+	code, err := driver.Test(opts, &outBuf, &errBuf)
 
 	output := outBuf.String()
+	if errBuf.Len() > 0 {
+		if output != "" && !strings.HasSuffix(output, "\n") {
+			output += "\n"
+		}
+		output += errBuf.String()
+	}
 	success := (code == 0 && err == nil)
 
 	s.conn.logf("Test command %s executed: exit=%d, success=%v\n%s", cmd, code, success, output)
@@ -698,7 +705,7 @@ func (s *Server) executeRunCommand(cmd string, rawArgs []json.RawMessage) (any, 
 	}
 
 	opts := driver.Options{
-		Targets:     []string{filePath},
+		EntryPath:   filePath,
 		ProjectRoot: projectRoot,
 	}
 
@@ -712,6 +719,12 @@ func (s *Server) executeRunCommand(cmd string, rawArgs []json.RawMessage) (any, 
 			output += "\n"
 		}
 		output += errBuf.String()
+	}
+	if err != nil && !strings.Contains(output, err.Error()) {
+		if output != "" {
+			output += "\n"
+		}
+		output += err.Error()
 	}
 	success := (code == 0 && err == nil)
 
@@ -755,7 +768,7 @@ func (s *Server) executeGoToLocation(rawArgs []json.RawMessage) (any, error) {
 		}
 	}
 	if uriStr != "" {
-		_ = s.conn.SendRequest(time.Now().UnixNano(), "window/showDocument", ShowDocumentParams{
+		_ = s.conn.SendRequest(s.nextReqID(), "window/showDocument", ShowDocumentParams{
 			URI:       uriStr,
 			TakeFocus: true,
 			Selection: &Range{

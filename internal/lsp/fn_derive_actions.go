@@ -2,7 +2,6 @@ package lsp
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 
@@ -107,7 +106,7 @@ func findTypeDecl(prog *sema.CheckedProgram, name string) (*sema.Module, ast.Dec
 		if m.File == nil || (m.Pkg != nil && m.Pkg.IsStd) {
 			continue
 		}
-		for _, d := range m.File.Decls {
+		for _, d := range m.ActiveDecls() {
 			switch td := d.(type) {
 			case *ast.StructDecl:
 				if td.Name == name {
@@ -123,16 +122,21 @@ func findTypeDecl(prog *sema.CheckedProgram, name string) (*sema.Module, ast.Dec
 	return nil, nil, nil
 }
 
-// moduleSource returns the text of m's file: the open buffer for the current file, else disk.
-func moduleSource(m *sema.Module, filePath, src string) (string, bool) {
+// moduleSource returns the text of m's file: the current buffer for filePath, another open
+// editor's unsaved buffer when there is one, else the file on disk. The declaration spans come
+// from the checked program, which was built from those same buffers.
+func (s *Server) moduleSource(m *sema.Module, filePath, src string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
 	if m.Path == filePath {
 		return src, true
 	}
-	b, err := os.ReadFile(m.Path)
-	if err != nil {
+	text := s.readSourceForPath(m.Path)
+	if text == "" {
 		return "", false
 	}
-	return string(b), true
+	return text, true
 }
 
 func (s *Server) collectDeriveQuickFixes(filePath, src string, prog *sema.CheckedProgram, d Diagnostic, addAction func(CodeAction)) {
@@ -184,9 +188,12 @@ func deriveInsertEdit(text string, decl ast.Decl, attrs []ast.Attribute, iface s
 	}
 	startOff := decl.GetSpan().Start.Offset
 	for _, a := range attrs {
-		if a.Span.Start.Offset < startOff {
+		if a.Span.Start.Offset >= 0 && a.Span.Start.Offset < startOff {
 			startOff = a.Span.Start.Offset
 		}
+	}
+	if startOff < 0 || startOff > len(text) {
+		return TextEdit{}, false
 	}
 	lineStart := strings.LastIndex(text[:startOff], "\n") + 1
 	indent := text[lineStart:startOff]
@@ -215,7 +222,7 @@ func (s *Server) addDeriveFix(filePath, src string, prog *sema.CheckedProgram, d
 	if decl == nil {
 		return
 	}
-	text, ok := moduleSource(m, filePath, src)
+	text, ok := s.moduleSource(m, filePath, src)
 	if !ok {
 		return
 	}
@@ -241,7 +248,7 @@ func (s *Server) addDeriveFix(filePath, src string, prog *sema.CheckedProgram, d
 func deriveActions(uri, src string, mod *sema.Module, decl ast.Decl, name string, attrs []ast.Attribute) []CodeAction {
 	var out []CodeAction
 	for _, di := range DerivableInterfaces {
-		if derivesInterface(attrs, di.Name) || hasTypeMethodDecl(mod.File, name, di.Method) {
+		if derivesInterface(attrs, di.Name) || hasTypeMethodDecl(mod, name, di.Method) {
 			continue
 		}
 		edit, ok := deriveInsertEdit(src, decl, attrs, di.Name)
@@ -263,7 +270,7 @@ func (s *Server) addRemoveDeriveFix(filePath, src string, prog *sema.CheckedProg
 	if a == nil {
 		return
 	}
-	text, ok := moduleSource(m, filePath, src)
+	text, ok := s.moduleSource(m, filePath, src)
 	if !ok {
 		return
 	}
@@ -274,6 +281,9 @@ func (s *Server) addRemoveDeriveFix(filePath, src string, prog *sema.CheckedProg
 		}
 	}
 	start, end := a.Span.Start.Offset, a.Span.End.Offset
+	if start < 0 || end < start || end > len(text) || !strings.HasPrefix(text[start:end], "@derive") {
+		return // the span does not match this text (stale or foreign buffer)
+	}
 	newText := "@derive(" + strings.Join(keep, ", ") + ")"
 	if len(keep) == 0 {
 		// Remove the whole attribute line.

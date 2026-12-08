@@ -1,11 +1,13 @@
-// std/net — TCP sockets, listeners, and bidirectional socket pairs.
+// std/net — TCP and UDP sockets, listeners, bidirectional socket pairs, and host lookup.
 //
-// Provides [`TcpStream`], [`TcpListener`], and [`SocketPair`] with deterministic
-// [`Drop`] cleanup for socket descriptors and timeout-aware I/O. Failures carry the OS's
-// description; the ones callers commonly handle on their own (a refused connection, a timeout,
-// the peer closing the connection) are separate members of each result.
+// Provides [`TcpStream`], [`TcpListener`], [`SocketPair`], [`UdpSocket`] (in `udp.ll`), and
+// [`lookup_host`], with deterministic [`Drop`] cleanup for socket descriptors and timeout-aware
+// I/O. Failures carry the OS's description; the ones callers commonly handle on their own (a
+// refused connection, a timeout, the peer closing the connection) are separate members of each
+// result.
 
 import "std/os"
+import "std/time"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern socket as _net_socket: fn(domain: i32, stype: i32, proto: i32) i32
@@ -23,6 +25,7 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern getpeername as _net_getpeername: fn(fd: i32, addr: ptr[u8], addrlen: ptr[u32]) i32
 	extern poll as _net_poll: fn(fds: ptr[u8], nfds: u32, timeout_ms: i32) i32
 	extern socketpair as _net_socketpair: fn(domain: i32, stype: i32, proto: i32, sv: ptr[i32]) i32
+	extern ll_rt_fcntl as _net_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 	extern getaddrinfo as _net_getaddrinfo: fn(node: ptr[u8], service: ptr[u8], hints: ptr[u8], res: ptr[ptr[u8]]) i32
 	extern freeaddrinfo as _net_freeaddrinfo: fn(res: ptr[u8])
 } else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -55,10 +58,10 @@ bind _darwin_set_nosigpipe = fn(fd: int) bool: {
 
 bind _net_get_flags = fn(fd: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else: 72
+		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 72 else: comp.compile_error("std/net: unsupported Linux architecture for fcntl")
 		_net_syscall_res(unsafe syscall(sys_fcntl, fd, 3, 0, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		_net_syscall_res(unsafe syscall(92, fd, 3, 0, 0, 0, 0))
+		_net_syscall_res(int(unsafe _net_fcntl(i32(fd), i32(3), i32(0))))
 	} else: {
 		let _ = fd
 		-1
@@ -67,10 +70,10 @@ bind _net_get_flags = fn(fd: int) int: {
 
 bind _net_set_flags = fn(fd: int, flags: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else: 72
+		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 72 else: comp.compile_error("std/net: unsupported Linux architecture for fcntl")
 		_net_syscall_res(unsafe syscall(sys_fcntl, fd, 4, flags, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		_net_syscall_res(unsafe syscall(92, fd, 4, flags, 0, 0, 0))
+		_net_syscall_res(int(unsafe _net_fcntl(i32(fd), i32(4), i32(flags))))
 	} else: {
 		let _ = fd + flags
 		-1
@@ -85,7 +88,7 @@ bind _net_get_so_error = fn(fd: int) int: {
 			let len_slot = alloc_raw[u32](1)
 			ptr_write(len_slot, u32(4))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-				let sys_getsockopt = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 209 else: 55
+				let sys_getsockopt = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 209 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 55 else: comp.compile_error("std/net: unsupported Linux architecture for getsockopt")
 				_net_syscall_res(
 					syscall(sys_getsockopt, fd, 1, 4, int(ptr_addr(opt)), int(ptr_addr(len_slot)), 0),
 				)
@@ -107,12 +110,12 @@ bind _net_get_so_error = fn(fd: int) int: {
 
 bind _net_poll_event = fn(fd: int, events: int, timeout_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_ppoll = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 73 else: 271
+		let sys_ppoll = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 73 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 271 else: comp.compile_error("std/net: unsupported Linux architecture for ppoll")
 		unsafe {
 			let pfd = alloc_raw[u8](8)
 			fill_bytes(pfd, u8(0), 8)
 			ptr_write(ptr_cast[i32](pfd), i32(fd))
-			ptr_write(ptr_add(pfd, 4), u8(events))
+			ptr_write(ptr_cast[i16](ptr_add(pfd, 4)), i16(events))
 			let ts = alloc_raw[int](2)
 			let ts_ptr = if(timeout_ms < 0): 0 else: {
 				ptr_write(ts, timeout_ms / 1000)
@@ -120,6 +123,9 @@ bind _net_poll_event = fn(fd: int, events: int, timeout_ms: int) int: {
 				int(ptr_addr(ts))
 			}
 			let rc = syscall(sys_ppoll, int(ptr_addr(pfd)), 1, ts_ptr, 0, 0, 0)
+			while(rc == -4): {
+				rc = syscall(sys_ppoll, int(ptr_addr(pfd)), 1, ts_ptr, 0, 0, 0)
+			}
 			free_raw(ts)
 			free_raw(pfd)
 			if(rc < 0): {
@@ -133,9 +139,12 @@ bind _net_poll_event = fn(fd: int, events: int, timeout_ms: int) int: {
 			let pfd = alloc_raw[u8](8)
 			fill_bytes(pfd, u8(0), 8)
 			ptr_write(ptr_cast[i32](pfd), i32(fd))
-			ptr_write(ptr_add(pfd, 4), u8(events))
-			let t = if(timeout_ms < 0): i32(-1) else: i32(timeout_ms)
+			ptr_write(ptr_cast[i16](ptr_add(pfd, 4)), i16(events))
+			let t = if(timeout_ms < 0): i32(-1) else: if(timeout_ms > 2147483647): i32(2147483647) else: i32(timeout_ms)
 			let rc = int(_net_poll(pfd, u32(1), t))
+			while(rc < 0 and os.last_errno() == 4): {
+				rc = int(_net_poll(pfd, u32(1), t))
+			}
 			free_raw(pfd)
 			rc
 		}
@@ -154,29 +163,30 @@ bind _sockaddr_is_inet = fn(sa: ptr[u8]) bool: {
 	unsafe {
 		let b0 = int(ptr_read(sa))
 		let b1 = int(ptr_read(ptr_add(sa, 1)))
-		comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b1 == 2 or b1 == 30)
-		else: (b0 == 2 and b1 == 0) or (b0 == 10 and b1 == 0)
+		comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b1 == 2 or b1 == 30) else: (ptr_read(ptr_cast[u16](sa)) == u16(2) or ptr_read(ptr_cast[u16](sa)) == u16(10))
 	}
 }
 
-// Closes raw socket descriptor `fd` when non-negative.
+// Low-level POSIX socket primitive: closes raw socket descriptor `fd` when non-negative.
+// Most callers should prefer [`TcpStream`] / [`TcpListener`] (which close via [`Drop`]).
 bind raw_close = fn(fd: int): {
 	if(fd < 0): func <-
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else: 3
+		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/net: unsupported Linux architecture for close")
 		let _ = unsafe syscall(sys_close, fd, 0, 0, 0, 0, 0)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let _ = unsafe _net_close(i32(fd))
 	}
 }
 
-// Sends all `len` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
+// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
+// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.send`] / [`TcpStream.send_bytes`] in application code.
 bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
 	if(unsafe is_null(buf)): func <- -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else: 44
+		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44 else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
 		let sent = 0
 		for(sent < length): {
 			let n = unsafe syscall(
@@ -209,8 +219,111 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 	} else: -1
 }
 
-// Receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
+// Darwin body of raw_send_all_timeout: sends until `deadline_ms` (milliseconds on the
+// time.now_nanos clock). Expects `fd` to be non-blocking.
+bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline_ms: int) int: {
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		let etimedout = 60
+		let flags = (if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)) + i32(128)
+		let sent = 0
+		for(sent < length): {
+			let now_ms = time.now_nanos() / 1000000
+			let rem = deadline_ms - now_ms
+			if(rem <= 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			let pr = _net_poll_event(fd, 4, rem)
+			if(pr == 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			if(pr < 0): func <- -1
+			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
+			if(n < 0): {
+				let e = os.last_errno()
+				if(e == 4 or e == 35): next <-
+				func <- -1
+			}
+			if(n == 0): func <- -1
+			sent += n
+		}
+		0
+	} else: {
+		let _ = fd + length + deadline_ms + int(unsafe ptr_addr(buf))
+		-1
+	}
+}
+
+// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd` within
+// `timeout_ms` milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on
+// timeout, or `-1` on failure.
+bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: int) int: {
+	if(fd < 0): func <- -1
+	if(length <= 0): func <- 0
+	if(unsafe is_null(buf)): func <- -1
+	if(timeout_ms < 0): func <- raw_send_all(fd, buf, length)
+	// Saturate: a huge timeout_ms must not wrap the deadline negative.
+	let start_ms = time.now_nanos() / 1000000
+	let deadline_ms = if(timeout_ms > 9223372036854775807 - start_ms): 9223372036854775807 else: start_ms + timeout_ms
+	let etimedout = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 60 else: 110
+	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44 else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
+		let sent = 0
+		for(sent < length): {
+			let now_ms = time.now_nanos() / 1000000
+			let rem = deadline_ms - now_ms
+			if(rem <= 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			let pr = _net_poll_event(fd, 4, rem)
+			if(pr == 0): {
+				os.set_last_errno(etimedout)
+				func <- -2
+			}
+			if(pr < 0): func <- -1
+			let n = unsafe syscall(
+				sys_sendto,
+				fd,
+				int(ptr_addr(ptr_add(buf, sent))),
+				length - sent,
+				16448,
+				0,
+				0,
+			)
+			if(n < 0): {
+				let e = -n
+				if(e == 4 or e == 11): next <-
+				os.set_last_errno(e)
+				func <- -1
+			}
+			if(n == 0): func <- -1
+			sent += n
+		}
+		0
+	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+		// Darwin's send() ignores MSG_DONTWAIT, so a large write to a peer that has stopped
+		// reading blocks past the deadline once poll reports any buffer space. Make the socket
+		// non-blocking for the duration of the call and restore its flags afterwards.
+		let fl = _net_get_flags(fd)
+		if(fl < 0): func <- -1
+		let o_nonblock = 4
+		let was_nonblocking = (fl & o_nonblock) != 0
+		if(not was_nonblocking and _net_set_flags(fd, fl | o_nonblock) < 0): func <- -1
+		let rc = _darwin_send_all_deadline(fd, buf, length, deadline_ms)
+		if(not was_nonblocking): {
+			let saved_errno = os.last_errno()
+			let _ = _net_set_flags(fd, fl)
+			os.set_last_errno(saved_errno)
+		}
+		rc
+	} else: -1
+}
+
+// Low-level POSIX socket primitive: receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
 // waits indefinitely). Returns `> 0` bytes read, `0` on EOF, `-2` on timeout, or `-1` on error.
+// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.recv`] in application code.
 bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 	if(fd < 0 or max_len <= 0 or unsafe is_null(buf)): func <- -1
 	if(timeout_ms >= 0): {
@@ -219,7 +332,7 @@ bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 		if(pr < 0): func <- -1
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_recvfrom = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 207 else: 45
+		let sys_recvfrom = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 207 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 45 else: comp.compile_error("std/net: unsupported Linux architecture for recvfrom")
 		for(true): {
 			let n = unsafe syscall(sys_recvfrom, fd, int(ptr_addr(buf)), max_len, 0, 0, 0)
 			if(n == -4): next <-
@@ -241,7 +354,8 @@ bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 	} else: -1
 }
 
-// Queries bound local port of TCP socket `fd`, or `-1` on error.
+// Low-level POSIX socket primitive: queries bound local port of TCP socket `fd`, or `-1` on error.
+// Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.port`] in application code.
 bind raw_tcp_port = fn(fd: int) int: {
 	if(fd < 0): func <- -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
@@ -251,7 +365,7 @@ bind raw_tcp_port = fn(fd: int) int: {
 			let len_slot = alloc_raw[u32](1)
 			ptr_write(len_slot, u32(128))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-				let sys_getsockname = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else: 51
+				let sys_getsockname = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 51 else: comp.compile_error("std/net: unsupported Linux architecture for getsockname")
 				_net_syscall_res(
 					syscall(sys_getsockname, fd, int(ptr_addr(sa)), int(ptr_addr(len_slot)), 0, 0, 0),
 				)
@@ -266,8 +380,29 @@ bind raw_tcp_port = fn(fd: int) int: {
 	} else: -1
 }
 
-// Binds and listens on `host:port`, returning listener fd or `-1` on failure.
+// Low-level POSIX socket primitive: binds and listens on `host:port`, returning listener fd or `-1` on failure.
+// Used internally by [`TcpListener`] and `std/http`; prefer [`TcpListener.listen`] in application code.
 bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
+	if(host.len() > 0 and host != "*"): func <- _tcp_listen(host, port, backlog)
+	// Every interface: one IPv6 socket that also takes IPv4, or IPv4 alone where the system has
+	// no IPv6. A port that's taken or off limits is the answer, not a reason to try again.
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin): if(port > 0): {
+		// macOS lets an IPv6 socket share a port with an IPv4 listener, which would keep getting
+		// the IPv4 connections. Check that the port is free there too.
+		let probe = _tcp_listen("0.0.0.0", port, backlog)
+		if(probe < 0): func <- -1
+		raw_close(probe)
+	}
+	let fd = _tcp_listen("::", port, backlog)
+	if(fd >= 0): func <- fd
+	match(os.errno_name(os.last_errno())):
+		when "EADDRINUSE", "EACCES", "EPERM", "EMFILE", "ENFILE": -1
+		default: _tcp_listen("0.0.0.0", port, backlog)
+}
+
+// Listens on the first address of `host` that works. `"::"` also accepts IPv4 connections.
+bind _tcp_listen = fn(host: string, port: int, backlog: int) int: {
+	let host_z = host._nul_terminated()
 	if(host.contains_byte(u8(0)) or port < 0 or port > 65535): {
 		os.set_last_errno(22)
 		func <- -1
@@ -278,14 +413,11 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 		unsafe fill_bytes(hints, u8(0), 48)
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let use_any = host.len() == 0 or host == "0.0.0.0" or host == "*"
 		unsafe {
 			ptr_write(ptr_cast[i32](hints), i32(1))
-			ptr_write(ptr_cast[i32](ptr_add(hints, 4)), if(use_any): i32(2) else: i32(0))
 			ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
 		}
-		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host.c_str()
-		let gai_rc = unsafe _net_getaddrinfo(node_ptr, port_str.c_str(), hints, res_slot)
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
 		unsafe free_raw(hints)
@@ -298,6 +430,9 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 		let last_err = 0
 		let opt_slot = unsafe alloc_raw[i32](1)
 		unsafe ptr_write(opt_slot, i32(1))
+		let off_slot = unsafe alloc_raw[i32](1)
+		unsafe ptr_write(off_slot, i32(0))
+		let dual = host == "::"
 		let addr_off = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 32 else: 24
 		let bl = if(backlog > 0): backlog else: 128
 		let rp = res0
@@ -310,18 +445,28 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 				let addr = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
 				let next_rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
 				let fd = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else: 41
-					_net_syscall_res(syscall(sys_sock, af, stype, proto, 0, 0, 0))
-				} else: int(_net_socket(i32(af), i32(stype), i32(proto)))
+					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 41 else: comp.compile_error("std/net: unsupported Linux architecture for socket")
+					_net_syscall_res(syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
+				} else: {
+					let s = int(_net_socket(i32(af), i32(stype), i32(proto)))
+					if(s >= 0): {
+						let _ = _net_fcntl(i32(s), i32(2), i32(1))
+					}
+					s
+				}
 				if(fd < 0): {
 					let e = os.last_errno()
 					if(e != 0): last_err = e
 				} else: {
 					comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-						let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else: 54
-						let sys_bind = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 200 else: 49
-						let sys_listen = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 201 else: 50
+						let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 54 else: comp.compile_error("std/net: unsupported Linux architecture for setsockopt")
+						let sys_bind = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 200 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 49 else: comp.compile_error("std/net: unsupported Linux architecture for bind")
+						let sys_listen = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 201 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 50 else: comp.compile_error("std/net: unsupported Linux architecture for listen")
 						let _ = syscall(sys_so, fd, 1, 2, int(ptr_addr(opt_slot)), 4, 0)
+						// IPPROTO_IPV6, IPV6_V6ONLY
+						if(dual): {
+							let _ = syscall(sys_so, fd, 41, 26, int(ptr_addr(off_slot)), 4, 0)
+						}
 						let brc = _net_syscall_res(
 							syscall(sys_bind, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
 						)
@@ -335,6 +480,9 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 					} else: {
 						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4), ptr_cast[u8](opt_slot), u32(4))
 						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4130), ptr_cast[u8](opt_slot), u32(4))
+						if(dual): {
+							let _ = _net_setsockopt(i32(fd), i32(41), i32(27), ptr_cast[u8](off_slot), u32(4))
+						}
 						let brc = _net_bind(i32(fd), addr, u32(alen))
 						let lrc = if(brc == i32(0)): _net_listen(i32(fd), i32(bl)) else: i32(-1)
 						if(lrc == i32(0)): {
@@ -349,6 +497,7 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 				rp = next_rp
 			}
 			free_raw(opt_slot)
+			free_raw(off_slot)
 			_net_freeaddrinfo(res0)
 		}
 		if(sfd < 0): os.set_last_errno(if(last_err != 0): last_err else: 22)
@@ -359,8 +508,8 @@ bind raw_tcp_listen = fn(host: string, port: int, backlog: int) int: {
 	}
 }
 
-// Accepts next connection on `listener_fd` within `timeout_ms`. Returns client fd, `-2` on
-// timeout, or `-1` on error.
+// Low-level POSIX socket primitive: accepts next connection on `listener_fd` within `timeout_ms`.
+// Returns client fd, `-2` on timeout, or `-1` on error. Prefer [`TcpListener.accept`] in application code.
 bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 	if(listener_fd < 0): func <- -1
 	if(timeout_ms >= 0): {
@@ -369,9 +518,9 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 		if(pr < 0): func <- -1
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_accept = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 202 else: 43
+		let sys_accept4 = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 242 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 288 else: comp.compile_error("std/net: unsupported Linux architecture for accept4")
 		for(true): {
-			let cfd = unsafe syscall(sys_accept, listener_fd, 0, 0, 0, 0, 0)
+			let cfd = unsafe syscall(sys_accept4, listener_fd, 0, 0, 524288, 0, 0)
 			if(cfd == -4): next <-
 			if(cfd < 0): {
 				os.set_last_errno(-cfd)
@@ -387,6 +536,7 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 				if(os.last_errno() == 4): next <-
 				func <- -1
 			}
+			let _ = unsafe _net_fcntl(i32(cfd), i32(2), i32(1))
 			let _ = _darwin_set_nosigpipe(cfd)
 			func <- cfd
 		}
@@ -394,7 +544,10 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 	} else: -1
 }
 
+// Tries each address `host` resolves to, in the resolver's order. The timeout covers all of them:
+// each gets an equal share of the time left, so one that never answers can't use it all up.
 bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
+	let host_z = host._nul_terminated()
 	if(host.len() == 0 or host.contains_byte(u8(0)) or port <= 0 or port > 65535): {
 		os.set_last_errno(22)
 		func <- -2
@@ -406,7 +559,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 		let res_slot = unsafe alloc_raw[ptr[u8]](1)
 		unsafe ptr_write(res_slot, null_ptr[u8]())
 		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
-		let gai_rc = unsafe _net_getaddrinfo(host.c_str(), port_str.c_str(), hints, res_slot)
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
 		let res0 = unsafe ptr_read(res_slot)
 		unsafe free_raw(res_slot)
 		unsafe free_raw(hints)
@@ -423,7 +576,14 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 		let einprog = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 36 else: 115
 		let etimedout = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 60 else: 110
 		let rp = res0
+		let left = 0
+		let deadline_ms = time.now_nanos() / 1000000 + min(max(timeout_ms, 0), 1 << 40)
 		unsafe {
+			while(not is_null(rp)): {
+				left += 1
+				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			}
+			rp = res0
 			while(not is_null(rp)): {
 				let af = int(ptr_read(ptr_cast[i32](ptr_add(rp, 4))))
 				let stype = int(ptr_read(ptr_cast[i32](ptr_add(rp, 8))))
@@ -432,9 +592,15 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 				let addr = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
 				let next_rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
 				let fd = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else: 41
-					_net_syscall_res(syscall(sys_sock, af, stype, proto, 0, 0, 0))
-				} else: int(_net_socket(i32(af), i32(stype), i32(proto)))
+					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 41 else: comp.compile_error("std/net: unsupported Linux architecture for socket")
+					_net_syscall_res(syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
+				} else: {
+					let s = int(_net_socket(i32(af), i32(stype), i32(proto)))
+					if(s >= 0): {
+						let _ = _net_fcntl(i32(s), i32(2), i32(1))
+					}
+					s
+				}
 				if(fd < 0): {
 					let e = os.last_errno()
 					if(e != 0): last_err = e
@@ -442,7 +608,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 					let _ = _darwin_set_nosigpipe(fd)
 					if(timeout_ms < 0): {
 						let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-							let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else: 42
+							let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 42 else: comp.compile_error("std/net: unsupported Linux architecture for connect")
 							_net_syscall_res(
 								syscall(sys_connect, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
 							)
@@ -477,7 +643,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 							raw_close(fd)
 						} else: {
 							let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-								let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else: 42
+								let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 42 else: comp.compile_error("std/net: unsupported Linux architecture for connect")
 								_net_syscall_res(
 									syscall(sys_connect, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
 								)
@@ -493,7 +659,8 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 							} else: {
 								let cerr = os.last_errno()
 								if(cerr == einprog or cerr == 4): {
-									let pr = _net_poll_event(fd, 4, timeout_ms)
+									let rem = max(deadline_ms - time.now_nanos() / 1000000, 0)
+									let pr = _net_poll_event(fd, 4, rem / left)
 									if(pr == 0): {
 										last_err = etimedout
 										raw_close(fd)
@@ -523,6 +690,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 						}
 					}
 				}
+				left -= 1
 				rp = next_rp
 			}
 			_net_freeaddrinfo(res0)
@@ -630,9 +798,19 @@ bind TcpStream.send = fn(&self, data: string) Result[int]: {
 	if(res == 0): value(data.len()) else: err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
+// The most bytes one `recv`/`recv_bytes` call asks the OS for. A single read never returns more
+// than the socket's receive buffer holds, so a larger buffer only wastes memory; and since the
+// buffer is allocated up front, an uncapped `max_len` taken from input would abort the program.
+const _MAX_RECV_CHUNK = 1048576
+
+// The buffer size for a receive of `max_len`: `4096` when `max_len <= 0`, capped at `_MAX_RECV_CHUNK`.
+const _recv_limit = fn(max_len: int) int:
+	if(max_len <= 0): 4096 else if(max_len > _MAX_RECV_CHUNK): _MAX_RECV_CHUNK else: max_len
+
 // Reads up to `max_len` bytes (defaulting to `4096` when `max_len <= 0`) waiting up to `timeout_ms`.
 //
-// Returns the bytes received by a single OS read, which may be fewer than `max_len`.
+// Returns the bytes received by a single OS read, which may be fewer than `max_len` (and is at
+// most 1 MiB).
 //
 // - `max_len`: Maximum byte count to read in one call.
 // - `timeout_ms`: Timeout in milliseconds (negative waits indefinitely).
@@ -642,7 +820,7 @@ bind TcpStream.send = fn(&self, data: string) Result[int]: {
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string]: {
 	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
-	let limit = if(max_len <= 0): 4096 else: max_len
+	let limit = _recv_limit(max_len)
 	unsafe {
 		let raw = alloc_raw[u8](limit)
 		let n = raw_recv(self._fd, raw, limit, timeout_ms)
@@ -672,14 +850,14 @@ bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
 
 // Reads up to `max_len` bytes (defaulting to `4096` when `max_len <= 0`) as raw bytes, waiting up
 // to `timeout_ms` (negative waits indefinitely). Like [`TcpStream.recv`], one OS read may return
-// fewer bytes than `max_len`.
+// fewer bytes than `max_len`, and at most 1 MiB.
 //
 // # Errors
 // [`RecvResult.eof`] when the peer has closed the connection, [`RecvResult.timeout`] when no
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv_bytes = fn(&self, max_len: int, timeout_ms: int) RecvResult[[u8]]: {
 	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
-	let limit = if(max_len <= 0): 4096 else: max_len
+	let limit = _recv_limit(max_len)
 	unsafe {
 		let out = List[u8].with_capacity(limit)
 		let n = raw_recv(self._fd, out.data, limit, timeout_ms)
@@ -715,19 +893,19 @@ define Shutdown enum [
 //
 // # Errors
 // Fails if the stream is closed or the OS rejects the call (for example, if not connected).
-bind TcpStream.shutdown = fn(&self, how: Shutdown) Result[bool]: {
+bind TcpStream.shutdown = fn(&self, how: Shutdown) Status: {
 	if(self._fd < 0): func <- err(Error.new("shutdown on closed TcpStream"))
 	let code = match(how):
 		when read: 0
 		when write: 1
 		default both: 2
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		let sys_shutdown = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 210 else: 48
+		let sys_shutdown = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 210 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 48 else: comp.compile_error("std/net: unsupported Linux architecture for shutdown")
 		_net_syscall_res(unsafe syscall(sys_shutdown, self._fd, code, 0, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		int(unsafe _net_shutdown(i32(self._fd), i32(code)))
 	} else: -1
-	if(rc == 0): value(true) else: err(Error.new("failed to shut down TCP stream"))
+	if(rc == 0): value else: err(Error.new("failed to shut down TCP stream"))
 }
 
 // Returns the remote address as `"a.b.c.d:port"` or `"[v6]:port"`, or `none` if unknown.
@@ -741,22 +919,68 @@ bind TcpStream.local_addr = fn(self) ?string: local_addr_of(self._fd)
 //
 // # Errors
 // Fails if the stream is closed or the socket does not support the option.
-bind TcpStream.set_nodelay = fn(&self, on: bool) Result[bool]: {
+bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 	if(self._fd < 0): func <- err(Error.new("set_nodelay on closed TcpStream"))
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
 			let opt = alloc_raw[i32](1)
 			ptr_write(opt, if(on): i32(1) else: i32(0))
 			let r = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-				let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else: 54
+				let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 54 else: comp.compile_error("std/net: unsupported Linux architecture for setsockopt")
 				_net_syscall_res(syscall(sys_so, self._fd, 6, 1, int(ptr_addr(opt)), 4, 0))
 			} else: int(_net_setsockopt(i32(self._fd), i32(6), i32(1), ptr_cast[u8](opt), u32(4)))
 			free_raw(opt)
 			r
 		}
 	} else: -1
-	if(rc == 0): value(true) else: err(Error.new("failed to set TCP_NODELAY"))
+	if(rc == 0): value else: err(Error.new("failed to set TCP_NODELAY"))
 }
+
+// Formats the IP address in IPv4 or IPv6 socket address `sa` as text (`"127.0.0.1"`, `"::1"`),
+// or returns `none` for other address families.
+bind _sockaddr_ip = fn(sa: ptr[u8]) ?string:
+	unsafe {
+		let b0 = int(ptr_read(sa))
+		let b1 = int(ptr_read(ptr_add(sa, 1)))
+		let fam16 = int(ptr_read(ptr_cast[u16](sa)))
+		let is_v4 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 16 and b1 == 2
+		else: fam16 == 2
+		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 28 and b1 == 30
+		else: fam16 == 10
+		if(is_v4): {
+			let ip = int(ptr_read(ptr_add(sa, 4))) << 24 | int(ptr_read(ptr_add(sa, 5))) << 16 | int(
+				ptr_read(ptr_add(sa, 6))
+			) << 8 | int(ptr_read(ptr_add(sa, 7)))
+			func <- _format_ipv4(ip)
+		}
+		if(is_v6): {
+			let groups: [int] = []
+			for(i in 0..8): {
+				let g = int(ptr_read(ptr_add(sa, 8 + i * 2))) << 8 | int(
+					ptr_read(ptr_add(sa, 9 + i * 2))
+				)
+				groups.push(g)
+			}
+			func <- format_ipv6(groups)
+		}
+		none
+	}
+
+// The IPv4 address inside an IPv4-mapped IPv6 socket address (`::ffff:a.b.c.d`), which is how an
+// IPv4 peer of a dual-stack socket appears, or `none` for any other address.
+bind _mapped_ipv4 = fn(sa: ptr[u8]) ?string:
+	unsafe {
+		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(ptr_read(ptr_add(sa, 1))) == 30
+		else: int(ptr_read(ptr_cast[u16](sa))) == 10
+		if(not is_v6): func <- none
+		for(i in 0..12): {
+			let want = if(i < 10): 0 else: 255
+			if(int(ptr_read(ptr_add(sa, 8 + i))) != want): func <- none
+		}
+		let ip = 0
+		for(i in 20..24): ip = (ip << 8) | int(ptr_read(ptr_add(sa, i)))
+		_format_ipv4(ip)
+	}
 
 bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	if(fd < 0): func <- none
@@ -767,8 +991,8 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 			let len_slot = alloc_raw[u32](1)
 			ptr_write(len_slot, u32(128))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-				let sys_num = if(peer): comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 205 else: 52
-				else: comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else: 51
+				let sys_num = if(peer): comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 205 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 52 else: comp.compile_error("std/net: unsupported Linux architecture for getpeername")
+				else: comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 51 else: comp.compile_error("std/net: unsupported Linux architecture for getsockname")
 				_net_syscall_res(syscall(sys_num, fd, int(ptr_addr(sa)), int(ptr_addr(len_slot)), 0, 0, 0))
 			} else: {
 				if(peer): int(_net_getpeername(i32(fd), sa, len_slot))
@@ -779,34 +1003,14 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 				free_raw(sa)
 				func <- none
 			}
-			let b0 = int(ptr_read(sa))
-			let b1 = int(ptr_read(ptr_add(sa, 1)))
-			let is_v4 = (b0 == 16 and b1 == 2) or (b0 == 2 and b1 == 0)
-			let is_v6 = (b0 == 28 and b1 == 30) or (b0 == 10 and b1 == 0)
 			let port = (int(ptr_read(ptr_add(sa, 2))) << 8) | int(ptr_read(ptr_add(sa, 3)))
-			if(is_v4): {
-				let ip = (int(ptr_read(ptr_add(sa, 4))) << 24) |
-					(int(ptr_read(ptr_add(sa, 5))) << 16) |
-					(int(ptr_read(ptr_add(sa, 6))) << 8) |
-					int(ptr_read(ptr_add(sa, 7)))
-				free_raw(len_slot)
-				free_raw(sa)
-				func <- "${_format_ipv4(ip)}:$port"
-			}
-			if(is_v6): {
-				let groups: [int] = []
-				for(i in 0..8): {
-					let g = (int(ptr_read(ptr_add(sa, 8 + i * 2))) << 8) |
-						int(ptr_read(ptr_add(sa, 9 + i * 2)))
-					groups.push(g)
-				}
-				free_raw(len_slot)
-				free_raw(sa)
-				func <- "[${format_ipv6(groups)}]:$port"
-			}
+			let ip? = _mapped_ipv4(sa)
+			if(ip? == none): ip? = _sockaddr_ip(sa)
 			free_raw(len_slot)
 			free_raw(sa)
-			none
+			let text = ip? ?? func <- none
+			if(text.contains_byte(u8(58))): "[$text]:$port"
+			else: "$text:$port"
 		}
 	} else: {
 		let _ = peer
@@ -814,10 +1018,12 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	}
 }
 
-// Returns the remote address of connected socket descriptor `fd`, or `none` if unknown.
+// Low-level POSIX socket primitive: returns the remote address of connected socket descriptor `fd`, or `none` if unknown.
+// Prefer [`TcpStream.peer_addr`] in application code.
 bind peer_addr_of = fn(fd: int) ?string: _format_sock_addr(fd, true)
 
-// Returns the local address of socket descriptor `fd`, or `none` if unknown.
+// Low-level POSIX socket primitive: returns the local address of socket descriptor `fd`, or `none` if unknown.
+// Prefer [`TcpStream.local_addr`] in application code.
 bind local_addr_of = fn(fd: int) ?string: _format_sock_addr(fd, false)
 
 bind _format_ipv4 = fn(ip: int) string: "${(ip >> 24) & 255}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}"
@@ -874,6 +1080,9 @@ bind format_ipv6 = fn(groups: [int]) string: {
 
 
 // Opens a TCP connection to `host:port` waiting at most `timeout_ms` milliseconds.
+//
+// `host` is a name or an IPv4 or IPv6 address (without brackets). When a name has several
+// addresses, each is tried in turn until one connects.
 //
 // ```lowlight
 // let conn = net.dial_tcp("localhost", 8080):
@@ -933,6 +1142,9 @@ bind TcpListener.port = fn(self) int: self._bound_port
 //
 // Pass `0` for `port` to request an ephemeral port from the OS, retrievable via [`TcpListener.port`].
 //
+// An empty `host` or `"*"` listens on every interface, over IPv6 and IPv4 both (IPv4 alone where
+// the system has no IPv6). `"::"` does the same but needs IPv6, and `"0.0.0.0"` is IPv4 only.
+//
 // # Errors
 // [`ListenResult.in_use`] if something else already listens on `host:port`;
 // [`ListenResult.err`] if the socket can't be bound or put into the listening state for any
@@ -983,9 +1195,16 @@ bind socketpair = fn() Result[SocketPair]: {
 		let pair = unsafe {
 			let sv = alloc_raw[i32](2)
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-				let sys_sp = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 199 else: 53
-				_net_syscall_res(syscall(sys_sp, 1, 1, 0, int(ptr_addr(sv)), 0, 0))
-			} else: int(_net_socketpair(i32(1), i32(1), i32(0), sv))
+				let sys_sp = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 199 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 53 else: comp.compile_error("std/net: unsupported Linux architecture for socketpair")
+				_net_syscall_res(syscall(sys_sp, 1, 524289, 0, int(ptr_addr(sv)), 0, 0))
+			} else: {
+				let r = int(_net_socketpair(i32(1), i32(1), i32(0), sv))
+				if(r == 0): {
+					let _ = _net_fcntl(ptr_read(sv), i32(2), i32(1))
+					let _ = _net_fcntl(ptr_read(ptr_add(sv, 1)), i32(2), i32(1))
+				}
+				r
+			}
 			if(rc != 0): {
 				let code = os.last_errno()
 				free_raw(sv)
@@ -1010,6 +1229,55 @@ bind dial_tcp = fn(host: string, port: int) ConnectResult: TcpStream.connect(hos
 
 // Binds and listens for TCP connections on `host:port` (shorthand for [`TcpListener.listen`]).
 bind listen_tcp = fn(host: string, port: int) ListenResult: TcpListener.listen(host, port)
+
+// Resolves `host` (a host name or an IPv4/IPv6 literal) with the system resolver
+// (`getaddrinfo`) and returns its addresses as text (`"127.0.0.1"`, `"::1"`), in resolver order
+// without duplicates. The call blocks the thread; it is an interim binding until a native
+// resolver lands.
+//
+// # Errors
+// Fails with code `invalid_host` when `host` is empty or contains a NUL byte, `lookup_failed`
+// when the resolver cannot resolve it, and on targets without `getaddrinfo`.
+bind lookup_host = fn(host: string) Result[[string]]: {
+	let host_z = host._nul_terminated()
+	if(host.len() == 0 or host.contains_byte(u8(0))):
+		func <- err(Error.coded("invalid_host", "invalid host name \"$host\""))
+	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
+		let hints = unsafe alloc_raw[u8](48)
+		unsafe fill_bytes(hints, u8(0), 48)
+
+		// AF_UNSPEC with SOCK_STREAM: one entry per address instead of one per socket type.
+		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
+		let res_slot = unsafe alloc_raw[ptr[u8]](1)
+		unsafe ptr_write(res_slot, null_ptr[u8]())
+		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), null_ptr[u8](), hints, res_slot)
+		let res0 = unsafe ptr_read(res_slot)
+		unsafe free_raw(res_slot)
+		unsafe free_raw(hints)
+		if(gai_rc != i32(0) or unsafe is_null(res0)): {
+			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+			func <- err(
+				Error.coded(
+					"lookup_failed",
+					"cannot resolve \"$host\" (getaddrinfo error ${int(gai_rc)})",
+				)
+			)
+		}
+		let addr_off = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 32 else: 24
+		let out: [string] = []
+		let rp = res0
+		unsafe {
+			while(not is_null(rp)): {
+				let sa = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
+				if(not is_null(sa)):
+					if(_sockaddr_ip(sa) as ip): if(not out.contains(ip)): out.push(ip.copy())
+				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			}
+			_net_freeaddrinfo(res0)
+		}
+		value(own out)
+	} else: err(Error.new("lookup_host is unsupported on this target"))
+}
 
 // -----------------------------------------------------------------------------
 // Inline Unit Tests
@@ -1036,9 +1304,27 @@ bind test_net_socketpair_bidirectional = fn(): {
 	assert(not pair.second.is_open(), "second is closed")
 }
 
+@test("net raw_send_all_timeout with a huge timeout does not time out at once")
+bind test_net_send_huge_timeout = fn(): {
+	let pair = socketpair(): default panic
+	let msg = "deadline"
+	let rc = unsafe raw_send_all_timeout(pair.first.raw_fd(), msg.c_str(), msg.len(), 9223372036854775807)
+	assert(rc == 0, "sent instead of reporting a timeout")
+	let got = pair.second.recv(1024, 1000): default panic
+	assert(got == "deadline", "the peer received the bytes")
+	pair.first.close()
+	pair.second.close()
+}
+
 @test("net TcpListener ephemeral port binding and teardown")
 bind test_net_listener_bind_and_port = fn(): {
-	let l = TcpListener.listen("127.0.0.1", 0): default panic
+	// A sandbox that forbids binding sockets reports EPERM: nothing below can run there.
+	let l = TcpListener.listen("127.0.0.1", 0):
+		when err(e): {
+			if(e.has_code("EPERM")): func <-
+			panic(e.message())
+		}
+		default panic
 
 	let bound_p = l.port()
 	assert(bound_p > 0, "ephemeral port is positive integer")
@@ -1269,4 +1555,101 @@ bind test_net_connect_safety_and_zero_copy = fn(): {
 		when refused(_): refused_ok = true
 		default: {}
 	assert(refused_ok, "closed loopback port reports refused across freeaddrinfo")
+}
+
+@test("net functions return errors, never panic, on hostile addresses, lengths, and timeouts")
+bind test_net_hostile_input_never_panics = fn(): {
+	let nul_host = "127.0.0.1"
+	nul_host.push_byte(u8(0))
+	let hosts = ["", nul_host.copy(), "127.0.0.1", "::1", "*", "0.0.0.0"]
+	let ports = [-9223372036854775807 - 1, -1, 0, 65536, 70000, 9223372036854775807]
+	for(h in hosts):
+		for(p in ports): {
+			let _ = TcpStream.connect(h, p, 100)
+			let _ = TcpListener.listen(h, p)
+		}
+	assert(raw_tcp_listen(nul_host, 0, 1) == -1, "NUL host is rejected")
+
+	let pair = socketpair().unwrap()
+	let _ = pair.first.send("abcdef") ?? 0
+	for(n in [-9223372036854775807 - 1, -1, 0, 1]): {
+		let _ = pair.second.recv(n, 50)
+		let _ = pair.second.recv_bytes(n, 50)
+	}
+	let _ = pair.first.send("ghij") ?? 0
+	for(n in [9223372036854775807, 4611686018427387904, 1099511627776]): {
+		let _ = pair.second.recv(n, 50)
+		let _ = pair.second.recv_bytes(n, 50)
+	}
+	for(t in [-9223372036854775807 - 1, 0, 9223372036854775807]): {
+		let _ = pair.first.send("k") ?? 0
+		let _ = pair.second.recv(16, t)
+	}
+	let no_groups: [int] = []
+	assert(
+		_recv_limit(9223372036854775807) == _MAX_RECV_CHUNK and _recv_limit(-1) == 4096 and _recv_limit(
+			10
+		) == 10,
+		"receive sizes are bounded",
+	)
+	for(groups in [
+		no_groups,
+		[1],
+		[0, 0, 0, 0, 0, 65535, -1, 99999999],
+		[-1, -1, -1, -1, -1, -1, -1, -1],
+		[0, 0, 0, 0, 0, 0, 0, 0, 0],
+	]): let _ = format_ipv6(groups)
+	pair.first.close()
+	let _ = pair.second.recv(16, 50)
+	let _ = pair.second.recv(16, 50)
+	pair.second.close()
+	let _ = pair.second.send("x")
+	let _ = pair.second.recv(16, 0)
+}
+
+@test("net wildcard listeners take IPv4 and IPv6, and explicit addresses take one")
+bind test_net_dual_stack = fn(): {
+	let v6 = TcpListener.listen("::1", 0):
+		default: func <-     // no IPv6 loopback available here
+	let v6_conn = TcpStream.connect("::1", v6.port(), 2000): default: panic("IPv6 loopback connects")
+	assert((v6_conn.peer_addr() ?? "") == "[::1]:${v6.port()}", "IPv6 peer address")
+	for(host in ["", "*", "::"]): {
+		let l = TcpListener.listen(host, 0): default: panic("listening on every interface")
+		for(to, shown in #["127.0.0.1": "127.0.0.1:", "::1": "[::1]:"]): {
+			let conn = TcpStream.connect(to, l.port(), 2000): default: panic("connecting to $to")
+			let peer = l.accept(2000): default: panic("accepting from $to")
+			assert((peer.peer_addr() ?? "").starts_with(shown), "the peer is shown as $shown")
+			assert((peer.local_addr() ?? "") == "$shown${l.port()}", "the local side is shown as $shown")
+			let _ = conn.is_open()
+		}
+	}
+	let v4 = TcpListener.listen("0.0.0.0", 0): default: panic("listening on IPv4")
+	let only_v4 = match(TcpStream.connect("::1", v4.port(), 500)):
+		when value(_): false
+		default: true
+	assert(only_v4, "0.0.0.0 takes no IPv6 connections")
+	let taken = match(TcpListener.listen("", v4.port())):
+		when in_use(_): true
+		default: false
+	assert(taken, "listening everywhere fails when the port is taken on IPv4")
+}
+
+@test("net lookup_host resolves localhost and IPv4/IPv6 literals")
+bind test_net_lookup_host = fn(): {
+	let v4 = lookup_host("127.0.0.1"):
+		default err(e): panic("lookup 127.0.0.1: ${e.message()}")
+	assert(v4.len() == 1 and v4[0] == "127.0.0.1", "IPv4 literal resolves to itself")
+	let v6 = lookup_host("::1"):
+		default err(e): panic("lookup ::1: ${e.message()}")
+	assert(v6.len() == 1 and v6[0] == "::1", "IPv6 literal resolves to itself")
+	let local = lookup_host("localhost"):
+		default err(e): panic("lookup localhost: ${e.message()}")
+	assert(
+		local.contains("127.0.0.1") or local.contains("::1"),
+		"localhost resolves to a loopback address",
+	)
+	for(i in 0..local.len()):
+		for(j in i + 1..local.len()): assert(local[i] != local[j], "lookup_host removes duplicates")
+	assert(lookup_host("").is_err(), "empty host")
+	assert(lookup_host("local\0host").is_err(), "NUL in host")
 }

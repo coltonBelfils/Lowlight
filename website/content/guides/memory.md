@@ -27,14 +27,14 @@ define Node struct [
 	edges: [ref[Node]],
 ]
 
-bind link = fn(from: ref[Node], to: ref[Node]): from.edges.push(to)
+bind link = fn(from: &ref[Node], to: ref[Node]): from.edges.push(to)
 
 bind main = fn(): {
 	let arena = Arena.new()
 	let a = arena.alloc(Node[name: "a", edges: []])
 	let b = arena.alloc(Node[name: "b", edges: []])
-	link(a, b)
-	link(b, a)              // a cycle: fine in an arena
+	link(&a, b)
+	link(&b, a)              // a cycle: fine in an arena
 	for(n in a.edges): println("${a.name} -> ${n.name}")
 	for(n in b.edges): println("${b.name} -> ${n.name}")
 }
@@ -49,16 +49,18 @@ When the arena is destroyed (or `reset()`), every value in it is destroyed, in r
 
 ### How references stay valid
 
-A `ref[T]` must never outlive its arena. The compiler guarantees it with three rules:
+A `ref[T]` must never outlive its arena. `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, and the compiler enforces three rules for every such **anchor**:
 
-1. Allocating from an arena **pins** it for the rest of that scope: it can't be reset, reassigned, or moved while references from that scope might exist.
-2. A `ref[T]` can't leave the scope of its arena: it can't be returned or stored in a longer-lived value.
-3. A function that receives the arena as `&Arena` may return references allocated from it, because the caller owns the arena:
+1. Allocating from an arena **pins** it until the end of that block: it can't be reset, reassigned, or moved while references from that block might exist.
+2. A `ref[T]` can't leave the block its arena is pinned in: it can't be returned or stored in a longer-lived value.
+3. A function that takes the arena as a `pin &Arena` parameter may return references allocated from it as a `scoped` result, because the caller owns the arena and keeps it pinned:
 
 ```lowlight fragment
-bind Node.make = fn(arena: &Arena, name: string) ref[Node]:
+bind Node.make = fn(arena: pin &Arena, name: string) scoped ref[Node]:
 	arena.alloc(Node[name: name.copy(), edges: []])
 ```
+
+Your own types can use the same rules: any method declared `fn(pin &self, ...) scoped T` makes its type an anchor in the same way.
 
 Use nested blocks to delimit phases. After the block that allocated, the arena is unpinned and can be reset for the next phase.
 

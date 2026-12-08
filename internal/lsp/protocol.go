@@ -56,6 +56,7 @@ const (
 	ErrCodeInvalidParams  = -32602
 	ErrCodeInternalError  = -32603
 	ErrCodeRequestFailed  = -32803
+	ErrCodeRequestCancelled = -32800
 )
 
 // -----------------------------------------------------------------------------
@@ -572,6 +573,7 @@ type InlayHint struct {
 	Kind         InlayHintKind `json:"kind,omitempty"`
 	PaddingLeft  bool          `json:"paddingLeft,omitempty"`
 	PaddingRight bool          `json:"paddingRight,omitempty"`
+	Tooltip      string        `json:"tooltip,omitempty"`
 }
 
 type RenameParams struct {
@@ -583,6 +585,19 @@ type RenameParams struct {
 type PrepareRenameParams struct {
 	TextDocument TextDocumentIdentifier `json:"textDocument"`
 	Position     Position               `json:"position"`
+}
+
+// ExpandDocumentParams requests expanded Lowlight source for a buffer (and optional cursor position).
+type ExpandDocumentParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Position     *Position              `json:"position,omitempty"`
+}
+
+// ExpandDocumentResult carries expanded Lowlight source from `lowlight/expandDocument`.
+type ExpandDocumentResult struct {
+	URI    string `json:"uri"`
+	Target string `json:"target"`
+	Text   string `json:"text"`
 }
 
 // -----------------------------------------------------------------------------
@@ -603,8 +618,12 @@ func URIToPath(uri string) string {
 		return filepath.Clean(raw)
 	}
 	p := u.Path
-	if unescaped, err2 := url.PathUnescape(p); err2 == nil {
-		p = unescaped
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		if runtime.GOOS == "windows" {
+			p = `\\` + u.Host + filepath.FromSlash(p)
+			return filepath.Clean(p)
+		}
+		p = "//" + u.Host + p
 	}
 	// Handle Windows `/c:/foo` -> `c:\foo`
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
@@ -840,6 +859,12 @@ func OffsetToLSP(src string, offset int) Position {
 		i += sz
 	}
 	return Position{Line: line, Character: utf16Col}
+}
+
+// LogMessageParams represents LSP `window/logMessage` notification parameters.
+type LogMessageParams struct {
+	Type    int    `json:"type"`
+	Message string `json:"message"`
 }
 
 func utf16Len(s string) int {

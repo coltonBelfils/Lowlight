@@ -11,9 +11,21 @@ define Handle[T] struct [
 	generation: int,
 ]
 
-// Reports whether `self` and `other` point to the same slot index and generation.
-bind Handle[T].equals = fn(self, other: Handle[T]) bool:
+// Reports whether `self` and `other` point to the same slot index and generation (satisfies [`Equatable`]).
+const Handle[T].eq = fn(self, other: Handle[T]) bool:
 	self.index == other.index and self.generation == other.generation
+
+// Computes a deterministic 64-bit hash for `self` (satisfies [`Hashable`]).
+const Handle[T].hash = fn(self) u64:
+	(self.index.hash() * u64(0x9e3779b97f4a7c15)) ^ self.generation.hash()
+
+// Formats this handle as `"Handle(<index>:<generation>)"` (satisfies [`Printable`]).
+const Handle[T].to_string = fn(self) string:
+	"Handle(${self.index}:${self.generation})"
+
+// Reports whether `self` and `other` point to the same slot index and generation.
+// Prefer `==` or [`Handle.eq`].
+bind Handle[T].equals = fn(self, other: Handle[T]) bool: self.eq(other)
 
 define _PoolSlot[T] struct [
 	value?: ?T,
@@ -52,7 +64,10 @@ bind Pool[T].len = fn(self) int: self._live_count
 bind Pool[T].is_empty = fn(self) bool: self._live_count == 0
 
 // Returns the total number of slots allocated by the pool (live plus free).
-bind Pool[T].capacity = fn(self) int: self._slots.len()
+bind Pool[T].cap = fn(self) int: self._slots.len()
+
+// Alias for [`Pool.cap`].
+bind Pool[T].capacity = fn(self) int: self.cap()
 
 // Inserts `val` into the pool (reusing a freed slot when available) and returns its [`Handle`].
 //
@@ -94,6 +109,18 @@ bind Pool[T].get = fn(self, h: Handle[T]) ?T: {
 		func <- none
 	if(self._slots[h.index].value? as val): func <- val.copy()
 	func <- none
+}
+
+// Returns a copy of the value referenced by `h`, like [`Pool.get`], for a handle known to be live.
+//
+// # Panics
+// If `h` is out of bounds or stale (attributed to the caller).
+@track_caller
+bind Pool[T].must_get = fn(self, h: Handle[T]) T: {
+	if(self.has(h)): {
+		if(self._slots[h.index].value? as val): func <- val.copy()
+	}
+	panic("Pool.must_get: handle ${h.index} is out of bounds or stale")
 }
 
 // Invokes `reader` with the live value referenced by `h` without copying it, returning `none` if `h` is stale.
@@ -279,6 +306,7 @@ bind test_pool_alloc_and_get = fn(): {
 	assert(v1? == "first", "v1 matches")
 	let v2? = pool.get(h2)
 	assert(v2? == "second", "v2 matches")
+	assert(pool.must_get(h2) == "second", "must_get returns the live value")
 
 	assert(pool.set(h1, "first_updated"), "set succeeds")
 	let v1_up? = pool.get(h1)
@@ -539,4 +567,21 @@ bind test_pool_non_copyable_resource = fn(): {
 	pool.clear()
 	assert(pool.is_empty(), "clear empties non-copyable pool")
 	assert(not pool.has(h2) and not pool.has(h3), "clear invalidates remaining handles")
+}
+
+@test("Handle Equatable/Hashable/Printable and Pool.cap align with capacity")
+bind test_pool_handle_traits_and_cap = fn(): {
+	let p = Pool[int].new()
+	assert(p.cap() == 0 and p.capacity() == 0, "initial cap == capacity == 0")
+	let h1 = p.alloc(10)
+	let h2 = p.alloc(20)
+	assert(p.cap() == 2 and p.cap() == p.capacity(), "cap matches allocated slots")
+	assert(h1 == h1 and h1 != h2, "Handle Equatable == and !=")
+	assert(h1.hash() != h2.hash() or h1 != h2, "distinct handles hash well")
+	assert("$h1" == "Handle(0:1)", "Handle Printable interpolation")
+
+	let seen = #[h1, h2]
+	assert(seen.len() == 2 and seen.has(h1) and seen.has(h2), "Handle usable in Set")
+	let labels = #[h1: "first", h2: "second"]
+	assert(labels[h1] == "first" and labels[h2] == "second", "Handle usable as Map key")
 }

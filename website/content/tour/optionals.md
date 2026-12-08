@@ -59,8 +59,8 @@ bind main = fn(): {
 ```lowlight
 bind main = fn(): {
 	let ages = #["ada": 36, "grace": 45]
-	if(ages["grace"] as a): println("grace is $a")
-	if(ages["linus"] as a): println("linus is $a")
+	if(ages.get("grace") as a): println("grace is $a")
+	if(ages.get("linus") as a): println("linus is $a")
 	else: println("no linus")
 }
 ```

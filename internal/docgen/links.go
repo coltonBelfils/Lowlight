@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -43,19 +44,24 @@ const (
 
 // SymbolEntry describes one indexed module, declaration, method, field, or variant.
 type SymbolEntry struct {
-	Name       string
-	FullName   string // e.g., "List.push", "Error", or module slug name "std/fs"
-	Kind       ItemKind
-	ModuleSlug string
-	ModuleName string // e.g., "std/fs" or "fs"
-	Signature  string
-	Doc        string
-	FilePath   string
-	Line       int
-	Col        int
-	HTMLHref   string // relative HTML href inside output root, e.g., "std_core_list.html#List.push"
-	Anchor     string // anchor ID on module page, e.g., "List.push"
-	SearchDesc string // short 1-line summary
+	Name           string
+	FullName       string // e.g., "List.push", "Error", or module slug name "std/fs"
+	Kind           ItemKind
+	ModuleSlug     string
+	ModuleName     string // e.g., "std/fs" or "fs"
+	Signature      string
+	Doc            string
+	FilePath       string
+	Line           int
+	Col            int
+	HTMLHref       string // relative HTML href inside output root, e.g., "std_core_list.html#List.push"
+	Anchor         string // anchor ID on module page, e.g., "List.push"
+	SearchDesc     string // short 1-line summary
+	IsConst        bool
+	ComptimeOnly   bool
+	ConstVal       string // formatted evaluated value for top-level `const` bindings, if available
+	ConstFail      bool   // true when a `const` generic fn/method downgraded to runtime `bind`
+	ConstDowngrade string // concise reason when ConstFail is true
 }
 
 // BrokenLink records an unresolved `[`Symbol`]` reference when running `--check-links`.
@@ -160,11 +166,12 @@ func hasOddBackticksBeforeOnLine(s string, pos int) bool {
 
 // SymbolIndex indexes all modules, declarations, methods, fields, and variants for link resolution and search.
 type SymbolIndex struct {
-	RootDir    string
-	Modules    map[string]*SymbolEntry // module absPath -> module entry
-	ByName     map[string][]*SymbolEntry
-	ModAliases map[string]*SymbolEntry // "std/fs", "fs", "std/core/list", "list" -> module entry
-	ModFiles   map[string]*ast.File    // module absPath -> AST file
+	RootDir     string
+	Modules     map[string]*SymbolEntry // module absPath -> module entry
+	ByName      map[string][]*SymbolEntry
+	ModAliases  map[string]*SymbolEntry // "std/fs", "fs", "std/core/list", "list" -> module entry
+	ModFiles    map[string]*ast.File    // module absPath -> AST file
+	ActiveDecls map[string][]ast.Decl   // checked module absPath -> active declarations
 }
 
 var builtinUniverseTargets = map[string]string{
@@ -174,8 +181,9 @@ var builtinUniverseTargets = map[string]string{
 	"u32": "Unsigned 32-bit integer", "u64": "Unsigned 64-bit integer",
 	"float": "Double-precision float (f64)", "f32": "Single-precision float", "f64": "Double-precision float",
 	"bool": "Boolean type", "char": "Unicode scalar value", "string": "UTF-8 owned string",
-	"void": "Unit void type", "none": "Empty optional value",
-	"ptr": "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]",
+	"void": "Unit void type", "never": "Bottom uninhabited type", "none": "Empty optional value",
+	"compile_error": "Compile-time fatal error intrinsic",
+	"ptr":           "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]",
 	"println": "Built-in print with newline", "print": "Built-in print",
 	"eprintln": "Built-in stderr print with newline", "eprint": "Built-in stderr print",
 	"panic": "Unrecoverable abort", "assert": "Runtime assertion",
@@ -183,32 +191,70 @@ var builtinUniverseTargets = map[string]string{
 	"alloc": "Unsafe raw allocation", "free": "Unsafe deallocation",
 	"sizeof": "Type size in bytes", "alignof": "Type alignment in bytes",
 	"caller_file": "Track-caller file path", "caller_line": "Track-caller line number",
-	"caller_col": "Track-caller column number", "exit": "Process exit",
+	"caller_col": "Track-caller column number", "caller_location": "Track-caller file:line:col location",
+	"exit":      "Process exit",
+	"Printable": "Built-in string formatting interface", "Copyable": "Built-in deep copy interface",
+	"Drop": "Built-in destructor interface", "Equatable": "Built-in equality interface",
+	"Hashable": "Built-in hashing interface", "Comparable": "Built-in ordering interface",
+	"Addable": "Built-in addition interface", "AddAssignable": "Built-in add-assign interface",
+	"Indexable":    "Built-in indexing interface",
+	"type.size_of": "Compile-time byte size intrinsic", "type.align_of": "Compile-time byte alignment intrinsic",
+	"type.is_plain": "Compile-time plain-type predicate intrinsic",
+	"comp.TARGET":   "Compile-time target descriptor", "comp.Target": "Compile-time target struct",
+	"comp.TargetOs": "Compile-time OS enum", "comp.TargetArch": "Compile-time CPU architecture enum",
+	"comp.Endian": "Compile-time endianness enum", "comp.TypeKind": "Compile-time type kind enum",
+	"comp.AttrInfo": "Compile-time attribute descriptor", "comp.FieldInfo": "Compile-time struct field descriptor",
+	"comp.VariantInfo": "Compile-time enum variant descriptor", "comp.ElemInfo": "Compile-time element descriptor",
+	"comp.DistinctInfo": "Compile-time distinct type descriptor",
+	"comp.type_name":    "Compile-time type name intrinsic", "comp.kind_of": "Compile-time type kind intrinsic",
+	"comp.fields_of": "Compile-time struct fields intrinsic", "comp.variants_of": "Compile-time enum variants intrinsic",
+	"comp.elems_of":      "Compile-time sequence element descriptors intrinsic",
+	"comp.underlying_of": "Compile-time distinct underlying descriptor intrinsic",
+	"comp.attrs_of":      "Compile-time attribute reflection intrinsic", "comp.implements": "Compile-time interface satisfaction predicate",
+	"comp.compile_error": "Compile-time fatal error intrinsic", "comp.log": "Compile-time diagnostic note intrinsic",
+	"comp.embed_str": "Compile-time UTF-8 file embedding intrinsic", "comp.embed_bytes": "Compile-time binary file embedding intrinsic",
 }
 
 // BuildSymbolIndex collects all declarations and doc comments from parsed/analyzed modules.
 func BuildSymbolIndex(rootDir string, prog *sema.CheckedProgram, modPaths []string, overlays map[string]string) *SymbolIndex {
 	idx := &SymbolIndex{
-		RootDir:    rootDir,
-		Modules:    make(map[string]*SymbolEntry),
-		ByName:     make(map[string][]*SymbolEntry),
-		ModAliases: make(map[string]*SymbolEntry),
-		ModFiles:   make(map[string]*ast.File),
+		RootDir:     rootDir,
+		Modules:     make(map[string]*SymbolEntry),
+		ByName:      make(map[string][]*SymbolEntry),
+		ModAliases:  make(map[string]*SymbolEntry),
+		ModFiles:    make(map[string]*ast.File),
+		ActiveDecls: make(map[string][]ast.Decl),
+	}
+
+	funcBySpan := make(map[diag.Span]*sema.FuncInstance)
+	if prog != nil {
+		for _, fi := range prog.Funcs {
+			if fi == nil || fi.DeclSpan.Start.File == "" {
+				continue
+			}
+			// Prefer a downgraded instance if any instantiation failed constness so docs report it.
+			if prev, exists := funcBySpan[fi.DeclSpan]; !exists || (prev.ConstFail == nil && fi.ConstFail != nil) {
+				funcBySpan[fi.DeclSpan] = fi
+			}
+		}
 	}
 
 	seenPaths := make(map[string]bool)
-	addMod := func(absPath string, astFile *ast.File, src string) {
+	addMod := func(absPath string, astFile *ast.File, activeDecls []ast.Decl, hasChecked bool, semMod *sema.Module, src string) {
 		if absPath == "" || seenPaths[absPath] || astFile == nil {
 			return
 		}
 		seenPaths[absPath] = true
-		idx.indexASTFile(absPath, astFile, src)
+		if hasChecked {
+			idx.ActiveDecls[absPath] = activeDecls
+		}
+		idx.indexASTFile(absPath, astFile, activeDecls, hasChecked, semMod, funcBySpan, src)
 	}
 
 	if prog != nil {
 		for _, m := range prog.Modules {
 			if m != nil {
-				addMod(m.Path, m.File, overlays[m.Path])
+				addMod(m.Path, m.File, m.ActiveDecls(), true, m, overlays[m.Path])
 			}
 		}
 	}
@@ -227,7 +273,11 @@ func BuildSymbolIndex(rootDir string, prog *sema.CheckedProgram, modPaths []stri
 			continue
 		}
 		af, _ := parser.ParseFileWithComments(abs, src, rep)
-		addMod(abs, af, src)
+		var decls []ast.Decl
+		if af != nil {
+			decls = af.Decls
+		}
+		addMod(abs, af, decls, false, nil, src)
 	}
 	return idx
 }
@@ -264,7 +314,7 @@ func (idx *SymbolIndex) addEntry(e *SymbolEntry) {
 	}
 }
 
-func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
+func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, activeDecls []ast.Decl, hasChecked bool, semMod *sema.Module, funcBySpan map[diag.Span]*sema.FuncInstance, src string) {
 	modName := ModuleDisplayName(idx.RootDir, absPath)
 	slug := ModuleSlug(idx.RootDir, absPath)
 	htmlPage := slug + ".html"
@@ -290,8 +340,52 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 	if _, exists := idx.ModAliases[base]; !exists {
 		idx.ModAliases[base] = modEntry
 	}
+	// Register package-level alias for multi-file packages (e.g. "std/core" and "core" for std/core/list.ll,
+	// "std/collections" and "collections" for std/collections/deque.ll).
+	if slash := strings.LastIndexByte(modName, '/'); slash > 0 {
+		pkgDir := modName[:slash]
+		pkgBase := filepath.Base(pkgDir)
+		pkgSlug := strings.ReplaceAll(pkgDir, "/", "_")
+		pkgEntry := &SymbolEntry{
+			Name:       pkgBase,
+			FullName:   pkgDir,
+			Kind:       KindModule,
+			ModuleSlug: pkgSlug,
+			ModuleName: pkgDir,
+			Doc:        f.Doc,
+			FilePath:   absPath,
+			Line:       1,
+			Col:        1,
+			HTMLHref:   htmlPage,
+			SearchDesc: firstSentence(f.Doc),
+		}
+		if _, exists := idx.ModAliases[pkgDir]; !exists {
+			idx.ModAliases[pkgDir] = pkgEntry
+		}
+		if _, exists := idx.ModAliases[pkgBase]; !exists {
+			idx.ModAliases[pkgBase] = pkgEntry
+		}
+	}
 
-	for _, d := range f.Decls {
+	seenSyms := make(map[string]bool)
+	if hasChecked {
+		idx.indexDecls(activeDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
+		return
+	}
+	idx.indexDecls(f.Decls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
+}
+
+func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug, htmlPage string, semMod *sema.Module, funcBySpan map[diag.Span]*sema.FuncInstance, seenSyms map[string]bool) {
+	addUnique := func(e *SymbolEntry) bool {
+		key := string(e.Kind) + ":" + e.FullName
+		if seenSyms[key] {
+			return false
+		}
+		seenSyms[key] = true
+		idx.addEntry(e)
+		return true
+	}
+	for _, d := range decls {
 		switch v := d.(type) {
 		case *ast.StructDecl:
 			if isPrivateOrTestOnly(v.Name, v.Attributes) {
@@ -299,27 +393,28 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 			}
 			sig := formatStructHeader(v)
 			anchor := v.Name
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   v.Name,
-				Kind:       KindStruct,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  sig,
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + anchor,
-				Anchor:     anchor,
-				SearchDesc: firstSentence(v.Doc),
+			addUnique(&SymbolEntry{
+				Name:         v.Name,
+				FullName:     v.Name,
+				Kind:         KindStruct,
+				ModuleSlug:   slug,
+				ModuleName:   modName,
+				Signature:    sig,
+				Doc:          v.Doc,
+				FilePath:     absPath,
+				Line:         v.Span.Start.Line,
+				Col:          v.Span.Start.Col,
+				HTMLHref:     htmlPage + "#" + anchor,
+				Anchor:       anchor,
+				SearchDesc:   firstSentence(v.Doc),
+				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
 			})
 			for _, fld := range v.Fields {
 				if strings.HasPrefix(fld.Name, "_") {
 					continue
 				}
 				fAnchor := v.Name + "." + fld.Name
-				idx.addEntry(&SymbolEntry{
+				addUnique(&SymbolEntry{
 					Name:       fld.Name,
 					FullName:   v.Name + "." + fld.Name,
 					Kind:       KindField,
@@ -342,20 +437,21 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 			}
 			sig := formatEnumHeader(v)
 			anchor := v.Name
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   v.Name,
-				Kind:       KindEnum,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  sig,
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + anchor,
-				Anchor:     anchor,
-				SearchDesc: firstSentence(v.Doc),
+			addUnique(&SymbolEntry{
+				Name:         v.Name,
+				FullName:     v.Name,
+				Kind:         KindEnum,
+				ModuleSlug:   slug,
+				ModuleName:   modName,
+				Signature:    sig,
+				Doc:          v.Doc,
+				FilePath:     absPath,
+				Line:         v.Span.Start.Line,
+				Col:          v.Span.Start.Col,
+				HTMLHref:     htmlPage + "#" + anchor,
+				Anchor:       anchor,
+				SearchDesc:   firstSentence(v.Doc),
+				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
 			})
 			for _, ev := range v.Variants {
 				vAnchor := v.Name + "." + ev.Name
@@ -363,7 +459,7 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 				if ev.PayloadType != nil {
 					vSig = fmt.Sprintf("%s: %s", ev.Name, formatTypeStr(ev.PayloadType))
 				}
-				idx.addEntry(&SymbolEntry{
+				addUnique(&SymbolEntry{
 					Name:       ev.Name,
 					FullName:   v.Name + "." + ev.Name,
 					Kind:       KindVariant,
@@ -386,24 +482,25 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 			}
 			sig := formatInterfaceHeader(v)
 			anchor := v.Name
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   v.Name,
-				Kind:       KindInterface,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  sig,
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + anchor,
-				Anchor:     anchor,
-				SearchDesc: firstSentence(v.Doc),
+			addUnique(&SymbolEntry{
+				Name:         v.Name,
+				FullName:     v.Name,
+				Kind:         KindInterface,
+				ModuleSlug:   slug,
+				ModuleName:   modName,
+				Signature:    sig,
+				Doc:          v.Doc,
+				FilePath:     absPath,
+				Line:         v.Span.Start.Line,
+				Col:          v.Span.Start.Col,
+				HTMLHref:     htmlPage + "#" + anchor,
+				Anchor:       anchor,
+				SearchDesc:   firstSentence(v.Doc),
+				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
 			})
 			for _, m := range v.Methods {
 				mAnchor := v.Name + "." + m.Name
-				idx.addEntry(&SymbolEntry{
+				addUnique(&SymbolEntry{
 					Name:       m.Name,
 					FullName:   v.Name + "." + m.Name,
 					Kind:       KindInterfaceMethod,
@@ -425,20 +522,21 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 				continue
 			}
 			anchor := v.Name
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   v.Name,
-				Kind:       KindDistinct,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  fmt.Sprintf("define %s %s", v.Name, formatTypeStr(v.Base)),
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + anchor,
-				Anchor:     anchor,
-				SearchDesc: firstSentence(v.Doc),
+			addUnique(&SymbolEntry{
+				Name:         v.Name,
+				FullName:     v.Name,
+				Kind:         KindDistinct,
+				ModuleSlug:   slug,
+				ModuleName:   modName,
+				Signature:    fmt.Sprintf("define %s %s", v.Name, formatTypeStr(v.Base)),
+				Doc:          v.Doc,
+				FilePath:     absPath,
+				Line:         v.Span.Start.Line,
+				Col:          v.Span.Start.Col,
+				HTMLHref:     htmlPage + "#" + anchor,
+				Anchor:       anchor,
+				SearchDesc:   firstSentence(v.Doc),
+				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
 			})
 
 		case *ast.ExternFnDecl:
@@ -450,7 +548,7 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 				continue
 			}
 			anchor := localName
-			idx.addEntry(&SymbolEntry{
+			addUnique(&SymbolEntry{
 				Name:       localName,
 				FullName:   localName,
 				Kind:       KindExtern,
@@ -471,24 +569,34 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 				continue
 			}
 			fullName := v.RecvType + "." + v.Name
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   fullName,
-				Kind:       KindMethod,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  formatMethodSig(v),
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + fullName,
-				Anchor:     fullName,
-				SearchDesc: firstSentence(v.Doc),
+			constFail := false
+			constDowngrade := ""
+			if fi := funcBySpan[v.Span]; fi != nil && !fi.IsConst && fi.ConstFail != nil {
+				constFail = true
+				constDowngrade = fi.ConstFail.Message
+			}
+			addUnique(&SymbolEntry{
+				Name:           v.Name,
+				FullName:       fullName,
+				Kind:           KindMethod,
+				ModuleSlug:     slug,
+				ModuleName:     modName,
+				Signature:      formatMethodSig(v),
+				Doc:            v.Doc,
+				FilePath:       absPath,
+				Line:           v.Span.Start.Line,
+				Col:            v.Span.Start.Col,
+				HTMLHref:       htmlPage + "#" + fullName,
+				Anchor:         fullName,
+				SearchDesc:     firstSentence(v.Doc),
+				IsConst:        v.IsConst,
+				ComptimeOnly:   ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				ConstFail:      constFail,
+				ConstDowngrade: constDowngrade,
 			})
 
 		case *ast.VarDecl:
-			if !v.IsBind || isPrivateOrTestOnly(v.Name, v.Attributes) {
+			if (!v.IsBind && !v.IsConst) || isPrivateOrTestOnly(v.Name, v.Attributes) {
 				continue
 			}
 			kind := KindConst
@@ -496,21 +604,47 @@ func (idx *SymbolIndex) indexASTFile(absPath string, f *ast.File, src string) {
 			if _, isFn := v.Value.(*ast.FuncLit); isFn {
 				kind = KindFunc
 			}
-			idx.addEntry(&SymbolEntry{
-				Name:       v.Name,
-				FullName:   v.Name,
-				Kind:       kind,
-				ModuleSlug: slug,
-				ModuleName: modName,
-				Signature:  sig,
-				Doc:        v.Doc,
-				FilePath:   absPath,
-				Line:       v.Span.Start.Line,
-				Col:        v.Span.Start.Col,
-				HTMLHref:   htmlPage + "#" + v.Name,
-				Anchor:     v.Name,
-				SearchDesc: firstSentence(v.Doc),
+			constVal := ""
+			constFail := false
+			constDowngrade := ""
+			if kind == KindConst && v.IsConst && semMod != nil {
+				if sym := semMod.Symbols[v.Name]; sym != nil && sym.ConstVal != nil {
+					constVal = sema.FormatComptimeValPreview(sym.ConstVal, 120)
+				}
+			}
+			if kind == KindFunc {
+				if fi := funcBySpan[v.Span]; fi != nil && !fi.IsConst && fi.ConstFail != nil {
+					constFail = true
+					constDowngrade = fi.ConstFail.Message
+				}
+			}
+			addUnique(&SymbolEntry{
+				Name:           v.Name,
+				FullName:       v.Name,
+				Kind:           kind,
+				ModuleSlug:     slug,
+				ModuleName:     modName,
+				Signature:      sig,
+				Doc:            v.Doc,
+				FilePath:       absPath,
+				Line:           v.Span.Start.Line,
+				Col:            v.Span.Start.Col,
+				HTMLHref:       htmlPage + "#" + v.Name,
+				Anchor:         v.Name,
+				SearchDesc:     firstSentence(v.Doc),
+				IsConst:        v.IsConst,
+				ComptimeOnly:   ast.FindAttribute(v.Attributes, "comptime_only") != nil,
+				ConstVal:       constVal,
+				ConstFail:      constFail,
+				ConstDowngrade: constDowngrade,
 			})
+
+		case *ast.TopComptimeIfDecl:
+			idx.indexDecls(v.ThenDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
+			if v.ElseIf != nil {
+				idx.indexDecls([]ast.Decl{v.ElseIf}, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
+			}
+			idx.indexDecls(v.ElseDecls, absPath, src, modName, slug, htmlPage, semMod, funcBySpan, seenSyms)
 		}
 	}
 }
@@ -578,7 +712,7 @@ func (idx *SymbolIndex) ResolveLink(target, currentModPath, currentType string) 
 
 func (idx *SymbolIndex) findInModule(modName, fullName string) *SymbolEntry {
 	for _, e := range idx.ByName[fullName] {
-		if e.ModuleName == modName && e.FullName == fullName {
+		if (e.ModuleName == modName || strings.HasPrefix(e.ModuleName, modName+"/")) && e.FullName == fullName {
 			return e
 		}
 	}
@@ -645,11 +779,20 @@ func firstSentence(doc string) string {
 		}
 		lines = append(lines, t)
 	}
-	s := strings.Join(lines, " ")
-	if len(s) > 160 {
-		return s[:157] + "..."
+	return TruncateSummary(strings.Join(lines, " "), 160)
+}
+
+// TruncateSummary shortens s to at most max bytes, ending in "..." when it cuts, without
+// splitting a UTF-8 character.
+func TruncateSummary(s string, max int) string {
+	if len(s) <= max {
+		return s
 	}
-	return s
+	cut := max - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // SortedEntries returns all indexed entries in deterministic module + line order.
@@ -693,7 +836,9 @@ func formatTypeParams(tps []ast.TypeParam) string {
 	}
 	parts := make([]string, len(tps))
 	for i, tp := range tps {
-		if len(tp.Bounds) > 0 {
+		if tp.IsConst && tp.ConstType != nil {
+			parts[i] = tp.Name + ": const " + formatTypeStr(tp.ConstType)
+		} else if len(tp.Bounds) > 0 {
 			parts[i] = tp.Name + ": " + strings.Join(tp.Bounds, " + ")
 		} else {
 			parts[i] = tp.Name
@@ -726,10 +871,16 @@ func formatTypeStr(t ast.TypeExpr) string {
 		return "&" + formatTypeStr(v.Elem)
 	case *ast.OwnType:
 		return "own " + formatTypeStr(v.Elem)
+	case *ast.PinType:
+		return "pin " + formatTypeStr(v.Elem)
+	case *ast.ScopedType:
+		return "scoped " + formatTypeStr(v.Elem)
 	case *ast.VectorType:
 		return "[" + formatTypeStr(v.Elem) + "]"
 	case *ast.StackArrayType:
-		return "[N: " + formatTypeStr(v.Elem) + "]"
+		return "[" + formatConstExprStr(v.Size) + ": " + formatTypeStr(v.Elem) + "]"
+	case *ast.ConstArgType:
+		return formatConstExprStr(v.Expr)
 	case *ast.SetType:
 		return "#[" + formatTypeStr(v.Elem) + "]"
 	case *ast.MapType:
@@ -764,6 +915,44 @@ func formatTypeStr(t ast.TypeExpr) string {
 	return ""
 }
 
+func formatConstExprStr(e ast.Expr) string {
+	if e == nil {
+		return "_"
+	}
+	switch v := e.(type) {
+	case *ast.IntLit:
+		return v.Raw
+	case *ast.FloatLit:
+		return v.Raw
+	case *ast.BoolLit:
+		if v.Val {
+			return "true"
+		}
+		return "false"
+	case *ast.CharLit:
+		return fmt.Sprintf("%q", v.Val)
+	case *ast.StringLit:
+		return fmt.Sprintf("%q", v.Val)
+	case *ast.IdentExpr:
+		return v.Name
+	case *ast.MemberExpr:
+		if v.Base != nil {
+			return formatConstExprStr(v.Base) + "." + v.Member
+		}
+		return "." + v.Member
+	case *ast.UnaryExpr:
+		return v.Op.String() + formatConstExprStr(v.Operand)
+	case *ast.BinaryExpr:
+		return formatConstExprStr(v.Left) + " " + v.Op.String() + " " + formatConstExprStr(v.Right)
+	case *ast.ComptimeExpr:
+		return "comptime " + formatConstExprStr(v.Expr)
+	case *ast.CallExpr:
+		return formatConstExprStr(v.Callee) + "(...)"
+	default:
+		return "..."
+	}
+}
+
 func formatParamsStr(params []ast.Param) string {
 	parts := make([]string, len(params))
 	for i, p := range params {
@@ -781,7 +970,11 @@ func formatStructHeader(v *ast.StructDecl) string {
 	if v.Packed || ast.FindAttribute(v.Attributes, "packed") != nil {
 		packed = "packed "
 	}
-	return fmt.Sprintf("define %s%s%s struct", packed, v.Name, formatTypeParams(v.TypeParams))
+	scoped := ""
+	if v.Scoped {
+		scoped = " scoped"
+	}
+	return fmt.Sprintf("define %s%s%s%s struct", packed, v.Name, formatTypeParams(v.TypeParams), scoped)
 }
 
 func formatEnumHeader(v *ast.EnumDecl) string {
@@ -789,10 +982,14 @@ func formatEnumHeader(v *ast.EnumDecl) string {
 	if v.BaseType != nil {
 		base = " " + formatTypeStr(v.BaseType)
 	}
-	if v.IsResult {
-		return fmt.Sprintf("define %s%s result", v.Name, formatTypeParams(v.TypeParams))
+	scoped := ""
+	if v.Scoped {
+		scoped = " scoped"
 	}
-	return fmt.Sprintf("define %s%s enum%s", v.Name, formatTypeParams(v.TypeParams), base)
+	if v.IsResult {
+		return fmt.Sprintf("define %s%s%s result", v.Name, formatTypeParams(v.TypeParams), scoped)
+	}
+	return fmt.Sprintf("define %s%s%s enum%s", v.Name, formatTypeParams(v.TypeParams), scoped, base)
 }
 
 func formatInterfaceHeader(v *ast.InterfaceDecl) string {
@@ -838,6 +1035,24 @@ func formatInterfaceMethodSig(m ast.InterfaceMethod) string {
 	return fmt.Sprintf("%s: fn(%s)%s", m.Name, strings.Join(parts, ", "), ret)
 }
 
+func comptimeAttrPrefix(attrs []ast.Attribute) string {
+	var parts []string
+	if ast.FindAttribute(attrs, "comptime_only") != nil {
+		parts = append(parts, "@comptime_only")
+	}
+	if a := ast.FindAttribute(attrs, "comptime_limit"); a != nil {
+		if len(a.Args) > 0 {
+			parts = append(parts, fmt.Sprintf("@comptime_limit(%s)", strings.Join(a.Args, ", ")))
+		} else {
+			parts = append(parts, "@comptime_limit")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " ") + " "
+}
+
 func formatMethodSig(v *ast.MethodDecl) string {
 	var parts []string
 	if r := formatMethodReceiver(v.RecvMode, v.RecvExplicitTy); r != "" {
@@ -854,7 +1069,11 @@ func formatMethodSig(v *ast.MethodDecl) string {
 	if v.Ret != nil {
 		ret = " " + formatTypeStr(v.Ret)
 	}
-	return fmt.Sprintf("bind %s%s.%s%s = fn(%s)%s", v.RecvType, recvTParams, v.Name, formatTypeParams(v.TypeParams), strings.Join(parts, ", "), ret)
+	kw := "bind"
+	if v.IsConst {
+		kw = "const"
+	}
+	return fmt.Sprintf("%s%s %s%s.%s%s = fn(%s)%s", comptimeAttrPrefix(v.Attributes), kw, v.RecvType, recvTParams, v.Name, formatTypeParams(v.TypeParams), strings.Join(parts, ", "), ret)
 }
 
 func formatExternSig(v *ast.ExternFnDecl) string {
@@ -870,24 +1089,31 @@ func formatExternSig(v *ast.ExternFnDecl) string {
 }
 
 func formatVarDeclSig(v *ast.VarDecl, src string) string {
+	kw := "bind"
+	if v.IsConst {
+		kw = "const"
+	}
+	attrPrefix := comptimeAttrPrefix(v.Attributes)
 	if fl, isFn := v.Value.(*ast.FuncLit); isFn {
 		ret := ""
 		if fl.Ret != nil {
 			ret = " " + formatTypeStr(fl.Ret)
 		}
-		return fmt.Sprintf("bind %s%s = fn%s%s", v.Name, formatTypeParams(v.TypeParams), formatParamsStr(fl.Params), ret)
+		return fmt.Sprintf("%s%s %s%s = fn%s%s", attrPrefix, kw, v.Name, formatTypeParams(v.TypeParams), formatParamsStr(fl.Params), ret)
 	}
 	ty := ""
 	if v.Type != nil {
 		ty = ": " + formatTypeStr(v.Type)
 	}
 	valSnippet := ""
-	sp := v.Value.GetSpan()
-	if src != "" && sp.Start.Offset >= 0 && sp.End.Offset <= len(src) && sp.Start.Offset < sp.End.Offset {
-		raw := strings.TrimSpace(src[sp.Start.Offset:sp.End.Offset])
-		if !strings.ContainsRune(raw, '\n') && len(raw) <= 60 {
-			valSnippet = " = " + raw
+	if v.Value != nil {
+		sp := v.Value.GetSpan()
+		if src != "" && sp.Start.Offset >= 0 && sp.End.Offset <= len(src) && sp.Start.Offset < sp.End.Offset {
+			raw := strings.TrimSpace(src[sp.Start.Offset:sp.End.Offset])
+			if !strings.ContainsRune(raw, '\n') && len(raw) <= 60 {
+				valSnippet = " = " + raw
+			}
 		}
 	}
-	return fmt.Sprintf("bind %s%s%s", v.Name, ty, valSnippet)
+	return fmt.Sprintf("%s%s %s%s%s", attrPrefix, kw, v.Name, ty, valSnippet)
 }

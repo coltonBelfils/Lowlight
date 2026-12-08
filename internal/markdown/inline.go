@@ -130,6 +130,9 @@ func parseDest(s string, i int) (dest, title string, end int, ok bool) {
 
 // findCloser finds a closing delimiter `delim` for emphasis opened just before s[from].
 func findCloser(s string, from int, delim string) int {
+	for from < len(s) && s[from] == delim[0] {
+		from++
+	}
 	for j := from; j+len(delim) <= len(s); j++ {
 		switch s[j] {
 		case '\\':
@@ -152,7 +155,10 @@ func findCloser(s string, from int, delim string) int {
 		after := j + len(delim)
 		// A single-char delimiter must not be part of a longer run.
 		if len(delim) == 1 && after < len(s) && s[after] == delim[0] {
-			j++
+			for after < len(s) && s[after] == delim[0] {
+				after++
+			}
+			j = after - 1
 			continue
 		}
 		if delim[0] == '_' && after < len(s) && isAlnum(s[after]) {
@@ -164,10 +170,44 @@ func findCloser(s string, from int, delim string) int {
 }
 
 func (r *renderer) rewrite(dest string) string {
+	if !SafeURL(dest, false) {
+		return "#"
+	}
 	if r.opts.RewriteLink != nil {
-		return r.opts.RewriteLink(dest)
+		dest = r.opts.RewriteLink(dest)
+		if !SafeURL(dest, false) {
+			return "#"
+		}
 	}
 	return dest
+}
+
+// SafeURL reports whether dest may be used as a link or image destination: it refuses
+// script-running schemes such as `javascript:` and `vbscript:`, and `data:` URLs except
+// `data:image/...` when image is true (an image source cannot run script).
+func SafeURL(dest string, image bool) bool {
+	// Browsers ignore ASCII whitespace and control characters inside the scheme.
+	var b strings.Builder
+	for _, c := range dest {
+		if c > ' ' && c != 0x7f {
+			b.WriteRune(c)
+		}
+		if b.Len() > 16 {
+			break
+		}
+	}
+	d := strings.ToLower(b.String())
+	colon := strings.IndexByte(d, ':')
+	if colon < 0 || strings.ContainsAny(d[:colon], "/?#") {
+		return true // relative URL
+	}
+	switch d[:colon] {
+	case "javascript", "vbscript", "file":
+		return false
+	case "data":
+		return image && strings.HasPrefix(d, "data:image/") && !strings.HasPrefix(d, "data:image/svg")
+	}
+	return true
 }
 
 func unescapeBackslashes(s string) string {
@@ -222,7 +262,16 @@ func (r *renderer) inline(s string) string {
 			if close := matchBracket(s, i+1); close > 0 && close+1 < len(s) && s[close+1] == '(' {
 				if dest, title, end, ok := parseDest(s, close+1); ok {
 					alt := PlainText(r.inline(s[i+2 : close]))
-					sb.WriteString(`<img src="` + Escape(r.rewrite(unescapeBackslashes(dest))) + `" alt="` + Escape(alt) + `"`)
+					src := unescapeBackslashes(dest)
+					switch {
+					case !SafeURL(src, true):
+						src = "#"
+					case !SafeURL(src, false):
+						// A data:image/ source: fine for <img>, but rewrite would refuse it as a link.
+					default:
+						src = r.rewrite(src)
+					}
+					sb.WriteString(`<img src="` + Escape(src) + `" alt="` + Escape(alt) + `"`)
 					if title != "" {
 						sb.WriteString(` title="` + Escape(title) + `"`)
 					}
@@ -247,7 +296,7 @@ func (r *renderer) inline(s string) string {
 				i += len(m[0])
 				continue
 			}
-			if m := reHTMLTag.FindString(s[i:]); m != "" {
+			if m := reHTMLTag.FindString(s[i:]); m != "" && r.opts.AllowRawHTML {
 				sb.WriteString(m)
 				i += len(m)
 				continue
@@ -334,7 +383,13 @@ func (r *renderer) emphasis(s string, i int) (string, int, bool) {
 		if out, end, ok := try(3, "<strong><em>", "</em></strong>"); ok {
 			return out, end, true
 		}
-		fallthrough
+		if out, end, ok := try(1, "<em>", "</em>"); ok {
+			return out, end, true
+		}
+		if out, end, ok := try(2, "<strong>", "</strong>"); ok {
+			return out, end, true
+		}
+		return "", 0, false
 	case n == 2:
 		if out, end, ok := try(2, "<strong>", "</strong>"); ok {
 			return out, end, true

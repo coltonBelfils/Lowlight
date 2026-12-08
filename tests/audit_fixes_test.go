@@ -248,7 +248,7 @@ bind main = fn(): {
     }
     assert(m.len() == 5)
     for (i in 0..5): {
-        let v?: ?int = m["active$i"]
+        let v?: ?int = m.get("active$i")
         assert(v? != none)
         assert((v? ?? 0) == i)
     }
@@ -529,8 +529,8 @@ bind main = fn(): {
 	runInlineStrict(t, "result_error_chain_debug", src, false)
 	runInlineStrict(t, "result_error_chain_release", src, true)
 
-	// Verify @must_use warning when discarding a Result[T]
-	warnSrc := `
+	// Verify @must_use compile error when discarding a Result[T]
+	mustUseErrSrc := `
 bind make_ok = fn() Result[int]: {
     value(1)
 }
@@ -541,13 +541,13 @@ bind main = fn(): {
 	root := projectRoot(t)
 	_, diagsStr, err := driver.Check(driver.Options{
 		EntryPath:   filepath.Join(root, "must_use_result.ll"),
-		SrcOverride: warnSrc,
+		SrcOverride: mustUseErrSrc,
 		ProjectRoot: root,
 	})
-	if err != nil {
-		t.Fatalf("unexpected check error for @must_use test: %v", err)
+	if err == nil {
+		t.Fatalf("expected compile error for discarded @must_use Result[int], got nil (diags=%q)", diagsStr)
 	}
-	if !strings.Contains(diagsStr, "@must_use") {
-		t.Fatalf("expected @must_use warning when discarding Result[int], got diagnostics:\n%s", diagsStr)
+	if !strings.Contains(err.Error()+diagsStr, "@must_use") {
+		t.Fatalf("expected @must_use error when discarding Result[int], got err=%v diags:\n%s", err, diagsStr)
 	}
 }

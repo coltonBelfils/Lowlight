@@ -64,7 +64,7 @@ A map from word to count does the counting:
 bind count = fn(ws: [string]) #[string: int]: {
 	let counts: #[string: int] = #[]
 	for(w in ws): {
-		let n = counts[w] ?? 0
+		let n = counts.get(w) ?? 0
 		counts[w.copy()] = n + 1
 	}
 	counts
@@ -118,7 +118,7 @@ bind words = fn(text: string) [string]: {
 bind count = fn(ws: [string]) #[string: int]: {
 	let counts: #[string: int] = #[]
 	for(w in ws): {
-		let n = counts[w] ?? 0
+		let n = counts.get(w) ?? 0
 		counts[w.copy()] = n + 1
 	}
 	counts
@@ -175,7 +175,7 @@ bind words = fn(text: string) [string]: {
 bind count = fn(ws: [string]) #[string: int]: {
 	let counts: #[string: int] = #[]
 	for(w in ws): {
-		let n = counts[w] ?? 0
+		let n = counts.get(w) ?? 0
 		counts[w.copy()] = n + 1
 	}
 	counts

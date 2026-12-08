@@ -13,6 +13,8 @@ import "std/strconv"
 import "std/strings"
 import "std/test"
 
+const debug = true
+
 @derive(Copyable)
 define Json enum [
 	empty,
@@ -310,20 +312,27 @@ bind test_json_to_string = fn(): {
 //    copied to a `let` binding), and on line 137 `str[1..str.len()-2]` drops the last 2
 //    characters instead of 1 (`str[1..str.len()-1]` strips only the closing quote).
 bind string.to_json = fn(self) Result[Json]: {
+	if(debug): println("\n---\nto json in: $self")
 	let in_str = self.trim()
 
 	if(in_str.len() == 0): func <- value(Json.empty)
 
 	let idx = 0
-	value(_to_json_helper(self, &idx): default err(own e): <- err(e.wrap("something went wrong when parsing the json string.")))
+	value(
+		_to_json_helper(self, &idx):
+			default err(own e): <- err(e.wrap("something went wrong when parsing the json string."))
+	)
 }
 
 bind _to_json_helper = fn(str: string, idx: &int) Result[Json]: {
-	if(str.len() <= idx): <- Result.fail_msg("idx is greater than the json string length")
+	if(debug): _println("to json helper in:", str, idx)
+	if(str.len() <= idx): <- err(Error.new("idx is greater than the json string length"))
 
 	while(char(str[idx]).is_whitespace()): idx += 1
 
-	match(char(str[idx])):
+	if(debug): _println("to json helper post white space:", str, idx)
+
+	bind v! = match(char(str[idx])):
 		when '{': _parse_json_object(str, &idx)
 		when '[': _parse_json_array(str, &idx)
 		when '"', '\'': _parse_json_string(str, &idx)
@@ -331,25 +340,42 @@ bind _to_json_helper = fn(str: string, idx: &int) Result[Json]: {
 		when in '0'..='9', '-': _parse_json_number(str, &idx)
 		when 'n': _parse_json_null(str, &idx)
 		default: Result.fail_msg("invalid json")
+
+		_println("to json helper result:", str, idx)
+
+		v!
 }
 
-bind _parse_json_string = fn(str: string, idx: &int) Result[Json]: {
-		define quote enum [
-		single,
-		double,
-	]
+define _quote enum [
+	single,
+	double,
+]
 
-	let q = if(char(str[idx]) == '"'): quote.double
-	else if(char(str[idx]) == '\''): quote.single
+const _quote.to_string = fn(self: _quote):
+	match(self):
+		when _quote.single: "single"
+		default _quote.double: "double"
+
+bind _parse_json_string = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json string:", str, idx)
+
+	// 	define quote enum [
+	// 	single,
+	// 	double,
+	// ]
+
+	let q = if(char(str[idx]) == '"'): _quote.double
+	else if(char(str[idx]) == '\''): _quote.single
 	else: <- err(Error.new("Json string expected to start with \" or \'"))
 
 	let res = ""
 
 	idx = idx + 1
 	while(idx < str.len()): {
+		if(debug): _println("parse json string top of while ($q):", str, idx)
 		if(char(str[idx]) == '\\' and idx + 1 < str.len()):
 			match(q):
-				when quote.single:
+				when _quote.single:
 					if(char(str[idx]) == '\''): {
 						res += string(char(str[idx]))
 						idx = idx + 1
@@ -357,7 +383,7 @@ bind _parse_json_string = fn(str: string, idx: &int) Result[Json]: {
 						idx = idx + 1
 						next <-
 					}
-				default quote.double:
+				default _quote.double:
 					if(char(str[idx]) == '\"'): {
 						res += string(char(str[idx]))
 						idx = idx + 1
@@ -367,12 +393,12 @@ bind _parse_json_string = fn(str: string, idx: &int) Result[Json]: {
 					}
 
 		match(q):
-			when quote.single:
+			when _quote.single:
 				if(char(str[idx]) == '\''): {
 					idx = idx + 1
 					func <- value(Json.string(res))
 				}
-			default quote.double:
+			default _quote.double:
 				if(char(str[idx]) == '\"'): {
 					idx = idx + 1
 					func <- value(Json.string(res))
@@ -385,41 +411,51 @@ bind _parse_json_string = fn(str: string, idx: &int) Result[Json]: {
 	err(Error.new("Json endquote never reached"))
 }
 
-bind _parse_json_bool = fn(s: string, idx: &int) Result[Json]:
-	match(char(s[idx])):
+bind _parse_json_bool = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json bool:", str, idx)
+	match(char(str[idx])):
 		when 't': {
-			if(idx + 3 >= s.len()): func <- Result.fail_msg(
+			if(idx + 3 >= str.len()): func <- Result.fail_msg(
 				"Json ended while parsing boolean true value"
 			)
-			if(s[idx..idx + 4] != "true"): <- Result.fail_msg("Invalid boolean value")
+			if(str[idx..idx + 4] != "true"): <- Result.fail_msg("Invalid boolean value")
 			idx = idx + 4
+			if(debug): _println("parse json bool true:", str, idx)
 			value(Json.bool(true))
 		}
 		when 'f': {
-			if(idx + 4 >= s.len()): func <- Result.fail_msg(
+			if(idx + 4 >= str.len()): func <- Result.fail_msg(
 				"Json ended while parsing boolean false value"
 			)
-			if(s[idx..idx + 5] != "false"): <- Result.fail_msg("Invalid boolean value")
+			if(str[idx..idx + 5] != "false"): <- Result.fail_msg("Invalid boolean value")
 			idx = idx + 5
+			if(debug): _println("parse json bool false:", str, idx)
 			value(Json.bool(false))
 		}
 		default: Result.fail_msg("expected bool")
+}
 
-bind _parse_json_null = fn(s: string, idx: &int) Result[Json]: {
-	if(idx + 3 >= s.len()): func <- Result.fail_msg("Json ended while parsing null value")
-	if(s[idx..idx + 4] == "null"): <- value(Json.null)
-	println(s[idx..idx + 4])
-	idx = idx + 4
-	Result.fail_msg("Invalid null value")
+bind _parse_json_null = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json null:", str, idx)
+	if(idx + 3 >= str.len()): func <- err(Error.new("Json ended while parsing null value"))
+	if(str[idx..idx + 4] == "null"): <- {
+		idx = idx + 4
+		if(debug): _println("parse json null good:", str, idx)
+		value(Json.null)
+	}
+
+	err(Error.new("Invalid null value"))
 }
 
 bind _parse_json_number = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json number:", str, idx)
 	let dot = false
 	let neg = false
 
 	let num = ""
 
 	while(idx < str.len()): {
+		if(debug): _println("parse json number top of while:", str, idx)
 		match(char(str[idx])):
 			when is_digit(): num += string(char(str[idx]))
 			when '.': {
@@ -446,10 +482,11 @@ bind _parse_json_number = fn(str: string, idx: &int) Result[Json]: {
 		if(i?): func <- value(Json.number(Number.int(if(neg): -i else: i)))
 	}
 
-	Result.fail_msg("Invalid number value")
+	err(Error.new("Invalid number value"))
 }
 
 bind _parse_json_array = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json array:", str, idx)
 	if(idx >= str.len()): <- Result.fail_msg(
 		"idx is out of bounds of the string str.len(): ${str.len()} idx: $idx"
 	)
@@ -464,8 +501,9 @@ bind _parse_json_array = fn(str: string, idx: &int) Result[Json]: {
 	if(char(str[idx]) == ']'): <- value(Json.array([]))
 
 	while(idx < str.len()): {
-		let t = _to_json_helper(str, &idx):
-			default err(own e): func <- err(e.wrap(""))
+		if(debug): _println("parse json array top of while:", str, idx)
+		items.push(_to_json_helper(str, &idx):
+			default err(own e): func <- err(e.wrap("")))
 
 		while(char(str[idx]).is_whitespace()): idx += 1
 
@@ -486,6 +524,7 @@ bind _parse_json_array = fn(str: string, idx: &int) Result[Json]: {
 }
 
 bind _parse_json_object = fn(str: string, idx: &int) Result[Json]: {
+	if(debug): _println("parse json object:", str, idx)
 	if(idx >= str.len()): <- Result.fail_msg(
 		"idx is out of bounds of the string str.len(): ${str.len()} idx: $idx"
 	)
@@ -500,8 +539,9 @@ bind _parse_json_object = fn(str: string, idx: &int) Result[Json]: {
 	if(char(str[idx]) == '}'): <- value(Json.object(#[]))
 
 	while(idx < str.len()): {
+		if(debug): _println("parse json object top of while:", str, idx)
 		let key_raw = _parse_json_string(str, &idx):
-			default err(own e): func <- err(e.wrap("failed to parse Jason object member key"))
+			default err(own e): func <- err(e.wrap("failed to parse Json object member key"))
 		let key = key_raw.to_string()
 
 		key = key[1..]
@@ -509,7 +549,7 @@ bind _parse_json_object = fn(str: string, idx: &int) Result[Json]: {
 
 		while(char(str[idx]).is_whitespace()): idx += 1
 
-		if(char(str[idx]) != ':'): func <- Result.fail_msg("failed to parse Jason object :")
+		if(char(str[idx]) != ':'): func <- Result.fail_msg("failed to parse Json object :")
 		idx += 1
 
 		while(char(str[idx]).is_whitespace()): idx += 1
@@ -517,7 +557,7 @@ bind _parse_json_object = fn(str: string, idx: &int) Result[Json]: {
 		match(_to_json_helper(str, &idx)):
 			when value(own o): items.push(MapEntry[key: key, value: o])
 			default err(own e): func <- err(
-				e.wrap("failed to parse Jason object member value")
+				e.wrap("failed to parse Json object member value")
 			)
 
 		match(char(str[idx])):
@@ -537,6 +577,13 @@ bind _parse_json_object = fn(str: string, idx: &int) Result[Json]: {
 }
 
 bind Number.to_json = fn(self) Json: Json.number(self)
+
+bind _println = fn(header: string, str: string, idx: int): {
+	bind start = if(0 > idx - 20): 0 else: idx - 20
+	bind end = if(str.len() < idx + 20): str.len() else: idx + 20
+
+	println("$header\n${str[start..end]}\n${"^".pad_left_char(idx - start, ' ').pad_right_char(end - idx, ' ')}\n")
+}
 
 @test("tests for string.to_json")
 bind string_to_json_test = fn():
@@ -609,7 +656,13 @@ bind string_to_json_test = fn():
 			],
 			+[
 				"full array",
-				Json.array([Json.string("abc"), Json.number(Number.int(123)), Json.bool(false)]),
+				{
+					let f = `["abc", 123, false]`.to_json():
+						default: Json.string("invalid json")
+					println(f)
+
+					Json.array([Json.string("abc"), Json.number(Number.int(123)), Json.bool(false)])
+				},
 				`["abc", 123, false]`.to_json(),
 			],
 			+[
@@ -967,21 +1020,24 @@ bind int.to_json = fn(self) Json: Json.number(Number.int(self))
 
 bind char.to_json = fn(self) Json: Json.string(self.to_string())
 
-bind float.to_json = fn(self) Json: Json.string(self.to_string())
+bind float.to_json = fn(self) Json:
+	if(self - self != 0.0): Json.null else: Json.number(Number.float(self))
 
-bind u8.to_json = fn(self) Json: Json.string(self.to_string())
+bind u8.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u16.to_json = fn(self) Json: Json.string(self.to_string())
+bind u16.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u32.to_json = fn(self) Json: Json.string(self.to_string())
+bind u32.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind u64.to_json = fn(self) Json: Json.string(self.to_string())
+bind u64.to_json = fn(self) Json:
+	if(self <= u64(9223372036854775807)): Json.number(Number.int(int(self)))
+	else: Json.number(Number.float(float(self)))
 
-bind i8.to_json = fn(self) Json: Json.string(self.to_string())
+bind i8.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind i16.to_json = fn(self) Json: Json.string(self.to_string())
+bind i16.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
-bind i32.to_json = fn(self) Json: Json.string(self.to_string())
+bind i32.to_json = fn(self) Json: Json.number(Number.int(int(self)))
 
 // bind list.to_json = fn(self): Json
 

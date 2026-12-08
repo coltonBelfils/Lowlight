@@ -133,8 +133,15 @@ func (l *Lexer) pushDelim(d delimKind) {
 }
 
 func (l *Lexer) popDelim(expected delimKind) {
-	if len(l.delims) > 0 && l.delims[len(l.delims)-1] == expected {
-		l.delims = l.delims[:len(l.delims)-1]
+	for i := len(l.delims) - 1; i >= 0; i-- {
+		if l.delims[i] == expected {
+			l.delims = l.delims[:i]
+			return
+		}
+		// Do not pop past an enclosing `{` when recovering from a mismatched `)` or `]`.
+		if l.delims[i] == delimBrace && expected != delimBrace {
+			return
+		}
 	}
 }
 
@@ -475,7 +482,7 @@ func (l *Lexer) scanOne() {
 		l.advance()
 		l.emit(token.Tilde, "~", start, l.pos())
 	case '<':
-		// Check whitespace-delimited `<-` rule (Spec §10.4):
+		// Check whitespace-delimited `<-` rule (Spec §16.2):
 		// `<-` requires preceding whitespace (or start of file) and trailing whitespace
 		// (or statement-ending delimiter `;`, `}`, `)`, `,`, comment, or EOF).
 		if l.peekAt(1) == '-' && l.prevWasSpaceOrStart && l.validAfterUnwind(l.peekAt(2), l.peekAt(3)) {
@@ -864,7 +871,7 @@ func (l *Lexer) scanStringSegment(isFirst bool, segStart diag.Pos) {
 				return
 			}
 
-			// `$ident` interpolation (never consumes trailing `?`, per Spec §4.2!)
+			// `$ident` interpolation (never consumes trailing `?`, per Spec §2.8!)
 			if isIdentStart(l.peekAt(1)) {
 				segEnd := l.pos()
 				if isFirst {
@@ -1071,7 +1078,7 @@ func (l *Lexer) scanBacktickSegment(segStart diag.Pos, isFirst bool) {
 				return
 			}
 
-			// `$ident` interpolation (never consumes trailing `?`, per Spec §4.2!)
+			// `$ident` interpolation (never consumes trailing `?`, per Spec §2.8!)
 			if isIdentStart(l.peekAt(1)) {
 				segEnd := l.pos()
 				if isFirst {

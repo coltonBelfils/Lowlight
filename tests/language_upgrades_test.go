@@ -175,7 +175,8 @@ bind main = fn(): {
     let total_scaled = {
         let n10 = arena.alloc(Expr.Num(10))
         let n20 = arena.alloc(Expr.Num(20))
-        let neg5 = arena.alloc(Expr.Neg(arena.alloc(Expr.Num(5))))
+        let n5 = arena.alloc(Expr.Num(5))
+        let neg5 = arena.alloc(Expr.Neg(n5))
         let sum_ab = arena.alloc(Expr.Add(ExprAdd[left: n10, right: n20]))
         let root = arena.alloc(Expr.Add(ExprAdd[left: sum_ab, right: neg5]))
         assert(eval(root) == 25)
@@ -199,7 +200,7 @@ bind main = fn(): {
 	}
 }
 
-func TestTaggedUnionsMustUseWarning(t *testing.T) {
+func TestTaggedUnionsMustUseError(t *testing.T) {
 	t.Parallel()
 	src := `
 @must_use
@@ -217,16 +218,16 @@ bind main = fn(): {
 }
 `
 	root := projectRoot(t)
-	_, warnings, err := driver.Check(driver.Options{
+	_, diagsStr, err := driver.Check(driver.Options{
 		EntryPath:   filepath.Join(root, "tagged_must_use.ll"),
 		SrcOverride: src,
 		ProjectRoot: root,
 	})
-	if err != nil {
-		t.Fatalf("unexpected error on @must_use warning test: %v", err)
+	if err == nil {
+		t.Fatalf("expected compile error on discarded @must_use Status enum, got nil (diags=%q)", diagsStr)
 	}
-	if !strings.Contains(warnings, "@must_use") {
-		t.Fatalf("expected @must_use warning for discarded Status enum, got warnings: %q", warnings)
+	if !strings.Contains(err.Error()+diagsStr, "@must_use") {
+		t.Fatalf("expected @must_use error for discarded Status enum, got err=%v diags=%q", err, diagsStr)
 	}
 }
 
@@ -381,7 +382,7 @@ define Node struct [
     edges: [ref[Node]],
 ]
 
-bind alloc_helper = fn(a: &Arena, id: int, name: string) ref[Node]: {
+bind alloc_helper = fn(a: pin &Arena, id: int, name: string) scoped ref[Node]: {
     a.alloc(Node[id: id, name: name.copy(), edges: []])
 }
 
@@ -502,22 +503,38 @@ bind main = fn(): {
 		{
 			name: "borrowed_mut_arena_param_reset_forbidden",
 			src: `
-bind wipe = fn(a: &Arena): {
+bind wipe = fn(a: pin &Arena): {
     a.reset()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot call `.reset()` on borrowed",
+			wantErrPart: "cannot call `.reset()` on `pin` parameter",
 		},
 		{
 			name: "borrowed_mut_arena_param_reassign_forbidden",
 			src: `
-bind swap_out = fn(a: &Arena): {
+bind swap_out = fn(a: pin &Arena): {
     a = Arena.new()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot reassign borrowed `&Arena`",
+			wantErrPart: "cannot reassign `pin` parameter",
+		},
+		{
+			name: "pinned_arena_passed_to_plain_borrow_forbidden",
+			src: `
+define Node struct [val: int]
+bind wipe = fn(a: &Arena): {
+    a.reset()
+}
+bind main = fn(): {
+    let arena = Arena.new()
+    let n = arena.alloc(Node[val: 1])
+    wipe(&arena)
+    println(n.val)
+}
+`,
+			wantErrPart: "as `&` to non-`pin` parameter \"a\" while it is pinned",
 		},
 		{
 			name: "unwind_escape_from_block_with_local_arena",
@@ -538,7 +555,7 @@ bind main = fn(): {
 			name: "return_local_arena_ref_even_when_unrelated_arena_param_exists",
 			src: `
 define Node struct [val: int]
-bind sneaky = fn(caller_arena: &Arena) ref[Node]: {
+bind sneaky = fn(caller_arena: pin &Arena) scoped ref[Node]: {
     let local_arena = Arena.new()
     local_arena.alloc(Node[val: 42])
 }
@@ -1477,16 +1494,16 @@ bind main = fn(): {
 
 	let k1 = "alpha"
 	let m1 = #[k1: { let x = 100; x + 1 }]
-	assert((m1["alpha"] ?? -1) == 101)
+	assert((m1.get("alpha") ?? -1) == 101)
 
 	let ka = "first"
 	let kb = "second"
 	let m2 = #[ka: { 11 }, kb: { let y = 20; y + 2 }]
-	assert((m2["first"] ?? -1) == 11 and (m2["second"] ?? -1) == 22)
+	assert((m2.get("first") ?? -1) == 11 and (m2.get("second") ?? -1) == 22)
 
 	let ik = 9
 	let m3 = #[5: 10, ik: { let n = 6; n * 7 }]
-	assert((m3[5] ?? -1) == 10 and (m3[ik] ?? -1) == 42)
+	assert((m3.get(5) ?? -1) == 10 and (m3.get(ik) ?? -1) == 42)
 
 	let v_lbl = [(blk: { if (true): blk <- 77; 0 })]
 	assert(v_lbl[0] == 77)

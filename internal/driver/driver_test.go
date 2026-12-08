@@ -2,11 +2,15 @@ package driver
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"lowlight/internal/codegen"
 	"lowlight/internal/ir"
@@ -70,11 +74,11 @@ bind test_beta = fn(): {
 func TestEmitAndBuildForwardWarnings(t *testing.T) {
 	tmpDir := t.TempDir()
 	srcFile := filepath.Join(tmpDir, "warn.ll")
-	src := `@must_use
+	src := `@deprecated("use get_new")
 bind get_val = fn() int: { 42 }
 
 bind main = fn() void: {
-	get_val()
+	let _ = get_val()
 }
 `
 	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
@@ -381,7 +385,6 @@ bind main = fn(): {
 	}
 }
 
-
 func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	if libs := targetSystemLibs(manifest.ParseTarget("aarch64-apple-darwin")); len(libs) != 2 || libs[0] != "-lm" || libs[1] != "-ldl" {
 		t.Fatalf("expected darwin system libs [-lm -ldl], got %v", libs)
@@ -496,7 +499,13 @@ func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err == nil {
 		checkClang := func(lang string, extra []string, src string, label string) {
 			args := append([]string{"-x", lang}, extra...)
-			args = append(args, "-", "-fsyntax-only")
+			args = append(args, "-")
+			if lang == "ir" {
+				// Newer clangs refuse -fsyntax-only for LLVM IR.
+				args = append(args, "-S", "-emit-llvm", "-o", os.DevNull)
+			} else {
+				args = append(args, "-fsyntax-only")
+			}
 			cmd := exec.Command("clang", args...)
 			cmd.Stdin = strings.NewReader(src)
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -513,5 +522,671 @@ func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 			checkClang("ir", []string{"-Wno-override-module"}, u.Source, "split LLVM "+u.PkgID)
 		}
 		checkClang("ir", []string{"-Wno-override-module"}, llvmSplit.LinkUnit, "split LLVM link")
+	}
+}
+
+func TestPhase7ExpandDerivesAndMultiFilePackage(t *testing.T) {
+	tmpDir := t.TempDir()
+	pkgDir := filepath.Join(tmpDir, "demo_pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "lowlight.toml"), []byte("[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	typesSrc := `@derive(Equatable, Printable)
+define Pt struct [
+	x: int,
+	y: int,
+]
+
+@derive(Equatable)
+define Wrap[T: Equatable] struct [
+	val: T,
+]
+`
+	mainSrc := `bind main = fn(): {
+	let a = Pt[x: 1, y: 2]
+	let b = Pt[x: 1, y: 2]
+	assert(a == b)
+	println(a.to_string())
+	let w1 = Wrap[val: a]
+	let w2 = Wrap[val: b]
+	assert(w1 == w2)
+}
+`
+	if err := os.WriteFile(filepath.Join(pkgDir, "types.ll"), []byte(typesSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "main.ll"), []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	expanded, _, err := Expand(Options{
+		EntryPath:    pkgDir,
+		TargetTriple: "x86_64-unknown-linux-gnu",
+	})
+	if err != nil {
+		t.Fatalf("Expand on multi-file derive package failed: %v", err)
+	}
+	for _, want := range []string{
+		"// === main.ll ===",
+		"// === types.ll ===",
+		"const Pt.eq",
+		"const Pt.to_string",
+		"ll_ll_gs_Wrap__ll_s_Pt_eq",
+	} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expected %q in expanded multi-file output:\n%s", want, expanded)
+		}
+	}
+	// Derived @derive should have been materialized & stripped from concrete `Pt`.
+	typesSectionIdx := strings.Index(expanded, "// === types.ll ===")
+	if typesSectionIdx < 0 {
+		t.Fatalf("missing types.ll section header")
+	}
+	ptIdx := strings.Index(expanded[typesSectionIdx:], "define Pt struct")
+	if ptIdx < 0 {
+		t.Fatalf("missing `define Pt struct` in expanded types.ll:\n%s", expanded)
+	}
+	beforePt := expanded[typesSectionIdx : typesSectionIdx+ptIdx]
+	if strings.Contains(beforePt, "@derive") {
+		t.Fatalf("expected concrete `Pt` @derive attribute to be stripped after expansion:\n%s", expanded)
+	}
+}
+
+func TestPhase7ManifestTargetForExplicitTestTargetsAndComptimeIfDiscovery(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifestSrc := `[package]
+name = "tgt_test_pkg"
+version = "0.1.0"
+
+[build]
+target = "x86_64-unknown-linux-gnu"
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "lowlight.toml"), []byte(manifestSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "a_linux_test.ll"), []byte("@test(\"lin\")\nbind test_lin = fn(): {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "b_darwin_test.ll"), []byte("@test(\"dar\")\nbind test_dar = fn(): {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shared := `comptime if(comp.TARGET.os == comp.TargetOs.linux): {
+	@test("ct linux")
+	bind test_ct_lin = fn(): {}
+} else: {
+	@test("ct other")
+	bind test_ct_other = fn(): {}
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "shared_test.ll"), []byte(shared), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code, err := Test(Options{Targets: []string{tmpDir}, TestList: true}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Test(--list) returned error: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "test_lin") || !strings.Contains(out, "test_ct_lin") {
+		t.Fatalf("expected Linux target tests in --list output:\n%s", out)
+	}
+	if strings.Contains(out, "test_dar") || strings.Contains(out, "test_ct_other") {
+		t.Fatalf("did not expect Darwin/else tests when [build].target is Linux:\n%s", out)
+	}
+}
+
+func TestPhase7ObjCacheKeyAndCheckAllTargets(t *testing.T) {
+	tmpDir := t.TempDir()
+	pu := codegen.PackageUnit{PkgID: "pkg", Source: "src"}
+	k1 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=111"}, pu)
+	k2 := computeObjCacheKey(BackendLLVM, "cc", "clang-16", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=222"}, pu)
+	k3 := computeObjCacheKey(BackendLLVM, "cc", "clang-17", "aarch64-apple-darwin", false, "0", false, nil, []string{"embed:data.txt=111"}, pu)
+	if k1 == k2 {
+		t.Fatalf("expected computeObjCacheKey to change when extraInputs (embed hash) changes")
+	}
+	if k1 == k3 {
+		t.Fatalf("expected computeObjCacheKey to change when cc version fingerprint changes")
+	}
+
+	// Verify CheckAllTargets tags target-specific errors without dropping `[targets: ...]`.
+	tgtSrc := `comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
+	bind bad = fn(): {
+		let x: int = "bad"
+	}
+}
+bind main = fn(): {}
+`
+	srcFile := filepath.Join(tmpDir, "all_targets.ll")
+	if err := os.WriteFile(srcFile, []byte(tgtSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := CheckAllTargets(Options{EntryPath: srcFile})
+	if err == nil {
+		t.Fatalf("expected CheckAllTargets to fail for Darwin-only error")
+	}
+	if !strings.Contains(err.Error(), "[targets:") || !strings.Contains(err.Error(), "apple-darwin") {
+		t.Fatalf("expected [targets: ...apple-darwin...] header in CheckAllTargets output:\n%v", err)
+	}
+}
+
+func TestRunSignalExit(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "sig.ll")
+	// Trigger SIGABRT (6) cleanly via C abort().
+	src := `extern "stdlib.h"
+extern abort: fn()
+
+bind main = fn(): {
+	unsafe { abort() }
+}
+`
+	if err := os.WriteFile(srcFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := Run(Options{EntryPath: srcFile}, nil, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if code <= 128 {
+		t.Fatalf("expected signal exit code > 128, got %d (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "program terminated by signal") {
+		t.Fatalf("expected signal termination message on stderr, got %q", stderr.String())
+	}
+}
+
+func TestWorkspaceEntryDir(t *testing.T) {
+	ws := t.TempDir()
+	appDir := filepath.Join(ws, "app")
+	cmdDir := filepath.Join(appDir, "cmd", "mycli")
+	if err := os.MkdirAll(cmdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "lowlight.toml"), []byte("[workspace]\nmembers = [\"app\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "lowlight.toml"), []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The workspace lives in a temp dir with no std/ above it: point at the repo's std.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOWLIGHT_ROOT", repoRoot)
+	if err := os.WriteFile(filepath.Join(cmdDir, "main.ll"), []byte("bind main = fn(): println(\"hello cmd\")\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	opts, _, err := ResolveOptions(Options{Package: "app"})
+	if err != nil {
+		t.Fatalf("ResolveOptions -p app: %v", err)
+	}
+	if !strings.HasSuffix(opts.EntryPath, filepath.Join("cmd", "mycli")) {
+		t.Fatalf("expected EntryPath resolved to cmd/mycli, got %q", opts.EntryPath)
+	}
+	if _, _, err := Check(Options{Package: "app"}); err != nil {
+		t.Fatalf("Check -p app on cmd/<app> layout failed: %v", err)
+	}
+}
+
+func TestJSONCrashEvent(t *testing.T) {
+	tmpDir := t.TempDir()
+	testFile := filepath.Join(tmpDir, "crash_test.ll")
+	src := `@test("crashes mid-test")
+bind test_crash = fn(): {
+	println("before crash")
+	exit(1)
+}
+`
+	if err := os.WriteFile(testFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code, err := Test(Options{Targets: []string{testFile}, TestJSON: true}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("unexpected Test error: %v (stderr=%q)", err, stderr.String())
+	}
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for crashed test, got 0 (stdout=%s)", stdout.String())
+	}
+
+	sawFail := false
+	sawSummary := false
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev TestEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("invalid JSON event line %q: %v", line, err)
+		}
+		if ev.Event == "fail" && ev.Desc == "crashes mid-test" {
+			sawFail = true
+			if !strings.Contains(ev.Output, "before crash") {
+				t.Fatalf("expected captured stdout in fail event output, got %q", ev.Output)
+			}
+		}
+		if ev.Event == "summary" {
+			sawSummary = true
+			if ev.Failed < 1 {
+				t.Fatalf("expected summary failed >= 1, got %+v", ev)
+			}
+		}
+	}
+	if !sawFail {
+		t.Fatalf("expected fail JSON event for mid-test crash, got stdout:\n%s", stdout.String())
+	}
+	if !sawSummary {
+		t.Fatalf("expected summary JSON event, got stdout:\n%s", stdout.String())
+	}
+}
+
+func TestTargetLinkFlags(t *testing.T) {
+	cases := []struct {
+		triple string
+		libs   []string
+		suffix string
+	}{
+		{"aarch64-apple-darwin", []string{"-lm", "-ldl"}, ""},
+		{"x86_64-unknown-linux-gnu", []string{"-lm", "-ldl"}, ""},
+		{"x86_64-pc-windows-msvc", nil, ".exe"},
+		{"x86_64-w64-windows-gnu", nil, ".exe"},
+	}
+	for _, tc := range cases {
+		tgt := manifest.ParseTarget(tc.triple)
+		if got := targetSystemLibs(tgt); strings.Join(got, " ") != strings.Join(tc.libs, " ") {
+			t.Errorf("[%s] targetSystemLibs = %v, want %v", tc.triple, got, tc.libs)
+		}
+		if got := targetExeSuffix(tgt); got != tc.suffix {
+			t.Errorf("[%s] targetExeSuffix = %q, want %q", tc.triple, got, tc.suffix)
+		}
+		out := filepath.Join("build", "app")
+		if got, want := withTargetExeSuffix(out, tgt), out+tc.suffix; got != want {
+			t.Errorf("[%s] withTargetExeSuffix(%q) = %q, want %q", tc.triple, out, got, want)
+		}
+		for _, keep := range []string{filepath.Join("build", "app.exe"), filepath.Join("my.dir", "app.bin")} {
+			if got := withTargetExeSuffix(keep, tgt); got != keep {
+				t.Errorf("[%s] withTargetExeSuffix(%q) = %q, want it unchanged", tc.triple, keep, got)
+			}
+		}
+	}
+	if got := withTargetExeSuffix(filepath.Join("my.dir", "app"), manifest.ParseTarget("x86_64-pc-windows-msvc")); got != filepath.Join("my.dir", "app.exe") {
+		t.Errorf("a dot in the directory name must not count as an extension, got %q", got)
+	}
+}
+
+// TestFunctionLinkage checks that functions no other unit can reach get internal (LLVM) / static
+// (C11) linkage, while symbols another split unit calls stay external.
+func TestFunctionLinkage(t *testing.T) {
+	tmpDir := t.TempDir()
+	writePkg := func(dir, tomlSrc, llName, llSrc string) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, manifest.ManifestFilename), []byte(tomlSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, llName), []byte(llSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePkg(filepath.Join(tmpDir, "dep_c"),
+		"[package]\nname = \"dep_c\"\nversion = \"0.1.0\"\n",
+		"dep_c.ll",
+		"bind add_c = fn(x: int) int: x + 1\nbind apply_c = fn(f: cl(x: int) int, x: int) int: f(x)\n",
+	)
+	appDir := filepath.Join(tmpDir, "app")
+	writePkg(appDir,
+		"[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ndep_c = { path = \"../dep_c\" }\n",
+		"main.ll",
+		"import \"dep_c\" as c\n\nbind helper_main = fn(x: int) int: x * 2\n\nbind main = fn(): {\n\tlet k = 3\n\tlet _ = c.add_c(helper_main(41))\n\tlet _ = c.apply_c(cl(x: int) int: x + k, 1)\n}\n",
+	)
+	entryPath := filepath.Join(appDir, "main.ll")
+
+	llvmSrc, checked, err := EmitLLVM(Options{EntryPath: entryPath})
+	if err != nil {
+		t.Fatalf("EmitLLVM failed: %v", err)
+	}
+	cSrc, _, err := EmitC(Options{EntryPath: entryPath})
+	if err != nil {
+		t.Fatalf("EmitC failed: %v", err)
+	}
+	mirProg := ir.Lower(checked, false, false)
+	cSplit := codegen.EmitCSplit(mirProg)
+	llvmSplit := codegen.EmitLLVMSplit(mirProg)
+	if len(cSplit.PackageUnits) != 1 || len(llvmSplit.PackageUnits) != 1 {
+		t.Fatalf("expected 1 package unit, got c=%d llvm=%d", len(cSplit.PackageUnits), len(llvmSplit.PackageUnits))
+	}
+	cDep, llDep := cSplit.PackageUnits[0].Source, llvmSplit.PackageUnits[0].Source
+
+	// want asserts that src contains a line starting with prefix.
+	want := func(label, src, prefix string) {
+		t.Helper()
+		for _, line := range strings.Split(src, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				return
+			}
+		}
+		t.Errorf("%s: no line starts with %q", label, prefix)
+	}
+
+	// Standalone: one unit, so every Lowlight function but the C entry point is local.
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_fn_dep_dep_c_add_c(")
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_fn_helper_main(")
+	want("standalone LLVM", llvmSrc, "define internal i64 @ll_lambda_")
+	want("standalone LLVM", llvmSrc, "define i32 @main(")
+	want("standalone C", cSrc, "static int64_t ll_fn_dep_dep_c_add_c(")
+	want("standalone C", cSrc, "static int64_t ll_fn_helper_main(")
+	want("standalone C", cSrc, "int main(")
+
+	// Package units export everything: the link unit and other packages call into them.
+	want("split LLVM dep_c", llDep, "define i64 @ll_fn_dep_dep_c_add_c(")
+	want("split LLVM dep_c", llDep, "define i64 @ll_fn_dep_dep_c_apply_c(")
+	want("split C dep_c", cDep, "int64_t ll_fn_dep_dep_c_add_c(")
+
+	// The link unit keeps external only what a package unit references; dep_c hashes through
+	// _hash_mix_u64, which lives in the link unit. Everything else is local to it.
+	if !strings.Contains(llDep, "declare i64 @ll_fn__hash_mix_u64(") {
+		t.Fatalf("test premise changed: dep_c unit no longer references ll_fn__hash_mix_u64")
+	}
+	want("split LLVM link", llvmSplit.LinkUnit, "define i64 @ll_fn__hash_mix_u64(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal i64 @ll_fn_helper_main(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal void @ll_user_main(")
+	want("split LLVM link", llvmSplit.LinkUnit, "define internal i64 @ll_lambda_")
+	want("split C link", cSplit.LinkUnit, "uint64_t ll_fn__hash_mix_u64(")
+	want("split C link", cSplit.LinkUnit, "static int64_t ll_fn_helper_main(")
+	want("split C link", cSplit.LinkUnit, "static int64_t ll_lambda_")
+
+	if _, err := exec.LookPath("clang"); err == nil {
+		check := func(lang string, extra []string, src, label string) {
+			args := append([]string{"-x", lang}, extra...)
+			args = append(args, "-")
+			if lang == "ir" {
+				// Newer clangs refuse -fsyntax-only for LLVM IR.
+				args = append(args, "-S", "-emit-llvm", "-o", os.DevNull)
+			} else {
+				args = append(args, "-fsyntax-only")
+			}
+			cmd := exec.Command("clang", args...)
+			cmd.Stdin = strings.NewReader(src)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("clang rejected %s: %v\n%s", label, err, string(out))
+			}
+		}
+		check("c", []string{"-std=c11", "-Wall", "-Werror"}, cSrc, "standalone C11")
+		check("ir", []string{"-Wno-override-module"}, llvmSrc, "standalone LLVM")
+		check("c", []string{"-std=c11"}, cDep, "split C dep_c")
+		check("c", []string{"-std=c11"}, cSplit.LinkUnit, "split C link")
+		check("ir", []string{"-Wno-override-module"}, llDep, "split LLVM dep_c")
+		check("ir", []string{"-Wno-override-module"}, llvmSplit.LinkUnit, "split LLVM link")
+	}
+}
+
+func TestOptFlagArgsAndCacheKey(t *testing.T) {
+	cases := []struct {
+		opts Options
+		want string
+	}{
+		{Options{}, "-g -O0"},
+		{Options{Release: true}, "-O2"},
+		{Options{OptLevel: "3"}, "-g -O3"},
+		{Options{Release: true, OptLevel: "s"}, "-Os"},
+		{Options{Release: true, OptLevel: "z"}, "-Oz"},
+	}
+	for _, c := range cases {
+		if got := strings.Join(c.opts.optArgs(), " "); got != c.want {
+			t.Errorf("optArgs(%+v) = %q, want %q", c.opts, got, c.want)
+		}
+	}
+	for _, l := range []string{"0", "1", "2", "3", "s", "z"} {
+		if !ValidOptLevel(l) {
+			t.Errorf("ValidOptLevel(%q) = false", l)
+		}
+	}
+	for _, l := range []string{"", "4", "fast", "-O2"} {
+		if ValidOptLevel(l) {
+			t.Errorf("ValidOptLevel(%q) = true", l)
+		}
+	}
+	pu := codegen.PackageUnit{PkgID: "pkg", Source: "src"}
+	k2 := computeObjCacheKey(BackendLLVM, "cc", "v", "", true, "2", false, nil, nil, pu)
+	k3 := computeObjCacheKey(BackendLLVM, "cc", "v", "", true, "3", false, nil, nil, pu)
+	if k2 == k3 {
+		t.Fatalf("expected computeObjCacheKey to change with the optimization level")
+	}
+}
+
+func TestOptFlagBuildRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("bind main = fn(): {\n\tprintln(\"opt ok\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, backend := range []BackendKind{BackendLLVM, BackendC11} {
+		for _, level := range []string{"3", "s"} {
+			out := filepath.Join(tmpDir, "bin_"+string(backend)+"_"+level)
+			if _, err := Build(Options{EntryPath: src, Backend: backend, OutPath: out, OptLevel: level, CacheRoot: filepath.Join(tmpDir, "cache")}); err != nil {
+				t.Fatalf("Build %s --opt=%s failed: %v", backend, level, err)
+			}
+			got, err := exec.Command(out).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(got)) != "opt ok" {
+				t.Fatalf("%s --opt=%s binary: err=%v output=%q", backend, level, err, got)
+			}
+		}
+	}
+}
+
+func TestNativeFlagArgsAndCacheKey(t *testing.T) {
+	if got := nativeCPUFlag("arm64"); got != "-mcpu=native" {
+		t.Fatalf("arm64: %q", got)
+	}
+	if got := nativeCPUFlag("amd64"); got != "-march=native" {
+		t.Fatalf("amd64: %q", got)
+	}
+	args := strings.Join(Options{Release: true, Native: true}.optArgs(), " ")
+	if !strings.Contains(args, "-O2") || !strings.Contains(args, "native") {
+		t.Fatalf("optArgs with Native = %q", args)
+	}
+	if (Options{Release: true}).objCacheOptKey() == (Options{Release: true, Native: true}).objCacheOptKey() {
+		t.Fatalf("--native must change the object cache key")
+	}
+}
+
+func TestNativeFlagBuildRuns(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("bind main = fn(): {\n\tprintln(\"native ok\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, backend := range []BackendKind{BackendLLVM, BackendC11} {
+		out := filepath.Join(tmpDir, "bin_"+string(backend))
+		if _, err := Build(Options{EntryPath: src, Backend: backend, OutPath: out, Release: true, Native: true, CacheRoot: filepath.Join(tmpDir, "cache")}); err != nil {
+			t.Fatalf("Build %s --native failed: %v", backend, err)
+		}
+		got, err := exec.Command(out).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(got)) != "native ok" {
+			t.Fatalf("%s --native binary: err=%v output=%q", backend, err, got)
+		}
+	}
+}
+
+func TestIncrementalCacheEvictLRU(t *testing.T) {
+	dir := t.TempDir()
+	old := objCacheEvictGrace
+	objCacheEvictGrace = time.Minute
+	defer func() { objCacheEvictGrace = old }()
+	now := time.Now()
+	mk := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ts := now.Add(-age)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldest := mk("a-1.o", 100, 5*time.Hour)
+	older := mk("b-2.o", 100, 4*time.Hour)
+	kept := mk("c-3.o", 100, 6*time.Hour) // oldest, but used by this build
+	recent := mk("d-4.o", 100, 10*time.Second)
+	staleTmp := mk(".tmp-obj-1.o", 10, 2*time.Hour)
+	freshTmp := mk(".tmp-obj-2.o", 10, time.Second)
+	other := mk("notes.txt", 1000, 9*time.Hour)
+
+	evictObjCache(dir, 250, []string{kept})
+
+	exists := func(p string) bool { _, err := os.Stat(p); return err == nil }
+	if exists(oldest) || exists(older) {
+		t.Fatalf("expected the two LRU entries to be evicted")
+	}
+	for _, p := range []string{kept, recent, freshTmp, other} {
+		if !exists(p) {
+			t.Fatalf("%s should survive eviction", filepath.Base(p))
+		}
+	}
+	if exists(staleTmp) {
+		t.Fatalf("abandoned temp object should be removed")
+	}
+
+	// Under budget: nothing more goes.
+	evictObjCache(dir, 1<<20, nil)
+	if !exists(kept) || !exists(recent) {
+		t.Fatalf("entries under budget must not be evicted")
+	}
+	if objCacheBudget(Options{ObjCacheMaxBytes: -1}) > 0 {
+		t.Fatalf("negative ObjCacheMaxBytes must disable eviction")
+	}
+	t.Setenv("LOWLIGHT_OBJ_CACHE_MAX_MB", "3")
+	if got := objCacheBudget(Options{}); got != 3<<20 {
+		t.Fatalf("LOWLIGHT_OBJ_CACHE_MAX_MB budget = %d", got)
+	}
+}
+
+func TestIncrementalCacheEvictDuringBuild(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	if err := os.WriteFile(src, []byte("import \"std/math\"\n\nbind main = fn(): {\n\tprintln(\"evict ok ${math.sqrt(4.0)}\")\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cacheRoot := filepath.Join(tmpDir, "cache")
+	objDir := filepath.Join(cacheRoot, "obj")
+	if err := os.MkdirAll(objDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	junk := filepath.Join(objDir, "junk-0123.o")
+	if err := os.WriteFile(junk, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(junk, ts, ts)
+	out := filepath.Join(tmpDir, "bin")
+	if _, err := Build(Options{EntryPath: src, Backend: BackendLLVM, OutPath: out, CacheRoot: cacheRoot, ObjCacheMaxBytes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(junk); err == nil {
+		t.Fatalf("expected stale cache entry to be evicted over budget")
+	}
+	if got, err := exec.Command(out).CombinedOutput(); err != nil || !strings.HasPrefix(string(got), "evict ok") {
+		t.Fatalf("binary: err=%v out=%q", err, got)
+	}
+}
+
+func TestParallelPhase1MatchesSerial(t *testing.T) {
+	tmpDir := t.TempDir()
+	src := filepath.Join(tmpDir, "main.ll")
+	prog := "import \"std/math\"\n\nbind main = fn(): {\n\tprintln(\"x\".to_upper())\n\tprintln(\"${math.sqrt(4.0)}\")\n}\n"
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	objs := func(jobs string) map[string][]byte {
+		t.Setenv("LOWLIGHT_JOBS", jobs)
+		cache := filepath.Join(tmpDir, "cache-"+jobs)
+		_, stats, err := BuildWithStats(Options{EntryPath: src, Backend: BackendLLVM, Release: true, OutPath: filepath.Join(tmpDir, "bin-"+jobs), CacheRoot: cache})
+		if err != nil {
+			t.Fatalf("jobs=%s: %v", jobs, err)
+		}
+		if stats.PackageUnits < 1 {
+			t.Fatalf("expected package units, got %d", stats.PackageUnits)
+		}
+		m := map[string][]byte{}
+		ents, _ := os.ReadDir(filepath.Join(cache, "obj"))
+		for _, e := range ents {
+			b, _ := os.ReadFile(filepath.Join(cache, "obj", e.Name()))
+			m[e.Name()] = b
+		}
+		return m
+	}
+	serial, parallel := objs("1"), objs("8")
+	if len(serial) == 0 || len(serial) != len(parallel) {
+		t.Fatalf("object counts differ: serial=%d parallel=%d", len(serial), len(parallel))
+	}
+	for name, b := range serial {
+		if !bytes.Equal(b, parallel[name]) {
+			t.Fatalf("object %s differs between serial and parallel builds", name)
+		}
+	}
+}
+
+func TestParallelPackageTestsOutputMatchesSerial(t *testing.T) {
+	root := t.TempDir()
+	for i, name := range []string{"alpha", "beta", "gamma", "delta"} {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf("@test(\"%s works\")\nbind test_%s = fn(): {\n\tassert(%d + 1 == %d, \"math\")\n}\n", name, name, i, i+1)
+		if name == "gamma" {
+			body += "@test(\"gamma fails\")\nbind test_gamma_bad = fn(): {\n\tassert(false, \"nope\")\n}\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+"_test.ll"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	timing := regexp.MustCompile(`\(\d+µs`)
+	run := func(jobs string, jsonMode bool) (int, string, string) {
+		t.Setenv("LOWLIGHT_JOBS", jobs)
+		var out, errb bytes.Buffer
+		code, err := Test(Options{Targets: []string{root}, TestJSON: jsonMode, CacheRoot: filepath.Join(root, ".cache-"+jobs)}, &out, &errb)
+		if err != nil {
+			t.Fatalf("jobs=%s json=%v: %v", jobs, jsonMode, err)
+		}
+		norm := timing.ReplaceAllString(out.String(), "(Nµs")
+		// A duration of 0 is left out of the JSON, so drop the field rather than zeroing it.
+		norm = regexp.MustCompile(`,"(durationUs|elapsed[A-Za-z]*)":\d+`).ReplaceAllString(norm, "")
+		return code, norm, errb.String()
+	}
+	for _, jsonMode := range []bool{false, true} {
+		c1, o1, e1 := run("1", jsonMode)
+		c8, o8, e8 := run("8", jsonMode)
+		if c1 != 1 || c8 != 1 {
+			t.Fatalf("json=%v: expected exit 1 from failing gamma, got serial=%d parallel=%d", jsonMode, c1, c8)
+		}
+		if o1 != o8 || e1 != e8 {
+			t.Fatalf("json=%v: parallel output differs from serial\n--- serial ---\n%s%s\n--- parallel ---\n%s%s", jsonMode, o1, e1, o8, e8)
+		}
+		if !jsonMode && !strings.Contains(o8, "across 4 package(s)") {
+			t.Fatalf("missing total line:\n%s", o8)
+		}
 	}
 }

@@ -22,11 +22,13 @@ import com.intellij.platform.lsp.api.customization.LspSemanticTokensSupport
 import dev.lowlight.intellij.LowlightFileType
 import dev.lowlight.intellij.lsp.LowlightCommandHandler
 import dev.lowlight.intellij.lsp.LowlightLspBackendBridge
+import dev.lowlight.intellij.lsp.parseExpandDocumentResult
 import dev.lowlight.intellij.settings.LowlightSettingsState
 import dev.lowlight.intellij.syntax.LowlightTextAttributes
 import dev.lowlight.intellij.util.LowlightPaths
 import org.eclipse.lsp4j.Command
 import org.eclipse.lsp4j.DidChangeConfigurationParams
+import org.eclipse.lsp4j.ExecuteCommandParams
 
 class LowlightNativeLspSupportProvider : LspServerSupportProvider {
     override fun fileOpened(
@@ -140,5 +142,40 @@ class LowlightNativeBackendBridge : LowlightLspBackendBridge {
         }
         @Suppress("DEPRECATION")
         DaemonCodeAnalyzer.getInstance(project).restart()
+    }
+
+    override fun expandDocument(project: Project, fileUri: String): Pair<String, String>? {
+        if (!LowlightPaths.isNativeLspAvailable()) return null
+        val manager = LspServerManager.getInstance(project)
+        for (server in manager.getServersForProvider(LowlightNativeLspSupportProvider::class.java)) {
+            val result = server.sendRequestSync { ls ->
+                ls.workspaceService.executeCommand(
+                    ExecuteCommandParams("lowlight.expandDocument", listOf(fileUri))
+                )
+            }
+            parseExpandDocumentResult(result)?.let { return it }
+        }
+        return null
+    }
+
+    override fun setTarget(project: Project, target: String): dev.lowlight.intellij.lsp.LowlightTargetValidationResult? {
+        if (!LowlightPaths.isNativeLspAvailable()) return null
+        val manager = LspServerManager.getInstance(project)
+        for (server in manager.getServersForProvider(LowlightNativeLspSupportProvider::class.java)) {
+            return try {
+                server.sendRequestSync { ls ->
+                    ls.workspaceService.executeCommand(
+                        ExecuteCommandParams("lowlight.setTarget", listOf(target))
+                    )
+                }
+                dev.lowlight.intellij.lsp.LowlightTargetValidationResult(true)
+            } catch (t: Throwable) {
+                dev.lowlight.intellij.lsp.LowlightTargetValidationResult(
+                    accepted = false,
+                    errorMessage = t.cause?.message ?: t.message ?: "invalid target"
+                )
+            }
+        }
+        return null
     }
 }

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"lowlight/internal/stdembed"
 )
 
 const (
@@ -14,7 +16,7 @@ const (
 	VendorDirName    = "vendor"
 )
 
-// DepKind distinguishes the three mutually exclusive dependency source forms in SPECIFICATION.md §12.2.
+// DepKind distinguishes the three mutually exclusive dependency source forms in SPECIFICATION.md §14.2.
 type DepKind int
 
 const (
@@ -34,7 +36,7 @@ type DepSpec struct {
 	Version string // DepIndex (SemVer constraint)
 }
 
-// InlineTOML formats d in canonical single-line inline-table syntax (`SPECIFICATION.md §12.2`).
+// InlineTOML formats d in canonical single-line inline-table syntax (`SPECIFICATION.md §14.2`).
 func (d DepSpec) InlineTOML() string {
 	switch d.Kind {
 	case DepPath:
@@ -80,10 +82,11 @@ type BuildConfig struct {
 
 // FormatConfig corresponds to `[format]` in `lowlight.toml`.
 type FormatConfig struct {
-	HasSection  bool
-	IndentStyle string
-	TabWidth    int
-	LineWidth   int
+	HasSection   bool
+	HasLineWidth bool
+	IndentStyle  string
+	TabWidth     int
+	LineWidth    int
 }
 
 // TargetConfig corresponds to `[target.<selector>]` in `lowlight.toml`.
@@ -165,7 +168,7 @@ func (pc *ProjectContext) VendorDir() string {
 }
 
 // NormalizeQualifier converts a directory basename or package slug into a valid Lowlight
-// import qualifier identifier (`SPECIFICATION.md §4.3`: runs of non-identifier chars become `_`).
+// import qualifier identifier (`SPECIFICATION.md §4.6`: runs of non-identifier chars become `_`).
 func NormalizeQualifier(name string) string {
 	var sb strings.Builder
 	prevUnderscore := false
@@ -193,7 +196,7 @@ func NormalizeQualifier(name string) string {
 	return out
 }
 
-// IsValidPackageName checks SPECIFICATION.md §12.2 `[package].name` rules.
+// IsValidPackageName checks SPECIFICATION.md §14.2 `[package].name` rules.
 func IsValidPackageName(name string) bool {
 	if name == "" {
 		return false
@@ -354,11 +357,13 @@ func ParseManifest(path, raw string) (*Manifest, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s: [format] must be a table", path)
 		}
+		_, hasLineWidth := ft["line_width"]
 		m.Format = FormatConfig{
-			HasSection:  true,
-			IndentStyle: getString(ft, "indent_style"),
-			TabWidth:    int(getInt(ft, "tab_width")),
-			LineWidth:   int(getInt(ft, "line_width")),
+			HasSection:   true,
+			HasLineWidth: hasLineWidth,
+			IndentStyle:  getString(ft, "indent_style"),
+			TabWidth:     int(getInt(ft, "tab_width")),
+			LineWidth:    int(getInt(ft, "line_width")),
 		}
 	}
 
@@ -479,7 +484,7 @@ func (m *Manifest) EffectiveDeps(target TargetInfo, includeDev bool) (deps map[s
 	for sel := range m.Targets {
 		selectors = append(selectors, sel)
 	}
-	sort.Strings(selectors)
+	SortTargetSelectors(selectors)
 	for _, sel := range selectors {
 		if !target.MatchesSelector(sel) {
 			continue
@@ -505,7 +510,7 @@ func (m *Manifest) EffectiveTargetFlags(target TargetInfo) (cFlags []string, cLi
 	for sel := range m.Targets {
 		selectors = append(selectors, sel)
 	}
-	sort.Strings(selectors)
+	SortTargetSelectors(selectors)
 	for _, sel := range selectors {
 		if !target.MatchesSelector(sel) {
 			continue
@@ -569,7 +574,7 @@ func (m *Manifest) ExpandWorkspaceMembers() ([]string, error) {
 }
 
 // DiscoverProject walks upward from startPath (file or directory) to locate the nearest
-// `lowlight.toml` and any enclosing `[workspace]` root (`SPECIFICATION.md §12.1`).
+// `lowlight.toml` and any enclosing `[workspace]` root (`SPECIFICATION.md §14.1`).
 // Returns `(nil, nil)` for standalone manifest-free scripts/directories.
 func DiscoverProject(startPath string) (*ProjectContext, error) {
 	if startPath == "" {
@@ -670,29 +675,79 @@ func DiscoverProject(startPath string) (*ProjectContext, error) {
 	return ctx, nil
 }
 
-// FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
-// (`SPECIFICATION.md §12.1`).
-func FindStdDir(explicitRoot, startDir string) string {
-	isStdDir := func(dir string) bool {
-		if dir == "" {
-			return false
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core", "core.ll")); err == nil && !st.IsDir() {
-			return true
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core", "interfaces.ll")); err == nil && !st.IsDir() {
-			return true
-		}
-		if st, err := os.Stat(filepath.Join(dir, "core.ll")); err == nil && !st.IsDir() {
-			return true
-		}
+// IsStdDir reports whether dir looks like a Lowlight `std/` tree (it has std/core).
+func IsStdDir(dir string) bool {
+	if dir == "" {
 		return false
 	}
+	if st, err := os.Stat(filepath.Join(dir, "core", "core.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "core", "interfaces.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(dir, "core.ll")); err == nil && !st.IsDir() {
+		return true
+	}
+	return false
+}
+
+// StdSource says how a std/ directory was found.
+type StdSource string
+
+const (
+	StdFromEnvStd   StdSource = "LOWLIGHT_STD"
+	StdFromEnvRoot  StdSource = "LOWLIGHT_ROOT"
+	StdFromRoot     StdSource = "project root"
+	StdFromSearch   StdSource = "search up from the source"
+	StdFromCwd      StdSource = "search up from the working directory"
+	StdFromExe      StdSource = "search up from the lowlight executable"
+	StdFromEmbedded StdSource = "embedded in the lowlight binary"
+	StdNotFound     StdSource = "not found"
+)
+
+// FindStdDir locates the toolchain's `std/` directory cleanly decoupled from user project roots
+// (`SPECIFICATION.md §14.1`). A std/ on disk always wins (LOWLIGHT_STD, LOWLIGHT_ROOT, the
+// explicit root, then searching up from startDir, the working directory and the executable),
+// so editing std in a checkout is never shadowed; only when none exists does it fall back to
+// the std embedded in this binary, extracted under DefaultCacheRoot().
+func FindStdDir(explicitRoot, startDir string) string {
+	dir, _ := FindStdDirSource(explicitRoot, startDir)
+	return dir
+}
+
+// FindStdDirSource is FindStdDir that also reports how the directory was found.
+func FindStdDirSource(explicitRoot, startDir string) (string, StdSource) {
+	local, src := FindLocalStdDirSource(explicitRoot, startDir)
+	if src != StdNotFound {
+		return local, src
+	}
+	if dir, err := EmbeddedStdDir(); err == nil {
+		return dir, StdFromEmbedded
+	}
+	return local, StdNotFound
+}
+
+// EmbeddedStdDir extracts (once per std version) and returns the std embedded in this binary.
+func EmbeddedStdDir() (string, error) {
+	return stdembed.Dir(DefaultCacheRoot())
+}
+
+// FindLocalStdDir is FindStdDir without the embedded fallback: the std/ found on disk, or
+// `<explicitRoot>/std` (which may not exist) when there is none.
+func FindLocalStdDir(explicitRoot, startDir string) string {
+	dir, _ := FindLocalStdDirSource(explicitRoot, startDir)
+	return dir
+}
+
+// FindLocalStdDirSource is FindLocalStdDir that also reports how the directory was found
+// (StdNotFound with `<explicitRoot>/std` when there is none on disk).
+func FindLocalStdDirSource(explicitRoot, startDir string) (string, StdSource) {
 	searchUp := func(from string) string {
 		dir := from
 		for dir != "" {
 			cand := filepath.Join(dir, "std")
-			if isStdDir(cand) {
+			if IsStdDir(cand) {
 				return cand
 			}
 			parent := filepath.Dir(dir)
@@ -703,36 +758,36 @@ func FindStdDir(explicitRoot, startDir string) string {
 		}
 		return ""
 	}
-	if env := os.Getenv("LOWLIGHT_STD"); isStdDir(env) {
-		return env
+	if env := os.Getenv("LOWLIGHT_STD"); IsStdDir(env) {
+		return env, StdFromEnvStd
 	}
 	if env := os.Getenv("LOWLIGHT_ROOT"); env != "" {
-		if cand := filepath.Join(env, "std"); isStdDir(cand) {
-			return cand
+		if cand := filepath.Join(env, "std"); IsStdDir(cand) {
+			return cand, StdFromEnvRoot
 		}
 	}
 	if explicitRoot != "" {
-		if cand := filepath.Join(explicitRoot, "std"); isStdDir(cand) {
-			return cand
+		if cand := filepath.Join(explicitRoot, "std"); IsStdDir(cand) {
+			return cand, StdFromRoot
 		}
-		if isStdDir(explicitRoot) {
-			return explicitRoot
+		if IsStdDir(explicitRoot) {
+			return explicitRoot, StdFromRoot
 		}
 	}
 	if r := searchUp(startDir); r != "" {
-		return r
+		return r, StdFromSearch
 	}
 	if cwd, err := os.Getwd(); err == nil {
 		if r := searchUp(cwd); r != "" {
-			return r
+			return r, StdFromCwd
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
 		if r := searchUp(filepath.Dir(exe)); r != "" {
-			return r
+			return r, StdFromExe
 		}
 	}
-	return filepath.Join(explicitRoot, "std")
+	return filepath.Join(explicitRoot, "std"), StdNotFound
 }
 
 func getString(tbl TOMLTable, key string) string {

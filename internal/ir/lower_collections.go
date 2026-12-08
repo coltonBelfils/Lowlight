@@ -15,6 +15,17 @@ func (fl *funcLowerer) callMethod(recvTy types.Type, name string, args ...Expr) 
 	return fl.callMethodAt(nil, recvTy, name, args...)
 }
 
+// appendTrackCallerArgs appends the caller-location arguments (`file, line, col`)
+// for a `@track_caller` call at `at`, forwarding the enclosing `@track_caller`
+// function's caller location when available.
+func (fl *funcLowerer) appendTrackCallerArgs(args []Expr, at ast.Expr) []Expr {
+	if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
+		return append(args, NewLocalExpr(fl.callerFileLoc), NewLocalExpr(fl.callerLineLoc), NewLocalExpr(fl.callerColLoc))
+	}
+	file, line, col := formatSpanPos(at)
+	return append(args, NewLitString(file), NewLitInt(uint64(line), false, types.TypeInt), NewLitInt(uint64(col), false, types.TypeInt))
+}
+
 // callMethodAt is callMethod for a method that may be `@track_caller`: it
 // passes the location of `at` (or this function's own caller, if it tracks
 // its caller too) as the caller location.
@@ -28,12 +39,7 @@ func (fl *funcLowerer) callMethodAt(at ast.Expr, recvTy types.Type, name string,
 		ret = types.TypeVoid
 	}
 	if fi.TrackCaller {
-		if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
-			args = append(args, NewLocalExpr(fl.callerFileLoc), NewLocalExpr(fl.callerLineLoc), NewLocalExpr(fl.callerColLoc))
-		} else {
-			file, line, col := formatSpanPos(at)
-			args = append(args, NewLitString(file), NewLitInt(uint64(line), false, types.TypeInt), NewLitInt(uint64(col), false, types.TypeInt))
-		}
+		args = fl.appendTrackCallerArgs(args, at)
 	}
 	return &ExprCall{
 		Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
@@ -73,11 +79,18 @@ func (fl *funcLowerer) hashCallExpr(t types.Type, v Expr) Expr {
 	case *types.Distinct:
 		return fl.hashCallExpr(tv.Base, &ExprCast{Val: EnsureExpr(v, t), From: t, To: tv.Base})
 	case *types.Enum:
+		if tv.IsTagged {
+			panic(fmt.Sprintf("ICE: tagged enum %s has no hash implementation in hashCallExpr", t.String()))
+		}
 		return fl.hashCallExpr(types.TypeInt, &ExprCast{Val: EnsureExpr(v, t), From: t, To: types.TypeInt})
 	case *types.Ptr:
 		return fl.hashCallExpr(types.TypeU64, &ExprCast{Val: EnsureExpr(v, t), From: t, To: types.TypeU64})
+	case *types.Primitive:
+		if tv.IsInteger() || tv.Kind == types.PrimBool || tv.Kind == types.PrimChar || tv.Kind == types.PrimString {
+			return &ExprHash{Val: EnsureExpr(v, t), ValType: t}
+		}
 	}
-	return &ExprHash{Val: EnsureExpr(v, t), ValType: t}
+	panic(fmt.Sprintf("ICE: type %s has no hash implementation in hashCallExpr", t.String()))
 }
 
 // strPush appends a string to the string at strPtr with the native `string.push`.

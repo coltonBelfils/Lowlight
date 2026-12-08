@@ -22,7 +22,7 @@ order: 5
 | `SPECIFICATION.md` | the language definition |
 | `CONVENTIONS.md` | the style guide |
 | `IMPLEMENTATION.md` | how the compiler and runtime are built |
-| `TODO.md` | known issues and planned work |
+| `.ptm-project` | project key (`LOW`) for `ptm` task tracking (`ptm tree`, `ptm next`) |
 
 ## Building and testing
 

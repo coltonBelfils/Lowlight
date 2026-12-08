@@ -21,43 +21,15 @@ func canEqVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool) bool
 	if prog.Checked != nil && (prog.Checked.LookupConcreteMethod(t, "eq") != nil || prog.Checked.LookupConcreteMethod(t, "cmp") != nil) {
 		return true
 	}
-	if types.SupportsEq(t) {
-		return true
-	}
 	switch v := t.(type) {
+	case *types.Primitive:
+		return v.Kind != types.PrimVoid
+	case *types.Ptr, *types.Ref:
+		return true
 	case *types.Distinct:
 		return canEqVisited(prog, v.Base, seen)
-	case *types.Optional:
-		return canEqVisited(prog, v.Elem, seen)
 	case *types.Enum:
-		if !v.IsTagged || seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && !canEqVisited(prog, vr.Payload, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Struct:
-		if seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, f := range v.Fields {
-			if !canEqVisited(prog, f.Type, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if !canEqVisited(prog, el, seen) {
-				return false
-			}
-		}
-		return true
+		return !v.IsTagged
 	default:
 		return false
 	}
@@ -79,16 +51,6 @@ func CanCmpType(prog *ir.Program, t types.Type) bool {
 		return CanCmpType(prog, v.Base)
 	case *types.Enum:
 		return !v.IsTagged
-	case *types.Tuple:
-		if len(v.Elems) == 0 {
-			return false
-		}
-		for _, el := range v.Elems {
-			if !CanCmpType(prog, el) {
-				return false
-			}
-		}
-		return true
 	}
 	return false
 }
@@ -101,19 +63,15 @@ func CanHashType(prog *ir.Program, t types.Type) bool {
 	if prog.Checked != nil && prog.Checked.LookupConcreteMethod(t, "hash") != nil {
 		return true
 	}
-	if types.IsHashable(t) {
+	switch v := t.(type) {
+	case *types.Primitive:
+		return v.IsInteger() || v.Kind == types.PrimBool || v.Kind == types.PrimChar || v.Kind == types.PrimString
+	case *types.Ptr:
 		return true
-	}
-	if d, ok := t.(*types.Distinct); ok {
-		return CanHashType(prog, d.Base)
-	}
-	if tup, ok := t.(*types.Tuple); ok {
-		for _, el := range tup.Elems {
-			if !CanHashType(prog, el) {
-				return false
-			}
-		}
-		return true
+	case *types.Enum:
+		return !v.IsTagged
+	case *types.Distinct:
+		return CanHashType(prog, v.Base)
 	}
 	return false
 }
@@ -136,30 +94,12 @@ func canToStringVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool
 	case *types.Ptr, *types.Ref:
 		return true
 	case *types.Enum:
-		if !v.IsTagged || seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && !canToStringVisited(prog, vr.Payload, seen) {
-				return false
-			}
-		}
-		return true
+		return !v.IsTagged
 	case *types.Distinct:
 		return canToStringVisited(prog, v.Base, seen)
 	case *types.Vector:
 		return canToStringVisited(prog, v.Elem, seen)
 	case *types.StackArray:
-		return canToStringVisited(prog, v.Elem, seen)
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if !canToStringVisited(prog, el, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Optional:
 		return canToStringVisited(prog, v.Elem, seen)
 	case *types.Interface:
 		return prog.Checked != nil && v == prog.Checked.IfacePrintable
@@ -187,54 +127,6 @@ func (g *llvmEmitter) hasVectorType(v *types.Vector) bool {
 		}
 	}
 	return false
-}
-
-func (g *llvmEmitter) canEq(t types.Type) bool {
-	return g.canEqVisited(t, make(map[types.Type]bool))
-}
-
-func (g *llvmEmitter) canEqVisited(t types.Type, seen map[types.Type]bool) bool {
-	if t == nil {
-		return false
-	}
-	if types.SupportsEq(t) {
-		return true
-	}
-	if g.prog.Checked != nil {
-		if g.prog.Checked.LookupConcreteMethod(t, "eq") != nil || g.prog.Checked.LookupConcreteMethod(t, "cmp") != nil {
-			return true
-		}
-	}
-	switch v := t.(type) {
-	case *types.Distinct:
-		return g.canEqVisited(v.Base, seen)
-	case *types.Optional:
-		return g.canEqVisited(v.Elem, seen)
-	case *types.Struct:
-		if seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, f := range v.Fields {
-			if !g.canEqVisited(f.Type, seen) {
-				return false
-			}
-		}
-		return true
-	case *types.Enum:
-		if !v.IsTagged || seen[v] {
-			return true
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && !g.canEqVisited(vr.Payload, seen) {
-				return false
-			}
-		}
-		return true
-	default:
-		return false
-	}
 }
 
 // -----------------------------------------------------------------------------
@@ -308,10 +200,16 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 	if tgt.IsUnix {
 		decls = append(decls,
 			struct{ name, sig string }{"clock_gettime", "declare i32 @clock_gettime(i32, ptr)"},
+			struct{ name, sig string }{"fcntl", "declare i32 @fcntl(i32, i32, ...)"},
+			struct{ name, sig string }{"ioctl", "declare i32 @ioctl(i32, i64, ...)"},
 			struct{ name, sig string }{"setsockopt", "declare i32 @setsockopt(i32, i32, i32, ptr, i32)"},
 			struct{ name, sig string }{"dlopen", "declare ptr @dlopen(ptr, i32)"},
 			struct{ name, sig string }{"dlsym", "declare ptr @dlsym(ptr, ptr)"},
 			struct{ name, sig string }{"dlclose", "declare i32 @dlclose(ptr)"},
+			struct{ name, sig string }{"write", "declare i64 @write(i32, ptr, i64)"},
+			struct{ name, sig string }{"_exit", "declare void @_exit(i32) noreturn"},
+			struct{ name, sig string }{"sigaltstack", "declare i32 @sigaltstack(ptr, ptr)"},
+			struct{ name, sig string }{"sigaction", "declare i32 @sigaction(i32, ptr, ptr)"},
 		)
 	}
 	for _, d := range decls {
@@ -322,12 +220,28 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 	if len(g.prog.ExternFuncs) > 0 {
 		g.line("; User Declared Extern Functions")
 		for _, ef := range g.prog.ExternFuncs {
-			var paramTypes []string
+			if strings.HasPrefix(ef.Name, "ll_rt_") || g.declaredFns[ef.Name] || g.funcSet[ef.Name] {
+				continue
+			}
+			var paramTypes, paramDecls []string
 			for _, p := range ef.Sig.Params {
-				paramTypes = append(paramTypes, g.llvmType(p.Type))
+				if p.Mode == types.ModeMut {
+					paramTypes = append(paramTypes, "ptr")
+					paramDecls = append(paramDecls, "ptr")
+				} else {
+					paramTypes = append(paramTypes, g.llvmType(p.Type))
+					paramDecls = append(paramDecls, g.llvmType(p.Type)+cExtAttr(p.Type))
+				}
 			}
 			retTy := g.llvmType(ef.Sig.Ret)
-			g.declareBuiltin(ef.Name, fmt.Sprintf("declare %s %s(%s)", retTy, llvmGlobalRef(ef.Name), strings.Join(paramTypes, ", ")))
+			retAttr := cExtAttr(ef.Sig.Ret)
+			if retAttr != "" {
+				retAttr = retAttr[1:] + " "
+			}
+			g.externSigs[ef.Name] = ef.Sig
+			g.declareBuiltin(ef.Name, fmt.Sprintf("declare %s%s %s(%s)", retAttr, retTy, llvmGlobalRef(ef.Name), strings.Join(paramDecls, ", ")))
+			// declaredSigs compares against call sites' plain types, so record those.
+			g.declaredSigs[ef.Name] = retTy + "(" + strings.Join(paramTypes, ", ") + ")"
 		}
 		g.line("")
 	}
@@ -398,6 +312,96 @@ entry:
 }`)
 	}
 	g.line("")
+	if tgt.IsUnix {
+		g.raw(`define internal i32 @ll_rt_fcntl(i32 %fd, i32 %cmd, i32 %arg) {
+entry:
+    %r = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 %cmd, i32 %arg)
+    ret i32 %r
+}`)
+	} else {
+		g.raw(`define internal i32 @ll_rt_fcntl(i32 %fd, i32 %cmd, i32 %arg) {
+entry:
+    ret i32 -1
+}`)
+	}
+	g.funcSet["ll_rt_fcntl"] = true
+	g.declaredFns["ll_rt_fcntl"] = true
+	g.line("")
+	if tgt.IsUnix {
+		g.raw(`define internal i32 @ll_rt_ioctl_ptr(i32 %fd, i64 %req, ptr %arg) {
+entry:
+    %r = call i32 (i32, i64, ...) @ioctl(i32 %fd, i64 %req, ptr %arg)
+    ret i32 %r
+}`)
+	} else {
+		g.raw(`define internal i32 @ll_rt_ioctl_ptr(i32 %fd, i64 %req, ptr %arg) {
+entry:
+    ret i32 -1
+}`)
+	}
+	g.funcSet["ll_rt_ioctl_ptr"] = true
+	g.declaredFns["ll_rt_ioctl_ptr"] = true
+	g.line("")
+
+	if tgt.IsUnix && g.unitMode != UnitPackage {
+		stackOverflowMsg := "lowlight panic: stack overflow (or invalid memory access)\n"
+		soMsgSym := g.internString(stackOverflowMsg).symbol
+		sigSEGV := 11
+		sigBUS := 7
+		saOnStackSigInfo := 0x08000004
+		if tgt.OS == "darwin" {
+			sigBUS = 10
+			saOnStackSigInfo = 0x45 // SA_ONSTACK | SA_SIGINFO | SA_RESETHAND
+		}
+		g.raw("@ll_altstack_buf = internal global [65536 x i8] zeroinitializer, align 16\n")
+		g.line(`define internal void @ll_sigsegv_handler(i32 %%sig, ptr %%info, ptr %%uctx) {
+entry:
+    call i64 @write(i32 2, ptr %s, i64 %d)
+    call void @_exit(i32 101)
+    unreachable
+}`, soMsgSym, len(stackOverflowMsg))
+		if tgt.OS == "darwin" {
+			g.line(`define internal void @ll_install_signal_handlers() {
+entry:
+    %%ss = alloca [24 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%ss, i8 0, i64 24, i1 false)
+    store ptr @ll_altstack_buf, ptr %%ss, align 8
+    %%ss_sz = getelementptr inbounds i8, ptr %%ss, i64 8
+    store i64 65536, ptr %%ss_sz, align 8
+    call i32 @sigaltstack(ptr %%ss, ptr null)
+    %%sa = alloca [16 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%sa, i8 0, i64 16, i1 false)
+    store ptr @ll_sigsegv_handler, ptr %%sa, align 8
+    %%sa_flags = getelementptr inbounds i8, ptr %%sa, i64 12
+    store i32 %d, ptr %%sa_flags, align 4
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    ret void
+}`, saOnStackSigInfo, sigSEGV, sigBUS)
+		} else {
+			g.line(`define internal void @ll_install_signal_handlers() {
+entry:
+    %%ss = alloca [24 x i8], align 8
+    call void @llvm.memset.p0.i64(ptr %%ss, i8 0, i64 24, i1 false)
+    store ptr @ll_altstack_buf, ptr %%ss, align 8
+    %%ss_sz = getelementptr inbounds i8, ptr %%ss, i64 16
+    store i64 65536, ptr %%ss_sz, align 8
+    call i32 @sigaltstack(ptr %%ss, ptr null)
+    %%sa = alloca [160 x i8], align 16
+    call void @llvm.memset.p0.i64(ptr %%sa, i8 0, i64 160, i1 false)
+    store ptr @ll_sigsegv_handler, ptr %%sa, align 8
+    %%sa_flags = getelementptr inbounds i8, ptr %%sa, i64 136
+    store i32 %d, ptr %%sa_flags, align 8
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    call i32 @sigaction(i32 %d, ptr %%sa, ptr null)
+    ret void
+}`, saOnStackSigInfo, sigSEGV, sigBUS)
+		}
+		g.funcSet["ll_sigsegv_handler"] = true
+		g.funcSet["ll_install_signal_handlers"] = true
+		g.declaredFns["ll_install_signal_handlers"] = true
+		g.line("")
+	}
 
 	emptySym := g.internString("").symbol
 	unkSym := g.internString("<unknown>").symbol
@@ -410,8 +414,12 @@ entry:
 	panicCstrErrFmt := g.internString("lowlight panic at %s:%d: %s\n").symbol
 	boundsJmpFmt := g.internString("%s:%lld: index %lld out of bounds for length %lld").symbol
 	boundsFmt := g.internString("lowlight panic at %s:%lld: index %lld out of bounds for length %lld\n").symbol
+	allocNegSym := g.internString("allocation size is negative").symbol
+	allocCountNegSym := g.internString("allocation count is negative").symbol
+	allocOverflowSym := g.internString("allocation size overflow").symbol
 
 	g.funcSet["ll_alloc"] = true
+	g.funcSet["ll_alloc_size"] = true
 	g.funcSet["ll_alloc_uninit"] = true
 	g.funcSet["ll_realloc"] = true
 	g.funcSet["ll_free"] = true
@@ -422,11 +430,54 @@ entry:
 	g.funcSet["ll_exit"] = true
 	g.funcSet["ll_panic_cstr"] = true
 	g.funcSet["ll_check_bounds"] = true
+	g.funcSet["ll_bounds_fail"] = true
 	g.funcSet["ll_hash_mix64"] = true
 	g.funcSet["ll_hash_combine"] = true
 
+	// std/math functions with a direct instruction (ir.mathRuntimeFunc).
+	for _, fn := range []string{"sqrt", "floor", "ceil", "trunc", "round"} {
+		g.funcSet["ll_math_"+fn] = true
+		g.line("declare double @llvm.%s.f64(double)", fn)
+		g.line("define internal double @ll_math_%s(double %%x) alwaysinline {", fn)
+		g.line("entry:")
+		g.line("    %%r = call double @llvm.%s.f64(double %%x)", fn)
+		g.line("    ret double %%r")
+		g.line("}")
+	}
+
+	// ll_alloc_size: byte size of count elements of elem bytes, panicking instead of
+	// passing the allocator a negative or wrapped size.
+	g.line(`define internal i64 @ll_alloc_size(i64 %%count, i64 %%elem) {
+entry:
+    %%neg = icmp slt i64 %%count, 0
+    br i1 %%neg, label %%bad_count, label %%chk
+chk:
+    %%elem_pos = icmp sgt i64 %%elem, 0
+    br i1 %%elem_pos, label %%chk_ov, label %%ok
+chk_ov:
+    %%max = sdiv i64 9223372036854775807, %%elem
+    %%ov = icmp sgt i64 %%count, %%max
+    br i1 %%ov, label %%bad_ov, label %%ok
+ok:
+    %%r = mul i64 %%count, %%elem
+    ret i64 %%r
+bad_count:
+    call void @ll_panic_cstr(ptr ` + allocCountNegSym + `, ptr null, i32 0)
+    unreachable
+bad_ov:
+    call void @ll_panic_cstr(ptr ` + allocOverflowSym + `, ptr null, i32 0)
+    unreachable
+}
+`)
+
 	g.line(`define internal ptr @ll_alloc(i64 %%size) {
 entry:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @calloc("+g.cSizeType()+" 1, ", "n", ")") + `
@@ -454,6 +505,12 @@ do_alloc:
     %%p0 = call ptr @ll_alloc(i64 %%size)
     ret ptr %%p0
 do_realloc:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @realloc(ptr %%ptr, ", "n", ")") + `
@@ -565,13 +622,24 @@ fatal:
     unreachable
 }
 
-define internal i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) {
+declare i1 @llvm.expect.i1(i1, i1)
+
+; Bounds check fast path: one unsigned compare (a negative idx wraps to a huge value, so
+; idx <u len also rejects idx < 0), marked unlikely to fail, with the failure out of line.
+define internal i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) alwaysinline {
 entry:
-    %%c1 = icmp slt i64 %%idx, 0
-    %%c2 = icmp sge i64 %%idx, %%len
-    %%oob = or i1 %%c1, %%c2
-    br i1 %%oob, label %%fail, label %%ok
+    %%oob = icmp uge i64 %%idx, %%len
+    %%oob.e = call i1 @llvm.expect.i1(i1 %%oob, i1 false)
+    br i1 %%oob.e, label %%fail, label %%ok
 fail:
+    call void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
+    unreachable
+ok:
+    ret i64 %%idx
+}
+
+define internal void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) cold noinline noreturn nounwind {
+entry:
     %%f_null = icmp eq ptr %%file, null
     %%f = select i1 %%f_null, ptr %s, ptr %%file
     %%jmp = load ptr, ptr @ll_test_current_jmp, align 8
@@ -588,8 +656,6 @@ fatal:
     call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
     call void @exit(i32 1)
     unreachable
-ok:
-    ret i64 %%idx
 }
 
 define internal i64 @ll_hash_mix64(i64 %%x) {
@@ -643,6 +709,12 @@ ok:
 
 	g.line(`define internal ptr @ll_alloc_uninit(i64 %%size) {
 entry:
+    %%neg = icmp slt i64 %%size, 0
+    br i1 %%neg, label %%bad_size, label %%sized
+bad_size:
+    call void @ll_panic_cstr(ptr ` + allocNegSym + `, ptr null, i32 0)
+    unreachable
+sized:
     %%pos = icmp sgt i64 %%size, 0
     %%n = select i1 %%pos, i64 %%size, i64 1
 ` + g.cCallWithSize("%%p = call ptr @malloc(", "n", ")") + `
@@ -845,10 +917,11 @@ func (g *llvmEmitter) emitStringAndAssertRuntime() {
 	panicNoColJmpFmt := g.internString("%.*s:%lld: %.*s").symbol
 	panicColErrFmt := g.internString("lowlight panic at %.*s:%lld:%lld: %.*s\n").symbol
 	panicNoColErrFmt := g.internString("lowlight panic at %.*s:%lld: %.*s\n").symbol
+	strOverflowSym := g.internString("out of memory: string length overflow").symbol
 
 	fns := []string{
 		"ll_drop__string", "ll_str_free_p", "ll_copy__string", "ll_copy_p__string",
-		"ll_str_ensure_owned_cap", "ll_str_push_p", "ll_str_push_byte",
+		"ll_str_ensure_owned_cap", "ll_str_push_p",
 		"ll_str_push_bytes", "ll_str_eq_p", "ll_str_cmp_p", "ll_str_hash_p",
 		"ll_print_str_p", "ll_panic_str_p", "ll_assert_p",
 	}
@@ -935,11 +1008,20 @@ entry:
 
 define internal void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed) {
 entry:
+    %%nonpos = icmp sle i64 %%needed, 0
+    br i1 %%nonpos, label %%done, label %%check
+check:
     %%p_data = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
     %%p_len = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 1
     %%p_cap = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 2
+    %%len0 = load i64, ptr %%p_len, align 8
     %%cap = load i64, ptr %%p_cap, align 8
-    %%ok = icmp sge i64 %%cap, %%needed
+    %%is_view0 = icmp sle i64 %%cap, 0
+    %%min_view = add i64 %%len0, 1
+    %%need_small = icmp slt i64 %%needed, %%min_view
+    %%clamp = and i1 %%is_view0, %%need_small
+    %%eff_needed = select i1 %%clamp, i64 %%min_view, i64 %%needed
+    %%ok = icmp sge i64 %%cap, %%eff_needed
     br i1 %%ok, label %%done, label %%grow
 grow:
     %%has_cap = icmp sgt i64 %%cap, 0
@@ -949,17 +1031,23 @@ grow:
     br label %%loop_cond
 loop_cond:
     %%cur_cap = load i64, ptr %%ncap_slot, align 8
-    %%more = icmp slt i64 %%cur_cap, %%needed
+    %%more = icmp slt i64 %%cur_cap, %%eff_needed
     br i1 %%more, label %%loop_body, label %%loop_end
 loop_body:
+    %%cap_big = icmp sge i64 %%cur_cap, 4611686018427387904
+    br i1 %%cap_big, label %%cap_clamp, label %%cap_double
+cap_double:
     %%dbl = mul i64 %%cur_cap, 2
     store i64 %%dbl, ptr %%ncap_slot, align 8
     br label %%loop_cond
+cap_clamp:
+    store i64 %%eff_needed, ptr %%ncap_slot, align 8
+    br label %%loop_end
 loop_end:
     %%new_cap = load i64, ptr %%ncap_slot, align 8
     %%data = load ptr, ptr %%p_data, align 8
     %%len = load i64, ptr %%p_len, align 8
-    %%is_view = icmp eq i64 %%cap, 0
+    %%is_view = icmp sle i64 %%cap, 0
     br i1 %%is_view, label %%from_view, label %%from_owned
 from_view:
     %%buf = call ptr @ll_alloc(i64 %%new_cap)
@@ -994,37 +1082,43 @@ entry:
     %%empty = icmp sle i64 %%slen, 0
     br i1 %%empty, label %%done, label %%do_push
 do_push:
+    %%p_data0 = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
     %%p_len = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 1
+    %%p_cap0 = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 2
+    %%old_data = load ptr, ptr %%p_data0, align 8
     %%len = load i64, ptr %%p_len, align 8
+    %%old_cap = load i64, ptr %%p_cap0, align 8
+    %%has_old_cap = icmp sgt i64 %%old_cap, 0
+    %%span_len = select i1 %%has_old_cap, i64 %%old_cap, i64 %%len
+    %%old_int = ptrtoint ptr %%old_data to i64
+    %%s_int = ptrtoint ptr %%sdata to i64
+    %%old_end = add i64 %%old_int, %%span_len
+    %%old_nn = icmp ne ptr %%old_data, null
+    %%in_lo = icmp uge i64 %%s_int, %%old_int
+    %%in_hi = icmp ult i64 %%s_int, %%old_end
+    %%in_range = and i1 %%in_lo, %%in_hi
+    %%aliased = and i1 %%old_nn, %%in_range
+    %%alias_off = sub i64 %%s_int, %%old_int
+    %%room = sub i64 9223372036854775806, %%len
+    %%too_long = icmp sgt i64 %%slen, %%room
+    br i1 %%too_long, label %%len_overflow, label %%grow
+len_overflow:
+    call void @ll_panic_cstr(ptr ` + strOverflowSym + `, ptr null, i32 0)
+    unreachable
+grow:
     %%new_len = add i64 %%len, %%slen
     %%needed = add i64 %%new_len, 1
     call void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed)
-    %%p_data = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
+    %%data = load ptr, ptr %%p_data0, align 8
+    %%rebased_src = getelementptr inbounds i8, ptr %%data, i64 %%alias_off
+    %%src_ptr = select i1 %%aliased, ptr %%rebased_src, ptr %%sdata
     %%dst = getelementptr inbounds i8, ptr %%data, i64 %%len
-` + g.cCallWithSize("call ptr @memmove(ptr %%dst, ptr %%sdata, ", "slen", ")") + `
+` + g.cCallWithSize("call ptr @memmove(ptr %%dst, ptr %%src_ptr, ", "slen", ")") + `
     store i64 %%new_len, ptr %%p_len, align 8
     %%term = getelementptr inbounds i8, ptr %%data, i64 %%new_len
     store i8 0, ptr %%term, align 1
     br label %%done
 done:
-    ret void
-}
-
-define internal void @ll_str_push_byte(ptr %%s, i8 %%b) {
-entry:
-    %%p_len = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%needed = add i64 %%len, 2
-    call void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed)
-    %%p_data = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%dst = getelementptr inbounds i8, ptr %%data, i64 %%len
-    store i8 %%b, ptr %%dst, align 1
-    %%new_len = add i64 %%len, 1
-    store i64 %%new_len, ptr %%p_len, align 8
-    %%term = getelementptr inbounds i8, ptr %%data, i64 %%new_len
-    store i8 0, ptr %%term, align 1
     ret void
 }
 
@@ -1035,15 +1129,38 @@ entry:
     %%skip = or i1 %%c1, %%c2
     br i1 %%skip, label %%done, label %%do_push
 do_push:
+    %%p_data0 = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
     %%p_len = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 1
+    %%p_cap0 = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 2
+    %%old_data = load ptr, ptr %%p_data0, align 8
     %%len = load i64, ptr %%p_len, align 8
+    %%old_cap = load i64, ptr %%p_cap0, align 8
+    %%has_old_cap = icmp sgt i64 %%old_cap, 0
+    %%span_len = select i1 %%has_old_cap, i64 %%old_cap, i64 %%len
+    %%old_int = ptrtoint ptr %%old_data to i64
+    %%b_int = ptrtoint ptr %%bytes to i64
+    %%old_end = add i64 %%old_int, %%span_len
+    %%old_nn = icmp ne ptr %%old_data, null
+    %%in_lo = icmp uge i64 %%b_int, %%old_int
+    %%in_hi = icmp ult i64 %%b_int, %%old_end
+    %%in_range = and i1 %%in_lo, %%in_hi
+    %%aliased = and i1 %%old_nn, %%in_range
+    %%alias_off = sub i64 %%b_int, %%old_int
+    %%room = sub i64 9223372036854775806, %%len
+    %%too_long = icmp sgt i64 %%count, %%room
+    br i1 %%too_long, label %%len_overflow, label %%grow
+len_overflow:
+    call void @ll_panic_cstr(ptr ` + strOverflowSym + `, ptr null, i32 0)
+    unreachable
+grow:
     %%new_len = add i64 %%len, %%count
     %%needed = add i64 %%new_len, 1
     call void @ll_str_ensure_owned_cap(ptr %%s, i64 %%needed)
-    %%p_data = getelementptr inbounds %%struct.ll_string, ptr %%s, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
+    %%data = load ptr, ptr %%p_data0, align 8
+    %%rebased_src = getelementptr inbounds i8, ptr %%data, i64 %%alias_off
+    %%src_ptr = select i1 %%aliased, ptr %%rebased_src, ptr %%bytes
     %%dst = getelementptr inbounds i8, ptr %%data, i64 %%len
-` + g.cCallWithSize("call ptr @memmove(ptr %%dst, ptr %%bytes, ", "count", ")") + `
+` + g.cCallWithSize("call ptr @memmove(ptr %%dst, ptr %%src_ptr, ", "count", ")") + `
     store i64 %%new_len, ptr %%p_len, align 8
     %%term = getelementptr inbounds i8, ptr %%data, i64 %%new_len
     store i8 0, ptr %%term, align 1
@@ -1068,7 +1185,7 @@ do_cmp:
     %%pb_data = getelementptr inbounds %%struct.ll_string, ptr %%b, i32 0, i32 0
     %%da = load ptr, ptr %%pa_data, align 8
     %%db = load ptr, ptr %%pb_data, align 8
-    %%c = call i32 @memcmp(ptr %%da, ptr %%db, i64 %%la)
+` + g.cCallWithSize("%%c = call i32 @memcmp(ptr %%da, ptr %%db, ", "la", ")") + `
     %%eq = icmp eq i32 %%c, 0
     ret i1 %%eq
 ret_true:
@@ -1092,7 +1209,7 @@ entry:
     %%has_min = icmp sgt i64 %%min, 0
     br i1 %%has_min, label %%do_cmp, label %%chk_len
 do_cmp:
-    %%c = call i32 @memcmp(ptr %%da, ptr %%db, i64 %%min)
+` + g.cCallWithSize("%%c = call i32 @memcmp(ptr %%da, ptr %%db, ", "min", ")") + `
     %%nz = icmp ne i32 %%c, 0
     br i1 %%nz, label %%ret_cmp, label %%chk_len
 ret_cmp:
@@ -1197,7 +1314,8 @@ load_f:
     %%fl0 = load i64, ptr %%pf_l, align 8
     %%fd_null = icmp eq ptr %%fd0, null
     %%fd1 = select i1 %%fd_null, ptr %s, ptr %%fd0
-    %%fl1 = trunc i64 %%fl0 to i32
+    %%fl0t = trunc i64 %%fl0 to i32
+    %%fl1 = select i1 %%fd_null, i32 9, i32 %%fl0t
     br label %%dispatch
 def_f:
     br label %%dispatch
@@ -1312,7 +1430,7 @@ entry:
 func (g *llvmEmitter) emitTLSRuntime() {
 	tgt := targetInfoForProg(g.prog)
 	fns := []string{
-		"ll_tls_set_timeout",
+		"ll_tls_set_nosigpipe", "ll_tls_poll", "ll_tls_errno",
 		"ll_tls_init", "ll_tls_available", "ll_tls_client_handshake",
 		"ll_tls_send_all", "ll_tls_recv", "ll_tls_close",
 		"ll_tls_server_ctx_new", "ll_tls_server_ctx_free", "ll_tls_server_handshake",
@@ -1321,7 +1439,9 @@ func (g *llvmEmitter) emitTLSRuntime() {
 		g.funcSet[fn] = true
 	}
 	if !tgt.IsUnix {
-		g.raw(`define internal void @ll_tls_set_timeout(i64 %fd, i64 %timeout_ms) { ret void }
+		g.raw(`define internal void @ll_tls_set_nosigpipe(i32 %fd) { ret void }
+define internal i32 @ll_tls_poll(i32 %fd, i16 %events, i64 %timeout_ms) { ret i32 -1 }
+define internal i32 @ll_tls_errno() { ret i32 0 }
 define internal void @ll_tls_init() { ret void }
 define internal i64 @ll_tls_available() { ret i64 0 }
 define internal ptr @ll_tls_client_handshake(i64 %fd, ptr %hostname) { ret ptr null }
@@ -1335,21 +1455,40 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 		return
 	}
 
-	solSocket := 1
-	soSndTimeo := 21
-	soRcvTimeo := 20
+	// SO_NOSIGPIPE exists only on Darwin/BSD (C11 guards it with #ifdef); elsewhere the
+	// helper is a no-op, matching ll_tls_set_nosigpipe in runtime_h.go.
+	nosigpipeBody := "    ret void"
+	errnoFn := "__errno_location"
 	if tgt.OS == "darwin" {
-		solSocket = 65535 // 0xffff
-		soSndTimeo = 4101 // 0x1005
-		soRcvTimeo = 4102 // 0x1006
+		nosigpipeBody = `    %opt = alloca i32, align 4
+    store i32 1, ptr %opt, align 4
+    call i32 @setsockopt(i32 %fd, i32 65535, i32 4130, ptr %opt, i32 4)
+    ret void`
+		errnoFn = "__error"
 	}
+	g.declareBuiltin("poll", "declare i32 @poll(ptr, i32, i32)")
+	g.declareBuiltin(errnoFn, fmt.Sprintf("declare ptr @%s()", errnoFn))
 
-	sLib1 := g.internString("libssl.dylib").symbol
-	sLib2 := g.internString("/opt/homebrew/opt/openssl/lib/libssl.dylib").symbol
-	sLib3 := g.internString("/usr/local/opt/openssl/lib/libssl.dylib").symbol
-	sLib4 := g.internString("libssl.so.3").symbol
-	sLib5 := g.internString("libssl.so.1.1").symbol
-	sLib6 := g.internString("libssl.so").symbol
+	// Same candidates, in the same order, as the C11 runtime's ll_tls_init.
+	libPaths := []string{
+		"/opt/homebrew/opt/openssl@3/lib/libssl.dylib",
+		"/opt/homebrew/opt/openssl/lib/libssl.dylib",
+		"/usr/local/opt/openssl@3/lib/libssl.dylib",
+		"/usr/local/opt/openssl/lib/libssl.dylib",
+		"libssl.3.dylib",
+		"libssl.dylib",
+		"libssl.so.3",
+		"libssl.so",
+		"/usr/lib/x86_64-linux-gnu/libssl.so.3",
+		"/usr/lib/aarch64-linux-gnu/libssl.so.3",
+		"/usr/lib/libssl.so",
+	}
+	var candStores strings.Builder
+	fmt.Fprintf(&candStores, "    %%%%cands = alloca [%d x ptr], align 8\n", len(libPaths))
+	for i, lp := range libPaths {
+		fmt.Fprintf(&candStores, "    %%%%cp%d = getelementptr inbounds ptr, ptr %%%%cands, i64 %d\n", i, i)
+		fmt.Fprintf(&candStores, "    store ptr %s, ptr %%%%cp%d, align 8\n", g.internString(lp).symbol, i)
+	}
 
 	symInitSsl := g.internString("OPENSSL_init_ssl").symbol
 	symTlsClient := g.internString("TLS_client_method").symbol
@@ -1359,7 +1498,10 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	symCtxNew := g.internString("SSL_CTX_new").symbol
 	symCtxFree := g.internString("SSL_CTX_free").symbol
 	symCtxDefVerify := g.internString("SSL_CTX_set_default_verify_paths").symbol
-	symCtxCert := g.internString("SSL_CTX_use_certificate_file").symbol
+	symCtxSetVerify := g.internString("SSL_CTX_set_verify").symbol
+	symSslSet1Host := g.internString("SSL_set1_host").symbol
+	symSslGetVerifyRes := g.internString("SSL_get_verify_result").symbol
+	symCtxCert := g.internString("SSL_CTX_use_certificate_chain_file").symbol
 	symCtxKey := g.internString("SSL_CTX_use_PrivateKey_file").symbol
 	symSslNew := g.internString("SSL_new").symbol
 	symSslFree := g.internString("SSL_free").symbol
@@ -1370,6 +1512,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 	symSslRead := g.internString("SSL_read").symbol
 	symSslWrite := g.internString("SSL_write").symbol
 	symSslShutdown := g.internString("SSL_shutdown").symbol
+	symSslGetError := g.internString("SSL_get_error").symbol
+	symSslPending := g.internString("SSL_pending").symbol
 
 	switch g.unitMode {
 	case UnitPackage:
@@ -1381,7 +1525,10 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = external global ptr, align 8
 @ll_fn_SSL_CTX_free = external global ptr, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = external global ptr, align 8
-@ll_fn_SSL_CTX_use_certificate_file = external global ptr, align 8
+@ll_fn_SSL_CTX_set_verify = external global ptr, align 8
+@ll_fn_SSL_set1_host = external global ptr, align 8
+@ll_fn_SSL_get_verify_result = external global ptr, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = external global ptr, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = external global ptr, align 8
 @ll_fn_SSL_new = external global ptr, align 8
 @ll_fn_SSL_free = external global ptr, align 8
@@ -1392,6 +1539,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = external global ptr, align 8
 @ll_fn_SSL_write = external global ptr, align 8
 @ll_fn_SSL_shutdown = external global ptr, align 8
+@ll_fn_SSL_get_error = external global ptr, align 8
+@ll_fn_SSL_pending = external global ptr, align 8
 `)
 	case UnitLinkMain:
 		g.raw(`@ll_tls_init_done = global i32 0, align 4
@@ -1402,7 +1551,10 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = global ptr null, align 8
 @ll_fn_SSL_CTX_free = global ptr null, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = global ptr null, align 8
-@ll_fn_SSL_CTX_use_certificate_file = global ptr null, align 8
+@ll_fn_SSL_CTX_set_verify = global ptr null, align 8
+@ll_fn_SSL_set1_host = global ptr null, align 8
+@ll_fn_SSL_get_verify_result = global ptr null, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = global ptr null, align 8
 @ll_fn_SSL_new = global ptr null, align 8
 @ll_fn_SSL_free = global ptr null, align 8
@@ -1413,6 +1565,8 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = global ptr null, align 8
 @ll_fn_SSL_write = global ptr null, align 8
 @ll_fn_SSL_shutdown = global ptr null, align 8
+@ll_fn_SSL_get_error = global ptr null, align 8
+@ll_fn_SSL_pending = global ptr null, align 8
 `)
 	default:
 		g.raw(`@ll_tls_init_done = internal global i32 0, align 4
@@ -1423,7 +1577,10 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_CTX_new = internal global ptr null, align 8
 @ll_fn_SSL_CTX_free = internal global ptr null, align 8
 @ll_fn_SSL_CTX_set_default_verify_paths = internal global ptr null, align 8
-@ll_fn_SSL_CTX_use_certificate_file = internal global ptr null, align 8
+@ll_fn_SSL_CTX_set_verify = internal global ptr null, align 8
+@ll_fn_SSL_set1_host = internal global ptr null, align 8
+@ll_fn_SSL_get_verify_result = internal global ptr null, align 8
+@ll_fn_SSL_CTX_use_certificate_chain_file = internal global ptr null, align 8
 @ll_fn_SSL_CTX_use_PrivateKey_file = internal global ptr null, align 8
 @ll_fn_SSL_new = internal global ptr null, align 8
 @ll_fn_SSL_free = internal global ptr null, align 8
@@ -1434,32 +1591,62 @@ define internal ptr @ll_tls_server_handshake(ptr %raw_ctx, i64 %client_fd) { ret
 @ll_fn_SSL_read = internal global ptr null, align 8
 @ll_fn_SSL_write = internal global ptr null, align 8
 @ll_fn_SSL_shutdown = internal global ptr null, align 8
+@ll_fn_SSL_get_error = internal global ptr null, align 8
+@ll_fn_SSL_pending = internal global ptr null, align 8
 `)
 	}
-	g.line(`define internal void @ll_tls_set_timeout(i64 %%fd, i64 %%timeout_ms) {
+	g.raw(fmt.Sprintf(`define internal void @ll_tls_set_nosigpipe(i32 %%fd) {
 entry:
-    %%c1 = icmp slt i64 %%fd, 0
-    %%c2 = icmp sle i64 %%timeout_ms, 0
-    %%skip = or i1 %%c1, %%c2
-    br i1 %%skip, label %%done, label %%apply
-apply:
-    %%tv = alloca { i64, i64 }, align 8
-    %%sec = sdiv i64 %%timeout_ms, 1000
-    %%rem = srem i64 %%timeout_ms, 1000
-    %%usec = mul i64 %%rem, 1000
-    %%p_sec = getelementptr inbounds { i64, i64 }, ptr %%tv, i32 0, i32 0
-    %%p_usec = getelementptr inbounds { i64, i64 }, ptr %%tv, i32 0, i32 1
-    store i64 %%sec, ptr %%p_sec, align 8
-    store i64 %%usec, ptr %%p_usec, align 8
-    %%fd32 = trunc i64 %%fd to i32
-    call i32 @setsockopt(i32 %%fd32, i32 %d, i32 %d, ptr %%tv, i32 16)
-    call i32 @setsockopt(i32 %%fd32, i32 %d, i32 %d, ptr %%tv, i32 16)
-    br label %%done
-done:
-    ret void
+%s
 }
 
-define internal void @ll_tls_init() {
+define internal i32 @ll_tls_poll(i32 %%fd, i16 %%events, i64 %%timeout_ms) {
+entry:
+    %%pfd = alloca { i32, i16, i16 }, align 4
+    %%p_fd = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 0
+    %%p_ev = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 1
+    %%p_rev = getelementptr inbounds { i32, i16, i16 }, ptr %%pfd, i32 0, i32 2
+    store i32 %%fd, ptr %%p_fd, align 4
+    store i16 %%events, ptr %%p_ev, align 4
+    ; A negative timeout blocks; larger than INT_MAX is clamped instead of truncated.
+    %%neg = icmp slt i64 %%timeout_ms, 0
+    %%big = icmp sgt i64 %%timeout_ms, 2147483647
+    %%t_c = select i1 %%big, i64 2147483647, i64 %%timeout_ms
+    %%t_n = select i1 %%neg, i64 -1, i64 %%t_c
+    %%t32 = trunc i64 %%t_n to i32
+    br label %%again
+again:
+    store i16 0, ptr %%p_rev, align 2
+    %%rc = call i32 @poll(ptr %%pfd, i32 1, i32 %%t32)
+    %%rc_neg = icmp slt i32 %%rc, 0
+    br i1 %%rc_neg, label %%chk_intr, label %%chk_rev
+chk_intr:
+    %%en = call i32 @ll_tls_errno()
+    %%intr = icmp eq i32 %%en, 4
+    br i1 %%intr, label %%again, label %%fail
+chk_rev:
+    %%rc_pos = icmp sgt i32 %%rc, 0
+    br i1 %%rc_pos, label %%rev, label %%done
+rev:
+    ; POLLERR (0x8) or POLLNVAL (0x20) on the socket is an error, not readiness.
+    %%rv = load i16, ptr %%p_rev, align 2
+    %%rv_bad = and i16 %%rv, 40
+    %%is_bad = icmp ne i16 %%rv_bad, 0
+    br i1 %%is_bad, label %%fail, label %%done
+done:
+    ret i32 %%rc
+fail:
+    ret i32 -1
+}
+
+define internal i32 @ll_tls_errno() {
+entry:
+    %%p = call ptr @%s()
+    %%e = load i32, ptr %%p, align 4
+    ret i32 %%e
+}
+`, nosigpipeBody, errnoFn))
+	g.line(`define internal void @ll_tls_init() {
 entry:
     %%done = load i32, ptr @ll_tls_init_done, align 4
     %%already = icmp ne i32 %%done, 0
@@ -1468,43 +1655,21 @@ ret:
     ret void
 start:
     store i32 1, ptr @ll_tls_init_done, align 4
-    %%cands = alloca [6 x ptr], align 8
-    %%p0 = getelementptr inbounds ptr, ptr %%cands, i64 0
-    %%p1 = getelementptr inbounds ptr, ptr %%cands, i64 1
-    %%p2 = getelementptr inbounds ptr, ptr %%cands, i64 2
-    %%p3 = getelementptr inbounds ptr, ptr %%cands, i64 3
-    %%p4 = getelementptr inbounds ptr, ptr %%cands, i64 4
-    %%p5 = getelementptr inbounds ptr, ptr %%cands, i64 5
-    store ptr %s, ptr %%p0, align 8
-    store ptr %s, ptr %%p1, align 8
-    store ptr %s, ptr %%p2, align 8
-    store ptr %s, ptr %%p3, align 8
-    store ptr %s, ptr %%p4, align 8
-    store ptr %s, ptr %%p5, align 8
-    %%idx = alloca i64, align 8
-    %%ssl_h = alloca ptr, align 8
+` + candStores.String() + `    %%idx = alloca i64, align 8
     store i64 0, ptr %%idx, align 8
-    store ptr null, ptr %%ssl_h, align 8
     br label %%loop
 loop:
     %%i = load i64, ptr %%idx, align 8
-    %%h_cur = load ptr, ptr %%ssl_h, align 8
-    %%c1 = icmp slt i64 %%i, 6
-    %%c2 = icmp eq ptr %%h_cur, null
-    %%cont = and i1 %%c1, %%c2
-    br i1 %%cont, label %%try_dl, label %%after_loop
+    %%more = icmp slt i64 %%i, ` + fmt.Sprint(len(libPaths)) + `
+    br i1 %%more, label %%try_dl, label %%ret
 try_dl:
     %%cp = getelementptr inbounds ptr, ptr %%cands, i64 %%i
     %%cname = load ptr, ptr %%cp, align 8
-    %%h = call ptr @dlopen(ptr %%cname, i32 2)
-    store ptr %%h, ptr %%ssl_h, align 8
+    %%lib = call ptr @dlopen(ptr %%cname, i32 2)
     %%ni = add i64 %%i, 1
     store i64 %%ni, ptr %%idx, align 8
-    br label %%loop
-after_loop:
-    %%lib = load ptr, ptr %%ssl_h, align 8
     %%lib_null = icmp eq ptr %%lib, null
-    br i1 %%lib_null, label %%ret, label %%load_syms
+    br i1 %%lib_null, label %%loop, label %%load_syms
 load_syms:
     %%f_init = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cm1 = call ptr @dlsym(ptr %%lib, ptr %s)
@@ -1518,6 +1683,9 @@ load_syms:
     %%f_cn = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cf = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cv = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_csv = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_s1h = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_gvr = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_cc = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_ck = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_sn = call ptr @dlsym(ptr %%lib, ptr %s)
@@ -1529,6 +1697,8 @@ load_syms:
     %%f_rd = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_wr = call ptr @dlsym(ptr %%lib, ptr %s)
     %%f_sh = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_ge = call ptr @dlsym(ptr %%lib, ptr %s)
+    %%f_pd = call ptr @dlsym(ptr %%lib, ptr %s)
     %%has_cm = icmp ne ptr %%f_cm, null
     %%has_cn = icmp ne ptr %%f_cn, null
     %%has_cf = icmp ne ptr %%f_cf, null
@@ -1538,6 +1708,11 @@ load_syms:
     %%has_conn = icmp ne ptr %%f_conn, null
     %%has_rd = icmp ne ptr %%f_rd, null
     %%has_wr = icmp ne ptr %%f_wr, null
+    %%has_csv = icmp ne ptr %%f_csv, null
+    %%has_s1h = icmp ne ptr %%f_s1h, null
+    %%has_gvr = icmp ne ptr %%f_gvr, null
+    %%has_ge = icmp ne ptr %%f_ge, null
+    %%has_pd = icmp ne ptr %%f_pd, null
     %%a1 = and i1 %%has_cm, %%has_cn
     %%a2 = and i1 %%has_cf, %%has_sn
     %%a3 = and i1 %%has_sf, %%has_sfd
@@ -1545,11 +1720,17 @@ load_syms:
     %%a5 = and i1 %%a1, %%a2
     %%a6 = and i1 %%a3, %%a4
     %%a7 = and i1 %%a5, %%a6
-    %%all_ok = and i1 %%a7, %%has_wr
+    %%a8 = and i1 %%a7, %%has_wr
+    %%a9 = and i1 %%has_csv, %%has_s1h
+    %%a10 = and i1 %%a8, %%a9
+    %%a11 = and i1 %%a10, %%has_gvr
+    %%a12 = and i1 %%has_ge, %%has_pd
+    %%all_ok = and i1 %%a11, %%a12
     br i1 %%all_ok, label %%mark_avail, label %%fail_close
 fail_close:
+    ; An older libssl missing a symbol: try the next candidate.
     call i32 @dlclose(ptr %%lib)
-    br label %%ret
+    br label %%loop
 mark_avail:
     store ptr %%f_init, ptr @ll_fn_OPENSSL_init_ssl, align 8
     store ptr %%f_cm, ptr @ll_fn_TLS_client_method, align 8
@@ -1557,7 +1738,10 @@ mark_avail:
     store ptr %%f_cn, ptr @ll_fn_SSL_CTX_new, align 8
     store ptr %%f_cf, ptr @ll_fn_SSL_CTX_free, align 8
     store ptr %%f_cv, ptr @ll_fn_SSL_CTX_set_default_verify_paths, align 8
-    store ptr %%f_cc, ptr @ll_fn_SSL_CTX_use_certificate_file, align 8
+    store ptr %%f_csv, ptr @ll_fn_SSL_CTX_set_verify, align 8
+    store ptr %%f_s1h, ptr @ll_fn_SSL_set1_host, align 8
+    store ptr %%f_gvr, ptr @ll_fn_SSL_get_verify_result, align 8
+    store ptr %%f_cc, ptr @ll_fn_SSL_CTX_use_certificate_chain_file, align 8
     store ptr %%f_ck, ptr @ll_fn_SSL_CTX_use_PrivateKey_file, align 8
     store ptr %%f_sn, ptr @ll_fn_SSL_new, align 8
     store ptr %%f_sf, ptr @ll_fn_SSL_free, align 8
@@ -1568,6 +1752,8 @@ mark_avail:
     store ptr %%f_rd, ptr @ll_fn_SSL_read, align 8
     store ptr %%f_wr, ptr @ll_fn_SSL_write, align 8
     store ptr %%f_sh, ptr @ll_fn_SSL_shutdown, align 8
+    store ptr %%f_ge, ptr @ll_fn_SSL_get_error, align 8
+    store ptr %%f_pd, ptr @ll_fn_SSL_pending, align 8
     %%has_init = icmp ne ptr %%f_init, null
     br i1 %%has_init, label %%call_init, label %%set_flag
 call_init:
@@ -1597,6 +1783,8 @@ entry:
 ret_null:
     ret ptr null
 create_ctx:
+    %%fd_ns = trunc i64 %%fd to i32
+    call void @ll_tls_set_nosigpipe(i32 %%fd_ns)
     %%fn_cm = load ptr, ptr @ll_fn_TLS_client_method, align 8
     %%meth = call ptr %%fn_cm()
     %%m_null = icmp eq ptr %%meth, null
@@ -1609,9 +1797,16 @@ new_ctx:
 verify_paths:
     %%fn_cv = load ptr, ptr @ll_fn_SSL_CTX_set_default_verify_paths, align 8
     %%has_cv = icmp ne ptr %%fn_cv, null
-    br i1 %%has_cv, label %%call_cv, label %%new_ssl
+    br i1 %%has_cv, label %%call_cv, label %%verify_peer
 call_cv:
     call i32 %%fn_cv(ptr %%ctx)
+    br label %%verify_peer
+verify_peer:
+    %%fn_csv = load ptr, ptr @ll_fn_SSL_CTX_set_verify, align 8
+    %%has_csv = icmp ne ptr %%fn_csv, null
+    br i1 %%has_csv, label %%call_csv, label %%new_ssl
+call_csv:
+    call void %%fn_csv(ptr %%ctx, i32 1, ptr null)
     br label %%new_ssl
 new_ssl:
     %%fn_sn = load ptr, ptr @ll_fn_SSL_new, align 8
@@ -1625,7 +1820,10 @@ free_ctx_err:
 set_fd:
     %%fd32 = trunc i64 %%fd to i32
     %%fn_sfd = load ptr, ptr @ll_fn_SSL_set_fd, align 8
-    call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_rc = call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_ok = icmp eq i32 %%sfd_rc, 1
+    br i1 %%sfd_ok, label %%after_sfd, label %%conn_err
+after_sfd:
     %%fn_sc = load ptr, ptr @ll_fn_SSL_ctrl, align 8
     %%has_sc = icmp ne ptr %%fn_sc, null
     %%has_host = icmp ne ptr %%hostname, null
@@ -1637,12 +1835,26 @@ chk_host_nonempty:
     br i1 %%h_nonempty, label %%call_sni, label %%do_conn
 call_sni:
     call i64 %%fn_sc(ptr %%ssl, i32 55, i64 0, ptr %%hostname)
-    br label %%do_conn
+    %%fn_s1h = load ptr, ptr @ll_fn_SSL_set1_host, align 8
+    %%has_s1h = icmp ne ptr %%fn_s1h, null
+    br i1 %%has_s1h, label %%call_s1h, label %%do_conn
+call_s1h:
+    %%s1h_ok = call i32 %%fn_s1h(ptr %%ssl, ptr %%hostname)
+    %%s1h_valid = icmp eq i32 %%s1h_ok, 1
+    br i1 %%s1h_valid, label %%do_conn, label %%conn_err
 do_conn:
     %%fn_conn = load ptr, ptr @ll_fn_SSL_connect, align 8
     %%rc = call i32 %%fn_conn(ptr %%ssl)
     %%ok = icmp eq i32 %%rc, 1
-    br i1 %%ok, label %%alloc_sess, label %%conn_err
+    br i1 %%ok, label %%chk_verify, label %%conn_err
+chk_verify:
+    %%fn_gvr = load ptr, ptr @ll_fn_SSL_get_verify_result, align 8
+    %%has_gvr = icmp ne ptr %%fn_gvr, null
+    br i1 %%has_gvr, label %%call_gvr, label %%conn_err
+call_gvr:
+    %%vr = call i64 %%fn_gvr(ptr %%ssl)
+    %%vr_ok = icmp eq i64 %%vr, 0
+    br i1 %%vr_ok, label %%alloc_sess, label %%conn_err
 conn_err:
     %%fn_sf0 = load ptr, ptr @ll_fn_SSL_free, align 8
     %%fn_cf1 = load ptr, ptr @ll_fn_SSL_CTX_free, align 8
@@ -1662,17 +1874,23 @@ alloc_sess:
 
 define internal i64 @ll_tls_send_all(ptr %%raw_sess, ptr %%buf, i64 %%len) {
 entry:
+    %%sent = alloca i64, align 8
     %%is_null = icmp eq ptr %%raw_sess, null
     br i1 %%is_null, label %%ret_err, label %%chk_ssl
 ret_err:
     ret i64 -1
 chk_ssl:
     %%p_ssl = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 0
+    %%p_fd = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 2
     %%ssl = load ptr, ptr %%p_ssl, align 8
+    %%fd32 = load i32, ptr %%p_fd, align 8
     %%ssl_null = icmp eq ptr %%ssl, null
-    br i1 %%ssl_null, label %%ret_err, label %%chk_len
+    br i1 %%ssl_null, label %%ret_err, label %%chk_neg
+chk_neg:
+    %%neg = icmp slt i64 %%len, 0
+    br i1 %%neg, label %%ret_err, label %%chk_len
 chk_len:
-    %%empty = icmp sle i64 %%len, 0
+    %%empty = icmp eq i64 %%len, 0
     br i1 %%empty, label %%ret_ok, label %%chk_buf
 ret_ok:
     ret i64 0
@@ -1680,9 +1898,9 @@ chk_buf:
     %%b_null = icmp eq ptr %%buf, null
     br i1 %%b_null, label %%ret_err, label %%loop_init
 loop_init:
-    %%sent = alloca i64, align 8
     store i64 0, ptr %%sent, align 8
     %%fn_wr = load ptr, ptr @ll_fn_SSL_write, align 8
+    %%fn_ge = load ptr, ptr @ll_fn_SSL_get_error, align 8
     br label %%loop_cond
 loop_cond:
     %%s = load i64, ptr %%sent, align 8
@@ -1696,7 +1914,19 @@ loop_body:
     %%ptr_cur = getelementptr inbounds i8, ptr %%buf, i64 %%s
     %%n32 = call i32 %%fn_wr(ptr %%ssl, ptr %%ptr_cur, i32 %%chunk32)
     %%ok = icmp sgt i32 %%n32, 0
-    br i1 %%ok, label %%advance, label %%ret_err
+    br i1 %%ok, label %%advance, label %%chk_err
+chk_err:
+    %%err = call i32 %%fn_ge(ptr %%ssl, i32 %%n32)
+    %%w_rd = icmp eq i32 %%err, 2
+    %%w_wr = icmp eq i32 %%err, 3
+    %%retry = or i1 %%w_rd, %%w_wr
+    br i1 %%retry, label %%wait, label %%ret_err
+wait:
+    ; No progress for 5s, or a poll error, fails the send instead of spinning.
+    %%ev = select i1 %%w_rd, i16 1, i16 4
+    %%pr = call i32 @ll_tls_poll(i32 %%fd32, i16 %%ev, i64 5000)
+    %%pr_ok = icmp sgt i32 %%pr, 0
+    br i1 %%pr_ok, label %%loop_cond, label %%ret_err
 advance:
     %%n64 = sext i32 %%n32 to i64
     %%ns = add i64 %%s, %%n64
@@ -1714,35 +1944,73 @@ entry:
     br i1 %%bad, label %%ret_err, label %%load_sess
 ret_err:
     ret i64 -1
+ret_tmo:
+    ret i64 -2
+ret_eof:
+    ret i64 0
 load_sess:
     %%p_ssl = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 0
     %%p_fd = getelementptr inbounds { ptr, ptr, i32 }, ptr %%raw_sess, i32 0, i32 2
     %%ssl = load ptr, ptr %%p_ssl, align 8
     %%fd32 = load i32, ptr %%p_fd, align 8
-    %%ssl_null = icmp eq ptr %%ssl, null
-    br i1 %%ssl_null, label %%ret_err, label %%chk_tmo
-chk_tmo:
-    %%has_tmo = icmp sgt i64 %%timeout_ms, 0
-    br i1 %%has_tmo, label %%set_tmo, label %%do_read
-set_tmo:
-    %%fd64 = sext i32 %%fd32 to i64
-    call void @ll_tls_set_timeout(i64 %%fd64, i64 %%timeout_ms)
-    br label %%do_read
-do_read:
+    %%fn_rd = load ptr, ptr @ll_fn_SSL_read, align 8
+    %%fn_ge = load ptr, ptr @ll_fn_SSL_get_error, align 8
     %%gt_max = icmp sgt i64 %%max_len, 1073741824
     %%lim64 = select i1 %%gt_max, i64 1073741824, i64 %%max_len
     %%lim32 = trunc i64 %%lim64 to i32
-    %%fn_rd = load ptr, ptr @ll_fn_SSL_read, align 8
+    %%has_tmo = icmp sge i64 %%timeout_ms, 0
+    %%ssl_null = icmp eq ptr %%ssl, null
+    br i1 %%ssl_null, label %%ret_err, label %%chk_tmo
+chk_tmo:
+    br i1 %%has_tmo, label %%chk_pend, label %%do_read
+chk_pend:
+    %%fn_pd = load ptr, ptr @ll_fn_SSL_pending, align 8
+    %%pend = call i32 %%fn_pd(ptr %%ssl)
+    %%no_pend = icmp eq i32 %%pend, 0
+    br i1 %%no_pend, label %%wait0, label %%do_read
+wait0:
+    %%w0 = call i32 @ll_tls_poll(i32 %%fd32, i16 1, i64 %%timeout_ms)
+    %%w0_to = icmp eq i32 %%w0, 0
+    br i1 %%w0_to, label %%ret_tmo, label %%w0_chk
+w0_chk:
+    %%w0_neg = icmp slt i32 %%w0, 0
+    br i1 %%w0_neg, label %%ret_err, label %%do_read
+do_read:
     %%n32 = call i32 %%fn_rd(ptr %%ssl, ptr %%buf, i32 %%lim32)
     %%pos = icmp sgt i32 %%n32, 0
-    br i1 %%pos, label %%ret_n, label %%chk_eof
+    br i1 %%pos, label %%ret_n, label %%chk_err
 ret_n:
     %%n64 = sext i32 %%n32 to i64
     ret i64 %%n64
-chk_eof:
-    %%is_zero = icmp eq i32 %%n32, 0
-    %%res = select i1 %%is_zero, i64 0, i64 -1
-    ret i64 %%res
+chk_err:
+    %%err = call i32 %%fn_ge(ptr %%ssl, i32 %%n32)
+    %%is_zr = icmp eq i32 %%err, 6
+    %%is_sys = icmp eq i32 %%err, 5
+    %%n_zero = icmp eq i32 %%n32, 0
+    %%sys_eof = and i1 %%is_sys, %%n_zero
+    %%eof = or i1 %%is_zr, %%sys_eof
+    br i1 %%eof, label %%ret_eof, label %%chk_want
+chk_want:
+    ; WANT_READ waits for input, WANT_WRITE (renegotiation) for output; a negative
+    ; timeout blocks in poll rather than spinning on SSL_read.
+    %%is_wr = icmp eq i32 %%err, 2
+    %%is_ww = icmp eq i32 %%err, 3
+    %%is_want = or i1 %%is_wr, %%is_ww
+    br i1 %%is_want, label %%wait1, label %%chk_intr
+wait1:
+    %%w1_ev = select i1 %%is_wr, i16 1, i16 4
+    %%w1 = call i32 @ll_tls_poll(i32 %%fd32, i16 %%w1_ev, i64 %%timeout_ms)
+    %%w1_to = icmp eq i32 %%w1, 0
+    br i1 %%w1_to, label %%ret_tmo, label %%w1_chk
+w1_chk:
+    %%w1_neg = icmp slt i32 %%w1, 0
+    br i1 %%w1_neg, label %%ret_err, label %%do_read
+chk_intr:
+    br i1 %%is_sys, label %%chk_errno, label %%ret_err
+chk_errno:
+    %%en = call i32 @ll_tls_errno()
+    %%intr = icmp eq i32 %%en, 4
+    br i1 %%intr, label %%do_read, label %%ret_err
 }
 
 define internal void @ll_tls_close(ptr %%raw_sess) {
@@ -1797,7 +2065,7 @@ ret_null:
     ret ptr null
 chk_fns:
     %%fn_sm = load ptr, ptr @ll_fn_TLS_server_method, align 8
-    %%fn_cc = load ptr, ptr @ll_fn_SSL_CTX_use_certificate_file, align 8
+    %%fn_cc = load ptr, ptr @ll_fn_SSL_CTX_use_certificate_chain_file, align 8
     %%fn_ck = load ptr, ptr @ll_fn_SSL_CTX_use_PrivateKey_file, align 8
     %%h1 = icmp eq ptr %%fn_sm, null
     %%h2 = icmp eq ptr %%fn_cc, null
@@ -1815,7 +2083,7 @@ new_ctx:
     %%ctx_null = icmp eq ptr %%ctx, null
     br i1 %%ctx_null, label %%ret_null, label %%load_cert
 load_cert:
-    %%rc1 = call i32 %%fn_cc(ptr %%ctx, ptr %%cert_pem, i32 1)
+    %%rc1 = call i32 %%fn_cc(ptr %%ctx, ptr %%cert_pem)
     %%ok1 = icmp eq i32 %%rc1, 1
     br i1 %%ok1, label %%load_key, label %%err_ctx
 load_key:
@@ -1867,8 +2135,12 @@ new_ssl:
     br i1 %%ssl_null, label %%ret_null, label %%do_acc
 do_acc:
     %%fd32 = trunc i64 %%client_fd to i32
+    call void @ll_tls_set_nosigpipe(i32 %%fd32)
     %%fn_sfd = load ptr, ptr @ll_fn_SSL_set_fd, align 8
-    call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_rc = call i32 %%fn_sfd(ptr %%ssl, i32 %%fd32)
+    %%sfd_ok = icmp eq i32 %%sfd_rc, 1
+    br i1 %%sfd_ok, label %%call_acc, label %%err_ssl
+call_acc:
     %%rc = call i32 %%fn_acc(ptr %%ssl)
     %%ok = icmp eq i32 %%rc, 1
     br i1 %%ok, label %%alloc_sess, label %%err_ssl
@@ -1886,12 +2158,11 @@ alloc_sess:
     store i32 %%fd32, ptr %%p_fd, align 8
     ret ptr %%sess
 }
-`, solSocket, soRcvTimeo, solSocket, soSndTimeo,
-		sLib1, sLib2, sLib3, sLib4, sLib5, sLib6,
+`,
 		symInitSsl, symTlsClient, symSsl23Client, symTlsServer, symSsl23Server,
-		symCtxNew, symCtxFree, symCtxDefVerify, symCtxCert, symCtxKey,
+		symCtxNew, symCtxFree, symCtxDefVerify, symCtxSetVerify, symSslSet1Host, symSslGetVerifyRes, symCtxCert, symCtxKey,
 		symSslNew, symSslFree, symSslSetFd, symSslCtrl, symSslConnect,
-		symSslAccept, symSslRead, symSslWrite, symSslShutdown)
+		symSslAccept, symSslRead, symSslWrite, symSslShutdown, symSslGetError, symSslPending)
 }
 
 func (g *llvmEmitter) emitTestHarnessRuntime() {
@@ -2062,9 +2333,6 @@ func (g *llvmEmitter) emitSynthesizedHelpersLLVM() {
 		}
 	}
 
-	for _, vec := range g.prog.Vectors {
-		g.emitVectorMethodsLLVM(vec)
-	}
 	for _, arr := range g.prog.Arrays {
 		g.emitStackArrayMethodsLLVM(arr)
 	}
@@ -2126,7 +2394,29 @@ func (g *llvmEmitter) emitValueCopyInline(dstPtr, srcPtr string, t types.Type) {
 		g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, r, dstPtr, al)
 		return
 	}
+	if d, isDist := t.(*types.Distinct); isDist {
+		g.emitValueCopyInline(dstPtr, srcPtr, d.Base)
+		return
+	}
+	switch v := t.(type) {
+	case *types.Primitive:
+		if v.Kind != types.PrimString {
+			panic(fmt.Sprintf("ICE: no LLVM copy implementation for %s", t.String()))
+		}
+	case *types.Vector, *types.StackArray:
+	case *types.Interface:
+		if v.UsesSelf {
+			panic(fmt.Sprintf("ICE: cannot copy Self-using interface %s", t.String()))
+		}
+	case *types.Func:
+		if !v.Closure {
+			panic(fmt.Sprintf("ICE: non-closure func %s is plain", t.String()))
+		}
+	default:
+		panic(fmt.Sprintf("ICE: no LLVM copy implementation for %s", t.String()))
+	}
 	fn := "ll_copy_p__" + t.Mangled()
+	g.declareHelper(fn, "void", "ptr, ptr")
 	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, dstPtr, srcPtr)
 }
 
@@ -2163,7 +2453,8 @@ func (g *llvmEmitter) emitValueCmpInline(ptrA, ptrB string, t types.Type) string
 		if p.IsFloat() {
 			g.indentLine(1, "%s = fcmp olt %s %s, %s", lt, tyStr, a, b)
 			g.indentLine(1, "%s = fcmp ogt %s %s, %s", gt, tyStr, a, b)
-		} else if p.IsUnsignedInt() {
+		} else if g.isUnsigned(p) {
+			// bool and char compare unsigned too: as a signed i1, true is -1 and sorts below false.
 			g.indentLine(1, "%s = icmp ult %s %s, %s", lt, tyStr, a, b)
 			g.indentLine(1, "%s = icmp ugt %s %s, %s", gt, tyStr, a, b)
 		} else {
@@ -2178,11 +2469,30 @@ func (g *llvmEmitter) emitValueCmpInline(ptrA, ptrB string, t types.Type) string
 	if d, isDist := t.(*types.Distinct); isDist {
 		return g.emitValueCmpInline(ptrA, ptrB, d.Base)
 	}
-	fn := "ll_cmp_p__" + t.Mangled()
-	g.declareHelper(fn, "i64", "ptr, ptr")
-	r := g.newReg()
-	g.indentLine(1, "%s = call i64 @%s(ptr %s, ptr %s)", r, fn, ptrA, ptrB)
-	return r
+	if en, isEn := t.(*types.Enum); isEn && !en.IsTagged {
+		tyStr := g.llvmType(en)
+		al := g.typeAlign(en)
+		a := g.newReg()
+		b := g.newReg()
+		lt := g.newReg()
+		gt := g.newReg()
+		extLt := g.newReg()
+		extGt := g.newReg()
+		diff := g.newReg()
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", a, tyStr, ptrA, al)
+		g.indentLine(1, "%s = load %s, ptr %s, align %d", b, tyStr, ptrB, al)
+		pred := "s"
+		if en.Underlying != nil && g.isUnsigned(en.Underlying) {
+			pred = "u"
+		}
+		g.indentLine(1, "%s = icmp %slt %s %s, %s", lt, pred, tyStr, a, b)
+		g.indentLine(1, "%s = icmp %sgt %s %s, %s", gt, pred, tyStr, a, b)
+		g.indentLine(1, "%s = zext i1 %s to i64", extLt, lt)
+		g.indentLine(1, "%s = zext i1 %s to i64", extGt, gt)
+		g.indentLine(1, "%s = sub i64 %s, %s", diff, extGt, extLt)
+		return diff
+	}
+	panic(fmt.Sprintf("ICE: no LLVM cmp implementation for %s", t.String()))
 }
 
 func (g *llvmEmitter) emitValueEqInline(ptrA, ptrB string, t types.Type) string {
@@ -2228,10 +2538,36 @@ func (g *llvmEmitter) emitValueEqInline(ptrA, ptrB string, t types.Type) string 
 		g.indentLine(1, "%s = icmp eq i64 %s, 0", r, c)
 		return r
 	}
+	if d, isDist := t.(*types.Distinct); isDist {
+		return g.emitValueEqInline(ptrA, ptrB, d.Base)
+	}
+	switch v := t.(type) {
+	case *types.Primitive:
+		if v.Kind == types.PrimVoid || v.Kind == types.PrimNever {
+			panic(fmt.Sprintf("ICE: no LLVM eq implementation for %s", t.String()))
+		}
+	case *types.Enum:
+		if v.IsTagged {
+			panic(fmt.Sprintf("ICE: no LLVM eq implementation for tagged enum %s", t.String()))
+		}
+	default:
+		panic(fmt.Sprintf("ICE: no LLVM eq implementation for %s", t.String()))
+	}
 	fn := "ll_eq_p__" + t.Mangled()
+	g.declareHelper(fn, "i1", "ptr, ptr")
 	r := g.newReg()
 	g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, fn, ptrA, ptrB)
 	return r
+}
+
+func (g *llvmEmitter) emitValueEqByVal(lVal, rVal string, t types.Type) string {
+	tyStr := g.llvmType(t)
+	al := g.typeAlign(t)
+	slotL := g.allocaEntry(tyStr, al)
+	g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, lVal, slotL, al)
+	slotR := g.allocaEntry(tyStr, al)
+	g.indentLine(1, "store %s %s, ptr %s, align %d", tyStr, rVal, slotR, al)
+	return g.emitValueEqInline(slotL, slotR, t)
 }
 
 func (g *llvmEmitter) emitValueHashInline(ptrVal string, t types.Type) string {
@@ -2262,7 +2598,23 @@ func (g *llvmEmitter) emitValueHashInline(ptrVal string, t types.Type) string {
 		g.indentLine(1, "%s = call i64 @%s(%s %s)", r, custom.CName, tyStr, v)
 		return r
 	}
+	if d, isDist := t.(*types.Distinct); isDist {
+		return g.emitValueHashInline(ptrVal, d.Base)
+	}
+	switch v := t.(type) {
+	case *types.Primitive:
+		if !v.IsInteger() && v.Kind != types.PrimBool && v.Kind != types.PrimChar && v.Kind != types.PrimString {
+			panic(fmt.Sprintf("ICE: no LLVM hash implementation for %s", t.String()))
+		}
+	case *types.Enum:
+		if v.IsTagged {
+			panic(fmt.Sprintf("ICE: no LLVM hash implementation for tagged enum %s", t.String()))
+		}
+	default:
+		panic(fmt.Sprintf("ICE: no LLVM hash implementation for %s", t.String()))
+	}
 	fn := "ll_hash_p__" + t.Mangled()
+	g.declareHelper(fn, "i64", "ptr")
 	r := g.newReg()
 	g.indentLine(1, "%s = call i64 @%s(ptr %s)", r, fn, ptrVal)
 	return r
@@ -2291,7 +2643,29 @@ func (g *llvmEmitter) emitValueToStrInline(outStrPtr, valPtr string, t types.Typ
 		g.indentLine(1, "store %%struct.ll_string %s, ptr %s, align 8", s, outStrPtr)
 		return
 	}
+	if d, isDist := t.(*types.Distinct); isDist {
+		g.emitValueToStrInline(outStrPtr, valPtr, d.Base)
+		return
+	}
+	switch v := t.(type) {
+	case *types.Primitive:
+		if v.Kind == types.PrimVoid || v.Kind == types.PrimNever {
+			panic(fmt.Sprintf("ICE: no LLVM to_string implementation for %s", t.String()))
+		}
+	case *types.Vector, *types.StackArray:
+	case *types.Enum:
+		if v.IsTagged {
+			panic(fmt.Sprintf("ICE: no LLVM to_string implementation for tagged enum %s", t.String()))
+		}
+	case *types.Interface:
+		if g.prog.Checked == nil || v != g.prog.Checked.IfacePrintable {
+			panic(fmt.Sprintf("ICE: no LLVM to_string implementation for %s", t.String()))
+		}
+	default:
+		panic(fmt.Sprintf("ICE: no LLVM to_string implementation for %s", t.String()))
+	}
 	fn := "ll_tostr_p__" + t.Mangled()
+	g.declareHelper(fn, "void", "ptr, ptr")
 	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, outStrPtr, valPtr)
 }
 
@@ -2314,7 +2688,11 @@ func (g *llvmEmitter) emitAppendValueToStrInline(outStrPtr, valPtr string, t typ
 func (g *llvmEmitter) emitPrimitiveHelpersLLVM() {
 	ptrFmtSym := g.internString("%p").symbol
 	nullPtrSym := g.internString("0x0").symbol
-	emptySym := g.internString("").symbol
+	lldFmtSym := g.internString("%lld").symbol
+	lluFmtSym := g.internString("%llu").symbol
+	gFmtSym := g.internString("%g").symbol
+	trueLitSym := g.internString("true").symbol
+	falseLitSym := g.internString("false").symbol
 
 	g.funcSet["ll_tostr_ptr_p"] = true
 	g.funcSet["ll_tostr__string"] = true
@@ -2430,15 +2808,13 @@ entry:
 }`, p.mangled, p.llvmTy, p.align, p.llvmTy, p.align)
 
 		if p.isFloat {
+			// IEEE equality (NaN != NaN), matching a direct `==` on floats
+			// and the C11 backend's `((a) == (b))`.
 			g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
 entry:
     %%eq = fcmp oeq %s %%a, %%b
-    %%na = fcmp uno %s %%a, %%a
-    %%nb = fcmp uno %s %%b, %%b
-    %%both_nan = and i1 %%na, %%nb
-    %%res = or i1 %%eq, %%both_nan
-    ret i1 %%res
-}`, p.mangled, p.llvmTy, p.llvmTy, p.llvmTy, p.llvmTy, p.llvmTy)
+    ret i1 %%eq
+}`, p.mangled, p.llvmTy, p.llvmTy, p.llvmTy)
 		} else {
 			g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
 entry:
@@ -2524,22 +2900,156 @@ entry:
     ret void
 }`, p.mangled, p.llvmTy, toStrM.CName, p.llvmTy, p.mangled, p.llvmTy, p.align, toStrM.CName, p.llvmTy)
 		} else {
-			g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    ret %%struct.ll_string zeroinitializer
-}
-define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
-entry:
-    %%p0 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 0
-    %%p1 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 1
-    %%p2 = getelementptr inbounds %%struct.ll_string, ptr %%out, i32 0, i32 2
-    store ptr %s, ptr %%p0, align 8
-    store i64 0, ptr %%p1, align 8
-    store i64 0, ptr %%p2, align 8
-    ret void
-}`, p.mangled, p.llvmTy, p.mangled, emptySym)
+			g.emitPrimitiveToStringFallback(p.mangled, p.llvmTy, p.align, p.isSigned, p.isFloat, sizeTyPtr, lldFmtSym, lluFmtSym, gFmtSym, trueLitSym, falseLitSym)
 		}
 	}
+}
+
+func (g *llvmEmitter) emitPrimitiveToStringFallback(mangled, llvmTy string, align int, isSigned, isFloat bool, sizeTyPtr, lldFmtSym, lluFmtSym, gFmtSym, trueLitSym, falseLitSym string) {
+	switch mangled {
+	case "bool":
+		g.line(`define internal void @ll_tostr_p__bool(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load i1, ptr %%p, align 1
+    br i1 %%v, label %%is_true, label %%is_false
+is_true:
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 4)
+    ret void
+is_false:
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 5)
+    ret void
+}`, trueLitSym, falseLitSym)
+	case "char":
+		g.line(`define internal void @ll_tostr_p__char(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%cp = load i32, ptr %%p, align 4
+    %%buf = alloca [4 x i8], align 1
+    %%is1 = icmp ult i32 %%cp, 128
+    br i1 %%is1, label %%len1, label %%chk2
+len1:
+    %%b0_1 = trunc i32 %%cp to i8
+    store i8 %%b0_1, ptr %%buf, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 1)
+    ret void
+chk2:
+    %%is2 = icmp ult i32 %%cp, 2048
+    br i1 %%is2, label %%len2, label %%chk3
+len2:
+    %%hi2 = lshr i32 %%cp, 6
+    %%hi2m = or i32 %%hi2, 192
+    %%b0_2 = trunc i32 %%hi2m to i8
+    %%lo2 = and i32 %%cp, 63
+    %%lo2m = or i32 %%lo2, 128
+    %%b1_2 = trunc i32 %%lo2m to i8
+    %%p0_2 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_2 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    store i8 %%b0_2, ptr %%p0_2, align 1
+    store i8 %%b1_2, ptr %%p1_2, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 2)
+    ret void
+chk3:
+    %%is3 = icmp ult i32 %%cp, 65536
+    br i1 %%is3, label %%len3, label %%len4
+len3:
+    %%s3_0 = lshr i32 %%cp, 12
+    %%m3_0 = or i32 %%s3_0, 224
+    %%b0_3 = trunc i32 %%m3_0 to i8
+    %%s3_1 = lshr i32 %%cp, 6
+    %%a3_1 = and i32 %%s3_1, 63
+    %%m3_1 = or i32 %%a3_1, 128
+    %%b1_3 = trunc i32 %%m3_1 to i8
+    %%a3_2 = and i32 %%cp, 63
+    %%m3_2 = or i32 %%a3_2, 128
+    %%b2_3 = trunc i32 %%m3_2 to i8
+    %%p0_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    %%p2_3 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 2
+    store i8 %%b0_3, ptr %%p0_3, align 1
+    store i8 %%b1_3, ptr %%p1_3, align 1
+    store i8 %%b2_3, ptr %%p2_3, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 3)
+    ret void
+len4:
+    %%s4_0 = lshr i32 %%cp, 18
+    %%a4_0 = and i32 %%s4_0, 7
+    %%m4_0 = or i32 %%a4_0, 240
+    %%b0_4 = trunc i32 %%m4_0 to i8
+    %%s4_1 = lshr i32 %%cp, 12
+    %%a4_1 = and i32 %%s4_1, 63
+    %%m4_1 = or i32 %%a4_1, 128
+    %%b1_4 = trunc i32 %%m4_1 to i8
+    %%s4_2 = lshr i32 %%cp, 6
+    %%a4_2 = and i32 %%s4_2, 63
+    %%m4_2 = or i32 %%a4_2, 128
+    %%b2_4 = trunc i32 %%m4_2 to i8
+    %%a4_3 = and i32 %%cp, 63
+    %%m4_3 = or i32 %%a4_3, 128
+    %%b3_4 = trunc i32 %%m4_3 to i8
+    %%p0_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 0
+    %%p1_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 1
+    %%p2_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 2
+    %%p3_4 = getelementptr inbounds [4 x i8], ptr %%buf, i64 0, i64 3
+    store i8 %%b0_4, ptr %%p0_4, align 1
+    store i8 %%b1_4, ptr %%p1_4, align 1
+    store i8 %%b2_4, ptr %%p2_4, align 1
+    store i8 %%b3_4, ptr %%p3_4, align 1
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 4)
+    ret void
+}`)
+	default:
+		if isFloat {
+			extLine := ""
+			argVal := "%v"
+			if llvmTy == "float" {
+				extLine = "\n    %vd = fpext float %v to double"
+				argVal = "%vd"
+			}
+			g.line(`define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load %s, ptr %%p, align %d%s
+    %%buf = alloca [64 x i8], align 1
+    %%n32 = call i32 (ptr, %s, ptr, ...) @snprintf(ptr %%buf, %s 64, ptr %s, double %s)
+    %%n64 = sext i32 %%n32 to i64
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 %%n64)
+    ret void
+}`, mangled, llvmTy, align, extLine, sizeTyPtr, sizeTyPtr, gFmtSym, argVal)
+		} else {
+			extLine := ""
+			argVal := "%v"
+			fmtSym := lluFmtSym
+			extOp := "zext"
+			if isSigned {
+				fmtSym = lldFmtSym
+				extOp = "sext"
+			}
+			if llvmTy != "i64" {
+				extLine = fmt.Sprintf("\n    %%v64 = %s %s %%v to i64", extOp, llvmTy)
+				argVal = "%v64"
+			}
+			g.line(`define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
+entry:
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    %%v = load %s, ptr %%p, align %d%s
+    %%buf = alloca [32 x i8], align 1
+    %%n32 = call i32 (ptr, %s, ptr, ...) @snprintf(ptr %%buf, %s 32, ptr %s, i64 %s)
+    %%n64 = sext i32 %%n32 to i64
+    call void @ll_str_push_bytes(ptr %%out, ptr %%buf, i64 %%n64)
+    ret void
+}`, mangled, llvmTy, align, extLine, sizeTyPtr, sizeTyPtr, fmtSym, argVal)
+		}
+	}
+	g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
+entry:
+    %%slot = alloca %s, align %d
+    store %s %%v, ptr %%slot, align %d
+    %%out = alloca %%struct.ll_string, align 8
+    call void @ll_tostr_p__%s(ptr %%out, ptr %%slot)
+    %%res = load %%struct.ll_string, ptr %%out, align 8
+    ret %%struct.ll_string %%res
+}`, mangled, llvmTy, llvmTy, align, llvmTy, align, mangled)
 }
 
 func (g *llvmEmitter) emitSimpleEnumHelpersLLVM(en *types.Enum) {
@@ -2812,6 +3322,18 @@ func (g *llvmEmitter) emitStructHelpersLLVM(st *types.Struct) {
 	g.nextRegID = 0
 	g.line("define internal void @ll_drop__%s(ptr %%p) {", mangled)
 	g.line("entry:")
+	var packedFieldTmps map[int]string
+	if st.Packed {
+		packedFieldTmps = make(map[int]string)
+		for i := len(st.Fields) - 1; i >= 0; i-- {
+			f := st.Fields[i]
+			if !f.Type.IsPlain() {
+				tmp := fmt.Sprintf("%%_ptmp_%d", i)
+				packedFieldTmps[i] = tmp
+				g.indentLine(1, "%s = alloca %s, align %d", tmp, g.llvmType(f.Type), g.typeAlign(f.Type))
+			}
+		}
+	}
 	g.indentLine(1, "%%is_null = icmp eq ptr %%p, null")
 	g.indentLine(1, "br i1 %%is_null, label %%done, label %%do_drop")
 	g.line("do_drop:")
@@ -2825,7 +3347,17 @@ func (g *llvmEmitter) emitStructHelpersLLVM(st *types.Struct) {
 		if !f.Type.IsPlain() {
 			fp := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%p, i32 0, i32 %d", fp, tyStr, i)
-			g.emitValueDropInline(fp, f.Type)
+			if st.Packed {
+				fTyStr := g.llvmType(f.Type)
+				fAl := g.typeAlign(f.Type)
+				fv := g.newReg()
+				g.indentLine(1, "%s = load %s, ptr %s, align 1", fv, fTyStr, fp)
+				g.indentLine(1, "store %s zeroinitializer, ptr %s, align 1", fTyStr, fp)
+				g.indentLine(1, "store %s %s, ptr %s, align %d", fTyStr, fv, packedFieldTmps[i], fAl)
+				g.emitValueDropInline(packedFieldTmps[i], f.Type)
+			} else {
+				g.emitValueDropInline(fp, f.Type)
+			}
 		}
 	}
 	g.indentLine(1, "store %s zeroinitializer, ptr %%p, align %d", tyStr, al)
@@ -2833,159 +3365,6 @@ func (g *llvmEmitter) emitStructHelpersLLVM(st *types.Struct) {
 	g.line("done:")
 	g.indentLine(1, "ret void")
 	g.line("}")
-
-	// 2. Copy
-	if CanCopyType(g.prog, st) {
-		g.funcSet["ll_copy_p__"+mangled] = true
-		g.funcSet["ll_copy__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_copy_p__%s(ptr %%dst, ptr %%src) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "copy"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%src, align %d", tyStr, al)
-			g.indentLine(1, "%%r = call %s @%s(%s %%v)", tyStr, custom.CName, tyStr)
-			g.indentLine(1, "store %s %%r, ptr %%dst, align %d", tyStr, al)
-		} else {
-			g.indentLine(1, "store %s zeroinitializer, ptr %%dst, align %d", tyStr, al)
-			for i, f := range st.Fields {
-				sf := g.newReg()
-				df := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%src, i32 0, i32 %d", sf, tyStr, i)
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%dst, i32 0, i32 %d", df, tyStr, i)
-				g.emitValueCopyInline(df, sf, f.Type)
-			}
-		}
-		g.indentLine(1, "ret void")
-		g.line("}")
-		g.line(`define internal %s @ll_copy__%s(%s %%v) {
-entry:
-    %%src = alloca %s, align %d
-    %%dst = alloca %s, align %d
-    store %s %%v, ptr %%src, align %d
-    call void @ll_copy_p__%s(ptr %%dst, ptr %%src)
-    %%r = load %s, ptr %%dst, align %d
-    ret %s %%r
-}`, tyStr, mangled, tyStr, tyStr, al, tyStr, al, tyStr, al, mangled, tyStr, al, tyStr)
-	}
-
-	// 3. Eq
-	if CanEqType(g.prog, st) {
-		g.funcSet["ll_eq_p__"+mangled] = true
-		g.funcSet["ll_eq__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_eq_p__%s(ptr %%a, ptr %%b) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "eq"); custom != nil {
-			g.indentLine(1, "%%va = load %s, ptr %%a, align %d", tyStr, al)
-			g.indentLine(1, "%%vb = load %s, ptr %%b, align %d", tyStr, al)
-			g.indentLine(1, "%%r = call i1 @%s(%s %%va, %s %%vb)", custom.CName, tyStr, tyStr)
-			g.indentLine(1, "ret i1 %%r")
-		} else if customCmp := g.prog.Checked.LookupConcreteMethod(st, "cmp"); customCmp != nil {
-			g.indentLine(1, "%%va = load %s, ptr %%a, align %d", tyStr, al)
-			g.indentLine(1, "%%vb = load %s, ptr %%b, align %d", tyStr, al)
-			g.indentLine(1, "%%c = call i64 @%s(%s %%va, %s %%vb)", customCmp.CName, tyStr, tyStr)
-			g.indentLine(1, "%%r = icmp eq i64 %%c, 0")
-			g.indentLine(1, "ret i1 %%r")
-		} else if len(st.Fields) == 0 {
-			g.indentLine(1, "ret i1 true")
-		} else {
-			for i, f := range st.Fields {
-				fa := g.newReg()
-				fb := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%a, i32 0, i32 %d", fa, tyStr, i)
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%b, i32 0, i32 %d", fb, tyStr, i)
-				eq := g.emitValueEqInline(fa, fb, f.Type)
-				nxtLbl := fmt.Sprintf("eq.next.%d", i)
-				g.indentLine(1, "br i1 %s, label %%%s, label %%ret_false", eq, nxtLbl)
-				g.line("%s:", nxtLbl)
-			}
-			g.indentLine(1, "ret i1 true")
-			g.line("ret_false:")
-			g.indentLine(1, "ret i1 false")
-		}
-		g.line("}")
-		g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
-entry:
-    %%pa = alloca %s, align %d
-    %%pb = alloca %s, align %d
-    store %s %%a, ptr %%pa, align %d
-    store %s %%b, ptr %%pb, align %d
-    %%r = call i1 @ll_eq_p__%s(ptr %%pa, ptr %%pb)
-    ret i1 %%r
-}`, mangled, tyStr, tyStr, tyStr, al, tyStr, al, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 4. Hash
-	if CanHashType(g.prog, st) {
-		g.funcSet["ll_hash_p__"+mangled] = true
-		g.funcSet["ll_hash__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i64 @ll_hash_p__%s(ptr %%p) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "hash"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%p, align %d", tyStr, al)
-			g.indentLine(1, "%%h = call i64 @%s(%s %%v)", custom.CName, tyStr)
-			g.indentLine(1, "ret i64 %%h")
-		} else {
-			curH := "1469598103934665603" // 0xcbf29ce484222325 (int64) = -3750763034362895579
-			curH = "-3750763034362895579"
-			for i, f := range st.Fields {
-				fp := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%p, i32 0, i32 %d", fp, tyStr, i)
-				fh := g.emitValueHashInline(fp, f.Type)
-				comb := g.newReg()
-				g.indentLine(1, "%s = call i64 @ll_hash_combine(i64 %s, i64 %s)", comb, curH, fh)
-				curH = comb
-			}
-			g.indentLine(1, "ret i64 %s", curH)
-		}
-		g.line("}")
-		g.line(`define internal i64 @ll_hash__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%v, ptr %%p, align %d
-    %%h = call i64 @ll_hash_p__%s(ptr %%p)
-    ret i64 %%h
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 5. ToString
-	if CanToStringType(g.prog, st) {
-		g.funcSet["ll_tostr_p__"+mangled] = true
-		g.funcSet["ll_tostr__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(st, "to_string"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%p, align %d", tyStr, al)
-			g.indentLine(1, "%%s = call %%struct.ll_string @%s(%s %%v)", custom.CName, tyStr)
-			g.indentLine(1, "store %%struct.ll_string %%s, ptr %%out, align 8")
-		} else {
-			g.indentLine(1, "store %%struct.ll_string zeroinitializer, ptr %%out, align 8")
-			g.emitPushLitToStrInline("%out", st.Name+"[")
-			for i, f := range st.Fields {
-				if i > 0 {
-					g.emitPushLitToStrInline("%out", ", ")
-				}
-				g.emitPushLitToStrInline("%out", f.Name+": ")
-				fp := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%p, i32 0, i32 %d", fp, tyStr, i)
-				g.emitAppendValueToStrInline("%out", fp, f.Type)
-			}
-			g.emitPushLitToStrInline("%out", "]")
-		}
-		g.indentLine(1, "ret void")
-		g.line("}")
-		g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    %%out = alloca %%struct.ll_string, align 8
-    store %s %%v, ptr %%p, align %d
-    call void @ll_tostr_p__%s(ptr %%out, ptr %%p)
-    %%r = load %%struct.ll_string, ptr %%out, align 8
-    ret %%struct.ll_string %%r
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
 }
 
 func (g *llvmEmitter) emitTaggedEnumHelpersLLVM(en *types.Enum) {
@@ -3001,12 +3380,15 @@ func (g *llvmEmitter) emitTaggedEnumHelpersLLVM(en *types.Enum) {
 	g.indentLine(1, "%%is_null = icmp eq ptr %%p, null")
 	g.indentLine(1, "br i1 %%is_null, label %%done, label %%do_drop")
 	g.line("do_drop:")
+	g.indentLine(1, "%%p_tag = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
+	g.indentLine(1, "%%tag = load i32, ptr %%p_tag, align 4")
+	g.indentLine(1, "%%tag_zero = icmp eq i32 %%tag, 0")
+	g.indentLine(1, "br i1 %%tag_zero, label %%done, label %%drop_live")
+	g.line("drop_live:")
 	if customDrop := g.prog.Checked.LookupConcreteMethod(en, "drop"); customDrop != nil {
 		g.indentLine(1, "call void @%s(ptr %%p)", customDrop.CName)
 	}
-	g.indentLine(1, "%%p_tag = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
 	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%p, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%tag = load i32, ptr %%p_tag, align 4")
 	for i, vr := range en.Variants {
 		chkLbl := fmt.Sprintf("drop.chk.%d", i)
 		hitLbl := fmt.Sprintf("drop.hit.%d", i)
@@ -3032,235 +3414,6 @@ func (g *llvmEmitter) emitTaggedEnumHelpersLLVM(en *types.Enum) {
 	g.line("done:")
 	g.indentLine(1, "ret void")
 	g.line("}")
-
-	// 2. Copy
-	if CanCopyType(g.prog, en) {
-		g.funcSet["ll_copy_p__"+mangled] = true
-		g.funcSet["ll_copy__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_copy_p__%s(ptr %%dst, ptr %%src) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "copy"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%src, align %d", tyStr, al)
-			g.indentLine(1, "%%r = call %s @%s(%s %%v)", tyStr, custom.CName, tyStr)
-			g.indentLine(1, "store %s %%r, ptr %%dst, align %d", tyStr, al)
-			g.indentLine(1, "ret void")
-		} else {
-			g.indentLine(1, "store %s zeroinitializer, ptr %%dst, align %d", tyStr, al)
-			g.indentLine(1, "%%s_tag_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%d_tag_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%s_data = getelementptr inbounds %s, ptr %%src, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%d_data = getelementptr inbounds %s, ptr %%dst, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%tag = load i32, ptr %%s_tag_p, align 4")
-			g.indentLine(1, "store i32 %%tag, ptr %%d_tag_p, align 4")
-			for i, vr := range en.Variants {
-				chkLbl := fmt.Sprintf("copy.chk.%d", i)
-				hitLbl := fmt.Sprintf("copy.hit.%d", i)
-				nxtChk := "copy.done"
-				if i+1 < len(en.Variants) {
-					nxtChk = fmt.Sprintf("copy.chk.%d", i+1)
-				}
-				if i == 0 {
-					g.indentLine(1, "br label %%%s", chkLbl)
-				}
-				g.line("%s:", chkLbl)
-				g.indentLine(1, "%%c.%d = icmp eq i32 %%tag, %d", i, vr.Value)
-				g.indentLine(1, "br i1 %%c.%d, label %%%s, label %%%s", i, hitLbl, nxtChk)
-				g.line("%s:", hitLbl)
-				if vr.Kind == types.VariantTuple {
-					g.emitValueCopyInline("%d_data", "%s_data", vr.Payload)
-				}
-				g.indentLine(1, "br label %%copy.done")
-			}
-			g.line("copy.done:")
-			g.indentLine(1, "ret void")
-		}
-		g.line("}")
-		g.line(`define internal %s @ll_copy__%s(%s %%v) {
-entry:
-    %%src = alloca %s, align %d
-    %%dst = alloca %s, align %d
-    store %s %%v, ptr %%src, align %d
-    call void @ll_copy_p__%s(ptr %%dst, ptr %%src)
-    %%r = load %s, ptr %%dst, align %d
-    ret %s %%r
-}`, tyStr, mangled, tyStr, tyStr, al, tyStr, al, tyStr, al, mangled, tyStr, al, tyStr)
-	}
-
-	// 3. Eq
-	if CanEqType(g.prog, en) {
-		g.funcSet["ll_eq_p__"+mangled] = true
-		g.funcSet["ll_eq__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_eq_p__%s(ptr %%a, ptr %%b) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "eq"); custom != nil {
-			g.indentLine(1, "%%va = load %s, ptr %%a, align %d", tyStr, al)
-			g.indentLine(1, "%%vb = load %s, ptr %%b, align %d", tyStr, al)
-			g.indentLine(1, "%%r = call i1 @%s(%s %%va, %s %%vb)", custom.CName, tyStr, tyStr)
-			g.indentLine(1, "ret i1 %%r")
-		} else if customCmp := g.prog.Checked.LookupConcreteMethod(en, "cmp"); customCmp != nil {
-			g.indentLine(1, "%%va = load %s, ptr %%a, align %d", tyStr, al)
-			g.indentLine(1, "%%vb = load %s, ptr %%b, align %d", tyStr, al)
-			g.indentLine(1, "%%c = call i64 @%s(%s %%va, %s %%vb)", customCmp.CName, tyStr, tyStr)
-			g.indentLine(1, "%%r = icmp eq i64 %%c, 0")
-			g.indentLine(1, "ret i1 %%r")
-		} else {
-			g.indentLine(1, "%%ta_p = getelementptr inbounds %s, ptr %%a, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%tb_p = getelementptr inbounds %s, ptr %%b, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%da = getelementptr inbounds %s, ptr %%a, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%db = getelementptr inbounds %s, ptr %%b, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%ta = load i32, ptr %%ta_p, align 4")
-			g.indentLine(1, "%%tb = load i32, ptr %%tb_p, align 4")
-			g.indentLine(1, "%%t_eq = icmp eq i32 %%ta, %%tb")
-			g.indentLine(1, "br i1 %%t_eq, label %%chk_variants, label %%ret_false")
-			g.line("chk_variants:")
-			for i, vr := range en.Variants {
-				chkLbl := fmt.Sprintf("eq.chk.%d", i)
-				hitLbl := fmt.Sprintf("eq.hit.%d", i)
-				nxtChk := "ret_false"
-				if i+1 < len(en.Variants) {
-					nxtChk = fmt.Sprintf("eq.chk.%d", i+1)
-				}
-				if i == 0 {
-					g.indentLine(1, "br label %%%s", chkLbl)
-				}
-				g.line("%s:", chkLbl)
-				g.indentLine(1, "%%c.%d = icmp eq i32 %%ta, %d", i, vr.Value)
-				g.indentLine(1, "br i1 %%c.%d, label %%%s, label %%%s", i, hitLbl, nxtChk)
-				g.line("%s:", hitLbl)
-				switch vr.Kind {
-				case types.VariantUnit:
-					g.indentLine(1, "ret i1 true")
-				case types.VariantTuple:
-					eq := g.emitValueEqInline("%da", "%db", vr.Payload)
-					g.indentLine(1, "ret i1 %s", eq)
-				}
-			}
-			g.line("ret_false:")
-			g.indentLine(1, "ret i1 false")
-		}
-		g.line("}")
-		g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
-entry:
-    %%pa = alloca %s, align %d
-    %%pb = alloca %s, align %d
-    store %s %%a, ptr %%pa, align %d
-    store %s %%b, ptr %%pb, align %d
-    %%r = call i1 @ll_eq_p__%s(ptr %%pa, ptr %%pb)
-    ret i1 %%r
-}`, mangled, tyStr, tyStr, tyStr, al, tyStr, al, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 4. Hash
-	if CanHashType(g.prog, en) {
-		g.funcSet["ll_hash_p__"+mangled] = true
-		g.funcSet["ll_hash__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i64 @ll_hash_p__%s(ptr %%p) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "hash"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%p, align %d", tyStr, al)
-			g.indentLine(1, "%%h = call i64 @%s(%s %%v)", custom.CName, tyStr)
-			g.indentLine(1, "ret i64 %%h")
-		} else {
-			g.indentLine(1, "%%p_tag = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%p, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%tag = load i32, ptr %%p_tag, align 4")
-			g.indentLine(1, "%%tag64 = sext i32 %%tag to i64")
-			g.indentLine(1, "%%h0 = call i64 @ll_hash_mix64(i64 %%tag64)")
-			for i, vr := range en.Variants {
-				chkLbl := fmt.Sprintf("hash.chk.%d", i)
-				hitLbl := fmt.Sprintf("hash.hit.%d", i)
-				nxtChk := "hash.done"
-				if i+1 < len(en.Variants) {
-					nxtChk = fmt.Sprintf("hash.chk.%d", i+1)
-				}
-				if i == 0 {
-					g.indentLine(1, "br label %%%s", chkLbl)
-				}
-				g.line("%s:", chkLbl)
-				g.indentLine(1, "%%c.%d = icmp eq i32 %%tag, %d", i, vr.Value)
-				g.indentLine(1, "br i1 %%c.%d, label %%%s, label %%%s", i, hitLbl, nxtChk)
-				g.line("%s:", hitLbl)
-				curH := "%h0"
-				if vr.Kind == types.VariantTuple {
-					ph := g.emitValueHashInline("%p_data", vr.Payload)
-					comb := g.newReg()
-					g.indentLine(1, "%s = call i64 @ll_hash_combine(i64 %s, i64 %s)", comb, curH, ph)
-					curH = comb
-				}
-				g.indentLine(1, "ret i64 %s", curH)
-			}
-			g.line("hash.done:")
-			g.indentLine(1, "ret i64 %%h0")
-		}
-		g.line("}")
-		g.line(`define internal i64 @ll_hash__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%v, ptr %%p, align %d
-    %%h = call i64 @ll_hash_p__%s(ptr %%p)
-    ret i64 %%h
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 5. ToString
-	if CanToStringType(g.prog, en) {
-		g.funcSet["ll_tostr_p__"+mangled] = true
-		g.funcSet["ll_tostr__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {", mangled)
-		g.line("entry:")
-		if custom := g.prog.Checked.LookupConcreteMethod(en, "to_string"); custom != nil {
-			g.indentLine(1, "%%v = load %s, ptr %%p, align %d", tyStr, al)
-			g.indentLine(1, "%%s = call %%struct.ll_string @%s(%s %%v)", custom.CName, tyStr)
-			g.indentLine(1, "store %%struct.ll_string %%s, ptr %%out, align 8")
-			g.indentLine(1, "ret void")
-		} else {
-			g.indentLine(1, "store %%struct.ll_string zeroinitializer, ptr %%out, align 8")
-			g.indentLine(1, "%%p_tag = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%p, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%tag = load i32, ptr %%p_tag, align 4")
-			for i, vr := range en.Variants {
-				chkLbl := fmt.Sprintf("ts.chk.%d", i)
-				hitLbl := fmt.Sprintf("ts.hit.%d", i)
-				nxtChk := "ts.default"
-				if i+1 < len(en.Variants) {
-					nxtChk = fmt.Sprintf("ts.chk.%d", i+1)
-				}
-				if i == 0 {
-					g.indentLine(1, "br label %%%s", chkLbl)
-				}
-				g.line("%s:", chkLbl)
-				g.indentLine(1, "%%c.%d = icmp eq i32 %%tag, %d", i, vr.Value)
-				g.indentLine(1, "br i1 %%c.%d, label %%%s, label %%%s", i, hitLbl, nxtChk)
-				g.line("%s:", hitLbl)
-				switch vr.Kind {
-				case types.VariantUnit:
-					g.emitPushLitToStrInline("%out", en.Name+"."+vr.Name)
-				case types.VariantTuple:
-					g.emitPushLitToStrInline("%out", en.Name+"."+vr.Name+"(")
-					g.emitAppendValueToStrInline("%out", "%p_data", vr.Payload)
-					g.emitPushLitToStrInline("%out", ")")
-				}
-				g.indentLine(1, "ret void")
-			}
-			g.line("ts.default:")
-			g.emitPushLitToStrInline("%out", en.Name+".?")
-			g.indentLine(1, "ret void")
-		}
-		g.line("}")
-		g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    %%out = alloca %%struct.ll_string, align 8
-    store %s %%v, ptr %%p, align %d
-    call void @ll_tostr_p__%s(ptr %%out, ptr %%p)
-    %%r = load %%struct.ll_string, ptr %%out, align 8
-    ret %%struct.ll_string %%r
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
 }
 
 func (g *llvmEmitter) emitOptionalHelpersLLVM(opt *types.Optional) {
@@ -3306,198 +3459,15 @@ func (g *llvmEmitter) emitOptionalHelpersLLVM(opt *types.Optional) {
 	g.line("done:")
 	g.indentLine(1, "ret void")
 	g.line("}")
-
-	// 2. Copy
-	if CanCopyType(g.prog, opt) {
-		g.funcSet["ll_copy_p__"+mangled] = true
-		g.funcSet["ll_copy__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_copy_p__%s(ptr %%dst, ptr %%src) {", mangled)
-		g.line("entry:")
-		if boxed {
-			g.indentLine(1, "%%box = load ptr, ptr %%src, align 8")
-			g.indentLine(1, "%%has = icmp ne ptr %%box, null")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%none")
-			g.line("some:")
-			g.indentLine(1, "%%nb = call ptr @ll_alloc(i64 %d)", g.typeSize(elem))
-			g.emitValueCopyInline("%nb", "%box", elem)
-			g.indentLine(1, "store ptr %%nb, ptr %%dst, align 8")
-			g.indentLine(1, "ret void")
-			g.line("none:")
-			g.indentLine(1, "store ptr null, ptr %%dst, align 8")
-			g.indentLine(1, "ret void")
-		} else {
-			g.indentLine(1, "store %s zeroinitializer, ptr %%dst, align %d", tyStr, al)
-			g.indentLine(1, "%%s_has_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%has = load i1, ptr %%s_has_p, align 1")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%done")
-			g.line("some:")
-			g.indentLine(1, "%%d_has_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%s_val_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%d_val_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 1", tyStr)
-			g.indentLine(1, "store i1 true, ptr %%d_has_p, align 1")
-			g.emitValueCopyInline("%d_val_p", "%s_val_p", elem)
-			g.indentLine(1, "br label %%done")
-			g.line("done:")
-			g.indentLine(1, "ret void")
-		}
-		g.line("}")
-		g.line(`define internal %s @ll_copy__%s(%s %%v) {
-entry:
-    %%src = alloca %s, align %d
-    %%dst = alloca %s, align %d
-    store %s %%v, ptr %%src, align %d
-    call void @ll_copy_p__%s(ptr %%dst, ptr %%src)
-    %%r = load %s, ptr %%dst, align %d
-    ret %s %%r
-}`, tyStr, mangled, tyStr, tyStr, al, tyStr, al, tyStr, al, mangled, tyStr, al, tyStr)
-	}
-
-	// 3. Eq
-	if CanEqType(g.prog, opt) {
-		g.funcSet["ll_eq_p__"+mangled] = true
-		g.funcSet["ll_eq__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_eq_p__%s(ptr %%a, ptr %%b) {", mangled)
-		g.line("entry:")
-		if boxed {
-			g.indentLine(1, "%%ba = load ptr, ptr %%a, align 8")
-			g.indentLine(1, "%%bb = load ptr, ptr %%b, align 8")
-			g.indentLine(1, "%%ha = icmp ne ptr %%ba, null")
-			g.indentLine(1, "%%hb = icmp ne ptr %%bb, null")
-			g.indentLine(1, "%%same_has = icmp eq i1 %%ha, %%hb")
-			g.indentLine(1, "br i1 %%same_has, label %%chk_some, label %%ret_false")
-			g.line("chk_some:")
-			g.indentLine(1, "br i1 %%ha, label %%cmp_val, label %%ret_true")
-			g.line("cmp_val:")
-			eq := g.emitValueEqInline("%ba", "%bb", elem)
-			g.indentLine(1, "ret i1 %s", eq)
-			g.line("ret_true:")
-			g.indentLine(1, "ret i1 true")
-			g.line("ret_false:")
-			g.indentLine(1, "ret i1 false")
-		} else {
-			g.indentLine(1, "%%pa_has = getelementptr inbounds %s, ptr %%a, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%pb_has = getelementptr inbounds %s, ptr %%b, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%ha = load i1, ptr %%pa_has, align 1")
-			g.indentLine(1, "%%hb = load i1, ptr %%pb_has, align 1")
-			g.indentLine(1, "%%same_has = icmp eq i1 %%ha, %%hb")
-			g.indentLine(1, "br i1 %%same_has, label %%chk_some, label %%ret_false")
-			g.line("chk_some:")
-			g.indentLine(1, "br i1 %%ha, label %%cmp_val, label %%ret_true")
-			g.line("cmp_val:")
-			g.indentLine(1, "%%pa_val = getelementptr inbounds %s, ptr %%a, i32 0, i32 1", tyStr)
-			g.indentLine(1, "%%pb_val = getelementptr inbounds %s, ptr %%b, i32 0, i32 1", tyStr)
-			eq := g.emitValueEqInline("%pa_val", "%pb_val", elem)
-			g.indentLine(1, "ret i1 %s", eq)
-			g.line("ret_true:")
-			g.indentLine(1, "ret i1 true")
-			g.line("ret_false:")
-			g.indentLine(1, "ret i1 false")
-		}
-		g.line("}")
-		g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
-entry:
-    %%pa = alloca %s, align %d
-    %%pb = alloca %s, align %d
-    store %s %%a, ptr %%pa, align %d
-    store %s %%b, ptr %%pb, align %d
-    %%r = call i1 @ll_eq_p__%s(ptr %%pa, ptr %%pb)
-    ret i1 %%r
-}`, mangled, tyStr, tyStr, tyStr, al, tyStr, al, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 4. Hash
-	if CanHashType(g.prog, opt) {
-		g.funcSet["ll_hash_p__"+mangled] = true
-		g.funcSet["ll_hash__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i64 @ll_hash_p__%s(ptr %%p) {", mangled)
-		g.line("entry:")
-		if boxed {
-			g.indentLine(1, "%%box = load ptr, ptr %%p, align 8")
-			g.indentLine(1, "%%has = icmp ne ptr %%box, null")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%none")
-			g.line("some:")
-			eh := g.emitValueHashInline("%box", elem)
-			g.indentLine(1, "%%h = call i64 @ll_hash_combine(i64 1, i64 %s)", eh)
-			g.indentLine(1, "ret i64 %%h")
-			g.line("none:")
-			g.indentLine(1, "ret i64 -7046029254386353131")
-		} else {
-			g.indentLine(1, "%%p_has = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%has = load i1, ptr %%p_has, align 1")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%none")
-			g.line("some:")
-			g.indentLine(1, "%%p_val = getelementptr inbounds %s, ptr %%p, i32 0, i32 1", tyStr)
-			eh := g.emitValueHashInline("%p_val", elem)
-			g.indentLine(1, "%%h = call i64 @ll_hash_combine(i64 1, i64 %s)", eh)
-			g.indentLine(1, "ret i64 %%h")
-			g.line("none:")
-			g.indentLine(1, "ret i64 -7046029254386353131")
-		}
-		g.line("}")
-		g.line(`define internal i64 @ll_hash__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%v, ptr %%p, align %d
-    %%h = call i64 @ll_hash_p__%s(ptr %%p)
-    ret i64 %%h
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 5. ToString
-	if CanToStringType(g.prog, opt) {
-		g.funcSet["ll_tostr_p__"+mangled] = true
-		g.funcSet["ll_tostr__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {", mangled)
-		g.line("entry:")
-		if boxed {
-			g.indentLine(1, "%%box = load ptr, ptr %%p, align 8")
-			g.indentLine(1, "%%has = icmp ne ptr %%box, null")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%none")
-			g.line("some:")
-			g.emitValueToStrInline("%out", "%box", elem)
-			g.indentLine(1, "ret void")
-			g.line("none:")
-			g.indentLine(1, "store %%struct.ll_string zeroinitializer, ptr %%out, align 8")
-			g.emitPushLitToStrInline("%out", "none")
-			g.indentLine(1, "ret void")
-		} else {
-			g.indentLine(1, "%%p_has = getelementptr inbounds %s, ptr %%p, i32 0, i32 0", tyStr)
-			g.indentLine(1, "%%has = load i1, ptr %%p_has, align 1")
-			g.indentLine(1, "br i1 %%has, label %%some, label %%none")
-			g.line("some:")
-			g.indentLine(1, "%%p_val = getelementptr inbounds %s, ptr %%p, i32 0, i32 1", tyStr)
-			g.emitValueToStrInline("%out", "%p_val", elem)
-			g.indentLine(1, "ret void")
-			g.line("none:")
-			g.indentLine(1, "store %%struct.ll_string zeroinitializer, ptr %%out, align 8")
-			g.emitPushLitToStrInline("%out", "none")
-			g.indentLine(1, "ret void")
-		}
-		g.line("}")
-		g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    %%out = alloca %%struct.ll_string, align 8
-    store %s %%v, ptr %%p, align %d
-    call void @ll_tostr_p__%s(ptr %%out, ptr %%p)
-    %%r = load %%struct.ll_string, ptr %%out, align 8
-    ret %%struct.ll_string %%r
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
 }
 
 func (g *llvmEmitter) emitClosureHelpersLLVM(fn *types.Func) {
 	mangled := fn.Mangled()
+	fnLitSym := g.internString("<fn>").symbol
 
 	if !g.funcSet["ll_closure_drop"] {
 		g.funcSet["ll_closure_drop"] = true
 		g.funcSet["ll_closure_copy_p"] = true
-		g.funcSet["ll_closure_tostr_p"] = true
-		fnLitSym := g.internString("<fn>").symbol
 		g.line(`define internal void @ll_closure_drop(ptr %%c) {
 entry:
     %%is_null = icmp eq ptr %%c, null
@@ -3541,14 +3511,7 @@ call_copy:
 done:
     ret void
 }
-
-define internal void @ll_closure_tostr_p(ptr %%out, ptr %%c) {
-entry:
-    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
-    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 4)
-    ret void
-}
-`, fnLitSym)
+`)
 	}
 
 	for _, prefix := range []string{"ll_drop__", "ll_copy__", "ll_copy_p__", "ll_tostr__", "ll_tostr_p__"} {
@@ -3576,16 +3539,18 @@ entry:
 }
 define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {
 entry:
-    call void @ll_closure_tostr_p(ptr %%out, ptr %%p)
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 4)
     ret void
 }
 define internal %%struct.ll_string @ll_tostr__%s(%%struct.ll_closure %%v) {
 entry:
     %%out = alloca %%struct.ll_string, align 8
-    call void @ll_closure_tostr_p(ptr %%out, ptr null)
+    store %%struct.ll_string zeroinitializer, ptr %%out, align 8
+    call void @ll_str_push_bytes(ptr %%out, ptr %s, i64 4)
     %%r = load %%struct.ll_string, ptr %%out, align 8
     ret %%struct.ll_string %%r
-}`, mangled, mangled, mangled, mangled, mangled)
+}`, mangled, mangled, mangled, mangled, fnLitSym, mangled, fnLitSym)
 }
 
 func (g *llvmEmitter) emitInterfaceHelpersLLVM(ifc *types.Interface) {
@@ -3633,28 +3598,27 @@ entry:
     store %s zeroinitializer, ptr %%dst, align 8
     %%s_data_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 0
     %%s_vt_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 1
-    %%s_own_p = getelementptr inbounds %s, ptr %%src, i32 0, i32 2
+    %%data = load ptr, ptr %%s_data_p, align 8
+    %%vt = load ptr, ptr %%s_vt_p, align 8
+    %%c1 = icmp ne ptr %%data, null
+    %%c2 = icmp ne ptr %%vt, null
+    %%do_it = and i1 %%c1, %%c2
+    br i1 %%do_it, label %%check_clone, label %%done
+check_clone:
+    %%p_clone = getelementptr inbounds ptr, ptr %%vt, i64 1
+    %%clone_fn = load ptr, ptr %%p_clone, align 8
+    %%has_fn = icmp ne ptr %%clone_fn, null
+    br i1 %%has_fn, label %%clone_box, label %%done
+clone_box:
+    %%nd = call ptr %%clone_fn(ptr %%data)
     %%d_data_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 0
     %%d_vt_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 1
     %%d_own_p = getelementptr inbounds %s, ptr %%dst, i32 0, i32 2
-    %%data = load ptr, ptr %%s_data_p, align 8
-    %%vt = load ptr, ptr %%s_vt_p, align 8
-    %%own = load i1, ptr %%s_own_p, align 1
-    store ptr %%vt, ptr %%d_vt_p, align 8
-    store i1 %%own, ptr %%d_own_p, align 1
-    %%c1 = icmp ne ptr %%data, null
-    %%c2 = icmp ne ptr %%vt, null
-    %%c3 = and i1 %%own, %%c1
-    %%do_clone = and i1 %%c3, %%c2
-    br i1 %%do_clone, label %%clone_box, label %%copy_ptr
-clone_box:
-    %%p_clone = getelementptr inbounds ptr, ptr %%vt, i64 1
-    %%clone_fn = load ptr, ptr %%p_clone, align 8
-    %%nd = call ptr %%clone_fn(ptr %%data)
     store ptr %%nd, ptr %%d_data_p, align 8
-    ret void
-copy_ptr:
-    store ptr %%data, ptr %%d_data_p, align 8
+    store ptr %%vt, ptr %%d_vt_p, align 8
+    store i1 true, ptr %%d_own_p, align 1
+    br label %%done
+done:
     ret void
 }
 
@@ -3668,7 +3632,7 @@ entry:
     ret %s %%r
 }
 `, mangled, tyStr, tyStr, tyStr, tyStr,
-		mangled, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr,
+		mangled, tyStr, tyStr, tyStr, tyStr, tyStr, tyStr,
 		tyStr, mangled, tyStr, tyStr, tyStr, tyStr, mangled, tyStr, tyStr)
 
 	toStrMethodIdx := -1
@@ -3959,433 +3923,6 @@ func (g *llvmEmitter) emitStoreOptSome(outPtr, src string, srcIsPtr bool, elem t
 	storeInto(oVal)
 }
 
-func (g *llvmEmitter) emitVectorMethodsLLVM(vec *types.Vector) {
-	mangled := vec.Mangled()
-	tyStr := g.llvmType(vec)
-	elem := vec.Elem
-	elemTyStr := g.llvmType(elem)
-	elemAlign := g.typeAlign(elem)
-	optElem := types.NewOptional(elem)
-	optTyStr := g.llvmType(optElem)
-	sliceOobSym := g.internString("vector slice bounds out of range").symbol
-
-	fns := []string{
-		"ll_vec_ensure_owned_cap__" + mangled,
-		"ll_vec_push_p__" + mangled,
-		"ll_vec_push__" + mangled,
-		"ll_vec_pop_p__" + mangled,
-		"ll_vec_pop__" + mangled,
-		"ll_vec_clear__" + mangled,
-		"ll_vec_slice_view_p__" + mangled,
-		"ll_vec_reserve__" + mangled,
-		"ll_vec_remove__" + mangled,
-		"ll_vec_swap_remove__" + mangled,
-	}
-	if CanCopyType(g.prog, elem) {
-		fns = append(fns, "ll_vec_get__"+mangled)
-	}
-	for _, fn := range fns {
-		g.funcSet[fn] = true
-	}
-
-	// 1. ensure_owned_cap
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%min_cap) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%is_view = icmp eq i64 %%cap, 0")
-	g.indentLine(1, "br i1 %%is_view, label %%from_view, label %%chk_grow")
-	g.line("from_view:")
-	g.indentLine(1, "%%c_init = select i1 true, i64 4, i64 4")
-	g.indentLine(1, "%%need1 = icmp slt i64 4, %%min_cap")
-	g.indentLine(1, "%%nc1 = select i1 %%need1, i64 %%min_cap, i64 4")
-	g.indentLine(1, "%%need2 = icmp slt i64 %%nc1, %%len")
-	g.indentLine(1, "%%nc = select i1 %%need2, i64 %%len, i64 %%nc1")
-	g.indentLine(1, "%%sz_p = getelementptr %s, ptr null, i64 %%nc", elemTyStr)
-	g.indentLine(1, "%%tot = ptrtoint ptr %%sz_p to i64")
-	g.indentLine(1, "%%nd = call ptr @ll_alloc(i64 %%tot)")
-	g.indentLine(1, "%%has_elems = icmp sgt i64 %%len, 0")
-	g.indentLine(1, "%%has_ptr = icmp ne ptr %%data, null")
-	g.indentLine(1, "%%do_cp = and i1 %%has_elems, %%has_ptr")
-	g.indentLine(1, "br i1 %%do_cp, label %%view_copy, label %%view_done")
-	g.line("view_copy:")
-	if CanCopyType(g.prog, elem) && !elem.IsPlain() {
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 0, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%vc_cond")
-		g.line("vc_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp slt i64 %%i, %%len")
-		g.indentLine(1, "br i1 %%more, label %%vc_body, label %%view_done")
-		g.line("vc_body:")
-		g.indentLine(1, "%%sp = getelementptr inbounds %s, ptr %%data, i64 %%i", elemTyStr)
-		g.indentLine(1, "%%dp = getelementptr inbounds %s, ptr %%nd, i64 %%i", elemTyStr)
-		g.emitValueCopyInline("%dp", "%sp", elem)
-		g.indentLine(1, "%%ni = add i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%vc_cond")
-	} else {
-		g.indentLine(1, "%%cp_p = getelementptr %s, ptr null, i64 %%len", elemTyStr)
-		g.indentLine(1, "%%cp_bytes = ptrtoint ptr %%cp_p to i64")
-		g.indentLine(1, "call void @llvm.memcpy.p0.p0.i64(ptr %%nd, ptr %%data, i64 %%cp_bytes, i1 false)")
-		g.indentLine(1, "br label %%view_done")
-	}
-	g.line("view_done:")
-	g.indentLine(1, "store ptr %%nd, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 %%nc, ptr %%p_cap, align 8")
-	g.indentLine(1, "ret void")
-	g.line("chk_grow:")
-	g.indentLine(1, "%%need_grow = icmp slt i64 %%cap, %%min_cap")
-	g.indentLine(1, "br i1 %%need_grow, label %%do_grow, label %%done")
-	g.line("do_grow:")
-	g.indentLine(1, "%%c2 = mul i64 %%cap, 2")
-	g.indentLine(1, "%%lt_min = icmp slt i64 %%c2, %%min_cap")
-	g.indentLine(1, "%%gcap = select i1 %%lt_min, i64 %%min_cap, i64 %%c2")
-	g.indentLine(1, "%%gsz_p = getelementptr %s, ptr null, i64 %%gcap", elemTyStr)
-	g.indentLine(1, "%%gtot = ptrtoint ptr %%gsz_p to i64")
-	g.indentLine(1, "%%gnd = call ptr @ll_realloc(ptr %%data, i64 %%gtot)")
-	g.indentLine(1, "store ptr %%gnd, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 %%gcap, ptr %%p_cap, align 8")
-	g.indentLine(1, "br label %%done")
-	g.line("done:")
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	// 2. push_p & push
-	g.line(`define internal void @ll_vec_push_p__%s(ptr %%v, ptr %%item) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%need = add i64 %%len, 1
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%need)
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%slot = getelementptr inbounds %s, ptr %%data, i64 %%len
-    %%val = load %s, ptr %%item, align %d
-    store %s %%val, ptr %%slot, align %d
-    store i64 %%need, ptr %%p_len, align 8
-    ret void
-}
-define internal void @ll_vec_push__%s(ptr %%v, %s %%item) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%item, ptr %%p, align %d
-    call void @ll_vec_push_p__%s(ptr %%v, ptr %%p)
-    ret void
-}`, mangled, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign,
-		mangled, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign, mangled)
-
-	// 3. pop_p & pop
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_pop_p__%s(ptr %%out, ptr %%v) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%empty = icmp sle i64 %%len, 0")
-	g.indentLine(1, "br i1 %%empty, label %%ret_none, label %%do_pop")
-	g.line("ret_none:")
-	if optElem.IsBoxed() {
-		g.indentLine(1, "store ptr null, ptr %%out, align 8")
-	} else {
-		g.indentLine(1, "store %s zeroinitializer, ptr %%out, align 8", optTyStr)
-	}
-	g.indentLine(1, "ret void")
-	g.line("do_pop:")
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%is_view = icmp eq i64 %%cap, 0")
-	g.indentLine(1, "br i1 %%is_view, label %%ensure_own, label %%pop_elem")
-	g.line("ensure_own:")
-	g.indentLine(1, "call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)", mangled)
-	g.indentLine(1, "br label %%pop_elem")
-	g.line("pop_elem:")
-	g.indentLine(1, "%%nlen = sub i64 %%len, 1")
-	g.indentLine(1, "store i64 %%nlen, ptr %%p_len, align 8")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%nlen", elemTyStr)
-	g.indentLine(1, "%%val = load %s, ptr %%ep, align %d", elemTyStr, elemAlign)
-	g.indentLine(1, "store %s zeroinitializer, ptr %%ep, align %d", elemTyStr, elemAlign)
-	g.emitStoreOptSome("%out", "%val", false, elem, optElem)
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	g.line(`define internal %s @ll_vec_pop__%s(ptr %%v) {
-entry:
-    %%out = alloca %s, align 8
-    call void @ll_vec_pop_p__%s(ptr %%out, ptr %%v)
-    %%r = load %s, ptr %%out, align 8
-    ret %s %%r
-}`, optTyStr, mangled, optTyStr, mangled, optTyStr, optTyStr)
-
-	if CanCopyType(g.prog, elem) {
-		g.nextRegID = 0
-		g.line("define internal %s @ll_vec_get__%s(%s %%v, i64 %%idx) {", optTyStr, mangled, tyStr)
-		g.line("entry:")
-		g.indentLine(1, "%%out = alloca %s, align 8", optTyStr)
-		g.indentLine(1, "%%vec_slot = alloca %s, align 8", tyStr)
-		g.indentLine(1, "store %s %%v, ptr %%vec_slot, align 8", tyStr)
-		g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%vec_slot, i32 0, i32 0", tyStr)
-		g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%vec_slot, i32 0, i32 1", tyStr)
-		g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-		g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-		g.indentLine(1, "%%c1 = icmp sge i64 %%idx, 0")
-		g.indentLine(1, "%%c2 = icmp slt i64 %%idx, %%len")
-		g.indentLine(1, "%%ok = and i1 %%c1, %%c2")
-		g.indentLine(1, "br i1 %%ok, label %%in_bounds, label %%oob")
-		g.line("oob:")
-		if optElem.IsBoxed() {
-			g.indentLine(1, "store ptr null, ptr %%out, align 8")
-		} else {
-			g.indentLine(1, "store %s zeroinitializer, ptr %%out, align 8", optTyStr)
-		}
-		g.indentLine(1, "br label %%done")
-		g.line("in_bounds:")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx", elemTyStr)
-		g.indentLine(1, "%%val_slot = alloca %s, align %d", elemTyStr, elemAlign)
-		g.emitValueCopyInline("%val_slot", "%ep", elem)
-		g.indentLine(1, "%%val = load %s, ptr %%val_slot, align %d", elemTyStr, elemAlign)
-		g.emitStoreOptSome("%out", "%val", false, elem, optElem)
-		g.indentLine(1, "br label %%done")
-		g.line("done:")
-		g.indentLine(1, "%%r = load %s, ptr %%out, align 8", optTyStr)
-		g.indentLine(1, "ret %s %%r", optTyStr)
-		g.line("}")
-	}
-
-	// 4. clear
-	g.nextRegID = 0
-	g.line("define internal void @ll_vec_clear__%s(ptr %%v) {", mangled)
-	g.line("entry:")
-	g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-	g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-	g.indentLine(1, "%%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2", tyStr)
-	g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-	g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-	g.indentLine(1, "%%cap = load i64, ptr %%p_cap, align 8")
-	g.indentLine(1, "%%c1 = icmp sgt i64 %%cap, 0")
-	g.indentLine(1, "%%c2 = icmp ne ptr %%data, null")
-	g.indentLine(1, "%%owned = and i1 %%c1, %%c2")
-	g.indentLine(1, "br i1 %%owned, label %%drop_elems, label %%clear_view")
-	g.line("drop_elems:")
-	if !elem.IsPlain() {
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 %%len, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("loop_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp sgt i64 %%i, 0")
-		g.indentLine(1, "br i1 %%more, label %%loop_body, label %%set_zero")
-		g.line("loop_body:")
-		g.indentLine(1, "%%ni = sub i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%ni", elemTyStr)
-		g.emitValueDropInline("%ep", elem)
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("set_zero:")
-	}
-	g.indentLine(1, "store i64 0, ptr %%p_len, align 8")
-	g.indentLine(1, "ret void")
-	g.line("clear_view:")
-	g.indentLine(1, "store ptr null, ptr %%p_data, align 8")
-	g.indentLine(1, "store i64 0, ptr %%p_len, align 8")
-	g.indentLine(1, "ret void")
-	g.line("}")
-
-	// 5. contains_p & contains
-	if CanEqType(g.prog, elem) {
-		g.funcSet["ll_vec_contains_p__"+mangled] = true
-		g.funcSet["ll_vec_contains__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_vec_contains_p__%s(ptr %%v, ptr %%target) {", mangled)
-		g.line("entry:")
-		g.indentLine(1, "%%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0", tyStr)
-		g.indentLine(1, "%%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1", tyStr)
-		g.indentLine(1, "%%data = load ptr, ptr %%p_data, align 8")
-		g.indentLine(1, "%%len = load i64, ptr %%p_len, align 8")
-		g.indentLine(1, "%%idx = alloca i64, align 8")
-		g.indentLine(1, "store i64 0, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("loop_cond:")
-		g.indentLine(1, "%%i = load i64, ptr %%idx, align 8")
-		g.indentLine(1, "%%more = icmp slt i64 %%i, %%len")
-		g.indentLine(1, "br i1 %%more, label %%loop_body, label %%ret_false")
-		g.line("loop_body:")
-		g.indentLine(1, "%%ep = getelementptr inbounds %s, ptr %%data, i64 %%i", elemTyStr)
-		eq := g.emitValueEqInline("%ep", "%target", elem)
-		g.indentLine(1, "br i1 %s, label %%ret_true, label %%next_iter", eq)
-		g.line("next_iter:")
-		g.indentLine(1, "%%ni = add i64 %%i, 1")
-		g.indentLine(1, "store i64 %%ni, ptr %%idx, align 8")
-		g.indentLine(1, "br label %%loop_cond")
-		g.line("ret_true:")
-		g.indentLine(1, "ret i1 true")
-		g.line("ret_false:")
-		g.indentLine(1, "ret i1 false")
-		g.line("}")
-
-		g.line(`define internal i1 @ll_vec_contains__%s(%s %%v, %s %%target) {
-entry:
-    %%pv = alloca %s, align 8
-    %%pt = alloca %s, align %d
-    store %s %%v, ptr %%pv, align 8
-    store %s %%target, ptr %%pt, align %d
-    %%r = call i1 @ll_vec_contains_p__%s(ptr %%pv, ptr %%pt)
-    ret i1 %%r
-}`, mangled, tyStr, elemTyStr, tyStr, elemTyStr, elemAlign, tyStr, elemTyStr, elemAlign, mangled)
-	}
-
-	// 6. slice_view_p & slice_owned_p
-	g.line(`define internal void @ll_vec_slice_view_p__%s(ptr %%out, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%data = load ptr, ptr %%p_data, align 8
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i32 %%check, 0
-    br i1 %%do_chk, label %%chk_bounds, label %%make_view
-chk_bounds:
-    %%c1 = icmp slt i64 %%lo, 0
-    %%c2 = icmp slt i64 %%hi, %%lo
-    %%c3 = icmp sgt i64 %%hi, %%len
-    %%b1 = or i1 %%c1, %%c2
-    %%bad = or i1 %%b1, %%c3
-    br i1 %%bad, label %%panic, label %%make_view
-panic:
-    %%line32 = trunc i64 %%line to i32
-    call void @ll_panic_cstr(ptr %s, ptr %%file, i32 %%line32)
-    unreachable
-make_view:
-    %%slen = sub i64 %%hi, %%lo
-    %%has_data = icmp ne ptr %%data, null
-    br i1 %%has_data, label %%gep_ptr, label %%null_ptr
-gep_ptr:
-    %%gp = getelementptr inbounds %s, ptr %%data, i64 %%lo
-    br label %%store_out
-null_ptr:
-    br label %%store_out
-store_out:
-    %%sptr = phi ptr [ %%gp, %%gep_ptr ], [ null, %%null_ptr ]
-    %%o0 = getelementptr inbounds %s, ptr %%out, i32 0, i32 0
-    %%o1 = getelementptr inbounds %s, ptr %%out, i32 0, i32 1
-    %%o2 = getelementptr inbounds %s, ptr %%out, i32 0, i32 2
-    store ptr %%sptr, ptr %%o0, align 8
-    store i64 %%slen, ptr %%o1, align 8
-    store i64 0, ptr %%o2, align 8
-    ret void
-}`, mangled, tyStr, tyStr, sliceOobSym, elemTyStr, tyStr, tyStr, tyStr)
-
-	if CanCopyType(g.prog, vec) {
-		g.funcSet["ll_vec_slice_owned_p__"+mangled] = true
-		g.line(`define internal void @ll_vec_slice_owned_p__%s(ptr %%out, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%view = alloca %s, align 8
-    call void @ll_vec_slice_view_p__%s(ptr %%view, ptr %%v, i64 %%lo, i64 %%hi, i32 %%check, ptr %%file, i64 %%line)
-    call void @ll_copy_p__%s(ptr %%out, ptr %%view)
-    ret void
-}`, mangled, tyStr, mangled, mangled)
-	}
-
-	// 7. reserve
-	g.line(`define internal void @ll_vec_reserve__%s(ptr %%v, i64 %%want) {
-entry:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%le = icmp sle i64 %%want, %%cap
-    br i1 %%le, label %%done, label %%do_res
-do_res:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%want)
-    br label %%done
-done:
-    ret void
-}`, mangled, tyStr, mangled)
-
-	// 8. remove
-	g.line(`define internal %s @ll_vec_remove__%s(ptr %%v, i64 %%idx, i64 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i64 %%check, 0
-    br i1 %%do_chk, label %%chk, label %%after_chk
-chk:
-    call i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
-    br label %%after_chk
-after_chk:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%is_view = icmp eq i64 %%cap, 0
-    br i1 %%is_view, label %%ensure_own, label %%do_rem
-ensure_own:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)
-    br label %%do_rem
-do_rem:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx
-    %%out = load %s, ptr %%ep, align %d
-    %%tail = sub i64 %%len, %%idx
-    %%tail_dec = sub i64 %%tail, 1
-    %%has_tail = icmp sgt i64 %%tail_dec, 0
-    br i1 %%has_tail, label %%shift, label %%finish
-shift:
-    %%idx_p1 = add i64 %%idx, 1
-    %%next_p = getelementptr inbounds %s, ptr %%data, i64 %%idx_p1
-    %%sz_p = getelementptr %s, ptr null, i64 %%tail_dec
-    %%tail_bytes = ptrtoint ptr %%sz_p to `+g.cSizeType()+`
-    call ptr @memmove(ptr %%ep, ptr %%next_p, `+g.cSizeType()+` %%tail_bytes)
-    br label %%finish
-finish:
-    %%nlen = sub i64 %%len, 1
-    store i64 %%nlen, ptr %%p_len, align 8
-    %%tail_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    store %s zeroinitializer, ptr %%tail_p, align %d
-    ret %s %%out
-}`, elemTyStr, mangled, tyStr, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr)
-
-	// 9. swap_remove
-	g.line(`define internal %s @ll_vec_swap_remove__%s(ptr %%v, i64 %%idx, i64 %%check, ptr %%file, i64 %%line) {
-entry:
-    %%p_len = getelementptr inbounds %s, ptr %%v, i32 0, i32 1
-    %%len = load i64, ptr %%p_len, align 8
-    %%do_chk = icmp ne i64 %%check, 0
-    br i1 %%do_chk, label %%chk, label %%after_chk
-chk:
-    call i64 @ll_check_bounds(i64 %%idx, i64 %%len, ptr %%file, i64 %%line)
-    br label %%after_chk
-after_chk:
-    %%p_cap = getelementptr inbounds %s, ptr %%v, i32 0, i32 2
-    %%cap = load i64, ptr %%p_cap, align 8
-    %%is_view = icmp eq i64 %%cap, 0
-    br i1 %%is_view, label %%ensure_own, label %%do_rem
-ensure_own:
-    call void @ll_vec_ensure_owned_cap__%s(ptr %%v, i64 %%len)
-    br label %%do_rem
-do_rem:
-    %%p_data = getelementptr inbounds %s, ptr %%v, i32 0, i32 0
-    %%data = load ptr, ptr %%p_data, align 8
-    %%ep = getelementptr inbounds %s, ptr %%data, i64 %%idx
-    %%out = load %s, ptr %%ep, align %d
-    %%nlen = sub i64 %%len, 1
-    store i64 %%nlen, ptr %%p_len, align 8
-    %%needs_swap = icmp slt i64 %%idx, %%nlen
-    br i1 %%needs_swap, label %%do_swap, label %%finish
-do_swap:
-    %%last_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    %%last_val = load %s, ptr %%last_p, align %d
-    store %s %%last_val, ptr %%ep, align %d
-    br label %%finish
-finish:
-    %%tail_p = getelementptr inbounds %s, ptr %%data, i64 %%nlen
-    store %s zeroinitializer, ptr %%tail_p, align %d
-    ret %s %%out
-}`, elemTyStr, mangled, tyStr, tyStr, mangled, tyStr, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemAlign, elemTyStr, elemAlign, elemTyStr, elemTyStr, elemAlign, elemTyStr)
-}
-
 func (g *llvmEmitter) emitStackArrayHelpersLLVM(arr *types.StackArray) {
 	mangled := arr.Mangled()
 	tyStr := g.llvmType(arr)
@@ -4618,171 +4155,9 @@ func (g *llvmEmitter) emitTupleHelpersLLVM(tup *types.Tuple) {
 		}
 		g.indentLine(1, "store %s zeroinitializer, ptr %%p, align %d", tyStr, al)
 		g.indentLine(1, "br label %%done")
-		g.line("done:")
-		g.indentLine(1, "ret void")
-		g.line("}")
-	}
-
-	// 2. Copy
-	if CanCopyType(g.prog, tup) {
-		g.funcSet["ll_copy_p__"+mangled] = true
-		g.funcSet["ll_copy__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_copy_p__%s(ptr %%dst, ptr %%src) {", mangled)
-		g.line("entry:")
-		g.indentLine(1, "store %s zeroinitializer, ptr %%dst, align %d", tyStr, al)
-		for i, el := range tup.Elems {
-			sf := g.newReg()
-			df := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%src, i32 0, i32 %d", sf, tyStr, i)
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%dst, i32 0, i32 %d", df, tyStr, i)
-			g.emitValueCopyInline(df, sf, el)
-		}
-		g.indentLine(1, "ret void")
-		g.line("}")
-		g.line(`define internal %s @ll_copy__%s(%s %%v) {
-entry:
-    %%src = alloca %s, align %d
-    %%dst = alloca %s, align %d
-    store %s %%v, ptr %%src, align %d
-    call void @ll_copy_p__%s(ptr %%dst, ptr %%src)
-    %%r = load %s, ptr %%dst, align %d
-    ret %s %%r
-}`, tyStr, mangled, tyStr, tyStr, al, tyStr, al, tyStr, al, mangled, tyStr, al, tyStr)
-	}
-
-	// 3. Eq
-	if CanEqType(g.prog, tup) {
-		g.funcSet["ll_eq_p__"+mangled] = true
-		g.funcSet["ll_eq__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i1 @ll_eq_p__%s(ptr %%a, ptr %%b) {", mangled)
-		g.line("entry:")
-		if len(tup.Elems) == 0 {
-			g.indentLine(1, "ret i1 true")
-		} else {
-			for i, el := range tup.Elems {
-				fa := g.newReg()
-				fb := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%a, i32 0, i32 %d", fa, tyStr, i)
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%b, i32 0, i32 %d", fb, tyStr, i)
-				eq := g.emitValueEqInline(fa, fb, el)
-				nxtLbl := fmt.Sprintf("eq.next.%d", i)
-				g.indentLine(1, "br i1 %s, label %%%s, label %%ret_false", eq, nxtLbl)
-				g.line("%s:", nxtLbl)
-			}
-			g.indentLine(1, "ret i1 true")
-			g.line("ret_false:")
-			g.indentLine(1, "ret i1 false")
-		}
-		g.line("}")
-		g.line(`define internal i1 @ll_eq__%s(%s %%a, %s %%b) {
-entry:
-    %%pa = alloca %s, align %d
-    %%pb = alloca %s, align %d
-    store %s %%a, ptr %%pa, align %d
-    store %s %%b, ptr %%pb, align %d
-    %%r = call i1 @ll_eq_p__%s(ptr %%pa, ptr %%pb)
-    ret i1 %%r
-}`, mangled, tyStr, tyStr, tyStr, al, tyStr, al, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 4. Hash
-	if CanHashType(g.prog, tup) {
-		g.funcSet["ll_hash_p__"+mangled] = true
-		g.funcSet["ll_hash__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i64 @ll_hash_p__%s(ptr %%p) {", mangled)
-		g.line("entry:")
-		curH := "-3750763034362895579"
-		for i, el := range tup.Elems {
-			fp := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%p, i32 0, i32 %d", fp, tyStr, i)
-			fh := g.emitValueHashInline(fp, el)
-			comb := g.newReg()
-			g.indentLine(1, "%s = call i64 @ll_hash_combine(i64 %s, i64 %s)", comb, curH, fh)
-			curH = comb
-		}
-		g.indentLine(1, "ret i64 %s", curH)
-		g.line("}")
-		g.line(`define internal i64 @ll_hash__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    store %s %%v, ptr %%p, align %d
-    %%h = call i64 @ll_hash_p__%s(ptr %%p)
-    ret i64 %%h
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 5. ToString
-	if CanToStringType(g.prog, tup) {
-		g.funcSet["ll_tostr_p__"+mangled] = true
-		g.funcSet["ll_tostr__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal void @ll_tostr_p__%s(ptr %%out, ptr %%p) {", mangled)
-		g.line("entry:")
-		g.indentLine(1, "store %%struct.ll_string zeroinitializer, ptr %%out, align 8")
-		g.emitPushLitToStrInline("%out", "+[")
-		for i, el := range tup.Elems {
-			if i > 0 {
-				g.emitPushLitToStrInline("%out", ", ")
-			}
-			fp := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%p, i32 0, i32 %d", fp, tyStr, i)
-			g.emitAppendValueToStrInline("%out", fp, el)
-		}
-		g.emitPushLitToStrInline("%out", "]")
-		g.indentLine(1, "ret void")
-		g.line("}")
-		g.line(`define internal %%struct.ll_string @ll_tostr__%s(%s %%v) {
-entry:
-    %%p = alloca %s, align %d
-    %%out = alloca %%struct.ll_string, align 8
-    store %s %%v, ptr %%p, align %d
-    call void @ll_tostr_p__%s(ptr %%out, ptr %%p)
-    %%r = load %%struct.ll_string, ptr %%out, align 8
-    ret %%struct.ll_string %%r
-}`, mangled, tyStr, tyStr, al, tyStr, al, mangled)
-	}
-
-	// 6. Cmp
-	if CanCmpType(g.prog, tup) {
-		g.funcSet["ll_cmp_p__"+mangled] = true
-		g.funcSet["ll_cmp__"+mangled] = true
-		g.nextRegID = 0
-		g.line("define internal i64 @ll_cmp_p__%s(ptr %%a, ptr %%b) {", mangled)
-		g.line("entry:")
-		if len(tup.Elems) == 0 {
-			g.indentLine(1, "ret i64 0")
-		} else {
-			for i, el := range tup.Elems {
-				sfA := g.newReg()
-				sfB := g.newReg()
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%a, i32 0, i32 %d", sfA, tyStr, i)
-				g.indentLine(1, "%s = getelementptr inbounds %s, ptr %%b, i32 0, i32 %d", sfB, tyStr, i)
-				cRes := g.emitValueCmpInline(sfA, sfB, el)
-				cond := g.newReg()
-				g.indentLine(1, "%s = icmp ne i64 %s, 0", cond, cRes)
-				lRet := g.newBlockLabel(fmt.Sprintf("cmp.ret.%d", i))
-				lNext := g.newBlockLabel(fmt.Sprintf("cmp.next.%d", i))
-				g.indentLine(1, "br i1 %s, label %%%s, label %%%s", cond, lRet, lNext)
-				g.isTerminated = true
-				g.emitLabel(lRet)
-				g.indentLine(1, "ret i64 %s", cRes)
-				g.emitLabel(lNext)
-			}
-			g.indentLine(1, "ret i64 0")
-		}
-		g.line("}")
-		g.line(`define internal i64 @ll_cmp__%s(%s %%a, %s %%b) {
-entry:
-    %%pA = alloca %s, align %d
-    store %s %%a, ptr %%pA, align %d
-    %%pB = alloca %s, align %d
-    store %s %%b, ptr %%pB, align %d
-    %%r = call i64 @ll_cmp_p__%s(ptr %%pA, ptr %%pB)
-    ret i64 %%r
-}`, mangled, tyStr, tyStr, tyStr, al, tyStr, al, tyStr, al, tyStr, al, mangled)
+	g.line("done:")
+	g.indentLine(1, "ret void")
+	g.line("}")
 	}
 }
 
@@ -4868,7 +4243,7 @@ func (g *llvmEmitter) emitSyscall() {
 	args := "i64 %n, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6"
 	var asm, constraints, pre string
 	tgt := targetInfoForProg(g.prog)
-	switch tgt.OS + "/" + tgt.Arch {
+	switch tgt.OSArch() {
 	case "darwin/arm64":
 		asm = `svc #0x80\0Ab.cc 1f\0Aneg x0, x0\0A1:`
 		constraints = "={x0},{x16},{x0},{x1},{x2},{x3},{x4},{x5},~{x1},~{memory},~{cc}"

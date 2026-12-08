@@ -41,10 +41,18 @@ const Range[T].is_empty = fn(self) bool: {
 const Range[T].len = fn(self) int: {
 	if(self.inclusive): {
 		if(self.start > self.end): func <- 0
-		func <- int(u64(self.end) - u64(self.start) + u64(1))
+		let raw = u64(self.end) - u64(self.start) + u64(1)
+		comptime if(comp.type_name[T]() == "char"): {
+			if(u64(self.start) < u64(0xD800) and u64(self.end) > u64(0xDFFF)): raw -= u64(2048)
+		}
+		func <- int(raw)
 	}
 	if(self.start >= self.end): func <- 0
-	int(u64(self.end) - u64(self.start))
+	let raw = u64(self.end) - u64(self.start)
+	comptime if(comp.type_name[T]() == "char"): {
+		if(u64(self.start) < u64(0xD800) and u64(self.end) > u64(0xDFFF)): raw -= u64(2048)
+	}
+	int(raw)
 }
 
 // Formats the range using Lowlight literal syntax (`"start..end"` or `"start..=end"`).
@@ -77,7 +85,14 @@ const RangeIterator[T].next = fn(&self) ?T: {
 		func <- none
 	}
 	let val = self.cur
-	if(self.cur == self.end): self.done = true else: self.cur = T(u64(self.cur) + u64(1))
+	if(self.cur == self.end): self.done = true
+	else: {
+		let next_u = u64(self.cur) + u64(1)
+		comptime if(comp.type_name[T]() == "char"): {
+			if(next_u == u64(0xD800)): next_u = u64(0xE000)
+		}
+		self.cur = T(next_u)
+	}
 	val
 }
 

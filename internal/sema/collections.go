@@ -13,7 +13,7 @@ func (a *Analyzer) operatorMethod(t types.Type, name string, span diag.Span) *Fu
 		return nil
 	}
 	fi := a.LookupMethod(t, name, nil, span)
-	if fi == nil || fi.IsStaticAssoc || len(fi.Sig.Params) != 2 || !fi.Sig.Params[1].Type.Equals(t) {
+	if fi == nil || fi.IsStaticAssoc || len(fi.Sig.Params) != 2 || fi.Sig.Params[1].Mode != types.ModeRead || !fi.Sig.Params[1].Type.Equals(t) {
 		return nil
 	}
 	ret := a.ensureFuncRetResolved(fi, span)
@@ -34,7 +34,7 @@ func (a *Analyzer) typeParamHasBound(t types.Type, ifc *types.Interface) bool {
 		return false
 	}
 	for _, b := range tp.Bounds {
-		if b == ifc || b.Name == ifc.Name {
+		if b == ifc || (b != nil && b.Equals(ifc)) {
 			return true
 		}
 	}
@@ -94,13 +94,32 @@ func (a *Analyzer) requireCollMethod(colTy types.Type, name string, span diag.Sp
 	}
 }
 
-// checkCollMethodElems reports a call-site error when a set or map method needs its element
-// types to be copyable or printable and they are not. Without it the error would surface
+func listElemType(t types.Type) (types.Type, bool) {
+	if vec, ok := t.(*types.Vector); ok {
+		return vec.Elem, true
+	}
+	if st, ok := t.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
+		return st.TypeArgs[0], true
+	}
+	return nil, false
+}
+
+// checkCollMethodElems reports a call-site error when a list, set, or map method needs its element
+// types to be copyable, equatable, or printable and they are not. Without it the error would surface
 // inside the std/core method body when the method is instantiated.
 func (a *Analyzer) checkCollMethodElems(recvTy types.Type, method string, span diag.Span) bool {
 	var need []types.Type
 	what := "Copyable"
-	if el, ok := types.SetElem(recvTy); ok {
+	if el, ok := listElemType(recvTy); ok {
+		switch method {
+		case "get", "first", "last", "must_get", "copy", "iter", "resize":
+			need = []types.Type{el}
+		case "contains", "index_of":
+			need, what = []types.Type{el}, "Equatable"
+		case "to_string":
+			need, what = []types.Type{el}, "Printable"
+		}
+	} else if el, ok := types.SetElem(recvTy); ok {
 		switch method {
 		case "copy", "to_list", "iter":
 			need = []types.Type{el}
@@ -120,9 +139,14 @@ func (a *Analyzer) checkCollMethodElems(recvTy types.Type, method string, span d
 		}
 	}
 	for _, t := range need {
-		ok := a.supportsCopy(t)
-		if what == "Printable" {
+		var ok bool
+		switch what {
+		case "Printable":
 			ok = a.supportsToString(t)
+		case "Equatable":
+			ok = a.supportsEq(t)
+		default:
+			ok = a.supportsCopy(t)
 		}
 		if !ok {
 			a.Rep.Errorf(span, "`%s` on %s requires %s to implement `%s`", method, recvTy.String(), t.String(), what)

@@ -11,7 +11,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// Completion support for result declarations (SPECIFICATION.md §3.8.3, §7.6.5):
+// Completion support for result declarations (SPECIFICATION.md §3.9, §6.6):
 //   - inside a result chain's arms, the subject's failure names (`when missing(why):`);
 //   - where a result is the expected value, the result's bare members (`value(...)`, `err(...)`);
 //   - after `define Name`, the declaration kinds including `result`.
@@ -254,7 +254,7 @@ func (s *Server) matchArmEnum(filePath, src string, offset, slotIdx int) (*types
 		repaired = append(repaired, lines[end:]...)
 		overlays := s.snapshotOverlays()
 		overlays[abs] = strings.Join(repaired, "\n")
-		prog = sema.CheckForIDE(abs, overlays, s.projectRootFor(abs), diag.NewReporter())
+		prog = s.checkForIDE(abs, overlays, diag.NewReporter())
 		en, numScrut = matchScrutineeEnumInProg(prog, abs, head+1, slotIdx)
 	}
 	if en == nil {
@@ -351,7 +351,7 @@ func (s *Server) chainArmResult(filePath, src string, offset int) *types.Enum {
 	overlays := s.snapshotOverlays()
 	fixed := strings.Join(repaired, "\n")
 	overlays[abs] = fixed
-	prog := sema.CheckForIDE(abs, overlays, s.projectRootFor(abs), diag.NewReporter())
+	prog := s.checkForIDE(abs, overlays, diag.NewReporter())
 	return chainSubjectInProg(prog, abs, head+1)
 }
 

@@ -54,6 +54,11 @@ This installs:
 | `<leader>tt` | **Pick & Run Test** | Discover all `@test` cases (`lowlight test --list --json`) and run one interactively |
 | `<leader>to` | **Test Output** | Open the formatted test output split (`gF` / `<CR>` jumps directly to `file:line:col`) |
 
+### Commands (`comptime` Expand & Target Switching)
+
+- `:LowlightExpand`: Requests `lowlight/expandDocument` from the language server (falling back to `lowlight expand`) and opens the macro/`@derive`/`comptime`-expanded Lowlight source in a scratch split.
+- `:LowlightTarget [triple]`: Switches the active LSP compilation target triple (`lowlight/setTarget`, synced with `lowlight.target`; pass no arguments to reset to host default).
+
 ---
 
 ## 3. Native Test Runner & `neotest-lowlight`

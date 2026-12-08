@@ -17,11 +17,22 @@ import com.redhat.devtools.lsp4ij.client.features.LSPSemanticTokensFeature
 import com.redhat.devtools.lsp4ij.server.OSProcessStreamConnectionProvider
 import com.redhat.devtools.lsp4ij.server.StreamConnectionProvider
 import dev.lowlight.intellij.lsp.LowlightLspBackendBridge
+import dev.lowlight.intellij.lsp.parseExpandDocumentResult
 import dev.lowlight.intellij.settings.LowlightSettingsState
 import dev.lowlight.intellij.syntax.LowlightTextAttributes
 import dev.lowlight.intellij.util.LowlightPaths
+import org.eclipse.lsp4j.ExecuteCommandParams
+import org.eclipse.lsp4j.services.WorkspaceService
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.TimeUnit
+
+/** Asks the language server to expand `fileUri`, using its unsaved editor text if it is open. */
+internal fun requestExpandDocument(workspace: WorkspaceService, fileUri: String): Pair<String, String>? =
+    parseExpandDocumentResult(
+        workspace.executeCommand(ExecuteCommandParams("lowlight.expandDocument", listOf<Any>(fileUri)))
+            .get(10, TimeUnit.SECONDS)
+    )
 
 internal object LowlightLsp4ijClientRegistry {
     private val clients = Collections.synchronizedMap(WeakHashMap<Project, MutableSet<LowlightLsp4ijClient>>())
@@ -41,6 +52,8 @@ internal object LowlightLsp4ijClientRegistry {
             c.triggerChangeConfiguration()
         }
     }
+
+    fun firstClient(project: Project): LowlightLsp4ijClient? = clients[project]?.firstOrNull()
 
     fun getManualOverride(project: Project): Boolean? = manualOverrides[project]
     fun setManualOverride(project: Project, enabled: Boolean) {
@@ -118,6 +131,17 @@ class LowlightLsp4ijClient(project: Project) : LanguageClientImpl(project) {
     override fun createSettings(): Any =
         LowlightSettingsState.getInstance().toLspConfigMap()
 
+    fun executeSetTarget(target: String): Boolean {
+        val server = languageServer ?: return false
+        server.workspaceService.executeCommand(
+            org.eclipse.lsp4j.ExecuteCommandParams("lowlight.setTarget", listOf(target))
+        ).get(5, java.util.concurrent.TimeUnit.SECONDS)
+        return true
+    }
+
+    fun expandDocument(fileUri: String): Pair<String, String>? =
+        languageServer?.let { requestExpandDocument(it.workspaceService, fileUri) }
+
     override fun dispose() {
         LowlightLsp4ijClientRegistry.unregister(project, this)
         super.dispose()
@@ -147,6 +171,25 @@ class LowlightLsp4ijBackendBridge : LowlightLspBackendBridge {
             LowlightLsp4ijClientRegistry.triggerConfigChange(project)
             @Suppress("DEPRECATION")
             DaemonCodeAnalyzer.getInstance(project).restart()
+        }
+    }
+
+    override fun expandDocument(project: Project, fileUri: String): Pair<String, String>? {
+        if (LowlightPaths.shouldUseNativeLsp()) return null
+        return LowlightLsp4ijClientRegistry.firstClient(project)?.expandDocument(fileUri)
+    }
+
+    override fun setTarget(project: Project, target: String): dev.lowlight.intellij.lsp.LowlightTargetValidationResult? {
+        if (LowlightPaths.shouldUseNativeLsp()) return null
+        val client = LowlightLsp4ijClientRegistry.firstClient(project) ?: return null
+        return try {
+            if (!client.executeSetTarget(target)) return null
+            dev.lowlight.intellij.lsp.LowlightTargetValidationResult(true)
+        } catch (t: Throwable) {
+            dev.lowlight.intellij.lsp.LowlightTargetValidationResult(
+                accepted = false,
+                errorMessage = t.cause?.message ?: t.message ?: "invalid target"
+            )
         }
     }
 }

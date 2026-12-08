@@ -13,60 +13,88 @@ import (
 	"lowlight/internal/manifest"
 )
 
-func runFmt(args []string) int {
-	writeBack := false
-	checkOnly := false
-	var indentOverride string
-	tabWidthOverride := 0
-	lineWidthOverride := -1
-	var paths []string
+type fmtFlags struct {
+	writeBack bool
+	checkOnly bool
+	indent    string
+	tabWidth  int
+	lineWidth int
+	paths     []string
+}
 
+func parseFmtFlags(args []string) (fmtFlags, error) {
+	f := fmtFlags{lineWidth: -1}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		switch arg {
-		case "-w", "--write":
-			writeBack = true
-		case "--check", "-l", "--list":
-			checkOnly = true
-		case "--indent":
+		switch {
+		case arg == "-w" || arg == "--write":
+			f.writeBack = true
+		case arg == "--check" || arg == "-l" || arg == "--list":
+			f.checkOnly = true
+		case arg == "--indent":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --indent expects `tabs` or `spaces`")
-				return 1
+				return f, fmt.Errorf("--indent expects `tabs` or `spaces`")
 			}
 			i++
-			indentOverride = args[i]
-		case "--tab-width":
+			f.indent = args[i]
+		case strings.HasPrefix(arg, "--indent="):
+			f.indent = strings.TrimPrefix(arg, "--indent=")
+		case arg == "--tab-width":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --tab-width expects a positive integer")
-				return 1
+				return f, fmt.Errorf("--tab-width expects a positive integer")
 			}
 			i++
 			n, err := strconv.Atoi(args[i])
 			if err != nil || n <= 0 {
-				fmt.Fprintf(os.Stderr, "error: invalid --tab-width %q\n", args[i])
-				return 1
+				return f, fmt.Errorf("invalid --tab-width %q", args[i])
 			}
-			tabWidthOverride = n
-		case "--line-width":
+			f.tabWidth = n
+		case strings.HasPrefix(arg, "--tab-width="):
+			val := strings.TrimPrefix(arg, "--tab-width=")
+			n, err := strconv.Atoi(val)
+			if err != nil || n <= 0 {
+				return f, fmt.Errorf("invalid --tab-width %q", val)
+			}
+			f.tabWidth = n
+		case arg == "--line-width":
 			if i+1 >= len(args) {
-				fmt.Fprintln(os.Stderr, "error: --line-width expects an integer (0 disables wrapping)")
-				return 1
+				return f, fmt.Errorf("--line-width expects an integer (0 disables wrapping)")
 			}
 			i++
 			n, err := strconv.Atoi(args[i])
 			if err != nil || n < 0 {
-				fmt.Fprintf(os.Stderr, "error: invalid --line-width %q\n", args[i])
-				return 1
+				return f, fmt.Errorf("invalid --line-width %q", args[i])
 			}
-			lineWidthOverride = n
+			f.lineWidth = n
+		case strings.HasPrefix(arg, "--line-width="):
+			val := strings.TrimPrefix(arg, "--line-width=")
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 0 {
+				return f, fmt.Errorf("invalid --line-width %q", val)
+			}
+			f.lineWidth = n
 		default:
 			if strings.HasPrefix(arg, "-") && arg != "-" {
-				fmt.Fprintf(os.Stderr, "error: unknown fmt flag %q\n", arg)
-				return 1
+				return f, fmt.Errorf("unknown fmt flag %q", arg)
 			}
-			paths = append(paths, arg)
+			f.paths = append(f.paths, arg)
 		}
 	}
+	return f, nil
+}
+
+func runFmt(args []string) int {
+	flags, err := parseFmtFlags(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	writeBack := flags.writeBack
+	checkOnly := flags.checkOnly
+	indentOverride := flags.indent
+	tabWidthOverride := flags.tabWidth
+	lineWidthOverride := flags.lineWidth
+	paths := flags.paths
 
 	applyOverrides := func(opts format.Options) format.Options {
 		if indentOverride != "" {
@@ -120,13 +148,17 @@ func runFmt(args []string) int {
 			files = append(files, p)
 			continue
 		}
+		rootClean := filepath.Clean(p)
 		err = filepath.WalkDir(p, func(fp string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if d.IsDir() {
+				if filepath.Clean(fp) == rootClean {
+					return nil
+				}
 				base := d.Name()
-				if (strings.HasPrefix(base, ".") && base != ".") || base == "vendor" || base == "editors" || base == "node_modules" {
+				if strings.HasPrefix(base, ".") || base == "vendor" || base == "editors" || base == "node_modules" {
 					return filepath.SkipDir
 				}
 				return nil

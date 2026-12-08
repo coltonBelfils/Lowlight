@@ -1,6 +1,6 @@
 # Lowlight VS Code Extension (Drop-In Setup)
 
-This directory contains a **zero-dependency, self-contained VS Code (and Cursor / VSCodium) extension** for Lowlight, backed by `lowlight lsp --stdio`. No `npm` or `node_modules` installation is required.
+This directory contains a **zero-dependency, self-contained VS Code (and Cursor / VSCodium) extension** for Lowlight, backed by `lowlight lsp --stdio` (including `lowlight.expandDocument` for expanding `comptime`/`@derive` code and `lowlight.setTarget` / `lowlight.target` for switching the compilation target triple). No `npm` or `node_modules` installation is required.
 
 ## Drop-In Install (Pick Any Option)
 

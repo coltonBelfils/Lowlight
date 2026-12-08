@@ -50,7 +50,7 @@ func runResultProgram(t *testing.T, name, src string, backend driver.BackendKind
 
 // Result chains, `??`, `?? <unwind>`, `if (r! as v)`, and bare member constructors (`value(x)`,
 // `Err(e)`, `Forbidden`) on user-declared results, on both backends without leaks
-// (SPECIFICATION.md §3.8.3, §7.6.5).
+// (SPECIFICATION.md §3.9, §6.6).
 func TestResultDeclarationsAndChains(t *testing.T) {
 	t.Parallel()
 	src := resultDeclPrelude + `

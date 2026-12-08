@@ -45,7 +45,7 @@ bind main = fn(): {
     assert(a4[2] == 7)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "stack_array_literals_positive", src, release)
 	}
 }
@@ -168,7 +168,7 @@ bind main = fn(): {
     assert(sum == 10)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "while_loop_positive", src, release)
 	}
 }
@@ -237,7 +237,7 @@ bind main = fn(): {
     assert(side_sum == 10)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "for_comprehensions_positive", src, release)
 	}
 }
@@ -339,9 +339,9 @@ bind main = fn(): {
         MapEntry[string, int][key: entry.key.copy(), value: entry.value * 10]
     }
     assert(doubled_map.len() == 3)
-    let val_alpha? = doubled_map["alpha"]
-    let val_beta? = doubled_map["beta"]
-    let val_gamma? = doubled_map["gamma"]
+    let val_alpha? = doubled_map.get("alpha")
+    let val_beta? = doubled_map.get("beta")
+    let val_gamma? = doubled_map.get("gamma")
     assert(val_alpha? == 10)
     assert(val_beta? == 20)
     assert(val_gamma? == 30)
@@ -349,11 +349,11 @@ bind main = fn(): {
     // 4. Direct push on Map using MapEntry
     let fresh_map = #[ "init": 0 ]
     fresh_map.push(MapEntry[string, int][key: "pushed", value: 99])
-    let val_pushed? = fresh_map["pushed"]
+    let val_pushed? = fresh_map.get("pushed")
     assert(val_pushed? == 99)
 }
 `
-	for _, release := range []bool{false, true} {
+	for _, release := range releaseModes() {
 		runInlineStrict(t, "map_entry_iteration_collection", src, release)
 	}
 }

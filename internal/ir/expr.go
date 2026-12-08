@@ -315,17 +315,6 @@ func (e *ExprConstructArray) Type() types.Type {
 	return e.ArrayType
 }
 
-// ExprConstructVector builds a heap-allocated dynamic vector (`[T]`).
-type ExprConstructVector struct {
-	VecType *types.Vector
-	Elems   []Expr
-}
-
-func (*ExprConstructVector) irExpr() {}
-func (e *ExprConstructVector) Type() types.Type {
-	return e.VecType
-}
-
 // ExprConstructTuple builds a stack-allocated tuple (`+[e0, e1, ...]`).
 type ExprConstructTuple struct {
 	TupleType *types.Tuple
@@ -366,8 +355,9 @@ func (e *ExprConstructClosure) Type() types.Type {
 
 // ExprWrapOptional wraps a concrete value `T` into an optional `?T`.
 type ExprWrapOptional struct {
-	OptType *types.Optional
-	Value   Expr
+	OptType  *types.Optional
+	Value    Expr
+	Borrowed bool // true for read-only view of an existing/staged value as boxed `?Struct` (no heap alloc, no shallow copy)
 }
 
 func (*ExprWrapOptional) irExpr() {}
@@ -603,18 +593,6 @@ func (*ExprHash) Type() types.Type {
 	return types.TypeU64
 }
 
-// ExprVecPush pushes an item onto a dynamic vector.
-type ExprVecPush struct {
-	VecPtr  Expr
-	Item    Expr
-	VecType *types.Vector
-}
-
-func (*ExprVecPush) irExpr() {}
-func (*ExprVecPush) Type() types.Type {
-	return types.TypeVoid
-}
-
 // -----------------------------------------------------------------------------
 // Expression Constructors & Helpers
 // -----------------------------------------------------------------------------
@@ -629,6 +607,13 @@ func NewGlobalExpr(gl *Global) *ExprGlobal {
 
 func NewLitInt(val uint64, negated bool, typ types.Type) *ExprLitInt {
 	return &ExprLitInt{Val: val, Negated: negated, Typ: typ}
+}
+
+func NewLitInt64(v int64) *ExprLitInt {
+	if v < 0 {
+		return NewLitInt(uint64(-v), true, types.TypeInt)
+	}
+	return NewLitInt(uint64(v), false, types.TypeInt)
 }
 
 func NewLitFloat(val float64, typ types.Type) *ExprLitFloat {

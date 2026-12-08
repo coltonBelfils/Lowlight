@@ -196,28 +196,11 @@ func (a *Analyzer) methodNames(recv types.Type) []string {
 			out = append(out, n)
 		}
 	}
-	base := ""
-	switch v := recv.(type) {
-	case *types.Struct:
-		base = v.Name
-	case *types.Vector:
-		base = "List"
-	case *types.StackArray:
-		base = "Array"
-	case *types.Primitive:
-		base = v.String()
-	case *types.Distinct:
-		base = v.Name
-	case *types.Enum:
-		base = v.Name
-	case *types.Map:
-		base = "Map"
-	case *types.Set:
-		base = "Set"
-	}
-	if gset, ok := a.genMethods[base]; ok {
-		for n := range gset {
-			out = append(out, n)
+	if key := a.Prog.GenericMethodKey(recv); key != "" {
+		if gset, ok := a.genMethods[key]; ok {
+			for n := range gset {
+				out = append(out, n)
+			}
 		}
 	}
 	return out

@@ -21,7 +21,35 @@ type Parser struct {
 	inMatchArm            int   // > 0 when parsing the body of a `match` arm (for contextual `default:` detection)
 	matchStack            []int // stack of scrutinee counts for enclosing match expressions
 	suppressTopLabelColon bool  // true at top level of `[...]`/`#[...]`, map keys, or match patterns/conditions before `:`
+	depth                 int   // current nesting of expressions, types, blocks, and patterns
+	tooDeep               bool  // the nesting limit was hit; parsing has skipped to EOF
 }
+
+// maxNestDepth bounds how deeply expressions, types, blocks, and patterns may nest. Deeper input
+// gets one clean error instead of overflowing the stack here or in later recursive passes.
+const maxNestDepth = 512
+
+// enterNest counts one level of nesting and reports whether the limit has been passed. On the
+// first overrun it reports the error and skips to EOF so the unwinding callers add no cascade.
+// Callers always `defer p.leaveNest()`.
+func (p *Parser) enterNest() bool {
+	p.depth++
+	if p.depth <= maxNestDepth && !p.tooDeep {
+		return false
+	}
+	if !p.tooDeep {
+		p.tooDeep = true
+		p.rep.ErrorWithHint(p.cur().Span, fmt.Sprintf("nested too deeply (more than %d levels)", maxNestDepth),
+			"split the expression, type, or block into smaller named pieces")
+		p.pos = len(p.toks) - 1
+		// Every caller still unwinding would now report its own missing closer at EOF; send
+		// those to a reporter nobody reads so the nesting error stands alone.
+		p.rep = diag.NewReporter()
+	}
+	return true
+}
+
+func (p *Parser) leaveNest() { p.depth-- }
 
 // funcKeyword consumes `fn` or `cl` before a function literal's or type's parameter list and
 // reports whether it was `cl`. Without either, it reports the error and parses on as a closure.
@@ -238,33 +266,57 @@ func (p *Parser) parseAttributes() []ast.Attribute {
 		end := nameTok.Span.End
 		if p.cur().Kind == token.LParen {
 			p.advance() // consume '('
-			for p.cur().Kind != token.RParen && p.cur().Kind != token.EOF {
+			parseAttrVal := func() string {
+				switch p.cur().Kind {
+				case token.StringLit:
+					return p.advance().Text
+				case token.Ident:
+					var sb strings.Builder
+					sb.WriteString(p.advance().Text)
+					for p.cur().Kind == token.Dot && p.peekAt(1).Kind == token.Ident {
+						p.advance() // consume '.'
+						sb.WriteByte('.')
+						sb.WriteString(p.advance().Text)
+					}
+					return sb.String()
+				case token.Minus:
+					if p.peekAt(1).Kind == token.IntLit || p.peekAt(1).Kind == token.FloatLit {
+						p.advance()
+						return "-" + p.advance().Text
+					}
+					return p.advance().Text
+				default:
+					return p.advance().Text
+				}
+			}
+			for {
+				p.skipSemis()
+				if p.cur().Kind == token.RParen || p.cur().Kind == token.EOF {
+					break
+				}
 				var argVal string
 				if p.cur().Kind == token.Ident && p.peekAt(1).Kind == token.Colon {
 					key := p.advance().Text
 					p.advance() // consume ':'
+					p.skipSemis()
 					if p.cur().Kind != token.EOF && p.cur().Kind != token.RParen && p.cur().Kind != token.Comma {
-						valTok := p.advance()
-						argVal = key + ": " + valTok.Text
+						argVal = key + ": " + parseAttrVal()
 					} else {
 						p.rep.Errorf(p.cur().Span, "expected value after `%s:` in `@%s` attribute", key, nameTok.Text)
 						argVal = key + ":"
 					}
-				} else if p.cur().Kind == token.StringLit {
-					argVal = p.advance().Text
-				} else if p.cur().Kind == token.Ident {
-					argVal = p.advance().Text
 				} else {
-					tok := p.advance()
-					argVal = tok.Text
+					argVal = parseAttrVal()
 				}
 				args = append(args, argVal)
+				p.skipSemis()
 				if p.cur().Kind == token.Comma {
 					p.advance()
 				} else {
 					break
 				}
 			}
+			p.skipSemis()
 			rParen := p.expect(token.RParen, "to close attribute argument list")
 			end = rParen.Span.End
 		}
@@ -292,10 +344,14 @@ func (p *Parser) parseTopDecl() ast.Decl {
 		decl = p.parseTopVarOrMethodDecl()
 	case token.KwComptime:
 		if len(attrs) > 0 {
-			p.rep.Errorf(attrs[0].Span, "attributes cannot be attached directly to `comptime if`; place attributes on declarations inside it")
+			p.rep.Errorf(attrs[0].Span, "attributes cannot be attached directly to a top-level `comptime if` or `comptime assert`; place attributes on declarations inside `comptime if`")
 			attrs = nil
 		}
-		decl = p.parseTopComptimeIfDecl()
+		if nx := p.peekAt(1); nx.Kind == token.Ident && nx.Text == "assert" {
+			decl = p.parseTopComptimeAssertDecl()
+		} else {
+			decl = p.parseTopComptimeIfDecl()
+		}
 	default:
 		if len(attrs) > 0 {
 			p.rep.Errorf(attrs[0].Span, "attributes must be attached to a declaration (`define`, `bind`, `const`, `let`, `extern`, or `import`)")
@@ -313,10 +369,23 @@ func (p *Parser) parseTopDecl() ast.Decl {
 	return decl
 }
 
+func (p *Parser) parseTopComptimeAssertDecl() ast.Decl {
+	kw := p.expect(token.KwComptime, "in top-level `comptime assert`")
+	call := p.parseExpr()
+	span := diag.Span{Start: kw.Span.Start, End: call.GetSpan().End}
+	if c, ok := call.(*ast.CallExpr); ok {
+		if id, ok := c.Callee.(*ast.IdentExpr); ok && id.Name == "assert" {
+			return &ast.TopComptimeAssertDecl{Call: call, Span: span}
+		}
+	}
+	p.rep.Errorf(span, "expected `assert(cond)` or `assert(cond, message)` after top-level `comptime`")
+	return nil
+}
+
 func (p *Parser) parseTopComptimeIfDecl() *ast.TopComptimeIfDecl {
 	startTok := p.expect(token.KwComptime, "in top-level `comptime if`")
 	if p.cur().Kind != token.KwIf {
-		p.rep.Errorf(p.cur().Span, "expected `if` after top-level `comptime`")
+		p.rep.Errorf(p.cur().Span, "expected `if` or `assert` after top-level `comptime`")
 		p.syncToStmtBoundary()
 		return &ast.TopComptimeIfDecl{Span: startTok.Span}
 	}
@@ -330,11 +399,12 @@ func (p *Parser) parseTopComptimeIfBody(startPos diag.Pos) *ast.TopComptimeIfDec
 	p.expect(token.RParen, "closing `comptime if (...)` condition")
 	p.expect(token.Colon, "before `comptime if` declaration body")
 
-	thenDecls, thenBraced, endPos := p.parseTopComptimeDeclsBranch()
+	thenDecls, thenBraced, thenSpan, endPos := p.parseTopComptimeDeclsBranch()
 	node := &ast.TopComptimeIfDecl{
 		Cond:       cond,
 		ThenDecls:  thenDecls,
 		ThenBraced: thenBraced,
+		ThenSpan:   thenSpan,
 		Span:       diag.Span{Start: startPos, End: endPos},
 	}
 
@@ -354,9 +424,10 @@ func (p *Parser) parseTopComptimeIfBody(startPos diag.Pos) *ast.TopComptimeIfDec
 			node.Span.End = node.ElseIf.Span.End
 		} else {
 			p.expect(token.Colon, "after `else`")
-			elseDecls, elseBraced, elseEnd := p.parseTopComptimeDeclsBranch()
+			elseDecls, elseBraced, elseSpan, elseEnd := p.parseTopComptimeDeclsBranch()
 			node.ElseDecls = elseDecls
 			node.ElseBraced = elseBraced
+			node.ElseSpan = elseSpan
 			node.HasElse = true
 			node.Span.End = elseEnd
 		}
@@ -364,9 +435,9 @@ func (p *Parser) parseTopComptimeIfBody(startPos diag.Pos) *ast.TopComptimeIfDec
 	return node
 }
 
-func (p *Parser) parseTopComptimeDeclsBranch() ([]ast.Decl, bool, diag.Pos) {
+func (p *Parser) parseTopComptimeDeclsBranch() ([]ast.Decl, bool, diag.Span, diag.Pos) {
 	if p.cur().Kind == token.LBrace {
-		p.advance() // `{`
+		openBrace := p.advance() // `{`
 		p.skipSemis()
 		var decls []ast.Decl
 		for p.cur().Kind != token.RBrace && p.cur().Kind != token.EOF {
@@ -380,13 +451,16 @@ func (p *Parser) parseTopComptimeDeclsBranch() ([]ast.Decl, bool, diag.Pos) {
 			p.skipSemis()
 		}
 		closeBrace := p.expect(token.RBrace, "closing `comptime if` block `}`")
-		return decls, true, closeBrace.Span.End
+		sp := diag.Span{Start: openBrace.Span.Start, End: closeBrace.Span.End}
+		return decls, true, sp, closeBrace.Span.End
 	}
 	d := p.parseTopDecl()
 	if d == nil {
-		return nil, false, p.cur().Span.Start
+		pos := p.cur().Span.Start
+		return nil, false, diag.Span{Start: pos, End: pos}, pos
 	}
-	return []ast.Decl{d}, false, d.GetSpan().End
+	sp := d.GetSpan()
+	return []ast.Decl{d}, false, sp, sp.End
 }
 
 func (p *Parser) syncToStmtBoundary() {
@@ -464,9 +538,19 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 		tparams = p.parseTypeParams()
 	}
 
+	// `scoped` is contextual: `define Name[T] scoped struct [...]` marks a borrowing type (§7.6).
+	scoped := false
+	if p.cur().Kind == token.Ident && p.cur().Text == "scoped" && p.defineKindAt(1) {
+		scoped = true
+		p.advance()
+	}
+
 	// `result` is contextual: `define Name[T] result [...]`.
 	if p.cur().Kind == token.Ident && p.cur().Text == "result" && p.peekAt(1).Kind == token.LBracket {
-		return p.parseEnumBody(kw, nameTok, tparams, packed, true)
+		return markScoped(p.parseEnumBody(kw, nameTok, tparams, packed, true), scoped)
+	}
+	if scoped && p.cur().Kind != token.KwStruct && p.cur().Kind != token.KwEnum {
+		p.rep.Errorf(p.cur().Span, "only a struct, enum, or result can be declared `scoped`")
 	}
 
 	switch p.cur().Kind {
@@ -477,6 +561,11 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 		var lastEnd diag.Pos
 		hadComma := false
 		for p.cur().Kind != token.RBracket && p.cur().Kind != token.EOF {
+			fAttrs := p.parseAttributes()
+			if len(fAttrs) > 0 && (p.cur().Kind == token.RBracket || p.cur().Kind == token.EOF) {
+				p.rep.Errorf(fAttrs[0].Span, "expected struct field after attribute")
+				break
+			}
 			fStart := p.cur().Span.Start
 			var fname string
 			isOpt := false
@@ -495,11 +584,12 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 				fEnd = defExpr.GetSpan().End
 			}
 			fields = append(fields, ast.StructField{
-				Name:    fname,
-				IsOpt:   isOpt,
-				Type:    fty,
-				Default: defExpr,
-				Span:    diag.Span{Start: fStart, End: fEnd},
+				Name:       fname,
+				IsOpt:      isOpt,
+				Type:       fty,
+				Default:    defExpr,
+				Attributes: fAttrs,
+				Span:       diag.Span{Start: fStart, End: fEnd},
 			})
 			lastEnd = fEnd
 			if _, ok := p.match(token.Comma); ok {
@@ -516,13 +606,14 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 		return &ast.StructDecl{
 			Name:       nameTok.Text,
 			Packed:     packed,
+			Scoped:     scoped,
 			TypeParams: tparams,
 			Fields:     fields,
 			Span:       diag.Span{Start: kw.Span.Start, End: closeBr.Span.End},
 		}
 
 	case token.KwEnum:
-		return p.parseEnumBody(kw, nameTok, tparams, packed, false)
+		return markScoped(p.parseEnumBody(kw, nameTok, tparams, packed, false), scoped)
 
 	case token.KwInterface:
 		if packed {
@@ -537,7 +628,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			mTok := p.expect(token.Ident, "interface method name")
 			p.expect(token.Colon, "after interface method name")
 			p.declFuncKeyword("interface method")
-			recvMode, _, params, mEnd := p.parseMethodParams()
+			recvMode, recvPin, _, params, mEnd := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.canStartSigReturnType(true) {
 				ret = p.parseTypeExpr()
@@ -546,6 +637,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			methods = append(methods, ast.InterfaceMethod{
 				Name:     mTok.Text,
 				RecvMode: recvMode,
+				RecvPin:  recvPin,
 				Params:   params,
 				Ret:      ret,
 				Span:     diag.Span{Start: mTok.Span.Start, End: mEnd},
@@ -586,6 +678,11 @@ func (p *Parser) parseStructDefFields(ctx string) ([]ast.StructField, diag.Pos) 
 	var lastEnd diag.Pos
 	hadComma := false
 	for p.cur().Kind != token.RBracket && p.cur().Kind != token.EOF {
+		fAttrs := p.parseAttributes()
+		if len(fAttrs) > 0 && (p.cur().Kind == token.RBracket || p.cur().Kind == token.EOF) {
+			p.rep.Errorf(fAttrs[0].Span, "expected struct field after attribute")
+			break
+		}
 		fStart := p.cur().Span.Start
 		var fname string
 		isOpt := false
@@ -604,11 +701,12 @@ func (p *Parser) parseStructDefFields(ctx string) ([]ast.StructField, diag.Pos) 
 			fEnd = defExpr.GetSpan().End
 		}
 		fields = append(fields, ast.StructField{
-			Name:    fname,
-			IsOpt:   isOpt,
-			Type:    fty,
-			Default: defExpr,
-			Span:    diag.Span{Start: fStart, End: fEnd},
+			Name:       fname,
+			IsOpt:      isOpt,
+			Type:       fty,
+			Default:    defExpr,
+			Attributes: fAttrs,
+			Span:       diag.Span{Start: fStart, End: fEnd},
 		})
 		lastEnd = fEnd
 		if _, ok := p.match(token.Comma); ok {
@@ -647,6 +745,11 @@ func (p *Parser) parseEnumBody(kw, nameTok token.Token, tparams []ast.TypeParam,
 	hadComma := false
 	hasPayloads := false
 	for p.cur().Kind != token.RBracket && p.cur().Kind != token.EOF {
+		vAttrs := p.parseAttributes()
+		if len(vAttrs) > 0 && (p.cur().Kind == token.RBracket || p.cur().Kind == token.EOF) {
+			p.rep.Errorf(vAttrs[0].Span, "expected "+kindLabel+" variant after attribute")
+			break
+		}
 		vTok := p.expect(token.Ident, kindLabel+" variant name")
 		vEnd := vTok.Span.End
 		var valExpr ast.Expr
@@ -663,6 +766,7 @@ func (p *Parser) parseEnumBody(kw, nameTok token.Token, tparams []ast.TypeParam,
 			Name:        vTok.Text,
 			Value:       valExpr,
 			PayloadType: payloadTy,
+			Attributes:  vAttrs,
 			Span:        diag.Span{Start: vTok.Span.Start, End: vEnd},
 		})
 		lastEnd = vEnd
@@ -697,6 +801,27 @@ func (p *Parser) parseEnumBody(kw, nameTok token.Token, tparams []ast.TypeParam,
 	}
 }
 
+// defineKindAt reports whether the token at offset k starts a definition kind:
+// `struct`, `enum`, `interface`, or the contextual `result [`.
+func (p *Parser) defineKindAt(k int) bool {
+	t := p.peekAt(k)
+	switch t.Kind {
+	case token.KwStruct, token.KwEnum, token.KwInterface:
+		return true
+	case token.Ident:
+		return t.Text == "result" && p.peekAt(k+1).Kind == token.LBracket
+	}
+	return false
+}
+
+// markScoped records a `scoped` marker on a parsed enum or result declaration.
+func markScoped(d ast.Decl, scoped bool) ast.Decl {
+	if ed, ok := d.(*ast.EnumDecl); ok && scoped {
+		ed.Scoped = true
+	}
+	return d
+}
+
 func (p *Parser) looksLikeTypeParamsInDefine() bool {
 	// `define Name[T, ...]` is followed after `]` by `struct`, `enum`, `interface`, or a base type.
 	// Note that `define Alias [int]` (distinct type over vector `[int]`) would have `[int]` at the end of the line (`Semi`/`EOF`)!
@@ -713,7 +838,7 @@ func (p *Parser) looksLikeTypeParamsInDefine() bool {
 				if i+1 < len(p.toks) {
 					next = p.toks[i+1].Kind
 				}
-				if next == token.Ident && i+1 < len(p.toks) && p.toks[i+1].Text == "result" {
+				if next == token.Ident && i+1 < len(p.toks) && (p.toks[i+1].Text == "result" || p.toks[i+1].Text == "scoped") {
 					return true
 				}
 				return next == token.KwStruct || next == token.KwEnum || next == token.KwInterface
@@ -804,9 +929,14 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 			recvTok = p.advance()
 		}
 		var recvTParams []string
+		var recvTParamDecls []ast.TypeParam
 		if p.cur().Kind == token.LBracket {
 			tp := p.parseTypeParams()
+			recvTParamDecls = tp
 			for _, t := range tp {
+				if len(t.Bounds) > 0 {
+					p.rep.Errorf(t.Span, "interface bounds are not allowed on receiver type parameter `%s` (declare bounds on the type definition or the method's type parameters)", t.Name)
+				}
 				recvTParams = append(recvTParams, t.Name)
 			}
 		}
@@ -822,7 +952,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		// Note: associated functions WITHOUT `self` (like `bind Arena.new = fn() Arena` or `bind Pool[T].new = fn() Pool[T]`)
 		// are also super idiomatic! Let's check if the parameter list starts with `self` / `&self` / `own self`!
 		if p.paramListStartsWithSelf() {
-			recvMode, recvExplicitTy, params, _ := p.parseMethodParams()
+			recvMode, recvPin, recvExplicitTy, params, _ := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.cur().Kind != token.Colon && p.canStartHeaderType() {
 				ret = p.parseTypeExpr()
@@ -830,18 +960,20 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 			p.expect(token.Colon, "before method body")
 			body := p.parseExpr()
 			return &ast.MethodDecl{
-				IsConst:        isConst,
-				RecvModule:     recvMod,
-				RecvType:       recvTok.Text,
-				RecvTypeParams: recvTParams,
-				Name:           mNameTok.Text,
-				TypeParams:     methodTParams,
-				RecvMode:       recvMode,
-				RecvExplicitTy: recvExplicitTy,
-				Params:         params,
-				Ret:            ret,
-				Body:           body,
-				Span:           diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
+				IsConst:            isConst,
+				RecvModule:         recvMod,
+				RecvType:           recvTok.Text,
+				RecvTypeParams:     recvTParams,
+				RecvTypeParamDecls: recvTParamDecls,
+				Name:               mNameTok.Text,
+				TypeParams:         methodTParams,
+				RecvMode:           recvMode,
+				RecvPin:            recvPin,
+				RecvExplicitTy:     recvExplicitTy,
+				Params:             params,
+				Ret:                ret,
+				Body:               body,
+				Span:               diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
 			}
 		}
 
@@ -856,17 +988,18 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		p.expect(token.Colon, "before method body")
 		body := p.parseExpr()
 		return &ast.MethodDecl{
-			IsConst:        isConst,
-			RecvModule:     recvMod,
-			RecvType:       recvTok.Text,
-			RecvTypeParams: recvTParams,
-			Name:           mNameTok.Text,
-			TypeParams:     methodTParams,
-			RecvMode:       ast.ReceiverMode(-1), // associated static function (`Type.fn(...)`)
-			Params:         params,
-			Ret:            ret,
-			Body:           body,
-			Span:           diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
+			IsConst:            isConst,
+			RecvModule:         recvMod,
+			RecvType:           recvTok.Text,
+			RecvTypeParams:     recvTParams,
+			RecvTypeParamDecls: recvTParamDecls,
+			Name:               mNameTok.Text,
+			TypeParams:         methodTParams,
+			RecvMode:           ast.ReceiverMode(-1), // associated static function (`Type.fn(...)`)
+			Params:             params,
+			Ret:                ret,
+			Body:               body,
+			Span:               diag.Span{Start: kw.Span.Start, End: body.GetSpan().End},
 		}
 	}
 
@@ -942,16 +1075,25 @@ func (p *Parser) paramListStartsWithSelf() bool {
 	if (k1 == token.Amp || k1 == token.KwOwn) && k2 == token.KwSelf {
 		return true
 	}
+	if p.typeModifierAt(1, "pin") && (k2 == token.KwSelf || ((k2 == token.Amp || k2 == token.KwOwn) && p.peekAt(3).Kind == token.KwSelf)) {
+		return true
+	}
 	return false
 }
 
-// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`.
-func (p *Parser) parseMethodParams() (ast.ReceiverMode, ast.TypeExpr, []ast.Param, diag.Pos) {
+// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`,
+// each optionally prefixed with the contextual mode word `pin` (`pin self`, `pin &self`).
+func (p *Parser) parseMethodParams() (ast.ReceiverMode, bool, ast.TypeExpr, []ast.Param, diag.Pos) {
 	openP := p.expect(token.LParen, "opening method parameters `(`")
 	mode := ast.RecvRead
 	var explicitTy ast.TypeExpr
 	var lastEnd diag.Pos
 	hadComma := false
+	pin := false
+	if p.typeModifierAt(0, "pin") {
+		p.advance()
+		pin = true
+	}
 
 	switch p.cur().Kind {
 	case token.Amp:
@@ -1001,7 +1143,7 @@ func (p *Parser) parseMethodParams() (ast.ReceiverMode, ast.TypeExpr, []ast.Para
 
 	closeP := p.expect(token.RParen, "closing method parameters `)`")
 	p.checkTrailingComma(openP, closeP, 1+len(params), lastEnd, hadComma, "parameter list")
-	return mode, explicitTy, params, closeP.Span.End
+	return mode, pin, explicitTy, params, closeP.Span.End
 }
 
 func (p *Parser) parseParamList(requireNames bool) ([]ast.Param, diag.Pos) {
@@ -1116,8 +1258,41 @@ func (p *Parser) canStartHeaderType() bool {
 	}
 }
 
+// typeModifierAt reports whether the token at offset off is the contextual type modifier `word`
+// (`pin` or `scoped`): an identifier with that text followed by something that starts a type.
+// `pin[T]` / `scoped[T]` written without a space are generic type names, not modifiers.
+func (p *Parser) typeModifierAt(off int, word string) bool {
+	t := p.peekAt(off)
+	if t.Kind != token.Ident || t.Text != word {
+		return false
+	}
+	n := p.peekAt(off + 1)
+	switch n.Kind {
+	case token.Ident, token.KwSelfType, token.Question, token.HashBrack, token.PlusBrack, token.LParen,
+		token.KwFn, token.KwCl, token.KwExtern, token.Amp, token.KwOwn, token.KwSelf:
+		return true
+	case token.LBracket:
+		return n.Span.Start.Offset != t.Span.End.Offset
+	}
+	return false
+}
+
 func (p *Parser) parseTypeExpr() ast.TypeExpr {
 	start := p.cur().Span.Start
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.NamedType{Name: "<error>", Span: p.cur().Span}
+	}
+	if p.typeModifierAt(0, "pin") {
+		p.advance()
+		elem := p.parseTypeExpr()
+		return &ast.PinType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
+	}
+	if p.typeModifierAt(0, "scoped") {
+		p.advance()
+		elem := p.parseTypeExpr()
+		return &ast.ScopedType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
+	}
 	switch p.cur().Kind {
 	case token.Question:
 		p.advance()
@@ -1307,6 +1482,10 @@ func (p *Parser) parseTypeExpr() ast.TypeExpr {
 // -----------------------------------------------------------------------------
 
 func (p *Parser) parseBlockExpr(label string, isUnsafe bool, startPos diag.Pos) *ast.BlockExpr {
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.BlockExpr{Label: label, Unsafe: isUnsafe, Span: p.cur().Span}
+	}
 	openBrace := p.expect(token.LBrace, "opening block `{`")
 	if startPos.Line == 0 {
 		startPos = openBrace.Span.Start
@@ -1547,16 +1726,23 @@ func (p *Parser) tryParseAssignStmt(expr ast.Expr, inStmtContext bool) *ast.Assi
 				unpackTargets = []ast.Expr{expr}
 			}
 		}
-		// Support `target = opt_expr ?? <UnwindStmt>` (Spec §7.2.4 / §10.4)
+		// Support `target = opt_expr ?? <UnwindStmt>` (Spec §5.8 / §6.7)
 		val, fbUnwind := p.parseExprWithOptionalTopFallbackUnwind(op == token.Assign)
 		endPos := val.GetSpan().End
 		if fbUnwind != nil {
 			endPos = fbUnwind.Span.End
 		}
+		// `&total += n`: the `&` marks a change to a captured variable in a scoped closure (§7.7).
+		target := expr
+		mutMark := false
+		if u, ok := expr.(*ast.UnaryExpr); ok && u.Op == token.Amp && !isUnpack {
+			target, mutMark = u.Operand, true
+		}
 		return &ast.AssignStmt{
 			Op:             op,
 			IsUnpack:       isUnpack,
-			Target:         expr,
+			MutMark:        mutMark,
+			Target:         target,
 			UnpackTargets:  unpackTargets,
 			Value:          val,
 			FallbackUnwind: fbUnwind,
@@ -1818,6 +2004,10 @@ func (p *Parser) parseBinaryExpr(minPrec int, allowRange bool) ast.Expr {
 
 func (p *Parser) parseUnaryExpr() ast.Expr {
 	start := p.cur().Span.Start
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.IntLit{Raw: "0", Val: 0, Span: p.cur().Span}
+	}
 	switch p.cur().Kind {
 	case token.KwComptime:
 		if n := p.peekAt(1).Kind; n == token.KwIf || n == token.KwFor || n == token.KwMatch {
@@ -1892,11 +2082,19 @@ func (p *Parser) parsePostfixExpr() ast.Expr {
 			} else {
 				member = p.expect(token.Ident, "field or method name after `.`").Text
 			}
+			// `(&items).push(x)` / `(own tx).send(v)`: a unary operand here can only come from parentheses.
+			// The mark marks a captured variable in a scoped closure as changed or taken (§7.7).
+			base := left
+			var mark token.Kind
+			if u, ok := left.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) && !isQuestDot {
+				base, mark = u.Operand, u.Op
+			}
 			left = &ast.MemberExpr{
-				Base:         left,
+				Base:         base,
 				Member:       member,
 				MemberHasOpt: hasOpt,
 				QuestDot:     isQuestDot,
+				BaseMark:     mark,
 				Span:         diag.Span{Start: left.GetSpan().Start, End: p.peekAt(-1).Span.End},
 			}
 
@@ -2118,10 +2316,11 @@ func (p *Parser) looksLikeGenericTypeArgs(left ast.Expr) bool {
 	if p.cur().Kind != token.LBracket {
 		return false
 	}
-	return p.scanGenericBracketLookahead(p.pos, canTakeTypeArgsBeforeDot(left))
+	_, _, allowStructLit := extractStructLitTarget(left)
+	return p.scanGenericBracketLookahead(p.pos, canTakeTypeArgsBeforeDot(left), allowStructLit)
 }
 
-func (p *Parser) scanGenericBracketLookahead(startIdx int, allowDot bool) bool {
+func (p *Parser) scanGenericBracketLookahead(startIdx int, allowDot, allowStructLit bool) bool {
 	savePos := p.pos
 	realRep := p.rep
 	tempRep := diag.NewReporter()
@@ -2157,7 +2356,7 @@ func (p *Parser) scanGenericBracketLookahead(startIdx int, allowDot bool) bool {
 	if next == token.LParen {
 		return true
 	}
-	if next == token.LBracket && p.looksLikeStructLitFields() {
+	if allowStructLit && next == token.LBracket && p.looksLikeStructLitFields() {
 		return true
 	}
 	if allowDot && next == token.Dot && (p.peekAt(1).Kind == token.Ident || p.peekAt(1).Kind == token.OptIdent) {
@@ -2452,8 +2651,9 @@ func (p *Parser) looksLikeFuncLitAt(off int) bool {
 	}
 	if (k1 == token.Ident || k1 == token.OptIdent) && k2 == token.Colon {
 		k3 := p.peekAt(off + 3).Kind
-		if k3 == token.LBrace || k3 == token.KwFor || k3 == token.KwWhile {
-			return false // `(blk: { ... })`, `(outer: for ...)`, `(outer: while ...)`
+		if k3 == token.LBrace || k3 == token.KwFor || k3 == token.KwWhile ||
+			(k3 == token.KwComptime && p.peekAt(off+4).Kind == token.KwFor) {
+			return false // `(blk: { ... })`, `(outer: for ...)`, `(outer: comptime for ...)`, `(outer: while ...)`
 		}
 		return true // `(a: int, ...)`
 	}
@@ -2465,6 +2665,9 @@ func (p *Parser) looksLikeFuncLitAt(off int) bool {
 		if k3 == token.RParen || k3 == token.Comma || k3 == token.Colon {
 			return true
 		}
+	}
+	if p.typeModifierAt(off+1, "pin") && (k2 == token.KwSelf || ((k2 == token.Amp || k2 == token.KwOwn) && p.peekAt(off+3).Kind == token.KwSelf)) {
+		return true
 	}
 	return false
 }
@@ -2667,6 +2870,8 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 	mutUnwrap := false
 	optVar := ""
 	bindName := ""
+	bindIsOpt := false
+	var bindSpan diag.Span
 	var condExpr ast.Expr
 
 	if p.cur().Kind == token.OptIdent && p.peekAt(1).Kind == token.RParen {
@@ -2689,18 +2894,18 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 				mutUnwrap = true
 				condExpr = u.Operand
 			}
+			if _, hasAmp := p.match(token.Amp); hasAmp {
+				mutUnwrap = true
+			}
 			if p.cur().Kind == token.OptIdent {
-				bad := p.advance()
-				p.rep.Report(diag.Diagnostic{
-					Severity: diag.Error,
-					Span:     bad.Span,
-					Message:  fmt.Sprintf("unwrapped `as` binding %q must be a non-optional identifier (omit `?`)", bad.Text),
-					Hint:     fmt.Sprintf("inside the `if` body the value is already unwrapped; write `%s` without `?`", strings.TrimSuffix(bad.Text, "?")),
-					Data:     map[string]string{"kind": "strip_opt_suffix", "name": bad.Text},
-				})
-				bindName = strings.TrimSuffix(bad.Text, "?")
+				tok := p.advance()
+				bindName = tok.Text
+				bindIsOpt = true
+				bindSpan = tok.Span
 			} else {
-				bindName = p.expect(token.Ident, "unwrapped identifier after `as`").Text
+				tok := p.expect(token.Ident, "unwrapped identifier after `as`")
+				bindName = tok.Text
+				bindSpan = tok.Span
 			}
 		} else {
 			condKind = ast.IfCondBool
@@ -2753,6 +2958,8 @@ func (p *Parser) parseIfExprMode(isComptime bool) *ast.IfExpr {
 		MutUnwrap:  mutUnwrap,
 		OptVar:     optVar,
 		BindName:   bindName,
+		BindIsOpt:  bindIsOpt,
+		BindSpan:   bindSpan,
 		Cond:       condExpr,
 		EvalType:   evalType,
 		Then:       thenBody,
@@ -2803,7 +3010,7 @@ func (p *Parser) isMatchDefaultAt(idx int, scrutCount int) bool {
 
 func (p *Parser) parseForExpr(label string, startPos diag.Pos) *ast.ForExpr {
 	kw := p.expect(token.KwFor, "in `for`")
-	if label == "" {
+	if startPos.Line == 0 {
 		startPos = kw.Span.Start
 	}
 	p.expect(token.LParen, "after `for`")
@@ -3335,6 +3542,10 @@ func (p *Parser) parseMatchArmCases(numScrut int) []ast.MatchCase {
 }
 
 func (p *Parser) parseSinglePattern() ast.Pattern {
+	defer p.leaveNest()
+	if p.enterNest() {
+		return &ast.WildcardPattern{Span: p.cur().Span}
+	}
 	if p.cur().Kind == token.KwIn {
 		inTok := p.advance()
 		container := p.parseExprNoTopLabelColon()
@@ -3415,7 +3626,7 @@ func (p *Parser) parsePatternAtom() ast.Expr {
 	}
 	base := p.parsePrimaryExpr()
 	for {
-		if p.cur().Kind == token.LBracket && p.scanGenericBracketLookahead(p.pos, canTakeTypeArgsBeforeDot(base)) && p.peekAfterBracketIs(token.Dot) {
+		if p.cur().Kind == token.LBracket && p.scanGenericBracketLookahead(p.pos, canTakeTypeArgsBeforeDot(base), false) && p.peekAfterBracketIs(token.Dot) {
 			targs := p.parseTypeArgBracket()
 			p.expect(token.Dot, "after generic enum type arguments in pattern")
 			mem := p.expect(token.Ident, "enum variant in pattern")

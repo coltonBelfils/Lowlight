@@ -27,7 +27,7 @@ func runPanicking(t *testing.T, name, src string, backend driver.BackendKind) (i
 }
 
 // `panic` shares the `Error` type with `Result`: `panic(err)`, `unwrap`, and `expect` all print
-// the full error chain and trace attributed to the user's call site (SPECIFICATION.md §9.6.1).
+// the full error chain and trace attributed to the user's call site (SPECIFICATION.md §9.2 / §9.3).
 func TestPanicWithErrorSharesResultFormatting(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

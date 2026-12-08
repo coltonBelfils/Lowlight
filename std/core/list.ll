@@ -84,17 +84,32 @@ const List[T].cap = fn(self) int: self.cap
 const List[T].is_empty = fn(self) bool: self.len == 0
 
 // Ensures the list has allocated capacity for at least `min_cap` elements without changing its length.
+//
+// # Panics
+// If the list is a view of constant data (a `const` list, say) whose elements can't be copied.
 const List[T].reserve = fn(&self, min_cap: int): {
-	if(min_cap <= self.cap): func <-
+	if(self.cap > 0 and min_cap <= self.cap): func <-
+	if(self.cap <= 0 and self.len <= 0 and min_cap <= 0): func <-
+	let need = if(self.cap <= 0 and min_cap < self.len): self.len else: min_cap
 	let ncap = if(self.cap > 0): self.cap else: 4
-	for(ncap < min_cap): {
-		if(ncap >= 4611686018427387904): ncap = min_cap else: ncap *= 2
+	for(ncap < need): {
+		if(ncap >= 4611686018427387904): ncap = need else: ncap *= 2
 	}
 	let nd = unsafe {
 		if(self.cap <= 0): alloc_uninit[T](ncap) else: realloc_raw(self.data, ncap)
 	}
 	if(self.cap <= 0 and self.len > 0): {
-		unsafe copy_bytes(ptr_cast[u8](nd), ptr_cast[u8](self.data), self.len * type.size_of[T]())
+		comptime if(type.is_plain[T]()): {
+			unsafe copy_bytes(ptr_cast[u8](nd), ptr_cast[u8](self.data), self.len * type.size_of[T]())
+		} else comptime if(comp.implements[T, Copyable]()): {
+			let i = 0
+			for(i < self.len): {
+				unsafe ptr_write(ptr_add(nd, i), self.data[i].copy())
+				i += 1
+			}
+		} else: {
+			panic("cannot promote List view of non-Copyable elements")
+		}
 	}
 	self.data = nd
 	self.cap = ncap
@@ -119,7 +134,7 @@ const List[T].push = fn(&self, item: own T): {
 // Removes and returns the last element from the list, or `none` if the list is empty.
 const List[T].pop = fn(&self) ?T: {
 	if(self.len <= 0): func <- none
-	let data = self._data_mut()
+	let data = comptime if(type.is_plain[T]()): self.data else: self._data_mut()
 	self.len -= 1
 	unsafe {
 		let val = ptr_read(ptr_add(data, self.len))
@@ -133,21 +148,47 @@ const List[T].get = fn(self, idx: int) ?T: {
 	unsafe self.data[idx].copy()
 }
 
+// Returns a copy of the element at `idx`, like [`List.get`], for an index known to be valid.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const List[T].must_get = fn(self, idx: int) T: {
+	if(idx < 0 or idx >= self.len):
+		panic("List.must_get: index $idx out of bounds for length ${self.len}")
+	unsafe self.data[idx].copy()
+}
+
 // Replaces the element at `idx` with `val`, dropping the previous element. `xs[idx] = val` is the
 // form that panics on a bad index.
 //
 // # Errors
 // Fails, dropping `val`, if `idx` is out of bounds.
 const List[T].set = fn(&self, idx: int, val: own T) Status: {
-	if(idx < 0 or idx >= self.len): func <- err(
-		Error.new("List.set: index $idx out of bounds for length ${self.len}")
-	)
+	if(idx < 0 or idx >= self.len):
+		func <- err(Error.new("List.set: index $idx out of bounds for length ${self.len}"))
+	self._set_at(idx, own val)
+	value
+}
+
+// Replaces the element at `idx` with `val`, like [`List.set`], for an index known to be valid.
+//
+// # Panics
+// If `idx < 0` or `idx >= len` (attributed to the caller).
+@track_caller
+const List[T].must_set = fn(&self, idx: int, val: own T): {
+	if(idx < 0 or idx >= self.len):
+		panic("List.must_set: index $idx out of bounds for length ${self.len}")
+	self._set_at(idx, own val)
+}
+
+// Drops the element at `idx` and writes `val` in its place. Assumes `0 <= idx < len`.
+const List[T]._set_at = fn(&self, idx: int, val: own T): {
 	let data = self._data_mut()
 	unsafe {
 		let _ = ptr_read(ptr_add(data, idx))
 		ptr_write(ptr_add(data, idx), own val)
 	}
-	value
 }
 
 // Moves the elements at `idx..len` one slot right and puts `item` at `idx` (`idx == len`
@@ -172,9 +213,8 @@ const List[T]._insert_at = fn(&self, idx: int, item: own T): {
 // # Errors
 // Fails, dropping `item`, if `idx < 0` or `idx > len`.
 const List[T].insert = fn(&self, idx: int, item: own T) Status: {
-	if(idx < 0 or idx > self.len): func <- err(
-		Error.new("List.insert: index $idx out of bounds for length ${self.len}")
-	)
+	if(idx < 0 or idx > self.len):
+		func <- err(Error.new("List.insert: index $idx out of bounds for length ${self.len}"))
 	self._insert_at(idx, own item)
 	value
 }
@@ -348,14 +388,15 @@ const List[T].swap = fn(&self, i: int, j: int): {
 const List[T].truncate = fn(&self, new_len: int): {
 	let keep = if(new_len < 0): 0 else: new_len
 	if(keep >= self.len): func <-
-	let data = self._data_mut()
-	if(self.cap > 0): {
-		let i = self.len - 1
-		while(i >= keep): {
-			unsafe {
-				let _ = ptr_read(ptr_add(data, i))
+	comptime if(not type.is_plain[T]()): {
+		if(self.cap > 0): {
+			let i = self.len - 1
+			while(i >= keep): {
+				unsafe {
+					let _ = ptr_read(ptr_add(self.data, i))
+				}
+				i -= 1
 			}
-			i -= 1
 		}
 	}
 	self.len = keep
@@ -363,29 +404,54 @@ const List[T].truncate = fn(&self, new_len: int): {
 
 // Moves every element of `other` onto the end of this list, in order, without copying the
 // elements: `other` is consumed.
+//
+// # Panics
+// If either list is a view of constant data (a `const` list, say) whose elements can't be copied.
 const List[T].extend = fn(&self, other: own List[T]): {
 	let src = own other
 	if(src.len == 0): func <-
 	self.reserve(self.len + src.len)
-	unsafe copy_bytes(
-		ptr_cast[u8](ptr_add(self.data, self.len)),
-		ptr_cast[u8](src.data),
-		src.len * type.size_of[T](),
-	)
-	self.len += src.len
-	// The elements now belong to `self`; `src` frees its buffer without destroying them.
-	src.len = 0
+	if(src.cap > 0): {
+		unsafe copy_bytes(
+			ptr_cast[u8](ptr_add(self.data, self.len)),
+			ptr_cast[u8](src.data),
+			src.len * type.size_of[T](),
+		)
+		self.len += src.len
+		// The elements now belong to `self`; `src` frees its buffer without destroying them.
+		src.len = 0
+		func <-
+	}
+	comptime if(type.is_plain[T]()): {
+		unsafe copy_bytes(
+			ptr_cast[u8](ptr_add(self.data, self.len)),
+			ptr_cast[u8](src.data),
+			src.len * type.size_of[T](),
+		)
+		self.len += src.len
+	} else comptime if(comp.implements[T, Copyable]()): {
+		let i = 0
+		for(i < src.len): {
+			unsafe ptr_write(ptr_add(self.data, self.len + i), src.data[i].copy())
+			i += 1
+		}
+		self.len += src.len
+	} else: {
+		panic("cannot extend List from unowned view of non-Copyable elements")
+	}
 }
 
 // Drops all elements in reverse order and resets length to `0` while keeping capacity allocated.
 const List[T].clear = fn(&self): {
-	if(self.cap > 0): {
-		let i = self.len - 1
-		for(i >= 0): {
-			unsafe {
-				let _ = ptr_read(ptr_add(self.data, i))
+	comptime if(not type.is_plain[T]()): {
+		if(self.cap > 0): {
+			let i = self.len - 1
+			for(i >= 0): {
+				unsafe {
+					let _ = ptr_read(ptr_add(self.data, i))
+				}
+				i -= 1
 			}
-			i -= 1
 		}
 	}
 	self.len = 0
@@ -409,6 +475,41 @@ const List[T].copy = fn(self) List[T]: {
 		len: self.len,
 		cap: self.len,
 	]
+}
+
+// Returns a new list holding copies of this list's elements followed by copies of `other`'s
+// (satisfies [`Addable`]): `[1, 2] + [3]` is `[1, 2, 3]`. Neither operand changes.
+const List[T].add = fn(self, other: List[T]) List[T]: {
+	let out = List[T].with_capacity(self.len + other.len)
+	out.extend(self.copy())
+	out.extend(other.copy())
+	out
+}
+
+// Appends copies of `other`'s elements to the end of this list, in order (satisfies
+// [`AddAssignable`]): `xs += ys` is `xs.extend(ys.copy())`.
+const List[T].add_assign = fn(&self, other: List[T]): self.extend(other.copy())
+
+// Returns elements `lo` up to `hi` of the list as a borrowed view that owns nothing.
+// The compiler lowers `xs[lo..hi]` to this when the slice is only borrowed, and to [`List._slice`] otherwise.
+@inline
+@track_caller
+const List[T]._slice_view = fn(self, lo: int, hi: int) List[T]: {
+	if(lo < 0 or hi < lo or hi > self.len): panic("vector slice bounds out of range")
+	let data = if(lo == 0): self.data else: unsafe ptr_add(self.data, lo)
+	List[T][
+		data: data,
+		len: hi - lo,
+		cap: 0,
+	]
+}
+
+// Returns an owned copy of elements `lo` up to `hi` of the list.
+@inline
+@track_caller
+const List[T]._slice = fn(self, lo: int, hi: int) List[T]: {
+	let view = self._slice_view(lo, hi)
+	view.copy()
 }
 
 // Formats the list as a bracketed, comma-separated string (`"[a, b, ...]"`).
@@ -453,12 +554,14 @@ const List[T].iter = fn(self) Iterator[T]:
 // Drops all remaining elements in reverse order and frees the backing heap allocation.
 const List[T].drop = fn(&self): {
 	if(self.cap > 0): {
-		let i = self.len - 1
-		for(i >= 0): {
-			unsafe {
-				let _ = ptr_read(ptr_add(self.data, i))
+		comptime if(not type.is_plain[T]()): {
+			let i = self.len - 1
+			for(i >= 0): {
+				unsafe {
+					let _ = ptr_read(ptr_add(self.data, i))
+				}
+				i -= 1
 			}
-			i -= 1
 		}
 		unsafe free_raw(self.data)
 	}
@@ -508,6 +611,11 @@ bind test_list_set_and_reserve = fn(): {
 	assert(ss.set(-1, "OOB_NEG").is_err(), "List[string] set(-1) drops val cleanly")
 	assert(ss.set(2, "OOB_HI").is_err(), "List[string] set(2) drops val cleanly")
 	assert(ss.get(0) == "ALPHA" and ss.get(1) == "BETA", "List[string] set values")
+
+	xs.must_set(1, 200)
+	assert(xs.must_get(1) == 200, "must_set updated value")
+	ss.must_set(0, "alpha_again")
+	assert(ss.must_get(0) == "alpha_again", "List[string] must_set drops the old value")
 }
 
 @test("List insert, remove, and swap_remove (Plain and Resource)")
@@ -742,4 +850,87 @@ bind test_list_fallible_and_must = fn(): {
 	assert(xs.must_remove(2) == "c", "must_remove")
 	assert(xs.must_swap_remove(0) == "z", "must_swap_remove")
 	assert(xs.join(",") == "d", "must_ forms change the list")
+}
+
+@test("List + concatenates and += appends copies (Plain and Resource)")
+bind test_list_add_operators = fn(): {
+	let a = [1, 2]
+	let b = [3]
+	let c = a + b
+	assert(c.len() == 3 and c[0] == 1 and c[2] == 3, "int list +")
+	assert(a.len() == 2 and b.len() == 1, "+ leaves both operands unchanged")
+	a += b
+	a += [4, 5]
+	assert(a.len() == 5 and a[4] == 5 and b.len() == 1, "int list +=")
+	let empty: [int] = []
+	assert(
+		(empty + empty).is_empty() and (empty + b).len() == 1 and (b + empty)[0] == 3,
+		"empty operands",
+	)
+
+	let names = ["x"]
+	let more = names + ["y", "z"]
+	names += more
+	assert(names.len() == 4 and names[3] == "z" and more.len() == 3, "string list + and +=")
+	more[0] = "changed"
+	assert(names[1] == "x", "+= copies elements rather than sharing them")
+
+	let nested = [[1], [2, 3]]
+	let joined = nested + [[4]]
+	assert(joined.len() == 3 and joined[1].len() == 2 and joined[2][0] == 4, "nested list +")
+	assert(_core_list_sum([[1], [2, 3]]).len() == 3, "List satisfies Addable in generic code")
+}
+
+bind _core_list_sum[T: Addable] = fn(xs: [T]) T: {
+	let acc = xs[0].copy()
+	let i = 1
+	for(i < xs.len()): {
+		acc += xs[i]
+		i += 1
+	}
+	acc
+}
+
+// List fields are left out until List[T].eq can land (std/json defines List[Json].eq; LOW-360).
+@derive(Equatable)
+define _CollectionEqHolder[T] struct [item: T, tags: #[string], meta: #[string: int]]
+
+@test("Set and Map == compare contents, and @derive(Equatable) accepts them as fields")
+bind test_collection_equality = fn(): {
+	assert(#[1, 2, 3] == #[3, 2, 1] and #[1, 2] != #[1, 2, 3] and #[1] != #[2], "Set == ignores order")
+	assert(#["a": 1, "b": 2] == #["b": 2, "a": 1], "Map == ignores order")
+	assert(#["a": 1] != #["a": 2] and #["a": 1] != #["b": 1] and #["a": 1] != #["a": 1, "b": 2], "Map !=")
+	let h1 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 1]]
+	let h2 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 1]]
+	let h3 = _CollectionEqHolder[int][item: 1, tags: #["x"], meta: #["k": 2]]
+	assert(h1 == h2 and h1 != h3, "derived equality over collection fields")
+}
+
+@test("List optional element get, string join, slicing, and contains")
+bind test_list_builtin_retirement_parity = fn(): {
+	let opts: [?int] = [10, none, 30]
+	assert(opts.get(0) == 10, "[?int].get some 0")
+	assert(opts.get(1) == none, "[?int].get none 1")
+	assert(opts.get(2) == 30, "[?int].get some 2")
+	assert(opts.get(-1) == none and opts.get(3) == none, "[?int].get out of bounds")
+
+	let words = ["a", "b", "c"]
+	assert(words.join("-") == "a-b-c", "[string].join runtime")
+	assert((comptime ["x", "y", "z"].join("|")) == "x|y|z", "[string].join comptime")
+
+	let nums = [10, 20, 30, 40]
+	let owned_sl = nums[1..3]
+	assert(owned_sl.cap() >= 2 and owned_sl.to_string() == "[20, 30]", "[int] owned slice")
+	let take_view = fn(view: [int]) string: view.to_string()
+	assert(take_view(nums[1..=3]) == "[20, 30, 40]", "[int] borrowed view slice")
+
+	let arr: [4: int] = [5, 6, 7, 8]
+	let arr_owned = arr[1..3]
+	assert(arr_owned.cap() >= 2 and arr_owned.to_string() == "[6, 7]", "[N: T] owned slice")
+	assert(take_view(arr[0..=1]) == "[5, 6]", "[N: T] borrowed view slice")
+
+	let found = match(30):
+		when in nums: true
+		default: false
+	assert(found, "when in [int]")
 }

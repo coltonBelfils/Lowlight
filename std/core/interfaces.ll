@@ -2,13 +2,14 @@
 //
 // Defines the foundational interfaces wired to compiler hooks via `@lang(...)`,
 // including [`Printable`], [`Copyable`], [`Drop`], [`Hashable`], [`Equatable`],
-// [`Comparable`], [`Addable`], [`AddAssignable`], [`Iterator`], [`Iterable`], [`Collectable`], and indexing/containment
+// [`Comparable`], [`Addable`], [`AddAssignable`], [`Iterator`], [`Iterable`], [`Collectable`], and indexing/assignment/containment
 // contracts.
 
 // Types that can format themselves as a human-readable [`string`].
 //
 // Required for string interpolation (`"$val"`) and `println`.
 @lang("printable")
+@derivable(to_string: derive.to_string)
 define Printable interface [
 	// Returns a human-readable string representation of `self`.
 	to_string: fn(self) string,
@@ -19,6 +20,7 @@ define Printable interface [
 // Unlike Plain types (which are bitwise-copied implicitly), Resource types
 // must satisfy [`Copyable`] to be duplicated without moving ownership.
 @lang("copyable")
+@derivable(copy: derive.copy)
 define Copyable interface [
 	// Returns an independent duplicate of `self`.
 	copy: fn(self) Self,
@@ -37,6 +39,7 @@ define Drop interface [
 
 // Types capable of producing a 64-bit hash digest for use in [`Set`] and [`Map`].
 @lang("hashable")
+@derivable(hash: derive.hash)
 define Hashable interface [
 	// Computes a 64-bit hash code for `self`. Equal values must produce equal hashes.
 	hash: fn(self) u64,
@@ -44,6 +47,7 @@ define Hashable interface [
 
 // Types supporting structural equality comparisons (`==` and `!=`).
 @lang("equatable")
+@derivable(eq: derive.eq)
 define Equatable interface [
 	// Reports whether `self` equals `other`.
 	eq: fn(self, other: Self) bool,
@@ -51,6 +55,7 @@ define Equatable interface [
 
 // Types supporting total ordering (`<`, `<=`, `>`, `>=`, and sorting).
 @lang("comparable")
+@derivable(cmp: derive.cmp)
 define Comparable interface [
 	// Compares `self` against `other`, returning `-1` if less, `0` if equal, or `1` if greater.
 	cmp: fn(self, other: Self) int,
@@ -100,6 +105,16 @@ define Indexable[T] interface [
 	len: fn(self) int,
 	// Returns a copy of the element at `idx`, or `none` if out of bounds.
 	get: fn(self, idx: int) ?T,
+	// Returns a copy of the element at `idx`, panicking if out of bounds.
+	must_get: fn(self, idx: int) T,
+]
+
+// Sequence containers whose elements can be replaced by integer position.
+define IndexAssignable[T] interface [
+	// Replaces the element at `idx` with `val`, failing (and dropping `val`) if out of bounds.
+	set: fn(&self, idx: int, val: own T) Status,
+	// Replaces the element at `idx` with `val`, panicking if out of bounds.
+	must_set: fn(&self, idx: int, val: own T),
 ]
 
 // Associative containers indexable by hashable keys of type [`K`].
@@ -111,6 +126,14 @@ define KeyIndexable[K, V] interface [
 	has: fn(self, key: K) bool,
 	// Returns a copy of the value mapped to `key`, or `none` if absent.
 	get: fn(self, key: K) ?V,
+	// Returns a copy of the value mapped to `key`, panicking if absent.
+	must_get: fn(self, key: K) V,
+]
+
+// Associative containers that accept `c[k] = v`.
+define KeyIndexAssignable[K, V] interface [
+	// Maps `key` to `val`, replacing (and dropping) any previous value.
+	insert: fn(&self, key: own K, val: own V),
 ]
 
 // Containers supporting `when in container` pattern matching and membership tests.

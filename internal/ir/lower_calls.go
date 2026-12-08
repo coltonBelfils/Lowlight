@@ -50,18 +50,50 @@ func (fl *funcLowerer) lowerEnumVariantCall(call *ast.CallExpr, inf *sema.ExprIn
 
 func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) []Expr {
 	out := make([]Expr, len(args))
+	var releaseArgs []func()
+	defer func() {
+		for _, r := range releaseArgs {
+			r()
+		}
+	}()
 	for i, arg := range args {
 		p := params[i]
 		fl.tc.visit(p.Type)
 		switch p.Mode {
 		case types.ModeMut:
+			operand := arg
 			if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-				out[i] = fl.lowerLValueAddrMut(u.Operand)
-			} else {
-				out[i] = fl.lowerLValueAddrMut(arg)
+				operand = u.Operand
 			}
+			addr := fl.lowerLValueAddrMut(operand)
+			// Concrete value passed to a `&Interface` parameter: wrap its address in a non-owning
+			// interface value on the stack and pass that slot's address, so the callee's method
+			// calls mutate the caller's value through the vtable.
+			if ifc, isIfc := p.Type.(*types.Interface); isIfc {
+				if opTy := fl.info(operand).Type; opTy != nil && !opTy.Equals(ifc) {
+					if _, opIsIfc := opTy.(*types.Interface); !opIsIfc {
+						fl.tc.visit(ifc)
+						tmp := fl.allocSlot("_ll_ifcm", ifc)
+						fl.assignLocal(tmp, &ExprBoxInterface{
+							IfcType:      ifc,
+							ConcreteType: opTy,
+							Value:        addr,
+							Owned:        false,
+						})
+						addr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: ifc}}
+					}
+				}
+			}
+			out[i] = addr
 		case types.ModeOwn:
 			out[i] = fl.lowerExprOwned(arg, p.Type)
+			// Owned until the call: if a later argument unwinds, free it.
+			if !p.Type.IsPlain() && i < len(args)-1 {
+				tmp := fl.allocSlot("_ll_oarg", p.Type)
+				fl.assignLocal(tmp, out[i])
+				releaseArgs = append(releaseArgs, fl.holdLocal(tmp))
+				out[i] = NewLocalExpr(tmp)
+			}
 		case types.ModeRead:
 			argInf := fl.info(arg)
 			if arrTy, isArr := argInf.Type.(*types.StackArray); isArr {
@@ -116,9 +148,6 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 	if inf.MethodRecv != nil && inf.IsOptChain {
 		optRecv := fl.info(inf.MethodRecv).Type.(*types.Optional)
 		fl.tc.visit(optRecv)
-		recvOptVal := fl.lowerExprRead(inf.MethodRecv)
-		recvTmp := fl.allocSlot("_ll_mopt", optRecv)
-		fl.assignLocal(recvTmp, recvOptVal)
 
 		var resSlot *Local
 		var resOpt *types.Optional
@@ -129,50 +158,61 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 			fl.assignLocal(resSlot, optNoneExpr(resOpt))
 		}
 
-		fl.pushInstrBuf()
-		var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
-		if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-			_ = rf
-			unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
-		}
-		cArgs := make([]Expr, 0, 1+len(call.Args))
-		cArgs = append(cArgs, unwrapped)
-		for _, a := range fl.lowerCallArgs(fi.Sig.Params[1:], call.Args) {
-			cArgs = append(cArgs, a)
-		}
-		if fi.TrackCaller {
-			if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
-				cArgs = append(cArgs,
-					NewLocalExpr(fl.callerFileLoc),
-					NewLocalExpr(fl.callerLineLoc),
-					NewLocalExpr(fl.callerColLoc),
-				)
+		emitCallWithUnwrapped := func(unwrapped Expr) {
+			cArgs := make([]Expr, 0, 1+len(call.Args))
+			cArgs = append(cArgs, unwrapped)
+			for _, a := range fl.lowerCallArgs(fi.Sig.Params[1:], call.Args) {
+				cArgs = append(cArgs, a)
+			}
+			if fi.TrackCaller {
+				if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
+					cArgs = append(cArgs,
+						NewLocalExpr(fl.callerFileLoc),
+						NewLocalExpr(fl.callerLineLoc),
+						NewLocalExpr(fl.callerColLoc),
+					)
+				} else {
+					file, line, col := formatSpanPos(call)
+					cArgs = append(cArgs,
+						NewLitString(file),
+						NewLitInt(uint64(line), false, types.TypeInt),
+						NewLitInt(uint64(col), false, types.TypeInt),
+					)
+				}
+			}
+			callExpr := &ExprCall{
+				Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
+				Args:   cArgs,
+				Typ:    fi.Sig.Ret,
+			}
+			if resSlot != nil {
+				if _, retAlreadyOpt := fi.Sig.Ret.(*types.Optional); retAlreadyOpt {
+					fl.assignLocal(resSlot, callExpr)
+				} else {
+					fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
+				}
 			} else {
-				file, line, col := formatSpanPos(call)
-				cArgs = append(cArgs,
-					NewLitString(file),
-					NewLitInt(uint64(line), false, types.TypeInt),
-					NewLitInt(uint64(col), false, types.TypeInt),
-				)
+				fl.emit(&InstrExpr{Expr: callExpr})
 			}
 		}
-		callExpr := &ExprCall{
-			Callee:  &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
-			Args:    cArgs,
-			Typ:     fi.Sig.Ret,
-		}
-		if resSlot != nil {
-			if _, retAlreadyOpt := fi.Sig.Ret.(*types.Optional); retAlreadyOpt {
-				fl.assignLocal(resSlot, callExpr)
-			} else {
-				fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
-			}
-		} else {
-			fl.emit(&InstrExpr{Expr: callExpr})
-		}
-		thenBuf := fl.popInstrBuf()
 
-		fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+		if !fl.lowerOptChainBorrow(inf.MethodRecv, optRecv, func(elemPtr Expr, elemTy types.Type) {
+			emitCallWithUnwrapped(&ExprDeref{Ptr: elemPtr, Typ: elemTy})
+		}) {
+			recvOptVal := fl.lowerExprRead(inf.MethodRecv)
+			recvTmp := fl.allocSlot("_ll_mopt", optRecv)
+			fl.assignLocal(recvTmp, recvOptVal)
+
+			fl.pushInstrBuf()
+			var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
+			if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
+				unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
+			}
+			emitCallWithUnwrapped(unwrapped)
+			thenBuf := fl.popInstrBuf()
+
+			fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+		}
 		if resSlot != nil {
 			return NewLocalExpr(resSlot)
 		}
@@ -207,6 +247,9 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 			)
 		}
 	}
+	if rt := mathRuntimeFunc(fi); rt != "" {
+		return &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: cArgs, Typ: fi.Sig.Ret}
+	}
 	return &ExprCall{
 		Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
 		Args:   cArgs,
@@ -214,26 +257,37 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 	}
 }
 
-func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, _ *sema.ExprInfo) Expr {
-	calleeTy := fl.info(call.Callee).Type.(*types.Func)
-	fl.tc.visit(calleeTy)
-	calleeVal := fl.lowerExprRead(call.Callee)
+// mathRuntimeFunc names the runtime helper that replaces a std/math function with a hardware
+// instruction (or libm), or "". The Lowlight bodies still run at compile time, so they must give
+// bit-identical results.
+func mathRuntimeFunc(fi *sema.FuncInstance) string {
+	if fi.RecvType != nil || fi.Mod == nil || fi.Mod.Pkg == nil || fi.Mod.Pkg.ID != "std/math" {
+		return ""
+	}
+	switch fi.Name {
+	case "sqrt", "floor", "ceil", "trunc", "round":
+		return "ll_math_" + fi.Name
+	}
+	return ""
+}
+
+func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func, args []ast.Expr) Expr {
 	if calleeTy.Extern {
 		// An `extern fn` value is a C function pointer: just the arguments.
-		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: fl.lowerCallArgs(calleeTy.Params, call.Args), Typ: calleeTy.Ret}
+		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: fl.lowerCallArgs(calleeTy.Params, args), Typ: calleeTy.Ret}
 	}
 	if !calleeTy.Closure {
 		// An `fn` value is the entry function itself; it gets no environment.
 		cArgs := []Expr{&ExprLitZero{Typ: &types.Ptr{Elem: types.TypeVoid}}}
-		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, call.Args)...)
+		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, args)...)
 		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: cArgs, Typ: calleeTy.Ret}
 	}
 	fnTmp := fl.allocSlot("_ll_clos", calleeTy)
 	fl.assignLocal(fnTmp, calleeVal)
 
-	cArgs := make([]Expr, 0, 1+len(call.Args))
+	cArgs := make([]Expr, 0, 1+len(args))
 	cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "env", Typ: &types.Ptr{Elem: types.TypeVoid}})
-	for _, a := range fl.lowerCallArgs(calleeTy.Params, call.Args) {
+	for _, a := range fl.lowerCallArgs(calleeTy.Params, args) {
 		cArgs = append(cArgs, a)
 	}
 	return &ExprCall{
@@ -241,6 +295,59 @@ func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, _ *sema.ExprInf
 		Args:   cArgs,
 		Typ:    calleeTy.Ret,
 	}
+}
+
+func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
+	calleeExpr := fl.resolvedCallee(call)
+	calleeTy := fl.info(calleeExpr).Type.(*types.Func)
+	fl.tc.visit(calleeTy)
+
+	if inf.IsOptChain {
+		if mem, isMem := calleeExpr.(*ast.MemberExpr); isMem {
+			var resSlot *Local
+			var resOpt *types.Optional
+			if !calleeTy.Ret.Equals(types.TypeVoid) {
+				resOpt = inf.Type.(*types.Optional)
+				fl.tc.visit(resOpt)
+				resSlot = fl.allocSlot("_ll_cres", resOpt)
+				fl.assignLocal(resSlot, optNoneExpr(resOpt))
+			}
+			emitInvoke := func(fnVal Expr) {
+				callExpr := fl.buildClosureCallExpr(fnVal, calleeTy, call.Args)
+				if resSlot != nil {
+					if _, retAlreadyOpt := calleeTy.Ret.(*types.Optional); retAlreadyOpt {
+						fl.assignLocal(resSlot, callExpr)
+					} else {
+						fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
+					}
+				} else {
+					fl.emit(&InstrExpr{Expr: callExpr})
+				}
+			}
+			root, steps := fl.collectMemberChain(mem)
+			rootPtr, rootTy := fl.lowerChainRootPtr(root)
+			fl.emitMemberChainStep(steps, 0, rootPtr, rootTy, nil, func(fieldExpr Expr, innerTy types.Type) {
+				if optF, isOptF := innerTy.(*types.Optional); isOptF {
+					fl.tc.visit(optF)
+					optTmp := fl.allocSlot("_ll_ocf", optF)
+					fl.assignLocal(optTmp, fieldExpr)
+					fl.pushInstrBuf()
+					emitInvoke(optUnwrapValExpr(optTmp, optF))
+					thenBuf := fl.popInstrBuf()
+					fl.emit(&InstrIf{Cond: optHasValueExpr(optTmp, optF), Then: thenBuf})
+					return
+				}
+				emitInvoke(fieldExpr)
+			})
+			if resSlot != nil {
+				return NewLocalExpr(resSlot)
+			}
+			return &ExprLitZero{Typ: types.TypeVoid}
+		}
+	}
+
+	calleeVal := fl.lowerExprRead(calleeExpr)
+	return fl.buildClosureCallExpr(calleeVal, calleeTy, call.Args)
 }
 
 func (fl *funcLowerer) lowerExternCCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
@@ -347,9 +454,6 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 		fl.tc.visit(optRecv)
 		fl.tc.visit(ifc)
 
-		recvTmp := fl.allocSlot("_ll_iopt", optRecv)
-		fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
-
 		var resSlot *Local
 		var resOpt *types.Optional
 		if !im.Ret.Equals(types.TypeVoid) {
@@ -359,31 +463,41 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 			fl.assignLocal(resSlot, optNoneExpr(resOpt))
 		}
 
-		fl.pushInstrBuf()
-		ifcVal := optUnwrapValExpr(recvTmp, optRecv)
-		ifcTmp := fl.allocSlot("_ll_iv", ifc)
-		fl.assignLocal(ifcTmp, ifcVal)
+		emitIfaceCallWithVal := func(ifcVal Expr) {
+			ifcTmp := fl.allocSlot("_ll_iv", ifc)
+			fl.assignLocal(ifcTmp, ifcVal)
 
-		cArgs := make([]Expr, 0, 1+len(call.Args))
-		cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
-		for _, a := range fl.lowerCallArgs(im.Params, call.Args) {
-			cArgs = append(cArgs, a)
-		}
-		vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-		fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret}}
-		callExpr := &ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}
-
-		if resSlot != nil {
-			if _, retOpt := im.Ret.(*types.Optional); retOpt {
-				fl.assignLocal(resSlot, callExpr)
-			} else {
-				fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
+			cArgs := make([]Expr, 0, 1+len(call.Args))
+			cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
+			for _, a := range fl.lowerCallArgs(im.Params, call.Args) {
+				cArgs = append(cArgs, a)
 			}
-		} else {
-			fl.emit(&InstrExpr{Expr: callExpr})
+			vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
+			fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret}}
+			callExpr := &ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}
+
+			if resSlot != nil {
+				if _, retOpt := im.Ret.(*types.Optional); retOpt {
+					fl.assignLocal(resSlot, callExpr)
+				} else {
+					fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
+				}
+			} else {
+				fl.emit(&InstrExpr{Expr: callExpr})
+			}
 		}
-		thenBuf := fl.popInstrBuf()
-		fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+
+		if !fl.lowerOptChainBorrow(inf.MethodRecv, optRecv, func(elemPtr Expr, elemTy types.Type) {
+			emitIfaceCallWithVal(&ExprDeref{Ptr: elemPtr, Typ: elemTy})
+		}) {
+			recvTmp := fl.allocSlot("_ll_iopt", optRecv)
+			fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
+
+			fl.pushInstrBuf()
+			emitIfaceCallWithVal(optUnwrapValExpr(recvTmp, optRecv))
+			thenBuf := fl.popInstrBuf()
+			fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+		}
 		if resSlot != nil {
 			return NewLocalExpr(resSlot)
 		}
@@ -595,13 +709,36 @@ func (fl *funcLowerer) lowerBuiltinFuncCall(call *ast.CallExpr, inf *sema.ExprIn
 		if inf.BuiltinName == "max" {
 			op = token.Gt
 		}
-		cond := &ExprBinary{Op: op, Left: NewLocalExpr(ta), Right: NewLocalExpr(tb), Typ: types.TypeBool}
 		res := fl.allocSlot("_ll_mm_res", inf.Type)
-		fl.emit(&InstrIf{
-			Cond: cond,
-			Then: []Instr{NewAssign(res, ta)},
-			Else: []Instr{NewAssign(res, tb)},
-		})
+		cmpCond := &ExprBinary{Op: op, Left: NewLocalExpr(ta), Right: NewLocalExpr(tb), Typ: types.TypeBool}
+		if prim := types.UnderlyingPrimitive(inf.Type); prim != nil && (prim.Kind == types.PrimF32 || prim.Kind == types.PrimF64) {
+			// Propagate NaN symmetrically: if ta is NaN return ta; else if tb is NaN return tb; else ordered compare.
+			taIsNaN := &ExprBinary{Op: token.Neq, Left: NewLocalExpr(ta), Right: NewLocalExpr(ta), Typ: types.TypeBool}
+			tbIsNaN := &ExprBinary{Op: token.Neq, Left: NewLocalExpr(tb), Right: NewLocalExpr(tb), Typ: types.TypeBool}
+			fl.emit(&InstrIf{
+				Cond: taIsNaN,
+				Then: []Instr{NewAssign(res, ta)},
+				Else: []Instr{
+					&InstrIf{
+						Cond: tbIsNaN,
+						Then: []Instr{NewAssign(res, tb)},
+						Else: []Instr{
+							&InstrIf{
+								Cond: cmpCond,
+								Then: []Instr{NewAssign(res, ta)},
+								Else: []Instr{NewAssign(res, tb)},
+							},
+						},
+					},
+				},
+			})
+		} else {
+			fl.emit(&InstrIf{
+				Cond: cmpCond,
+				Then: []Instr{NewAssign(res, ta)},
+				Else: []Instr{NewAssign(res, tb)},
+			})
+		}
 		return NewLocalExpr(res)
 
 	case "args":
@@ -622,8 +759,123 @@ func (fl *funcLowerer) lowerBuiltinFuncCall(call *ast.CallExpr, inf *sema.ExprIn
 			Args:   []Expr{EnsureExpr(code, types.TypeInt)},
 			Typ:    types.TypeNever,
 		}
+
+	case "variant_index":
+		en := inf.EnumType
+		fl.tc.visit(en)
+		argVal := fl.lowerExprRead(call.Args[0])
+		if _, isRef := fl.info(call.Args[0]).Type.(*types.Ref); isRef {
+			argVal = &ExprDeref{Ptr: argVal, Typ: en}
+		}
+		return fl.emitEnumVariantIdxExpr(en, argVal)
+
+	case "make_variant":
+		en := inf.EnumType
+		vr := inf.EnumVariant
+		fl.tc.visit(en)
+		var payload Expr
+		if vr != nil && vr.Kind == types.VariantTuple && vr.Payload != nil && len(call.Args) >= 2 {
+			payload = EnsureExpr(fl.lowerExprOwned(call.Args[1], vr.Payload), vr.Payload)
+		}
+		return &ExprConstructEnum{
+			EnumType: en,
+			Variant:  vr,
+			Payload:  payload,
+		}
 	}
 	return nil
+}
+
+func enumVariantTagEqExpr(valExpr Expr, en *types.Enum, vr *types.EnumVariant) Expr {
+	if en.IsTagged {
+		return &ExprBinary{
+			Op:    token.Eq,
+			Left:  &ExprField{Base: EnsureExpr(valExpr, en), FieldName: "tag", Typ: types.TypeInt},
+			Right: NewLitInt64(vr.Value),
+			Typ:   types.TypeBool,
+		}
+	}
+	return &ExprBinary{
+		Op:    token.Eq,
+		Left:  EnsureExpr(valExpr, en),
+		Right: &ExprConstructEnum{EnumType: en, Variant: vr},
+		Typ:   types.TypeBool,
+	}
+}
+
+func (fl *funcLowerer) emitEnumTagAssert(enumExpr Expr, en *types.Enum, vr *types.EnumVariant, isPtr bool, call ast.Expr) {
+	var tagExpr Expr
+	if isPtr {
+		tagExpr = &ExprField{Base: EnsureExpr(enumExpr, &types.Ptr{Elem: en}), FieldName: "tag", Typ: types.TypeInt, IsPtr: true}
+	} else {
+		tagExpr = &ExprField{Base: EnsureExpr(enumExpr, en), FieldName: "tag", Typ: types.TypeInt, IsPtr: false}
+	}
+	cond := &ExprBinary{
+		Op:    token.Neq,
+		Left:  tagExpr,
+		Right: NewLitInt64(vr.Value),
+		Typ:   types.TypeBool,
+	}
+	var fileExpr, lineExpr, colExpr Expr
+	if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
+		fileExpr = NewLocalExpr(fl.callerFileLoc)
+		lineExpr = NewLocalExpr(fl.callerLineLoc)
+		colExpr = NewLocalExpr(fl.callerColLoc)
+	} else {
+		f, l, c := formatSpanPos(call)
+		fileExpr = NewLitString(f)
+		lineExpr = NewLitInt(uint64(l), false, types.TypeInt)
+		colExpr = NewLitInt(uint64(c), false, types.TypeInt)
+	}
+	msg := fmt.Sprintf("variant payload access failed: expected %s.%s", en.Name, vr.Name)
+	fl.emit(&InstrIf{
+		Cond: cond,
+		Then: []Instr{
+			&InstrExpr{
+				Expr: &ExprCall{
+					Callee: &ExprFuncRef{Name: "ll_panic_str"},
+					Args:   []Expr{NewLitString(msg), fileExpr, lineExpr, colExpr},
+					Typ:    types.TypeNever,
+				},
+			},
+		},
+	})
+}
+
+func (fl *funcLowerer) emitEnumVariantIdxExpr(en *types.Enum, valExpr Expr) Expr {
+	allSeq := true
+	for i, vr := range en.Variants {
+		if vr.Value != int64(i) {
+			allSeq = false
+			break
+		}
+	}
+	if allSeq {
+		if en.IsTagged {
+			return &ExprField{Base: EnsureExpr(valExpr, en), FieldName: "tag", Typ: types.TypeInt}
+		}
+		return &ExprCast{Val: EnsureExpr(valExpr, en), From: en, To: types.TypeInt}
+	}
+	vTmp := fl.allocSlot("_ll_vidx_v", en)
+	fl.assignLocal(vTmp, EnsureExpr(valExpr, en))
+	resSlot := fl.allocSlot("_ll_vidx", types.TypeInt)
+	fl.assignLocal(resSlot, NewLitInt(0, false, types.TypeInt))
+	var elseTail []Instr
+	for i := len(en.Variants) - 1; i >= 0; i-- {
+		vr := &en.Variants[i]
+		cond := enumVariantTagEqExpr(NewLocalExpr(vTmp), en, vr)
+		elseTail = []Instr{
+			&InstrIf{
+				Cond: cond,
+				Then: []Instr{&InstrAssign{Dst: NewLocalExpr(resSlot), Expr: NewLitInt(uint64(i), false, types.TypeInt)}},
+				Else: elseTail,
+			},
+		}
+	}
+	for _, ins := range elseTail {
+		fl.emit(ins)
+	}
+	return NewLocalExpr(resSlot)
 }
 
 // -----------------------------------------------------------------------------
@@ -638,29 +890,41 @@ func (fl *funcLowerer) lowerBuiltinMethodCall(call *ast.CallExpr, inf *sema.Expr
 		fl.tc.visit(optRecv)
 		fl.tc.visit(resOpt)
 
-		recvTmp := fl.allocSlot("_ll_bopt", optRecv)
-		fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
 		resSlot := fl.allocSlot("_ll_bres", resOpt)
 		fl.assignLocal(resSlot, optNoneExpr(resOpt))
 
-		fl.pushInstrBuf()
-		innerTy := optRecv.Elem
-		unwrapped := optUnwrapValExpr(recvTmp, optRecv)
-		if rf, isRef := innerTy.(*types.Ref); isRef {
-			innerTy = rf.Elem
-			unwrapped = &ExprDeref{Ptr: unwrapped, Typ: innerTy}
+		emitBuiltinWithUnwrapped := func(innerTy types.Type, unwrapped Expr) {
+			uTmp := fl.allocSlot("_ll_buw", innerTy)
+			fl.assignLocal(uTmp, unwrapped)
+			innerCall, innerRetTy := fl.emitReadBuiltinMethodOnVal(call, inf, innerTy, NewLocalExpr(uTmp))
+			if !innerRetTy.IsPlain() && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload" || inf.BuiltinName == "distinct.underlying") {
+				innerCall = fl.copyCallExpr(innerRetTy, innerCall)
+			}
+			if _, retAlreadyOpt := innerRetTy.(*types.Optional); retAlreadyOpt {
+				fl.assignLocal(resSlot, innerCall)
+			} else {
+				fl.assignLocal(resSlot, fl.wrapInOptionalExpr(innerCall, resOpt))
+			}
 		}
-		uTmp := fl.allocSlot("_ll_buw", innerTy)
-		fl.assignLocal(uTmp, unwrapped)
-		innerCall, innerRetTy := fl.emitReadBuiltinMethodOnVal(call, inf, innerTy, NewLocalExpr(uTmp))
-		if _, retAlreadyOpt := innerRetTy.(*types.Optional); retAlreadyOpt {
-			fl.assignLocal(resSlot, innerCall)
-		} else {
-			fl.assignLocal(resSlot, fl.wrapInOptionalExpr(innerCall, resOpt))
-		}
-		thenBuf := fl.popInstrBuf()
 
-		fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+		if !fl.lowerOptChainBorrow(inf.MethodRecv, optRecv, func(elemPtr Expr, elemTy types.Type) {
+			emitBuiltinWithUnwrapped(elemTy, &ExprDeref{Ptr: elemPtr, Typ: elemTy})
+		}) {
+			recvTmp := fl.allocSlot("_ll_bopt", optRecv)
+			fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
+
+			fl.pushInstrBuf()
+			innerTy := optRecv.Elem
+			unwrapped := optUnwrapValExpr(recvTmp, optRecv)
+			if rf, isRef := innerTy.(*types.Ref); isRef {
+				innerTy = rf.Elem
+				unwrapped = &ExprDeref{Ptr: unwrapped, Typ: innerTy}
+			}
+			emitBuiltinWithUnwrapped(innerTy, unwrapped)
+			thenBuf := fl.popInstrBuf()
+
+			fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+		}
 		return NewLocalExpr(resSlot)
 	}
 
@@ -714,6 +978,84 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 	case "any.hash":
 		return fl.hashCallExpr(recvTy, recvVal), types.TypeU64
 
+	case "struct.field":
+		st := types.UnwrapDistinct(recvTy).(*types.Struct)
+		sf, _ := st.FieldByName(inf.ResolvedField)
+		if sf == nil && inf.TupleFieldIdx >= 0 && inf.TupleFieldIdx < len(st.Fields) {
+			sf = &st.Fields[inf.TupleFieldIdx]
+		}
+		return &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: sf.CName, Typ: sf.Type, IsPtr: false}, sf.Type
+
+	case "seq.elem":
+		fIdx := inf.TupleFieldIdx
+		switch v := recvTy.(type) {
+		case *types.Tuple:
+			return &ExprField{
+				Base:      EnsureExpr(recvVal, recvTy),
+				FieldName: fmt.Sprintf("_%d", fIdx),
+				FieldIdx:  fIdx,
+				Typ:       v.Elems[fIdx],
+				IsPtr:     false,
+			}, v.Elems[fIdx]
+		case *types.StackArray:
+			return &ExprIndex{
+				Base: &ExprField{
+					Base:      EnsureExpr(recvVal, recvTy),
+					FieldName: "data",
+					Typ:       &types.Ptr{Elem: v.Elem},
+				},
+				Index: NewLitInt(uint64(fIdx), false, types.TypeInt),
+				Typ:   v.Elem,
+			}, v.Elem
+		}
+
+	case "enum.is_variant":
+		en := inf.EnumType
+		return enumVariantTagEqExpr(recvVal, en, inf.EnumVariant), types.TypeBool
+
+	case "distinct.underlying":
+		dt := recvTy.(*types.Distinct)
+		return &ExprCast{Val: EnsureExpr(recvVal, recvTy), From: recvTy, To: dt.Base}, dt.Base
+
+	case "enum.payload":
+		en := inf.EnumType
+		vr := inf.EnumVariant
+		eTmp := fl.allocSlot("_ll_epay", en)
+		fl.assignLocal(eTmp, EnsureExpr(recvVal, en))
+		fl.emitEnumTagAssert(NewLocalExpr(eTmp), en, vr, false, call)
+		return &ExprField{
+			Base:      &ExprField{Base: NewLocalExpr(eTmp), FieldName: "data"},
+			FieldName: vr.CName,
+			Typ:       vr.Payload,
+		}, vr.Payload
+
+	case "enum.as_variant":
+		en := inf.EnumType
+		vr := inf.EnumVariant
+		eTmp := fl.allocSlot("_ll_eas", en)
+		fl.assignLocal(eTmp, EnsureExpr(recvVal, en))
+		resOpt := types.NewOptional(vr.Payload)
+		fl.tc.visit(resOpt)
+		resSlot := fl.allocSlot("_ll_asres", resOpt)
+		fl.assignLocal(resSlot, optNoneExpr(resOpt))
+		fl.pushInstrBuf()
+		payVal := Expr(&ExprField{
+			Base:      &ExprField{Base: NewLocalExpr(eTmp), FieldName: "data"},
+			FieldName: vr.CName,
+			Typ:       vr.Payload,
+		})
+		if !vr.Payload.IsPlain() {
+			payVal = fl.copyCallExpr(vr.Payload, payVal)
+		}
+		if _, isPayOpt := vr.Payload.(*types.Optional); isPayOpt {
+			fl.assignLocal(resSlot, payVal)
+		} else {
+			fl.assignLocal(resSlot, fl.wrapInOptionalExpr(payVal, resOpt))
+		}
+		thenBuf := fl.popInstrBuf()
+		fl.emit(&InstrIf{Cond: enumVariantTagEqExpr(NewLocalExpr(eTmp), en, vr), Then: thenBuf})
+		return NewLocalExpr(resSlot), resOpt
+
 	case "float.to_bits":
 		return &ExprFloatBits{Val: EnsureExpr(recvVal, types.TypeFloat), FloatType: types.TypeFloat, Typ: types.TypeU64}, types.TypeU64
 	case "f32.to_bits":
@@ -735,48 +1077,13 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 	case "string.c_str":
 		return &ExprCall{Callee: &ExprFuncRef{Name: "ll_str_c_str"}, Args: []Expr{EnsureExpr(recvVal, types.TypeString)}, Typ: &types.Ptr{Elem: types.TypeU8}}, &types.Ptr{Elem: types.TypeU8}
 
-	// `Vector` read methods
-	case "vec.len":
-		return &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "len", Typ: types.TypeInt}, types.TypeInt
-	case "vec.cap":
-		return &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "cap", Typ: types.TypeInt}, types.TypeInt
-	case "vec.is_empty":
-		return &ExprBinary{Op: token.Eq, Left: &ExprField{Base: EnsureExpr(recvVal, recvTy), FieldName: "len", Typ: types.TypeInt}, Right: NewLitInt(0, false, types.TypeInt), Typ: types.TypeBool}, types.TypeBool
-	case "vec.get":
-		vecTy := recvTy.(*types.Vector)
-		optElem := types.NewOptional(vecTy.Elem)
-		fl.tc.visit(optElem)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_get__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, vecTy), EnsureExpr(idx, types.TypeInt)},
-			Typ:    optElem,
-		}, optElem
-	case "vec.contains":
-		vecTy := recvTy.(*types.Vector)
-		needle := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_contains__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, vecTy), EnsureExpr(needle, vecTy.Elem)},
-			Typ:    types.TypeBool,
-		}, types.TypeBool
-	case "vec.join":
-		sep := fl.lowerExprRead(call.Args[0])
-		if fi := fl.lookupCoreFunc("join_strings"); fi != nil {
-			return &ExprCall{
-				Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
-				Args:   []Expr{EnsureExpr(recvVal, recvTy), EnsureExpr(sep, types.TypeString)},
-				Typ:    types.TypeString,
-			}, types.TypeString
-		}
-		return nil, types.TypeString
-
 	// `StackArray` read methods
 	case "arr.len":
 		arrTy := recvTy.(*types.StackArray)
 		return NewLitInt(uint64(arrTy.Size), false, types.TypeInt), types.TypeInt
 	case "arr.is_empty":
-		return NewLitBool(false), types.TypeBool
+		arrTy := recvTy.(*types.StackArray)
+		return NewLitBool(arrTy.Size == 0), types.TypeBool
 	case "arr.get":
 		arrTy := recvTy.(*types.StackArray)
 		optElem := types.NewOptional(arrTy.Elem)
@@ -806,56 +1113,7 @@ func (fl *funcLowerer) emitMutBuiltinMethodOnPtr(
 	recvTy types.Type,
 	recvPtr Expr,
 ) Expr {
-	file, line := formatSpanLoc(call)
 	fl.tc.visit(recvTy)
-
-	switch inf.BuiltinName {
-	// `Vector` mutating methods
-	case "vec.push":
-		vecTy := recvTy.(*types.Vector)
-		val := fl.lowerExprOwned(call.Args[0], vecTy.Elem)
-		return &ExprVecPush{VecPtr: EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), Item: EnsureExpr(val, vecTy.Elem), VecType: vecTy}
-	case "vec.pop":
-		vecTy := recvTy.(*types.Vector)
-		fl.tc.visit(inf.Type)
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_pop__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy})},
-			Typ:    inf.Type,
-		}
-	case "vec.remove":
-		vecTy := recvTy.(*types.Vector)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_remove__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(idx, types.TypeInt), NewLitInt(1, false, types.TypeInt), &ExprLitCString{Val: file}, NewLitInt(uint64(line), false, types.TypeInt)},
-			Typ:    inf.Type,
-		}
-	case "vec.swap_remove":
-		vecTy := recvTy.(*types.Vector)
-		idx := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_swap_remove__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(idx, types.TypeInt), NewLitInt(1, false, types.TypeInt), &ExprLitCString{Val: file}, NewLitInt(uint64(line), false, types.TypeInt)},
-			Typ:    inf.Type,
-		}
-	case "vec.clear":
-		vecTy := recvTy.(*types.Vector)
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_clear__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy})},
-			Typ:    types.TypeVoid,
-		}
-	case "vec.reserve":
-		vecTy := recvTy.(*types.Vector)
-		capVal := fl.lowerExprRead(call.Args[0])
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: "ll_vec_reserve__" + vecTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvPtr, &types.Ptr{Elem: vecTy}), EnsureExpr(capVal, types.TypeInt)},
-			Typ:    types.TypeVoid,
-		}
-
-	}
 	return nil
 }
 
@@ -946,6 +1204,16 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 			Args:   []Expr{EnsureExpr(dst, &types.Ptr{Elem: types.TypeU8}), EnsureExpr(val, types.TypeU8), EnsureExpr(cnt, types.TypeInt)},
 			Typ:    types.TypeVoid,
 		}
+	case "forget":
+		arg := call.Args[0]
+		res := fl.lowerExprOwned(arg, fl.info(arg).Type)
+		fl.flushStmtTemps()
+		if res != nil {
+			if _, isLoc := res.(*ExprLocal); !isLoc {
+				fl.emit(&InstrExpr{Expr: res})
+			}
+		}
+		return nil
 	}
 
 	if inf.BuiltinName == "syscall" {
