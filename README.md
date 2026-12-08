@@ -245,3 +245,13 @@ The test suite runs:
 3. Semantic safety tests (use-after-move, `bind` deep immutability, `&` borrow conflicts, `Arena` escapes, `name?` rules, exhaustiveness, `unsafe` gating).
 4. LSP end-to-end tests (JSON-RPC framing, real-time syntax/ownership/optional diagnostics, all autocomplete contexts, hover, cross-file go-to-definition, UFCS signature help, document symbols, and quick fixes).
 5. Strict end-to-end native compilation & execution across both LLVM and C11 backends under **`-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined`** and **`LOWLIGHT_CHECK_LEAKS=1`**.
+
+## AI Agent Setup
+
+Tasks are tracked with `ptm`. Its config files for AI coding tools are not in git, so run `ptm setup` once in each new clone, for the tool you use:
+
+```bash
+ptm setup claude -p LOW --remote https://<your-ptm-server>   # or: ptm setup antigravity ...
+```
+
+Leave out `--remote` to use a local ptm database.
