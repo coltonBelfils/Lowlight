@@ -172,7 +172,7 @@ define BufReader[R: Reader] struct [
 	_inner: R,
 	_buf: [u8],
 	_pos: int = 0,
-	_cap: int = 8192, // DEFAULT_BUF_SIZE; a named const here hits LOW-361
+	_cap: int = DEFAULT_BUF_SIZE,
 	_eof: bool = false,
 ]
 
@@ -298,7 +298,7 @@ bind LineReader[R].read_line = fn(&self, line: &string) Result[bool]: {
 define BufWriter[W: Writer] struct [
 	_inner: W,
 	_buf: [u8],
-	_cap: int = 8192, // DEFAULT_BUF_SIZE; a named const here hits LOW-361
+	_cap: int = DEFAULT_BUF_SIZE,
 ]
 
 // Wraps `inner` with a [`DEFAULT_BUF_SIZE`] buffer.

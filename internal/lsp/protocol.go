@@ -56,6 +56,7 @@ const (
 	ErrCodeInvalidParams  = -32602
 	ErrCodeInternalError  = -32603
 	ErrCodeRequestFailed  = -32803
+	ErrCodeRequestCancelled = -32800
 )
 
 // -----------------------------------------------------------------------------

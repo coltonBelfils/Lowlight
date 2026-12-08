@@ -89,6 +89,9 @@ type Server struct {
 	shutdownReq     bool
 	docsGen         uint64 // bumped whenever a document, watched file, or the target changes
 
+	inbox      *inbox
+	currentReq string // raw JSON id of the request being handled; only the message loop uses it
+
 	analysis  *analysisQueue
 	debounce  time.Duration
 	checkMu   sync.Mutex // one semantic check at a time, held until its result is published
@@ -111,6 +114,7 @@ func NewServer(r io.Reader, w io.Writer, logW io.Writer) *Server {
 		latestDiags:     make(map[string][]Diagnostic),
 		publishedImport: make(map[string]map[string]bool),
 		nextServerReqID: 1,
+		inbox:           newInbox(),
 		analysis:        newAnalysisQueue(),
 		debounce:        analysisDebounce,
 	}
@@ -126,8 +130,9 @@ func (s *Server) Serve() int {
 	stop := make(chan struct{})
 	defer close(stop)
 	go s.runAnalysisWorker(stop)
+	go s.inbox.readFrom(s.conn)
 	for {
-		msg, err := s.conn.ReadMessage()
+		msg, err := s.inbox.next()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0
@@ -158,8 +163,19 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 		// Response to a server-initiated request (`client/registerCapability`, `window/showDocument`, etc.).
 		return
 	}
+	if msg.ID != nil {
+		s.currentReq = string(*msg.ID)
+		defer func() {
+			s.inbox.answered(s.currentReq)
+			s.currentReq = ""
+		}()
+	}
 	defer func() {
 		if r := recover(); r != nil {
+			if _, ok := r.(requestCancelled); ok {
+				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{Code: ErrCodeRequestCancelled, Message: "request cancelled"})
+				return
+			}
 			s.conn.logf("panic handling LSP method %s: %v", msg.Method, r)
 			if msg.ID != nil {
 				_ = s.conn.SendResponse(*msg.ID, nil, &ResponseError{
@@ -169,6 +185,7 @@ func (s *Server) handleMessage(msg *RequestMessage) {
 			}
 		}
 	}()
+	s.stopIfCancelled()
 	switch msg.Method {
 	case "initialize":
 		var params InitializeParams
@@ -1399,9 +1416,11 @@ func (s *Server) getOrCheckProgram(filePath string, src string) *sema.CheckedPro
 	if cached := lookup(); cached != nil {
 		return cached
 	}
+	s.stopIfCancelled()
 	if s.openDocHasText(abs, src) {
 		// Run the pending analysis now rather than checking the same text twice.
 		s.ensureAnalyzed(abs)
+		s.stopIfCancelled()
 		if cached := lookup(); cached != nil {
 			return cached
 		}

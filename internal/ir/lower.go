@@ -19,6 +19,11 @@ import (
 // Drop sequences completely explicit before C11 emission.
 func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 	tc := newTypeCollector()
+	tc.skipTestOnly = !testMode
+	// skipFunc reports functions that only compile-time or test code can reach.
+	skipFunc := func(fi *sema.FuncInstance) bool {
+		return fi.ComptimeOnly || types.FindComptimeOnlyType(fi.Sig) != nil || (!testMode && fi.OnlyForTests())
+	}
 
 	// Seed type collector with declared & instantiated runtime types (omitting `@comptime_only`)
 	for _, en := range prog.Enums {
@@ -54,7 +59,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		tc.visit(tv.Sym.Type)
 	}
 	for _, fi := range prog.Funcs {
-		if fi.ComptimeOnly || types.FindComptimeOnlyType(fi.Sig) != nil {
+		if skipFunc(fi) {
 			continue
 		}
 		for _, p := range fi.Sig.Params {
@@ -73,7 +78,8 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 	}
 	var vtables []*sema.VTableImpl
 	for _, vt := range sortVTablesDeterministically(prog.VTables) {
-		if vt == nil || types.FindComptimeOnlyType(vt.Concrete) != nil || types.FindComptimeOnlyType(vt.Iface) != nil {
+		if vt == nil || types.FindComptimeOnlyType(vt.Concrete) != nil || types.FindComptimeOnlyType(vt.Iface) != nil ||
+			(!testMode && sema.TypeContainsTestOnly(vt.Concrete)) {
 			continue
 		}
 		vtables = append(vtables, vt)
@@ -106,7 +112,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		}
 	}
 	for _, fi := range prog.Funcs {
-		if !fi.ComptimeOnly && types.FindComptimeOnlyType(fi.Sig) == nil {
+		if !skipFunc(fi) {
 			visitBodyMaps(fi.BodyMaps)
 		}
 	}
@@ -185,13 +191,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 
 	// 2. Lower all concrete & monomorphized functions/methods (omitting `@comptime_only`)
 	for _, fi := range prog.Funcs {
-		if fi.ComptimeOnly || types.FindComptimeOnlyType(fi.Sig) != nil {
-			continue
-		}
-		// Test bodies are checked in every build, so generic instances over `@test_only` types
-		// (and their drop glue) are emitted here too. They call those types' methods, which
-		// therefore have to exist.
-		if (fi.IsTest || (fi.IsTestOnly && !fi.IsTestOnlyTypeMethod())) && !testMode {
+		if skipFunc(fi) {
 			continue
 		}
 		if fi.IsTest && prog.EntryPkg != nil && !prog.IsEntryPackageMod(fi.Mod) {

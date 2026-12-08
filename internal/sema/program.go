@@ -646,6 +646,7 @@ type Analyzer struct {
 	curBM           *BodyMaps
 	target          manifest.TargetInfo
 	testMode        bool
+	defaultsChecked int // structs in Prog.Structs whose field defaults are checked
 	ideMode               bool
 	ideTimeout            time.Duration
 	projectRoot           string
@@ -2002,7 +2003,7 @@ func (a *Analyzer) reportUnusedImports() {
 		// Mark imports referenced inside skipped @test/@test_only decls (in non-test builds)
 		// or pruned top-level `comptime if` branches so they don't produce false positives.
 		for _, d := range mod.File.Decls {
-			if (!a.testMode && declHasTestAttr(d)) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
+			if ((!a.testMode || !a.Prog.IsEntryPackageMod(mod)) && declHasTestAttr(d)) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
 				markASTQualifierRefs(d, mod)
 			}
 		}

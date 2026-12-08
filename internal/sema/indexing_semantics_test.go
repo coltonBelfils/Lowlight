@@ -48,3 +48,26 @@ const C = missing()
 		t.Fatalf("expected a compile-time `Map.must_get` trap, got:\n%s", missRep.Format())
 	}
 }
+
+// LOW-56: `c[k]` follows the same receiver and argument rules as calling `c.must_get(k)`.
+func TestCustomGetIndexModes(t *testing.T) {
+	cases := []struct{ name, method, body, want string }{
+		{"static", "fn(i: int) int: i", "let c = C[s: \"x\"]\n\tprintln(c[0])", "must_get"},
+		{"own self moves the container", "fn(own self, i: int) int: i", "let c = C[s: \"x\"]\n\tprintln(c[0])\n\tprintln(c[0])", "moved"},
+		{"&self on a const", "fn(&self, i: int) int: i", "const c = C[s: \"x\"]\n\tprintln(c[0])", "`&self`"},
+		{"own key", "fn(self, k: own string) int: k.len()", "let c = C[s: \"x\"]\n\tlet k = \"key\"\n\tprintln(c[k])", "own"},
+		{"& key", "fn(self, k: &int) int: k", "let c = C[s: \"x\"]\n\tprintln(c[3])", "&"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "define C struct [s: string]\n\nbind C.must_get = " + tc.method + "\n\nbind main = fn(): {\n\t" + tc.body + "\n}\n"
+			_, rep := checkComptimeSrc(t, src)
+			if !rep.HasErrors() {
+				t.Fatal("expected an error")
+			}
+			if out := rep.Format(); !strings.Contains(out, tc.want) {
+				t.Fatalf("error should mention %q:\n%s", tc.want, out)
+			}
+		})
+	}
+}

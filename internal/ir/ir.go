@@ -296,6 +296,8 @@ type typeCollector struct {
 	ordered  []types.Type
 	deferred []types.Type
 	inVisit  int
+
+	skipTestOnly bool // leave out `@test_only` types, except as a field of some other type
 }
 
 func newTypeCollector() *typeCollector {
@@ -319,6 +321,9 @@ func (tc *typeCollector) deferVisit(t types.Type) {
 }
 
 func (tc *typeCollector) visit(t types.Type) {
+	if tc.inVisit == 0 && tc.skipTestOnly && sema.TypeContainsTestOnly(t) {
+		return
+	}
 	tc.inVisit++
 	tc.visitValue(t)
 	tc.inVisit--

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -219,7 +220,8 @@ func (fc *funcChecker) checkInferOrValue(e ast.Expr, expected types.Type) types.
 	return ty
 }
 
-func typeContainsTestOnly(t types.Type) bool {
+// TypeContainsTestOnly reports whether t is, or is built from, a `@test_only` type.
+func TypeContainsTestOnly(t types.Type) bool {
 	if t == nil || t == types.TypeInvalid {
 		return false
 	}
@@ -229,7 +231,7 @@ func typeContainsTestOnly(t types.Type) bool {
 			return true
 		}
 		for _, ta := range v.TypeArgs {
-			if typeContainsTestOnly(ta) {
+			if TypeContainsTestOnly(ta) {
 				return true
 			}
 		}
@@ -238,48 +240,59 @@ func typeContainsTestOnly(t types.Type) bool {
 			return true
 		}
 		for _, ta := range v.TypeArgs {
-			if typeContainsTestOnly(ta) {
+			if TypeContainsTestOnly(ta) {
 				return true
 			}
 		}
 	case *types.Interface:
 		return v.IsTestOnly
 	case *types.Distinct:
-		return v.IsTestOnly || typeContainsTestOnly(v.Base)
+		return v.IsTestOnly || TypeContainsTestOnly(v.Base)
 	case *types.Optional:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.Vector:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.StackArray:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.Set:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.Map:
-		return typeContainsTestOnly(v.Key) || typeContainsTestOnly(v.Value)
+		return TypeContainsTestOnly(v.Key) || TypeContainsTestOnly(v.Value)
 	case *types.Ptr:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.Ref:
-		return typeContainsTestOnly(v.Elem)
+		return TypeContainsTestOnly(v.Elem)
 	case *types.Tuple:
 		for _, el := range v.Elems {
-			if typeContainsTestOnly(el) {
+			if TypeContainsTestOnly(el) {
 				return true
 			}
 		}
 	case *types.Func:
 		for _, p := range v.Params {
-			if typeContainsTestOnly(p.Type) {
+			if TypeContainsTestOnly(p.Type) {
 				return true
 			}
 		}
-		return typeContainsTestOnly(v.Ret)
+		return TypeContainsTestOnly(v.Ret)
 	}
 	return false
 }
 
-// IsTestOnlyTypeMethod reports whether fi is a method of a `@test_only` type.
-func (fi *FuncInstance) IsTestOnlyTypeMethod() bool {
-	return fi.RecvType != nil && typeContainsTestOnly(fi.RecvType)
+// OnlyForTests reports whether only test code can use fi: it is a test, is marked
+// `@test_only`, or is a generic instance over a `@test_only` type.
+func (fi *FuncInstance) OnlyForTests() bool {
+	if fi.IsTest || fi.IsTestOnly || TypeContainsTestOnly(fi.RecvType) {
+		return true
+	}
+	if fi.IsGenericInst {
+		for _, ta := range fi.TypeSubst {
+			if TypeContainsTestOnly(ta) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // warnsDeprecated reports whether uses of deprecated declarations warn here. An imported
@@ -300,11 +313,11 @@ func (fc *funcChecker) isTestContext() bool {
 			return true
 		}
 		if fc.curFn.IsGenericInst {
-			if typeContainsTestOnly(fc.curFn.RecvType) {
+			if TypeContainsTestOnly(fc.curFn.RecvType) {
 				return true
 			}
 			for _, ta := range fc.curFn.TypeSubst {
-				if typeContainsTestOnly(ta) {
+				if TypeContainsTestOnly(ta) {
 					return true
 				}
 			}
@@ -357,8 +370,31 @@ func (a *Analyzer) runBodyChecking() {
 	}
 
 	// 1. Check struct field default expressions
-	for i := 0; i < len(a.Prog.Structs); i++ {
-		st := a.Prog.Structs[i]
+	a.checkStructDefaults()
+
+	// 2. Check top-level `bind` constants in topological dependency order
+	a.topVarMap = make(map[*Symbol]*TopVarInit)
+	a.topVarStates = make(map[*TopVarInit]int)
+	a.orderedTopVars = make([]*TopVarInit, 0, len(a.Prog.TopVars))
+	for _, tv := range a.Prog.TopVars {
+		a.topVarMap[tv.Sym] = tv
+	}
+	for _, tv := range a.Prog.TopVars {
+		a.resolveTopVar(tv.Sym)
+	}
+	a.Prog.TopVars = a.orderedTopVars
+
+	// 3. Check all concrete & monomorphized functions
+	a.checkFuncBodies()
+	// Propagate conditional generic downgrades across mutually recursive cycles.
+	a.propagateConstGenericDowngrades()
+}
+
+// checkStructDefaults checks the field defaults of every struct not covered by an earlier call.
+// Function bodies instantiate more generic structs, so it runs again after them.
+func (a *Analyzer) checkStructDefaults() {
+	for ; a.defaultsChecked < len(a.Prog.Structs); a.defaultsChecked++ {
+		st := a.Prog.Structs[a.defaultsChecked]
 		decl := a.Prog.StructDecls[st]
 		mod := a.Prog.StructMods[st]
 		if decl == nil || mod == nil {
@@ -399,30 +435,59 @@ func (a *Analyzer) runBodyChecking() {
 		fc.popScope()
 		a.curBM = prevBM
 	}
+}
 
-	// 2. Check top-level `bind` constants in topological dependency order
-	a.topVarMap = make(map[*Symbol]*TopVarInit)
-	a.topVarStates = make(map[*TopVarInit]int)
-	a.orderedTopVars = make([]*TopVarInit, 0, len(a.Prog.TopVars))
-	for _, tv := range a.Prog.TopVars {
-		a.topVarMap[tv.Sym] = tv
-	}
-	for _, tv := range a.Prog.TopVars {
-		a.resolveTopVar(tv.Sym)
-	}
-	a.Prog.TopVars = a.orderedTopVars
-
-	// 3. Check all concrete & monomorphized functions (growing dynamically as generics instantiate!)
-	for i := 0; i < len(a.Prog.Funcs); i++ {
-		fi := a.Prog.Funcs[i]
+// checkFuncBodies checks every function body, including the generic instances that checking
+// adds along the way.
+//
+// Test code runs only in test builds of its own package, so it must not add anything to other
+// programs: imported packages' tests are not checked at all outside the IDE, and in an ordinary
+// build the entry package's tests are checked last, for their diagnostics, and whatever they
+// instantiated is then dropped.
+func (a *Analyzer) checkFuncBodies() {
+	check := func(fi *FuncInstance) {
 		if fi.RetInferred {
 			_ = a.ensureFuncRetResolved(fi, fi.DeclSpan)
 		} else {
 			a.checkFuncInstance(fi)
 		}
+		a.checkStructDefaults()
 	}
-	// Propagate conditional generic downgrades across mutually recursive cycles.
-	a.propagateConstGenericDowngrades()
+	var entryTests []*FuncInstance
+	next := 0
+	for ; next < len(a.Prog.Funcs); next++ {
+		fi := a.Prog.Funcs[next]
+		if !a.ideMode {
+			inEntry := a.Prog.IsEntryPackageMod(fi.Mod)
+			if fi.IsTest && !inEntry {
+				continue
+			}
+			if !a.testMode && fi.OnlyForTests() {
+				// Generic code may be declared elsewhere but instantiated by an entry test.
+				if inEntry || fi.IsGenericInst {
+					entryTests = append(entryTests, fi)
+				}
+				continue
+			}
+		}
+		check(fi)
+	}
+	if len(entryTests) == 0 {
+		return
+	}
+
+	p := a.Prog
+	structs, enums, distincts, lambdas := len(p.Structs), len(p.Enums), len(p.Distincts), len(p.Lambdas)
+	vtables := maps.Clone(p.VTables)
+	for _, fi := range entryTests {
+		check(fi)
+	}
+	for i := next; i < len(p.Funcs); i++ {
+		check(p.Funcs[i])
+	}
+	p.Funcs = p.Funcs[:next]
+	p.Structs, p.Enums, p.Distincts, p.Lambdas = p.Structs[:structs], p.Enums[:enums], p.Distincts[:distincts], p.Lambdas[:lambdas]
+	p.VTables = vtables
 }
 
 // propagateConstGenericDowngrades propagates `const` -> runtime downgrades across
