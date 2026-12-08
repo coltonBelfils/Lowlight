@@ -499,7 +499,13 @@ func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err == nil {
 		checkClang := func(lang string, extra []string, src string, label string) {
 			args := append([]string{"-x", lang}, extra...)
-			args = append(args, "-", "-fsyntax-only")
+			args = append(args, "-")
+			if lang == "ir" {
+				// Newer clangs refuse -fsyntax-only for LLVM IR.
+				args = append(args, "-S", "-emit-llvm", "-o", os.DevNull)
+			} else {
+				args = append(args, "-fsyntax-only")
+			}
 			cmd := exec.Command("clang", args...)
 			cmd.Stdin = strings.NewReader(src)
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -913,7 +919,13 @@ func TestFunctionLinkage(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err == nil {
 		check := func(lang string, extra []string, src, label string) {
 			args := append([]string{"-x", lang}, extra...)
-			args = append(args, "-", "-fsyntax-only")
+			args = append(args, "-")
+			if lang == "ir" {
+				// Newer clangs refuse -fsyntax-only for LLVM IR.
+				args = append(args, "-S", "-emit-llvm", "-o", os.DevNull)
+			} else {
+				args = append(args, "-fsyntax-only")
+			}
 			cmd := exec.Command("clang", args...)
 			cmd.Stdin = strings.NewReader(src)
 			if out, err := cmd.CombinedOutput(); err != nil {

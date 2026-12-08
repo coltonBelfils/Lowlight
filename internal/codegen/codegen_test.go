@@ -1,6 +1,7 @@
 package codegen_test
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestEmitLLVMExternHeaders(t *testing.T) {
 
 	if _, err := exec.LookPath("clang"); err == nil {
 		llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
-		cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+		cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-S", "-emit-llvm", "-o", os.DevNull)
 		cmd.Stdin = strings.NewReader(llMain)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("clang rejected emitted LLVM IR with extern header metadata: %v\n%s", err, string(out))
@@ -211,10 +212,10 @@ func TestCrossTargetCodegenEmission(t *testing.T) {
 			}
 			if _, err := exec.LookPath("clang"); err == nil {
 				llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
-				cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+				cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-S", "-emit-llvm", "-o", os.DevNull)
 				cmd.Stdin = strings.NewReader(llMain)
 				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("[%s] clang -fsyntax-only rejected LLVM IR: %v\n%s", tc.triple, err, string(out))
+					t.Fatalf("[%s] clang rejected LLVM IR: %v\n%s", tc.triple, err, string(out))
 				}
 			}
 
@@ -301,7 +302,7 @@ func TestWindowsAndWasmCodegenClang(t *testing.T) {
 		}
 		if clangErr == nil {
 			llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
-			cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+			cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-S", "-emit-llvm", "-o", os.DevNull)
 			cmd.Stdin = strings.NewReader(llMain)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("[%s] clang rejected emitted LLVM IR: %v\n%s", tc.triple, err, string(out))
@@ -492,7 +493,7 @@ func TestUnifiedTargetAliasParity(t *testing.T) {
 			}
 			if clangErr == nil {
 				llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
-				cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+				cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-S", "-emit-llvm", "-o", os.DevNull)
 				cmd.Stdin = strings.NewReader(llMain)
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("[%s] clang rejected LLVM IR: %v\n%s", tc.triple, err, string(out))
@@ -519,7 +520,7 @@ func TestPrimitiveToStringLLVM(t *testing.T) {
 	}
 	if _, err := exec.LookPath("clang"); err == nil {
 		llMain := ll + "\ndefine i32 @main() {\n  ret i32 0\n}\n"
-		cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-fsyntax-only")
+		cmd := exec.Command("clang", "-x", "ir", "-", "-Wno-override-module", "-S", "-emit-llvm", "-o", os.DevNull)
 		cmd.Stdin = strings.NewReader(llMain)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("clang rejected LLVM IR: %v\n%s", err, string(out))
