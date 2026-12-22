@@ -6,7 +6,7 @@
 bind c_str = fn(s: string) Ptr[u8]: unsafe c_str(s)
 
 // Copies the zero-terminated C string at `s` into a new string. A null pointer gives `""`.
-const string_at = fn(s: Ptr[u8]) string: string_from(s, strlen(s))
+const string_at = fn(s: Ptr[u8]) string: unsafe string_from(s, strlen(s))
 
 // Copies `count` bytes at `data` into a new string. A null pointer or a `count` of 0 or less gives `""`.
 const string_from = fn(data: Ptr[u8], count: int) string: {

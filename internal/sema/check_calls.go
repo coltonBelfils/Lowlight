@@ -343,6 +343,9 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 				if sym.FuncInst.Intrinsic != "" {
 					return fc.checkRawCall(sym.FuncInst, nil, call, expected)
 				}
+				if fc.a.takesRawPtr(sym.FuncInst) {
+					fc.requireUnsafe(call, "raw."+sym.Name)
+				}
 				fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 				inf.CallKind = CallDirectFunc
 				fc.recordTargetFunc(inf, sym.FuncInst, call.Span)
@@ -605,6 +608,9 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 				if sym.FuncInst != nil {
 					if sym.FuncInst.Intrinsic != "" {
 						return fc.checkRawCall(sym.FuncInst, nil, call, expected)
+					}
+					if fc.a.takesRawPtr(sym.FuncInst) {
+						fc.requireUnsafe(call, "raw."+sym.Name)
 					}
 					fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 					inf.CallKind = CallDirectFunc

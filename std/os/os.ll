@@ -768,7 +768,7 @@ bind temp_dir = fn() string: {
 		for(name in ["TMPDIR", "TEMP", "TMP"]): {
 			let p = unsafe _os_getenv(raw.c_str(name))
 			if(not unsafe p.is_null()): {
-				let s = raw.string_at(p)
+				let s = unsafe raw.string_at(p)
 				if(s.len() > 0): {
 					if(s.len() > 1 and s.byte_at(s.len() - 1) == u8(47)):
 						func <- s[0..s.len() - 1]
@@ -792,7 +792,7 @@ extern clock_gettime as _os_test_clock: fn(clk_id: i32, ts: raw.Ptr[u8]) i32
 
 @test_only
 bind _test_tmp_path = fn(name: string) string: {
-	let base = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
+	let base = unsafe raw.string_at(_test_getenv(raw.c_str("TMPDIR")))
 	if(base.len() == 0): base = "/tmp"
 	if(base.len() > 1 and base.byte_at(base.len() - 1) == u8(47)):
 		base = base[0..base.len() - 1]

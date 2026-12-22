@@ -1121,12 +1121,12 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 	let n = if(unsafe self.tls.is_null()): {
 		let chunk: [u8] = []
 		let got = net.raw_recv(self.fd, &chunk, chunk_size, timeout_ms)
-		raw.push_bytes(&self.buf, chunk.data, got)
+		unsafe raw.push_bytes(&self.buf, chunk.data, got)
 		got
 	} else: {
 		let chunk = raw.Buffer[u8].new(chunk_size)
 		let got = unsafe sys_tls_recv(self.tls, chunk.ptr(), chunk_size, timeout_ms)
-		raw.push_bytes(&self.buf, chunk.ptr(), got)
+		unsafe raw.push_bytes(&self.buf, chunk.ptr(), got)
 		got
 	}
 	if(n == -2): func <- !.err(Error.coded("timeout", "timeout waiting for HTTP data"))

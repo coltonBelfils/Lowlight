@@ -1,6 +1,7 @@
 package lsp_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -46,6 +47,33 @@ bind main = fn(): unsafe {
 		}, &loc)
 		if !strings.HasSuffix(loc.URI, "std/raw/"+c.file) {
 			t.Errorf("definition of %s: want %s, got %+v", c.at, c.file, loc)
+		}
+	}
+}
+
+func TestLSPRawCompletion(t *testing.T) {
+	src := `import "std/raw"
+
+bind main = fn(): unsafe {
+	let p = raw.alloc[int](2)
+	p.write(1)
+	raw.free(p)
+}
+`
+	rh := newResultHarness(t, src)
+	for _, c := range []struct {
+		at   string
+		want []string
+	}{
+		{"raw.free", []string{"alloc", "free", "null", "addr_of", "copy_bytes", "c_str", "atomic_add", "Ptr", "Cell", "Buffer"}},
+		{"p.write", []string{"add", "cast", "addr", "is_null", "read", "write"}},
+	} {
+		got := rh.complete(rh.at(c.at, 0, strings.Index(c.at, ".")+1))
+		if missing := containsAll(got, c.want...); len(missing) > 0 {
+			t.Errorf("completion at %s misses %v; got %v", c.at, missing, got)
+		}
+		if slices.ContainsFunc(got, func(n string) bool { return strings.HasPrefix(n, "_") }) {
+			t.Errorf("completion at %s offers private names: %v", c.at, got)
 		}
 	}
 }

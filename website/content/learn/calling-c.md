@@ -72,7 +72,7 @@ bind c_join = fn(a: string, b: string) string: {
 	let buf = raw.Buffer[u8].new(a.len() + b.len() + 1)
 	let _ = unsafe strcpy(buf.ptr(), raw.c_str(a))
 	let _ = unsafe strcat(buf.ptr(), raw.c_str(b))
-	raw.string_at(buf.ptr())
+	unsafe raw.string_at(buf.ptr())
 }
 
 bind main = fn(): println(c_join("hello, ", "world"))

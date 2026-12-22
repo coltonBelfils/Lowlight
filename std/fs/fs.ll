@@ -1395,7 +1395,7 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 
 @test_only
 bind _test_tmp_path = fn(name: string) string: {
-	let base = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
+	let base = unsafe raw.string_at(_test_getenv(raw.c_str("TMPDIR")))
 	if(base.len() == 0): base = "/tmp"
 	if(base.len() > 1 and base.byte_at(base.len() - 1) == u8(47)): base = base[0..base.len() - 1]
 	let stamp = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -1480,7 +1480,7 @@ bind test_fs_high_level = fn(): {
 	assert(not exists(p3), "p3 does not exist after remove")
 	assert(not exists(""), "empty path does not exist")
 
-	let tmp_parent = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
+	let tmp_parent = unsafe raw.string_at(_test_getenv(raw.c_str("TMPDIR")))
 	if(tmp_parent.len() == 0): tmp_parent = "/tmp"
 	assert(exists(tmp_parent), "exists returns true for directory")
 }

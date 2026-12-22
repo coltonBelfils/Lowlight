@@ -837,7 +837,7 @@ bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string
 	let buf = raw.Buffer[u8].new(limit)
 	let n = _recv(self._fd, buf.ptr(), limit, timeout_ms)
 	if(n <= 0): func <- _recv_failure(n, timeout_ms)
-	!.value(raw.string_from(buf.ptr(), n))
+	!.value(unsafe raw.string_from(buf.ptr(), n))
 }
 
 // The failure for a `_recv` that returned `n`, which is 0 or less.

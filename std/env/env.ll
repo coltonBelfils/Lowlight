@@ -33,7 +33,7 @@ bind get_env = fn(key: string) ?string: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let p = unsafe _env_getenv(raw.c_str(key_z))
 		if(unsafe p.is_null()): func <- none
-		func <- raw.string_at(p)
+		func <- unsafe raw.string_at(p)
 	} else: {
 		func <- none
 	}
@@ -82,7 +82,7 @@ bind list_env = fn() #[string: string]: {
 		while(true): {
 			let entry_ptr = unsafe envp.add(i).read()
 			if(unsafe entry_ptr.is_null()): while <-
-			let entry = raw.string_at(entry_ptr)
+			let entry = unsafe raw.string_at(entry_ptr)
 			let eq = -1
 			for(j in 0..entry.len()): {
 				if(entry.byte_at(j) == u8(61)): {
@@ -112,7 +112,7 @@ bind current_dir = fn() Result[string]: {
 			let buf = unsafe raw.alloc[u8](cap)
 			let p = unsafe _env_getcwd(buf, cap)
 			if(not unsafe p.is_null()): {
-				let out = raw.string_at(p)
+				let out = unsafe raw.string_at(p)
 				unsafe raw.free(buf)
 				func <- !.value(own out)
 			}
@@ -156,7 +156,7 @@ bind executable_path = fn() Result[string]: {
 			let buf = unsafe raw.alloc[u8](cap)
 			let rc = unsafe _env_ns_get_executable_path(buf, size_ptr)
 			if(rc == i32(0)): {
-				let out = raw.string_at(buf)
+				let out = unsafe raw.string_at(buf)
 				unsafe raw.free(buf)
 				unsafe raw.free(size_ptr)
 				func <- !.value(own out)

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -27,9 +28,25 @@ func plural(n int) string {
 
 // checkRawFuncValue rejects a std/raw operation used as a value where calling it would be rejected.
 func (fc *funcChecker) checkRawFuncValue(sym *Symbol, span diag.Span) {
-	if sym.FuncInst != nil && sym.FuncInst.Intrinsic != "" && fc.unsafeDepth == 0 {
-		fc.a.Rep.Errorf(span, "using `%s` as a value requires `unsafe`", sym.FuncInst.Intrinsic)
+	if sym.FuncInst == nil || fc.unsafeDepth > 0 {
+		return
 	}
+	name := sym.FuncInst.Intrinsic
+	if fc.a.takesRawPtr(sym.FuncInst) {
+		name = "raw." + sym.Name
+	}
+	if name != "" {
+		fc.a.Rep.Errorf(span, "using `%s` as a value requires `unsafe`", name)
+	}
+}
+
+// takesRawPtr reports whether fi is a function of std/raw, written in Lowlight, that uses a pointer
+// it is given. Nothing in its body can tell whether the pointer is good, so a call needs `unsafe`.
+func (a *Analyzer) takesRawPtr(fi *FuncInstance) bool {
+	return fi.Intrinsic == "" && a.inRaw(fi.Mod) && slices.ContainsFunc(fi.Sig.Params, func(p types.FuncParam) bool {
+		_, ok := p.Type.(*types.Ptr)
+		return ok
+	})
 }
 
 func rawParams(ps ...types.FuncParam) []types.FuncParam {

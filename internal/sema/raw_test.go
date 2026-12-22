@@ -73,6 +73,10 @@ func TestRawChecks(t *testing.T) {
 	for _, c := range []struct{ name, body, want string }{
 		{"alloc", "let _ = raw.alloc[int](1)", "`raw.alloc` requires `unsafe`"},
 		{"free", "raw.free(p)", "`raw.free` requires `unsafe`"},
+		{"string_at", "let _ = raw.string_at(b)", "`raw.string_at` requires `unsafe`"},
+		{"strlen in unsafe", "let _ = unsafe raw.strlen(b)", ""},
+		{"strlen as a value", "let f = raw.strlen", "using `raw.strlen` as a value requires `unsafe`"},
+		{"push_bytes", "let s = \"a\"; raw.push_bytes(&s, b, 1)", "`raw.push_bytes` requires `unsafe`"},
 		{"null", "let _ = raw.null[int]()", "`raw.null` requires `unsafe`"},
 		{"add", "let _ = p.add(1)", "`.add()` requires `unsafe`"},
 		{"is_null", "let _ = p.is_null()", "`.is_null()` requires `unsafe`"},
@@ -100,7 +104,7 @@ func TestRawChecks(t *testing.T) {
 		{"unknown method", "let _ = unsafe p.reed()", "did you mean `.read()`?"},
 		{"moves the value", "let xs = [1]; unsafe raw.alloc[[int]](1).write(own xs); println(xs.len())", "xs"},
 	} {
-		checkRaw(t, c.name, "import \"std/raw\"\nbind f = fn(p: raw.Ptr[int], maybe?: ?raw.Ptr[int]): {\n\t"+c.body+"\n}\nbind main = fn(): {}", c.want)
+		checkRaw(t, c.name, "import \"std/raw\"\nbind f = fn(p: raw.Ptr[int], b: raw.Ptr[u8], maybe?: ?raw.Ptr[int]): {\n\t"+c.body+"\n}\nbind main = fn(): {}", c.want)
 	}
 }
 

@@ -622,7 +622,7 @@ bind core_cli_args = fn() [string]: {
 	let i = 0
 	for(i < count): {
 		let raw = unsafe sys_argv(i)
-		out.push(string_at(raw))
+		out.push(unsafe string_at(raw))
 		i += 1
 	}
 	out

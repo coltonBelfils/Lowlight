@@ -2792,7 +2792,7 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 		return nil
 	}
 
-	// Case 2: Unqualified call `fn(` / `println(` / `alloc_raw[u8](` / local fn/closure var
+	// Case 2: Unqualified call `fn(` / `println(` / `identity[u8](` / local fn/closure var
 	if mod != nil {
 		if mod.File != nil {
 			locals := collectEnclosingLocals(prog, mod, offset)
