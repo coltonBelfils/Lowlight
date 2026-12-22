@@ -257,7 +257,7 @@ func (g *cEmitter) emitEnumsAndForwardDecls() {
 			if len(pTypes) == 0 {
 				pTypes = []string{"void"}
 			}
-			g.line("typedef %s (*%s)(%s);", CType(v.Ret), CType(v), strings.Join(pTypes, ", "))
+			g.line("typedef %s (*%s)(%s);", CType(v.ABIRet()), CType(v), strings.Join(pTypes, ", "))
 		}
 	}
 	g.line("")
@@ -349,7 +349,7 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 				pTypes = append(pTypes, paramCType(p.Mode, p.Type))
 			}
 			g.line("struct %s {", cn)
-			g.line("    %s (*fn)(%s);", CType(v.Ret), strings.Join(pTypes, ", "))
+			g.line("    %s (*fn)(%s);", CType(v.ABIRet()), strings.Join(pTypes, ", "))
 			g.line("    void* env;")
 			g.line("    void* (*copy_env)(const void*);")
 			g.line("    void (*drop_env)(void*);")
@@ -365,7 +365,7 @@ func (g *cEmitter) emitOrderedTypeDefs() {
 				for _, p := range m.Params {
 					pTypes = append(pTypes, paramCType(p.Mode, p.Type))
 				}
-				g.line("    %s (*m_%s)(%s);", CType(m.Ret), m.Name, strings.Join(pTypes, ", "))
+				g.line("    %s (*m_%s)(%s);", CType(m.ABIRet()), m.Name, strings.Join(pTypes, ", "))
 			}
 			g.line("};")
 			g.line("struct %s { void* data; const %s* vtable; bool owned; };", v.CName, vt)
@@ -429,8 +429,8 @@ func externCSigKey(sig *types.Func) string {
 		ps = append(ps, paramCType(p.Mode, p.Type))
 	}
 	ret := "void"
-	if sig.Ret != nil {
-		ret = CType(sig.Ret)
+	if sig.ABIRet() != nil {
+		ret = CType(sig.ABIRet())
 	}
 	return ret + "(" + strings.Join(ps, ",") + ")"
 }
@@ -1003,8 +1003,8 @@ func (g *cEmitter) emitLambdaAndThunkHelpers() {
 			pDecls = append(pDecls, fmt.Sprintf("%s %s", paramCType(p.Mode, p.Type), pn))
 			pArgs = append(pArgs, pn)
 		}
-		g.line("static inline %s %s_entry(%s) {", CType(li.Sig.Ret), li.CName, strings.Join(pDecls, ", "))
-		if li.Sig.Ret.Equals(types.TypeVoid) {
+		g.line("static inline %s %s_entry(%s) {", CType(li.Sig.ABIRet()), li.CName, strings.Join(pDecls, ", "))
+		if li.Sig.ABIRet().Equals(types.TypeVoid) {
 			g.line("    %s(%s);", li.CName, strings.Join(pArgs, ", "))
 		} else {
 			g.line("    return %s(%s);", li.CName, strings.Join(pArgs, ", "))
@@ -1030,9 +1030,9 @@ func (g *cEmitter) emitLambdaAndThunkHelpers() {
 		if alias, ok := g.externAliasBySig(targetSym, st.FuncType); ok {
 			targetSym = alias
 		}
-		g.line("static inline %s %s(%s) {", CType(st.FuncType.Ret), st.ThunkCName, strings.Join(pDecls, ", "))
+		g.line("static inline %s %s(%s) {", CType(st.FuncType.ABIRet()), st.ThunkCName, strings.Join(pDecls, ", "))
 		g.line("    (void)_ll_env;")
-		if st.FuncType.Ret.Equals(types.TypeVoid) {
+		if st.FuncType.ABIRet().Equals(types.TypeVoid) {
 			g.line("    %s(%s);", targetSym, strings.Join(pArgs, ", "))
 		} else {
 			g.line("    return %s(%s);", targetSym, strings.Join(pArgs, ", "))
@@ -1059,14 +1059,14 @@ func (g *cEmitter) emitCCallbackThunk(st *ir.StaticThunk) {
 	if alias, ok := g.externAliasBySig(targetSym, st.FuncType); ok {
 		targetSym = alias
 	}
-	g.line("static %s %s(%s) {", CType(st.FuncType.Ret), st.ThunkCName, strings.Join(pDecls, ", "))
+	g.line("static %s %s(%s) {", CType(st.FuncType.ABIRet()), st.ThunkCName, strings.Join(pDecls, ", "))
 	g.line("    jmp_buf* _ll_saved = ll_test_current_jmp;")
 	g.line("    ll_test_current_jmp = NULL;")
-	if st.FuncType.Ret.Equals(types.TypeVoid) {
+	if st.FuncType.ABIRet().Equals(types.TypeVoid) {
 		g.line("    %s(%s);", targetSym, strings.Join(pArgs, ", "))
 		g.line("    ll_test_current_jmp = _ll_saved;")
 	} else {
-		g.line("    %s _ll_r = %s(%s);", CType(st.FuncType.Ret), targetSym, strings.Join(pArgs, ", "))
+		g.line("    %s _ll_r = %s(%s);", CType(st.FuncType.ABIRet()), targetSym, strings.Join(pArgs, ", "))
 		g.line("    ll_test_current_jmp = _ll_saved;")
 		g.line("    return _ll_r;")
 	}
@@ -1133,7 +1133,7 @@ func (g *cEmitter) emitVTables() {
 				callArgs = append(callArgs, pn)
 			}
 
-			g.line("static inline %s %s(%s) {", CType(im.Ret), wName, strings.Join(pDecls, ", "))
+			g.line("static inline %s %s(%s) {", CType(im.ABIRet()), wName, strings.Join(pDecls, ", "))
 			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
 				if im.Name == "len" {
 					g.line("    (void)_self; return (int64_t)%dLL;", arr.Size)
@@ -1158,7 +1158,7 @@ func (g *cEmitter) emitVTables() {
 					continue
 				}
 				if im.Name == "get" {
-					optVal := im.Ret.(*types.Optional)
+					optVal := im.ABIRet().(*types.Optional)
 					g.line("    int64_t idx = _p0;")
 					g.line("    const ll_string* s = (const ll_string*)_self;")
 					g.line("    if (idx < 0 || idx >= s->len) return %s;", optNoneC(optVal))
@@ -1184,7 +1184,7 @@ func (g *cEmitter) emitVTables() {
 					fmt.Sprintf("ll_str_lit(%s, %dLL)", quoteCString(vtableCallerFile), len(vtableCallerFile)),
 					"0LL", "0LL")
 			}
-			if im.Ret.Equals(types.TypeVoid) {
+			if im.ABIRet().Equals(types.TypeVoid) {
 				g.line("    %s(%s);", targetFn, strings.Join(callArgs, ", "))
 			} else {
 				g.line("    return %s(%s);", targetFn, strings.Join(callArgs, ", "))
@@ -1253,7 +1253,7 @@ func lambdaEntrySigC(li *sema.LambdaInfo) string {
 	for idx, p := range li.Sig.Params {
 		ps = append(ps, fmt.Sprintf("%s _p%d", paramCType(p.Mode, p.Type), idx))
 	}
-	return fmt.Sprintf("%s %s_entry(%s)", CType(li.Sig.Ret), li.CName, strings.Join(ps, ", "))
+	return fmt.Sprintf("%s %s_entry(%s)", CType(li.Sig.ABIRet()), li.CName, strings.Join(ps, ", "))
 }
 
 func paramCType(mode types.ParamMode, ty types.Type) string {

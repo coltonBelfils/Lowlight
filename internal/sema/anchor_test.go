@@ -807,9 +807,9 @@ bind main = fn(): {
 		{"lend_of_plain_param_returned", `
 bind make = fn(s: Shelf) View: s.view()
 bind main = fn(): {}`, "cannot escape"},
-		{"scoped_result_of_plain_type", `
+		{"new_value_as_scoped_result", `
 bind Shelf.count = fn(self) scoped int: self.items.len()
-bind main = fn(): {}`, "has a `scoped` result of type int, which cannot borrow from an anchor"},
+bind main = fn(): {}`, "this function lends its result, but this value is new"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

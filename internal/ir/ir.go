@@ -476,7 +476,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 			for _, p := range v.Params {
 				tc.deferVisit(p.Type)
 			}
-			tc.deferVisit(v.Ret)
+			tc.deferVisit(v.ABIRet())
 			tc.fns = append(tc.fns, v)
 			tc.ordered = append(tc.ordered, v)
 		}
@@ -491,7 +491,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 				for _, p := range m.Params {
 					tc.deferVisit(p.Type)
 				}
-				tc.deferVisit(m.Ret)
+				tc.deferVisit(m.ABIRet())
 			}
 			tc.ifcs = append(tc.ifcs, v)
 			tc.ordered = append(tc.ordered, v)

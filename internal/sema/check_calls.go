@@ -1073,7 +1073,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		}
 		if !inMatchPattern {
 			fc.checkSentAway(mBase, recvParam(fi.Sig.Params[0]))
-			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot, fi.Sig.ScopedRet && !hasPinParam(fi.Sig.Params))
+			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot, fi.Sig.ScopedRet && !fi.Sig.Loan && !hasPinParam(fi.Sig.Params))
 		}
 		if !inMatchPattern && (recvMode == types.ModeMut || recvMode == types.ModeRead && holdsCellOfBorrowing(actualRecvTy)) {
 			fc.checkMutatingMethodRecvEscape(mBase, fi.Sig.Params[0].Pin, fi.Sig.Params[1:], call.Args, call.Span)
@@ -1083,6 +1083,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		inf.MethodRecv = mBase
 		inf.MethodRecvMode = recvMode
 		inf.IsOptChain = isOptChain
+		inf.Loan = fi.Sig.Loan && !inMatchPattern
 		if isOptChain && (recvMode == types.ModeRead || recvMode == types.ModeMut) {
 			fc.clearPendingOptChainErr(mBase)
 		}
@@ -1607,7 +1608,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 		fc.activeBorrows[readRecvRoot]--
 	}
 	if !inMatchPattern {
-		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot, found.ScopedRet && !found.RecvPin && !hasPinParam(found.Params))
+		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot, found.ScopedRet && !found.Loan && !found.RecvPin && !hasPinParam(found.Params))
 	}
 	if !inMatchPattern && found.RecvMode == types.ModeMut {
 		fc.checkMutatingMethodRecvEscape(mBase, found.RecvPin, found.Params, call.Args, call.Span)
@@ -1617,6 +1618,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	inf.MethodRecv = mBase
 	inf.MethodRecvMode = found.RecvMode
 	inf.IsOptChain = isOptChain
+	inf.Loan = found.Loan && !inMatchPattern
 	if isOptChain && (found.RecvMode == types.ModeRead || found.RecvMode == types.ModeMut) {
 		fc.clearPendingOptChainErr(mBase)
 	}
@@ -3652,6 +3654,9 @@ func (fc *funcChecker) tryCheckIntrinsicCall(name string, call *ast.CallExpr) (b
 		_, isLval, _, _ := fc.analyzePlace(call.Args[0])
 		if !isLval {
 			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`addr_of` requires an addressable variable, field, or element")
+		} else if lent := fc.lentCopy(call.Args[0]); lent != nil {
+			fc.a.Rep.ErrorWithHint(call.Args[0].GetSpan(), fmt.Sprintf("cannot take the address of %s, which is only lent", fc.loanName(lent)),
+				"a lent value is read through a copy of its bits; take the address where the value is stored")
 		} else {
 			fc.checkUnalignedPackedFieldAddr(call.Args[0], "take `addr_of` of")
 		}

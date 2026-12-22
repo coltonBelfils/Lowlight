@@ -109,7 +109,7 @@ func (fl *funcLowerer) payloadVal(e ast.Expr, local *Local, opt *types.Optional)
 func (fl *funcLowerer) goesThroughPointer(e ast.Expr) bool {
 	for e != nil {
 		e = fl.unwrapASTWrappers(e)
-		if fl.follows(e) {
+		if fl.follows(e) || fl.lends(e) {
 			return true
 		}
 		switch v := e.(type) {

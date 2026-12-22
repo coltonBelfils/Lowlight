@@ -1607,6 +1607,9 @@ func (p *printer) printStmt(s ast.Stmt) {
 		} else {
 			p.write("let ")
 		}
+		if v.Scoped {
+			p.write("scoped ")
+		}
 		if v.IsUnpack {
 			for i, u := range v.UnpackVars {
 				if i > 0 {

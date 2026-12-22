@@ -471,6 +471,7 @@ type UnpackVar struct {
 // If IsUnpack is true, UnpackVars holds the unpacked bindings (`let x, y = unpack expr`).
 type VarStmt struct {
 	IsBind         bool
+	Scoped         bool // `let scoped x = ...`: x borrows a value that something else owns
 	IsConst        bool
 	IsUnpack       bool
 	Name           string

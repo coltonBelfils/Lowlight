@@ -304,6 +304,8 @@ func lambdaHasComptimeOnly(li *sema.LambdaInfo) bool {
 }
 
 type funcLowerer struct {
+	lendsResult bool // the function lends its result (loans.go)
+
 	prog          *sema.CheckedProgram
 	bm            *sema.BodyMaps
 	tc            *typeCollector
@@ -415,6 +417,7 @@ func lowerFuncInstance(
 		// Calls through a function value use the same instruction as direct calls.
 		fl.emit(&InstrReturn{Expr: &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: []Expr{NewLocalExpr(params[0])}, Typ: fi.Sig.Ret}})
 	} else {
+		fl.lendsResult = fi.Sig.Loan
 		fl.lowerFunctionBody(fi.Body, fi.Sig.Ret, fnScope)
 	}
 
@@ -438,7 +441,7 @@ func lowerFuncInstance(
 		PkgID:          pkgID,
 		IsGeneric:      isGeneric,
 		Params:         params,
-		RetType:        fi.Sig.Ret,
+		RetType:        fi.Sig.ABIRet(),
 		Locals:         fl.locals,
 		Body:           pruneUnusedLabels(fl.rootInstrs(), fl.usedLabels),
 		IsAlwaysInline: fi.IsAlwaysInline,
@@ -504,6 +507,7 @@ func lowerLambda(
 		fl.bindLocal(sym, pLoc)
 	}
 
+	fl.lendsResult = li.Sig.Loan
 	fl.lowerFunctionBody(li.Lit.Body, li.Sig.Ret, fnScope)
 
 	return &Function{
@@ -511,7 +515,7 @@ func lowerLambda(
 		DebugName: fl.debugName,
 		CName:     li.CName,
 		Params:    params,
-		RetType:   li.Sig.Ret,
+		RetType:   li.Sig.ABIRet(),
 		Locals:    fl.locals,
 		Body:      pruneUnusedLabels(fl.rootInstrs(), fl.usedLabels),
 		// An `extern fn` literal captures nothing and is called by C, so it takes no environment.
@@ -554,7 +558,7 @@ func (fl *funcLowerer) lowerFunctionBody(body ast.Expr, retTy types.Type, fnScop
 	fl.flushStmtTemps()
 	if !endsWithTerm(fl.curInstrs()) {
 		fl.popScopeEmitDrops()
-		fl.emit(&InstrReturn{Expr: NewLocalExpr(retSlot)})
+		fl.returnSlot(retSlot)
 	} else {
 		fl.scopes = fl.scopes[:len(fl.scopes)-1]
 	}
@@ -911,6 +915,11 @@ func (fl *funcLowerer) lowerVarStmt(s *ast.VarStmt) {
 	}
 	fl.locals = append(fl.locals, loc)
 	fl.bindLocal(sym, loc)
+
+	if s.Scoped {
+		fl.lowerLoanVar(s, loc)
+		return
+	}
 
 	if s.FallbackUnwind != nil {
 		// `let a = opt_expr ?? <unwind>` / `let a = res_expr ?? <unwind>`
@@ -1880,7 +1889,7 @@ func (fl *funcLowerer) lowerUnwindStmt(u *ast.UnwindStmt) {
 	if tgt.isFunc {
 		fl.emitDropsDownTo(targetIdx)
 		if tgt.resultVar != nil {
-			fl.emit(&InstrReturn{Expr: NewLocalExpr(tgt.resultVar)})
+			fl.returnSlot(tgt.resultVar)
 		} else {
 			fl.emit(&InstrReturn{})
 		}

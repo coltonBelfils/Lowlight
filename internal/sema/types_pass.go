@@ -1948,11 +1948,13 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 					ifc.UsesSelf = true
 				}
 			}
+			a.checkInterfaceResult(m)
 			ifc.Methods = append(ifc.Methods, types.InterfaceMethod{
 				Name:      m.Name,
 				RecvMode:  recvModeToParamMode(m.RecvMode),
 				RecvPin:   m.RecvPin,
 				ScopedRet: isScopedResult(m.Ret),
+				Loan:      isLoan(m.Ret, ret),
 				Params:    fparams,
 				Ret:       ret,
 				Doc:       m.Doc,
@@ -2479,7 +2481,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		if v.Ret != nil {
 			ret = a.resolveReturnType(mod, v.Ret, subst, allowSelf)
 		}
-		ft := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(v.Ret), Closure: v.Closure, Extern: v.Extern}
+		ft := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(v.Ret), Loan: isLoan(v.Ret, ret), Closure: v.Closure, Extern: v.Extern}
 		if v.Extern {
 			a.checkCSignature(ft, v.Span)
 		}
@@ -3406,11 +3408,13 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 				inst.UsesSelf = true
 			}
 		}
+		a.checkInterfaceResult(m)
 		inst.Methods = append(inst.Methods, types.InterfaceMethod{
 			Name:      m.Name,
 			RecvMode:  recvModeToParamMode(m.RecvMode),
 			RecvPin:   m.RecvPin,
 			ScopedRet: isScopedResult(m.Ret),
+			Loan:      isLoan(m.Ret, ret),
 			Params:    fparams,
 			Ret:       ret,
 			Doc:       m.Doc,
@@ -4352,7 +4356,7 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 	} else if tag := a.moduleTag(mod); tag != "" {
 		cname = fmt.Sprintf("ll_fn_%s_%s", tag, sanitizeSymbolName(name))
 	}
-	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), Extern: fl.Extern}
+	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), Loan: isLoan(fl.Ret, ret), Extern: fl.Extern}
 	if fl.Extern {
 		a.checkCSignature(sig, fl.Span)
 	}
@@ -4427,7 +4431,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 	fi := &FuncInstance{
 		Name:          fmt.Sprintf("%s.%s", recvTy.String(), decl.Name),
 		CName:         fmt.Sprintf("ll_m_%s_%s", recvTy.Mangled(), sanitizeSymbolName(cSuffix)),
-		Sig:           &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(decl.Ret)},
+		Sig:           &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(decl.Ret), Loan: isLoan(decl.Ret, ret)},
 		IsMethod:      true,
 		IsStaticAssoc: isStatic,
 		RecvType:      recvTy,
@@ -5183,7 +5187,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 {
 			return false
 		}
-		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet {
+		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.Loan != req.Loan {
 			return false
 		}
 		for pi, rp := range req.Params {
@@ -5293,7 +5297,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 			changed = true
 		}
 		if changed {
-			return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Closure: v.Closure, Extern: v.Extern}
+			return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Loan: v.Loan, Closure: v.Closure, Extern: v.Extern}
 		}
 		return t
 	case *types.Struct:
@@ -5733,7 +5737,26 @@ func (a *Analyzer) checkAnchorSignature(sig *types.Func, hasReceiver bool, names
 	case pins == 0 && !hasReceiver:
 		a.Rep.ErrorWithHint(span, "a `scoped` result needs an anchor: a `pin` parameter or a method receiver",
 			"write `pin` on the parameter the result depends on, e.g. `fn(arena: pin &Arena) scoped ref[T]`")
+	case pins == 0 && len(sig.Params) > 0 && sig.Params[0].Mode == types.ModeOwn:
+		a.reportOwnSelfResult(at(0))
 	}
+}
+
+func (a *Analyzer) reportOwnSelfResult(span diag.Span) {
+	a.Rep.ErrorWithHint(span, "a `scoped` result is borrowed from `self`, but this method takes `self` away with `own`",
+		"write `self` or `&self`, or drop `scoped` to give the value away")
+}
+
+// checkInterfaceResult is checkAnchorSignature for a method that an interface requires.
+func (a *Analyzer) checkInterfaceResult(m ast.InterfaceMethod) {
+	if !isScopedResult(m.Ret) || recvModeToParamMode(m.RecvMode) != types.ModeOwn || a.anchorSigChecked[m.Span] {
+		return
+	}
+	if a.anchorSigChecked == nil {
+		a.anchorSigChecked = make(map[any]bool)
+	}
+	a.anchorSigChecked[m.Span] = true
+	a.reportOwnSelfResult(m.Span)
 }
 
 // checkAnchorSignatureOnce runs checkAnchorSignature once per declaration, however many generic

@@ -77,6 +77,8 @@ type Symbol struct {
 	ConstAttemptedEmbeds []string
 	ScopeDepth    int
 	Origin        *Symbol // the variable a `&` binding points into (stored_tethers.go)
+	From          []lender // what a read-only binding borrows from (loans.go)
+	IsLoan        bool     // declared with `let scoped`
 	ArenaDepth    int // > 0 if this value is tethered (a `ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
 	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
 	Lit           *LambdaInfo // the closure literal a local variable was declared with
@@ -334,6 +336,8 @@ type ExprInfo struct {
 	BorrowAsView bool             // true if string literal, slice, or stack array is passed as zero-copy view
 	MovedLocal   *Symbol          // non-nil if evaluating this expression moves ownership out of a local variable
 	MovesField   bool             // `own x.field`: moves the field out of owned local x, which is then moved
+	Loan         bool             // a call that lends its result (loans.go)
+	Lent         bool             // its value stays with its owner (loans.go)
 
 	// Call resolution (for *ast.CallExpr)
 	CallKind       CallKind

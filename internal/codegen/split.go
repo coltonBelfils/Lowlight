@@ -345,13 +345,13 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			for _, p := range v.Params {
 				markType(p.Type)
 			}
-			markType(v.Ret)
+			markType(v.ABIRet())
 		case *types.Interface:
 			for _, m := range v.Methods {
 				for _, p := range m.Params {
 					markType(p.Type)
 				}
-				markType(m.Ret)
+				markType(m.ABIRet())
 			}
 		}
 	}

@@ -65,6 +65,9 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 		return nil
 	}
 	inf := fl.info(e)
+	if inf.Lent && !hasResults(fl.unwrapASTWrappers(e)) {
+		return fl.lowerExprRead(e)
+	}
 	if targetTy == nil {
 		targetTy = inf.Type
 	}
@@ -536,7 +539,7 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 	if fl.bm != nil && fl.bm.ComptimeVals[e] != nil {
 		return false
 	}
-	if inf.Pointer != nil && !inf.Pointer.Opt {
+	if inf.Pointer != nil && !inf.Pointer.Opt || inf.Loan || inf.Lent {
 		return false
 	}
 	if inf.BorrowAsView {
@@ -603,6 +606,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 	if p := fl.info(e).Pointer; p != nil && !p.Opt {
 		return !p.Raw
+	}
+	if fl.info(e).Loan {
+		return true
 	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
@@ -706,6 +712,9 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 	inf := fl.info(e)
 	if fl.follows(e) {
 		return fl.followedAddr(e)
+	}
+	if inf.Loan {
+		return fl.lentAddr(e)
 	}
 	switch v := e.(type) {
 	case *ast.UnsafeExpr:
@@ -1494,7 +1503,9 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 				fl.assignLocal(resSlot, tVal)
 			} else {
 				tVal := fl.lowerExprOwned(ie.Then, branchTy)
-				if isOptWithoutElse {
+				if isOptWithoutElse && inf.Lent {
+					fl.assignLocal(resSlot, fl.wrapLent(tVal, resSlot.Type.(*types.Optional)))
+				} else if isOptWithoutElse {
 					fl.assignLocal(resSlot, fl.wrapInOptionalExpr(tVal, resSlot.Type.(*types.Optional)))
 				} else {
 					fl.assignLocal(resSlot, tVal)

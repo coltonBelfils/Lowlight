@@ -953,7 +953,9 @@ type Func struct {
 	// ScopedRet marks a `scoped` result: tethered to the function's `pin` parameter, or (with no `pin`
 	// parameter) lending out the receiver until the end of the caller's block.
 	ScopedRet bool
-	Closure   bool
+	// Loan marks a `scoped` result that lends a value of an ordinary type: the caller must not destroy it.
+	Loan    bool
+	Closure bool
 	// Extern marks an `extern fn(...)`: a C function pointer, called with the platform's C calling
 	// convention and no closure environment.
 	Extern bool
@@ -1008,12 +1010,12 @@ func (f *Func) SameSignature(o *Func) bool {
 			return false
 		}
 	}
-	return f.ScopedRet == o.ScopedRet && f.Ret.Equals(o.Ret)
+	return f.ScopedRet == o.ScopedRet && f.Loan == o.Loan && f.Ret.Equals(o.Ret)
 }
 
 // AsClosure returns the closure type with f's signature.
 func (f *Func) AsClosure() *Func {
-	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, Closure: true}
+	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, Loan: f.Loan, Closure: true}
 }
 
 func (f *Func) Mangled() string {
@@ -1071,6 +1073,7 @@ type InterfaceMethod struct {
 	Params    []FuncParam
 	Ret       Type // may be TypeSelf inside Copyable
 	ScopedRet bool
+	Loan      bool // see Func.Loan
 	Doc       string
 }
 
@@ -1443,4 +1446,30 @@ func SanitizeCIdent(name string) string {
 		return "ll_" + strings.TrimSuffix(name, "!") + "_res"
 	}
 	return "ll_" + name
+}
+
+// LentResult is the type a function passes back for a result of type ret that it lends. It is ret,
+// except that the `?T` of a recursive T is a pointer to a box, and a lent T is in none: such a result is
+// passed back as a `+[bool, T]`.
+func LentResult(ret Type) Type {
+	if o, ok := ret.(*Optional); ok && o.IsBoxed() {
+		return &Tuple{Elems: []Type{TypeBool, o.Elem}}
+	}
+	return ret
+}
+
+// ABIRet is the type a function with this signature passes back.
+func (f *Func) ABIRet() Type {
+	if f.Loan {
+		return LentResult(f.Ret)
+	}
+	return f.Ret
+}
+
+// ABIRet is the type an implementation of m passes back.
+func (m *InterfaceMethod) ABIRet() Type {
+	if m.Loan {
+		return LentResult(m.Ret)
+	}
+	return m.Ret
 }

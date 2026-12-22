@@ -1543,7 +1543,7 @@ func (fl *funcLowerer) lowerContainsPattern(p *ast.ContainsPattern, cinfo *sema.
 			EnsureExpr(needleArg, cinfo.ElemType),
 		}
 		vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-		fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret}}
+		fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret, Loan: im.Loan}}
 		return &ExprCall{Callee: fnField, Args: cArgs, Typ: types.TypeBool}
 
 	case sema.ContainsBuiltinVec:
@@ -1788,6 +1788,8 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 		fl.pushInstrBuf()
 		if resOpt, isResOpt := inf.Type.(*types.Optional); isResOpt && resOpt.Equals(optTy) {
 			fl.assignLocal(resSlot, NewLocalExpr(optSlot))
+		} else if inf.Lent {
+			fl.assignLocal(resSlot, optUnwrapValExpr(NewLocalExpr(optSlot), optTy))
 		} else {
 			fl.extractOwnedOptionalInto(optSlot, optTy, resSlot)
 		}
@@ -2514,7 +2516,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 				EnsureExpr(idxVal, m.Params[0].Type),
 			}
 			vtField := &ExprField{Base: NewLocalExpr(recvTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-			fnField := &ExprField{Base: vtField, FieldName: "m_get", Typ: &types.Func{Params: m.Params, Ret: m.Ret}}
+			fnField := &ExprField{Base: vtField, FieldName: "m_get", Typ: &types.Func{Params: m.Params, Ret: m.Ret, Loan: m.Loan}}
 			return &ExprCall{Callee: fnField, Args: cArgs, Typ: m.Ret}
 		}
 	}

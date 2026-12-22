@@ -1886,10 +1886,28 @@ func (p *Parser) parseOneUnpackVar() ast.UnpackVar {
 	}
 }
 
+// atScopedVar reports whether the parser is at the word `scoped` of `let scoped x = ...`, rather than
+// at a variable with that name.
+func (p *Parser) atScopedVar() bool {
+	if t := p.cur(); t.Kind != token.Ident || t.Text != "scoped" {
+		return false
+	}
+	next := p.peekAt(1).Kind
+	return next == token.Ident || next == token.OptIdent
+}
+
 func (p *Parser) parseVarStmt() *ast.VarStmt {
 	kw := p.advance()
 	isBind := kw.Kind == token.KwBind
 	isConst := kw.Kind == token.KwConst
+	scoped := p.atScopedVar()
+	if scoped {
+		word := p.advance()
+		if kw.Kind != token.KwLet {
+			p.rep.ErrorWithHint(word.Span, "only `let` takes `scoped` in a variable declaration",
+				"write `let scoped "+p.cur().Text+" = ...`; the variable can't be changed or reassigned either way")
+		}
+	}
 	first := p.parseOneUnpackVar()
 
 	isUnpack := false
@@ -1922,6 +1940,7 @@ func (p *Parser) parseVarStmt() *ast.VarStmt {
 	}
 	return &ast.VarStmt{
 		IsBind:         isBind,
+		Scoped:         scoped,
 		IsConst:        isConst,
 		IsUnpack:       isUnpack,
 		Name:           first.Name,

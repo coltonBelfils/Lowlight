@@ -3645,7 +3645,7 @@ func (g *llvmEmitter) emitStaticThunks() {
 			paramTypes = append(paramTypes, pTy)
 			callArgs = append(callArgs, fmt.Sprintf("%s %s", pTy, pn))
 		}
-		retTy := g.llvmType(st.FuncType.Ret)
+		retTy := g.llvmType(st.FuncType.ABIRet())
 		if g.unitMode == UnitPackage {
 			g.line("declare %s @%s(%s)", retTy, st.ThunkCName, strings.Join(paramTypes, ", "))
 			g.declaredFns[st.ThunkCName] = true
@@ -3680,7 +3680,7 @@ func (g *llvmEmitter) emitStaticThunks() {
 				g.indentLine(1, "%%_fn_cast = bitcast ptr %s to ptr", targetSym)
 				targetSym = "%_fn_cast"
 			}
-			if st.FuncType.Ret.Equals(types.TypeVoid) {
+			if st.FuncType.ABIRet().Equals(types.TypeVoid) {
 				g.indentLine(1, "call void %s(%s)", targetSym, strings.Join(callArgs, ", "))
 				restore()
 				g.indentLine(1, "ret void")
@@ -3766,7 +3766,7 @@ func (g *llvmEmitter) emitVTables() {
 				callArgs = append(callArgs, fmt.Sprintf("%s %s", pTy, pn))
 			}
 
-			retTy := g.llvmType(im.Ret)
+			retTy := g.llvmType(im.ABIRet())
 			g.dbg.wrapper(vt.Methods[idx], func(sub string, start func()) {
 				g.line("define %s @%s(%s)%s {", retTy, wName, strings.Join(paramDecls, ", "), sub)
 				g.line("entry:")
@@ -3859,7 +3859,7 @@ func (g *llvmEmitter) emitVTables() {
 							fmt.Sprintf("%%struct.ll_string { ptr %s, i64 %d, i64 0 }", entry.symbol, len(vtableCallerFile)),
 							"i64 0", "i64 0")
 					}
-					if im.Ret.Equals(types.TypeVoid) {
+					if im.ABIRet().Equals(types.TypeVoid) {
 						g.indentLine(1, "call void @%s(%s)", targetFn, strings.Join(allArgs, ", "))
 						g.indentLine(1, "ret void")
 					} else {

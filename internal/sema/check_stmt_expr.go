@@ -42,6 +42,7 @@ type cfTarget struct {
 	collectColType     types.Type         // target collection type in collecting `for` / `comptime for`
 	collectFixedTarget types.Type         // non-nil when collecting into Struct, Tuple, or StackArray via `comptime for(...) T:`
 	collectStructField *types.StructField // active target field for current iteration when `collectFixedTarget` is a `*types.Struct`
+	lends              bool               // its value is the result of a lending function (loans.go)
 	isForNoElse        bool               // true when `for` has no `else`, so loop yields `?Elem` while `for <- v` supplies `Elem`
 	isInferredFunc     bool               // true when checking a function/lambda whose return type is inferred
 	hasVoidUnwind      bool               // true if bare `func <-` targeted this inferred function
@@ -87,9 +88,12 @@ type funcChecker struct {
 	base               *lambdaFrame                // the function itself, as global_stores.go sees it
 	below              int                         // > 0: arenaDepthOfExpr ignores tethers of this depth or more
 	scrutOuter         int                         // Symbol.OuterDepth for the bindings of the pattern being checked
+	scrutFrom          []lender                    // Symbol.From for them
 	pendingClosures    map[ast.Expr]pendingClosure // closure uses not followed yet (kept_params.go)
 	raised             []*Symbol                   // variables that storing a value tethered (repeated_escape.go)
 	readPaths          map[*ast.IdentExpr][]string // field path read from a variable (`c.count` -> ["count"]), for path-precise lend checks
+	initName           string                      // the variable whose initial value consumeValue is looking at
+	lentExprs          map[ast.Expr]lentUse        // expressions whose value stays with its owner (loans.go)
 	lendCallDepth      map[*ast.CallExpr]int       // tether depth of a lending call's result: the block the lend ends with
 	scopedLits         map[*ast.FuncLit]bool       // closure literals passed directly to a `scoped` parameter
 	pendingScopedLits  []scopedLitUse              // scoped closures among the arguments of the call just checked
@@ -885,7 +889,7 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 	// A `scoped` result must be able to carry a tether (§7.6): `ref[T]`, a type declared `scoped`, or a
 	// type containing one. Anything else (`scoped int`) would lose the tether at the first call.
 	if fi.Sig.ScopedRet && !fi.RetInferred && fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeInvalid &&
-		!typeIsTypeParam(fi.Sig.Ret) && !typeMayHoldArenaRef(fi.Sig.Ret) {
+		!fi.Sig.Loan && !typeIsTypeParam(fi.Sig.Ret) && !typeMayHoldArenaRef(fi.Sig.Ret) {
 		a.Rep.ErrorWithHint(
 			fi.DeclSpan,
 			fmt.Sprintf("function %q has a `scoped` result of type %s, which cannot borrow from an anchor", fi.Name, fi.Sig.Ret.String()),
@@ -911,6 +915,10 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		outerScopeDepth: 1,
 		expectedType:    fi.Sig.Ret,
 		isInferredFunc:  fi.RetInferred,
+		lends:           fi.Sig.Loan,
+	}
+	if fi.Sig.Loan {
+		fc.markLent(fi.Body, lentResult)
 	}
 	fc.cfStack = append(fc.cfStack, fnTarget)
 
@@ -1174,6 +1182,9 @@ func pinPathsOverlap(a, b []string) bool {
 
 // placePath returns the root variable of a place expression and its field path from that root.
 func (fc *funcChecker) placePath(e ast.Expr) (*Symbol, []string) {
+	if src := fc.loanInside(e); src != nil {
+		return fc.placePath(src)
+	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
 		return fc.lookupVar(v.Name), nil
@@ -1569,6 +1580,13 @@ func (fc *funcChecker) checkPartialMoveFrom(baseSym *Symbol, place, expr ast.Exp
 }
 
 func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplicitOwnOnVar bool) {
+	if use := fc.lentExprs[expr]; use != notLent {
+		fc.checkLent(expr, ty, use)
+		return
+	}
+	if fc.rejectLoan(expr, "") {
+		return
+	}
 	if expr == nil || ty == nil || ty == types.TypeInvalid || ty == types.TypeNever || ty.IsPlain() {
 		return
 	}
@@ -1647,6 +1665,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				Full:     expr.GetSpan(),
 				Message:  fmt.Sprintf("cannot move borrowed variable %q into an owned value", sym.Name),
 				Hint:     fmt.Sprintf("write `%s.copy()` to create an independent owned copy", sym.Name),
+			}
+			if sym.IsLoan {
+				d.Message = fmt.Sprintf("cannot move %s, into an owned value", loanVarName(sym))
 			}
 			if fc.a.supportsCopy(ty) {
 				d.Data = map[string]string{"kind": "append_copy"}
@@ -1770,6 +1791,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				Full:     expr.GetSpan(),
 				Message:  fmt.Sprintf("cannot move Resource field %q (type %s) out of struct", v.Member, ty.String()),
 				Hint:     fmt.Sprintf("write `.%s.copy()` to duplicate the field", v.Member),
+			}
+			if fc.initName != "" {
+				d.Hint += fmt.Sprintf(", or `let scoped %s = ...` to borrow it until the end of the block", fc.initName)
 			}
 			if fc.a.supportsCopy(ty) {
 				d.Data = map[string]string{"kind": "append_copy"}
@@ -2067,6 +2091,9 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 			}
 		}
 		if sym.IsBind {
+			if sym.IsLoan {
+				return sym, true, false, loanVarName(sym)
+			}
 			if sym.BindKind == BindReadBorrow {
 				return sym, true, false, fmt.Sprintf("read-only borrowed variable %q", sym.Name)
 			}
@@ -2118,6 +2145,9 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 
 	case *ast.CallExpr:
 		callInf := fc.a.infoFor(v)
+		if callInf.Loan {
+			return fc.rootSymbolOfExpr(v), true, false, fc.loanName(v) + ", which is only lent"
+		}
 		if callInf != nil && (callInf.BuiltinName == "struct.field" || callInf.BuiltinName == "seq.elem" || callInf.BuiltinName == "enum.payload") {
 			if callInf.IsOptChain {
 				return nil, false, false, "optional chain"
@@ -2230,6 +2260,9 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 		callInf := fc.a.infoFor(v)
 		if callInf != nil && isProjectionBuiltin(callInf.BuiltinName) && callInf.MethodRecv != nil {
 			return fc.rootSymbolOfExpr(callInf.MethodRecv)
+		}
+		if src := fc.loanSource(v); src != nil {
+			return fc.rootSymbolOfExpr(src)
 		}
 		return nil
 	default:
@@ -2634,6 +2667,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 	tgt := &cfTarget{
 		id:              id,
 		kind:            cfBlock,
+		lends:           fc.lentExprs[b] == lentResult,
 		label:           b.Label,
 		funcDepth:       fc.funcDepth,
 		outerScopeDepth: outerDepth,
@@ -2983,6 +3017,9 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 	if s.IsUnpack {
 		return fc.checkUnpackVarStmt(s)
 	}
+	if s.Scoped {
+		return fc.checkLoanVar(s)
+	}
 	wasOuterRuntime := !fc.inComptimeOnlyContext() && fc.comptimeExprDepth == 0
 	if s.IsConst {
 		prevMin := fc.comptimeMinScope
@@ -3022,7 +3059,9 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 			finalTy = declTy
 		}
 		fc.a.checkOptionalIdentRule(s.Name, s.IsOptName, finalTy, s.Span, "variable")
-		fc.consumeValue(s.Value, optTy, false)
+		if !fc.rejectLoan(s.Value, s.Name) {
+			fc.consumeValue(s.Value, optTy, false)
+		}
 		sym := fc.declareLocal(s.Name, finalTy, s.IsBind || s.IsConst, BindOwned, s.Span)
 		sym.IsConst = s.IsConst
 		fc.setTether(sym, fc.arenaDepthOfExpr(s.Value), s.Value)
@@ -3082,7 +3121,11 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 	if !holdsScoped {
 		fc.checkKeepScoped(s.Value, declTy, "")
 	}
-	fc.consumeValue(s.Value, declTy, false)
+	if !fc.rejectLoan(s.Value, s.Name) {
+		fc.initName = s.Name
+		fc.consumeValue(s.Value, declTy, false)
+		fc.initName = ""
+	}
 
 	sym := fc.declareLocal(s.Name, declTy, s.IsBind || s.IsConst, BindOwned, s.Span)
 	fc.nameClosure(sym, s.Value)
@@ -3270,6 +3313,22 @@ func (fc *funcChecker) checkUnpackVarStmt(s *ast.VarStmt) types.Type {
 	return types.TypeVoid
 }
 
+// reportReassignBind reports an assignment to sym, which can't be reassigned.
+func (fc *funcChecker) reportReassignBind(sym *Symbol, span diag.Span) {
+	if sym.IsLoan {
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot reassign %q: a `let scoped` variable borrows one value until the end of the block", sym.Name),
+			"declare another `let scoped` variable")
+		return
+	}
+	fc.a.Rep.Report(diag.Diagnostic{
+		Severity: diag.Error,
+		Span:     span,
+		Message:  fmt.Sprintf("cannot reassign deeply immutable `bind` variable %q", sym.Name),
+		Hint:     "declare it with `let` to make it reassignable",
+		Data:     map[string]string{"kind": "bind_to_let", "declFile": sym.Span.Start.File, "declOffset": strconv.Itoa(sym.Span.Start.Offset)},
+	})
+}
+
 func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 	if s.IsUnpack {
 		return fc.checkUnpackAssignStmt(s)
@@ -3353,13 +3412,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			return types.TypeVoid
 		}
 		if sym.IsBind {
-			fc.a.Rep.Report(diag.Diagnostic{
-				Severity: diag.Error,
-				Span:     id.Span,
-				Message:  fmt.Sprintf("cannot reassign deeply immutable `bind` variable %q", sym.Name),
-				Hint:     "declare it with `let` to make it reassignable",
-				Data:     map[string]string{"kind": "bind_to_let", "declFile": sym.Span.Start.File, "declOffset": strconv.Itoa(sym.Span.Start.Offset)},
-			})
+			fc.reportReassignBind(sym, id.Span)
 		}
 		fc.checkReassignPinned(sym, id.Span)
 		if sym.DeclFuncDepth < fc.funcDepth && !sym.IsTopLevel {
@@ -3670,13 +3723,7 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 				continue
 			}
 			if sym.IsBind {
-				fc.a.Rep.Report(diag.Diagnostic{
-					Severity: diag.Error,
-					Span:     id.Span,
-					Message:  fmt.Sprintf("cannot reassign deeply immutable `bind` variable %q", sym.Name),
-					Hint:     "declare it with `let` to make it reassignable",
-					Data:     map[string]string{"kind": "bind_to_let", "declFile": sym.Span.Start.File, "declOffset": strconv.Itoa(sym.Span.Start.Offset)},
-				})
+				fc.reportReassignBind(sym, id.Span)
 			}
 			fc.checkReassignPinned(sym, id.Span)
 			if fc.activeBorrows[sym] > 0 {
@@ -3903,6 +3950,9 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 			fc.a.Rep.ErrorWithHint(u.Span,
 				fmt.Sprintf("`%s value` carries a value, but the %s it leaves is used as a statement, so the value would be discarded", u.TargetName(), cfKindDesc(tgt.kind)),
 				fmt.Sprintf("use a bare `%s`, or use the %s as a value", u.TargetName(), cfKindDesc(tgt.kind)))
+		}
+		if tgt.lends {
+			fc.markLent(u.Value, lentResult)
 		}
 		var valTy types.Type
 		if exp != nil && !exp.Equals(types.TypeVoid) {
@@ -4608,7 +4658,9 @@ func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) t
 		if rty == types.TypeNever {
 			fc.moves = preRightMoves
 		}
-		fc.consumeValue(b.Left, lty, false)
+		if fc.lentExprs[b.Left] != notLent || fc.loanCall(b.Left) == nil || !lty.IsPlain() {
+			fc.consumeValue(b.Left, lty, false)
+		}
 
 		if rty.Equals(optL.Elem) || rty == types.TypeNever {
 			fc.consumeValue(b.Right, optL.Elem, false)
@@ -6582,9 +6634,13 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 			if c.OuterSym.BindKind == BindMutBorrow {
 				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture mutable borrow `%s` (closures cannot hold borrowed references)", c.Name)
 			} else if c.OuterSym.BindKind != BindOwned {
+				what := fmt.Sprintf("borrowed Resource parameter %q", c.Name)
+				if c.OuterSym.IsLoan {
+					what = loanVarName(c.OuterSym)
+				}
 				fc.a.Rep.ErrorWithHint(
 					fl.Span,
-					fmt.Sprintf("lambda cannot capture borrowed Resource parameter %q", c.Name),
+					"lambda cannot capture "+what,
 					fmt.Sprintf("bind an explicit copy first (`bind %s_copy = %s.copy()`) and capture that", c.Name, c.Name),
 				)
 			} else if fc.activeBorrows[c.OuterSym] > 0 {
@@ -6936,6 +6992,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 					ScopeDepth:    fc.curDepth() + 1,
 					ArenaDepth:    orig.ArenaDepth,
 					OuterDepth:    orig.OuterDepth,
+					From:          []lender{{sym: orig}},
 					DeclFuncDepth: fc.funcDepth,
 					Span:          ie.Span,
 				}
@@ -7032,6 +7089,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				Span:          ie.Span,
 			}
 			fc.setTether(unwrapSym, fc.arenaDepthOfExpr(ie.Cond), ie.Cond)
+			unwrapSym.From, _ = fc.lenders(ie.Cond)
 			fc.a.curBM.IfUnwrapSyms[ie] = unwrapSym
 		}
 	}
@@ -7040,6 +7098,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	tgt := &cfTarget{
 		id:              id,
 		kind:            cfIf,
+		lends:           fc.lentExprs[ie] == lentResult,
 		funcDepth:       fc.funcDepth,
 		outerScopeDepth: outerDepth,
 		expectedType:    branchExp,
@@ -7369,6 +7428,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	tgt := &cfTarget{
 		id:              id,
 		kind:            cfIf,
+		lends:           fc.lentExprs[ie] == lentResult,
 		funcDepth:       fc.funcDepth,
 		outerScopeDepth: outerDepth,
 		expectedType:    branchExp,
@@ -7565,11 +7625,14 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 		}
 		sym1, sym2 = fc.resolveIterVars(h, colTy, id)
 		colAd := fc.arenaDepthOfExpr(h.condOrIter)
+		from, _ := fc.lenders(h.condOrIter)
 		if sym1 != nil {
 			fc.setTether(sym1, colAd, h.condOrIter)
+			sym1.From = from
 		}
 		if sym2 != nil {
 			fc.setTether(sym2, colAd, h.condOrIter)
+			sym2.From = from
 		}
 	}
 	return
@@ -9133,6 +9196,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	tgt := &cfTarget{
 		id:              id,
 		kind:            cfMatch,
+		lends:           fc.lentExprs[me] == lentResult,
 		funcDepth:       fc.funcDepth,
 		outerScopeDepth: outerDepth,
 		expectedType:    armExp,
@@ -9199,6 +9263,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 						covMap = coveredVariants1
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
+					fc.scrutFrom, _ = fc.lenders(me.Scrutinees[i])
 					pHasBind, pHasMut, pHasOwnRes := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9612,6 +9677,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 						covMap = coveredVariants1
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
+					fc.scrutFrom, _ = fc.lenders(me.Scrutinees[i])
 					pHasBind, pHasMut, _ := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9660,6 +9726,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	tgt := &cfTarget{
 		id:              id,
 		kind:            cfMatch,
+		lends:           fc.lentExprs[me] == lentResult,
 		funcDepth:       fc.funcDepth,
 		outerScopeDepth: outerDepth,
 		expectedType:    armExp,
@@ -9952,6 +10019,9 @@ func (fc *funcChecker) declareVariantPatternBinding(b ast.VariantPatternBinding,
 	}
 	sym = fc.declareLocal(b.BindName, fty, isBind, bkind, b.Span)
 	sym.ArenaDepth, sym.OuterDepth = scrutArenaDepth, fc.scrutOuter
+	if bkind == BindReadBorrow {
+		sym.From = fc.scrutFrom
+	}
 	return sym, hasBind, hasMut, hasOwnRes
 }
 
@@ -10922,6 +10992,7 @@ type lendState struct {
 	// binding is the `&` binding (`for(&v in xs)`, `if(&x?)`, `when a(&p)`) that borrows it instead,
 	// or the variable of the `lock` that holds it, whose lend is shared.
 	binding string
+	loan    bool // binding is a `let scoped` variable
 }
 
 // lend marks the place `path` under `sym` as lent by the call to method `method` until the end of the
@@ -11043,6 +11114,16 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		// Name the lent place when it is only part of the variable.
 		kind = fmt.Sprintf("%s (%q)", kind, placeName(sym, l.path))
 	}
+	if l.loan {
+		what := "it"
+		if len(l.path) > 0 {
+			what = fmt.Sprintf("%q", placeName(sym, l.path))
+		}
+		fc.a.Rep.ErrorWithHint(span,
+			fmt.Sprintf("cannot %s %q here: %s is borrowed by %q until the end of the block", action, sym.Name, what, l.binding),
+			fmt.Sprintf("do this before `let scoped %s`, or put what uses %q in an inner `{ ... }` block", l.binding, l.binding))
+		return
+	}
 	if l.binding != "" && !l.exclusive {
 		fc.a.Rep.ErrorWithHint(span,
 			fmt.Sprintf("cannot %s %q while it is locked", action, placeName(sym, l.path)),
@@ -11128,6 +11209,11 @@ func (fc *funcChecker) checkReassignPinned(sym *Symbol, span diag.Span) {
 // until the end of the current block; a borrowed one must itself be a `pin` parameter, since only then
 // is the caller's anchor pinned for this call.
 func (fc *funcChecker) applyPin(place ast.Expr, span diag.Span, what string) {
+	if call := fc.lentCopy(place); call != nil {
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot pass %s to %s: it is only lent", fc.loanName(call), what),
+			"a pinned value has to stay where it is, and a lent one is read through a copy of its bits")
+		return
+	}
 	root, path := fc.placePath(place)
 	if root == nil {
 		fc.a.Rep.ErrorWithHint(span,

@@ -186,11 +186,7 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 				Typ:    fi.Sig.Ret,
 			}
 			if resSlot != nil {
-				if _, retAlreadyOpt := fi.Sig.Ret.(*types.Optional); retAlreadyOpt {
-					fl.assignLocal(resSlot, callExpr)
-				} else {
-					fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
-				}
+				fl.assignLocal(resSlot, fl.optChainResult(callExpr, fi.Sig.Ret, fi.Sig.Loan, resOpt))
 			} else {
 				fl.emit(&InstrExpr{Expr: callExpr})
 			}
@@ -265,11 +261,11 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 	if rt := mathRuntimeFunc(fi); rt != "" {
 		return &ExprCall{Callee: &ExprFuncRef{Name: rt}, Args: cArgs, Typ: fi.Sig.Ret}
 	}
-	return &ExprCall{
+	return fl.callResult(&ExprCall{
 		Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
 		Args:   cArgs,
 		Typ:    fi.Sig.Ret,
-	}
+	}, fi.Sig.Loan)
 }
 
 // mathRuntimeFunc names the runtime helper that replaces a std/math function with a hardware
@@ -295,7 +291,7 @@ func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func
 		// An `fn` value is the entry function itself; it gets no environment.
 		cArgs := []Expr{&ExprLitZero{Typ: &types.Ptr{Elem: types.TypeVoid}}}
 		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, args)...)
-		return &ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: cArgs, Typ: calleeTy.Ret}
+		return fl.callResult(&ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: cArgs, Typ: calleeTy.Ret}, calleeTy.Loan)
 	}
 	fnTmp := fl.allocSlot("_ll_clos", calleeTy)
 	fl.assignLocal(fnTmp, calleeVal)
@@ -305,11 +301,11 @@ func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func
 	for _, a := range fl.lowerCallArgs(calleeTy.Params, args) {
 		cArgs = append(cArgs, a)
 	}
-	return &ExprCall{
+	return fl.callResult(&ExprCall{
 		Callee: &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "fn", Typ: calleeTy},
 		Args:   cArgs,
 		Typ:    calleeTy.Ret,
-	}
+	}, calleeTy.Loan)
 }
 
 func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
@@ -494,15 +490,11 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 				cArgs = append(cArgs, a)
 			}
 			vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-			fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret}}
+			fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret, Loan: im.Loan}}
 			callExpr := &ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}
 
 			if resSlot != nil {
-				if _, retOpt := im.Ret.(*types.Optional); retOpt {
-					fl.assignLocal(resSlot, callExpr)
-				} else {
-					fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
-				}
+				fl.assignLocal(resSlot, fl.optChainResult(callExpr, im.Ret, im.Loan, resOpt))
 			} else {
 				fl.emit(&InstrExpr{Expr: callExpr})
 			}
@@ -564,8 +556,8 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 		cArgs = append(cArgs, a)
 	}
 	vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-	fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret}}
-	return &ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}
+	fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret, Loan: im.Loan}}
+	return fl.callResult(&ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}, im.Loan)
 }
 
 // -----------------------------------------------------------------------------

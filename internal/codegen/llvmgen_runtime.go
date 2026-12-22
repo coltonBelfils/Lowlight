@@ -3696,7 +3696,7 @@ entry:
 
 	toStrMethodIdx := -1
 	for idx, m := range ifc.Methods {
-		if m.Name == "to_string" && len(m.Params) == 0 && m.Ret != nil && m.Ret.Equals(types.TypeString) {
+		if m.Name == "to_string" && len(m.Params) == 0 && m.ABIRet() != nil && m.ABIRet().Equals(types.TypeString) {
 			toStrMethodIdx = idx + 2 // after drop_box, clone_box
 			break
 		}
