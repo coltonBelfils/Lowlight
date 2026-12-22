@@ -1,0 +1,82 @@
+package sema_test
+
+import "testing"
+
+const pointerDecls = `
+@unsafe_guarantee(Pointer)
+define P[T] scoped struct [_at: ptr[T]]
+bind P[T].target = fn(self) ptr[T]: self._at
+bind P[T].id = fn(self) string: "pointer"
+
+define Node struct [name: string, id: int, kids: [int], next?: ?P[Node]]
+bind Node.eat = fn(own self) string: self.name.copy()
+bind Node.id_of = fn(self) int: self.id
+bind Node.bump = fn(&self): { self.id += 1 }
+
+bind take = fn(n: own Node): {}
+bind take_int = fn(n: own int): {}
+bind on_node = fn(n: Node) int: n.id
+bind on_str = fn(n: string) int: n.len()
+bind change = fn(n: &Node): { n.id += 1 }
+bind swap_ptr = fn(p: &P[Node], q: P[Node]): {}
+bind elem[T: Copyable] = fn(xs: [T]) T: xs[0].copy()
+bind on_ptr = fn(p: P[Node]) int: p.id
+bind node = fn() Node: Node[name: "a", id: 1, kids: [1], next?: none]
+`
+
+// The uses of a pointer type (section 3.1 of design/references.md).
+func TestPointerTypes(t *testing.T) {
+	const r = `let a = node(); let r = unsafe P[Node][_at: addr_of(a)]; let i = unsafe P[int][_at: addr_of(a.id)]; `
+	for _, c := range []struct{ name, body, want string }{
+		{"fields and methods", r + `r.id = 2; r.kids.push(3); r.bump(); let n: int = r.id_of(); println("$n ${r.name} ${r.kids[0]}")`, ""},
+		{"through a bind", r + `bind b = r; b.id = 2; b.bump()`, ""},
+		{"own method first", r + `let s: string = r.id(); let n: int = (*r).id; println("$s $n")`, ""},
+		{"star", r + `*i = 3; *i += 1; let n: int = *i; println("$n $i")`, ""},
+		{"arguments", r + `let _ = on_node(r); change(&r); let _ = on_ptr(r); swap_ptr(&r, r)`, ""},
+		{"inferred element", `let xs = [1, 2]; let p = unsafe P[[int]][_at: addr_of(xs)]; let n: int = elem(p); println("$n")`, ""},
+		{"printed", r + `println(i); println("$i")`, ""},
+		{"optional chain", r + `r.next? = r; let n = r.next?.id ?? 0; r.next?.bump(); let m = r.next?.id_of() ?? 0; println("$n $m")`, ""},
+
+		{"own argument", r + `take(own r)`, "a P[Node] doesn't own what it points at"},
+		{"own plain argument", r + `take_int(i)`, "write `*r` for the value that a pointer `r` points at"},
+		{"own self method", r + `let _ = r.eat()`, "cannot call consuming `own self` method \"eat\" through P[Node]"},
+		{"move out by star", r + `let whole = *r; println(whole.name)`, "cannot move a value of type Node out of a P[Node], which doesn't own it"},
+		{"move out a field", r + `let s = own r.name; println(s)`, "cannot move Resource field \"name\""},
+		{"wrong type", r + `let _ = on_str(r)`, "argument 1 expects `string`, but this is `P[Node]`"},
+		{"declared type", r + `let n: int = i; println("$n")`, "write `*r` for the value"},
+		{"operands", r + `let _ = i + 1`, "write `*r` for the value"},
+		{"comparison", r + `let _ = i == 1`, "write `*r` for the value"},
+		{"unknown field", r + `let _ = r.nothing`, "struct Node has no field \"nothing\""},
+		{"raw pointers stay unsafe", `let n = 1; let p = unsafe addr_of(n); let _ = *p`, "requires `unsafe`"},
+		{"outlives its value", r + `let keep = r; { let b = node(); keep = unsafe P[Node][_at: addr_of(b)] }; println(keep.name)`, ""}, // made in unsafe code
+		{"by-field rule", r + `for(k in r.kids): { r.kids.push(k) }`, "r"},
+		{"by-field rule on a copy", r + `let q = r; for(k in r.kids): { q.kids.push(k) }`, "Node.kids"},
+		{"by-field rule on another field", r + `let q = r; for(k in r.kids): { q.id = k }`, ""},
+	} {
+		runPropCase(t, c.name, pointerDecls, c.body, c.want)
+	}
+}
+
+func TestPointerDeclarations(t *testing.T) {
+	const claim = "@unsafe_guarantee(Pointer)\n"
+	const st = "define Q[T] scoped struct [_at: ptr[T]]\n"
+	for _, c := range []struct{ name, decls, want string }{
+		{"no guarantee", st + "bind Q[T].target = fn(self) ptr[T]: self._at\nbind use = fn(q: Q[Node]) int: q.kids.len()\n", "has no field \"kids\""},
+		{"no target", claim + st, "`target: fn(self) ptr[T]`"},
+		{"wrong target", claim + st + "bind Q[T].target = fn(self) int: 1\n", "`target: fn(self) ptr[T]`"},
+		{"changing target", claim + st + "bind Q[T].target = fn(&self) ptr[T]: self._at\n", "`target: fn(self) ptr[T]`"},
+		{"not generic", claim + "define Q struct [_at: ptr[int]]\nbind Q.target = fn(self) ptr[int]: self._at\nbind use = fn(q: Q) int: *q + 1\n", ""},
+		{"not generic, no target", claim + "define Q struct [_at: ptr[int]]\n", "`target: fn(self) ptr[T]`"},
+		{"condition", "@unsafe_guarantee(Pointer when T: Plain)\n" + st, "`Pointer` can't have a `when` condition"},
+	} {
+		runPropCase(t, c.name, pointerDecls+c.decls, "", c.want)
+	}
+}
+
+// Ref[T] is an ordinary std type; only the compiler may call its `target`.
+func TestRefTargetIsPrivate(t *testing.T) {
+	runPropCase(t, "target of Ref", "bind f = fn(r: Ref[int]) ptr[int]: r.target()\n", "", "`target` can only be called by the compiler")
+	runPropCase(t, "raw field of Ref", "bind f = fn(r: Ref[int]) ptr[int]: r._at\n", "", "_at")
+	runPropCase(t, "not Sendable", "bind f = fn(r: Ref[int]): send(r)\n", "", "is not Sendable")
+	runPropCase(t, "map key and set", "bind f = fn(r: Ref[int]) int: { let s = #[r]; let m = #[r: 1]; s.len() + m.len() }\n", "", "")
+}

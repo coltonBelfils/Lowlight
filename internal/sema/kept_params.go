@@ -421,9 +421,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 		if o, ok := t.(*types.Optional); ok {
 			t = o.Elem
 		}
-		if r, ok := t.(*types.Ref); ok {
-			t = r.Elem
-		}
+		t = fc.a.followed(t)
 		slot.ifc, _ = t.(*types.Interface)
 		if slot.ifc == nil {
 			return

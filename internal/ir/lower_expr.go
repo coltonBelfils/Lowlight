@@ -536,6 +536,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 	if fl.bm != nil && fl.bm.ComptimeVals[e] != nil {
 		return false
 	}
+	if inf.Pointer != nil && !inf.Pointer.Opt {
+		return false
+	}
 	if inf.BorrowAsView {
 		// Note: `SliceExpr` and `StringLit` with `BorrowAsView == true` have `cap = 0` (no heap alloc).
 		switch e.(type) {
@@ -598,6 +601,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 }
 
 func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
+	if p := fl.info(e).Pointer; p != nil && !p.Opt {
+		return !p.Raw
+	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
 		inf := fl.info(v)
@@ -698,6 +704,9 @@ func (fl *funcLowerer) ensureVecCoWPtr(colTy types.Type, colPtr Expr) Expr {
 
 func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 	inf := fl.info(e)
+	if fl.follows(e) {
+		return fl.followedAddr(e)
+	}
 	switch v := e.(type) {
 	case *ast.UnsafeExpr:
 		return fl.lowerLValueAddrMode(v.Expr, mutable)
@@ -1045,6 +1054,12 @@ func (fl *funcLowerer) checkedIndexExpr(idxExpr, lenExpr Expr, file string, line
 
 func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bool) Expr {
 	inf := fl.info(e)
+	if p := inf.Pointer; p != nil && !p.Opt {
+		if p.Raw {
+			return fl.followedAddr(e)
+		}
+		return &ExprDeref{Ptr: fl.followedAddr(e), Typ: inf.Type}
+	}
 	if fl.bm != nil {
 		if cv, ok := fl.bm.ComptimeVals[e]; ok && cv != nil {
 			if _, isCe := e.(*ast.ComptimeExpr); !isCe {
@@ -1444,7 +1459,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 			}
 		}
 	}
-	if condBorrowsTemp {
+	if condBorrowsTemp || ie.CondKind != ast.IfCondBool && fl.goesThroughPointer(ie.Cond) {
 		finishCondTemps = fl.keepStmtTempsAlive()
 	} else {
 		fl.flushStmtTemps()

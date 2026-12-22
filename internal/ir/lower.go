@@ -317,8 +317,9 @@ type funcLowerer struct {
 
 	locals        []*Local
 	symLocals     map[*sema.Symbol]*Local
-	captureFields map[*sema.Symbol]Expr // inside lambda: outer Symbol -> `_ll_env-><field>`
-	exprOverrides map[ast.Expr]Expr     // temporary receiver overrides (e.g. `match` MethodPattern scrutinee)
+	captureFields map[*sema.Symbol]Expr       // inside lambda: outer Symbol -> `_ll_env-><field>`
+	exprOverrides map[ast.Expr]Expr           // temporary receiver overrides (e.g. `match` MethodPattern scrutinee)
+	ownInfos      map[ast.Expr]*sema.ExprInfo // pointers being lowered as themselves (followedAddr)
 	scopes        []*mirScope
 	stmtTemps     []*Local
 	emitStack     [][]Instr
@@ -780,6 +781,9 @@ func (fl *funcLowerer) emitDropsDownTo(stopIdx int) {
 func (fl *funcLowerer) info(e ast.Expr) *sema.ExprInfo {
 	if e == nil {
 		return &sema.ExprInfo{Type: types.TypeVoid}
+	}
+	if inf, ok := fl.ownInfos[e]; ok {
+		return inf
 	}
 	if fl.bm != nil {
 		if inf, ok := fl.bm.ExprInfos[e]; ok && inf != nil {
@@ -1356,7 +1360,7 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
 				return true
 			}
-			if baseIsPtr {
+			if baseIsPtr || fl.follows(fl.unwrapASTWrappers(mBase)) {
 				return false
 			}
 			cur = mBase
@@ -1382,7 +1386,7 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
 				return true
 			}
-			if baseIsPtr {
+			if baseIsPtr || fl.follows(fl.unwrapASTWrappers(cInf.MethodRecv)) {
 				return false
 			}
 			cur = cInf.MethodRecv

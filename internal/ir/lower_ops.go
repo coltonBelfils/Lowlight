@@ -861,6 +861,9 @@ func (fl *funcLowerer) lowerLoopDriver(
 				fl.assignLocal(ptrTmp, fl.lowerLValueAddr(condOrIter))
 			}
 			colPtrExpr = NewLocalExpr(ptrTmp)
+			if fl.goesThroughPointer(condOrIter) {
+				finishColTemps = fl.keepStmtTempsAlive()
+			}
 		} else if fl.isTempProjection(condOrIter) {
 			// A field of a temporary (`make_holder().xs`): borrow it in place and keep the
 			// temporary alive for the loop instead of owning (and double-freeing) its bits.
@@ -1217,6 +1220,7 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 			fl.assignLocal(ptrSlot, fl.lowerLValueAddrMode(s, scrutNeedsMut[i]))
 			info.scrutPtrExpr = NewLocalExpr(ptrSlot)
 			info.scrutValExpr = &ExprDeref{Ptr: info.scrutPtrExpr, Typ: sTy}
+			scrutBorrowsTemp = scrutBorrowsTemp || fl.goesThroughPointer(s)
 		} else if !fl.info(s).WrapOptional && fl.isAddressable(s) && fl.involvesPackedStruct(s) {
 			// Stage `@packed` lvalue into an aligned non-owned slot to avoid taking `&packed->field` and avoid double-drop.
 			stageSlot := fl.allocSlot("_ll_pscrut", sTy)
@@ -2187,15 +2191,6 @@ func (fl *funcLowerer) lowerChainRootPtrMode(root ast.Expr, mutable bool) (Expr,
 	return NewLocalExpr(pSlot), rootTy
 }
 
-func (fl *funcLowerer) derefIfArenaRef(ptr Expr, ty types.Type) (Expr, types.Type) {
-	if rf, isRef := ty.(*types.Ref); isRef {
-		refSlot := fl.allocSlot("_ll_oc_ref", rf)
-		fl.assignLocal(refSlot, &ExprDeref{Ptr: ptr, Typ: rf})
-		return NewLocalExpr(refSlot), rf.Elem
-	}
-	return ptr, ty
-}
-
 func (fl *funcLowerer) memberFieldExpr(basePtr Expr, baseTy types.Type, step *ast.MemberExpr) (Expr, types.Type, bool) {
 	sInf := fl.info(step)
 	mName := fl.resolvedMemberName(step)
@@ -2252,7 +2247,7 @@ func (fl *funcLowerer) emitMemberChainStep(
 		fl.tc.visit(opt)
 		fl.pushInstrBuf()
 		basePtr := optUnwrapPtrExpr(curPtr, opt)
-		basePtr, innerTy := fl.derefIfArenaRef(basePtr, opt.Elem)
+		basePtr, innerTy := fl.followPayload(fl.resolvedMemberBase(step), basePtr, opt.Elem)
 		fieldExpr, fieldTy, _ := fl.memberFieldExpr(basePtr, innerTy, step)
 		if idx == len(steps)-1 && onTerminalMember != nil {
 			onTerminalMember(fieldExpr, fieldTy)
@@ -2265,7 +2260,7 @@ func (fl *funcLowerer) emitMemberChainStep(
 		fl.emit(&InstrIf{Cond: optHasValuePtrExpr(curPtr, opt), Then: thenBuf})
 		return
 	}
-	basePtr, innerTy := fl.derefIfArenaRef(curPtr, curTy)
+	basePtr, innerTy := fl.followPayload(fl.resolvedMemberBase(step), curPtr, curTy)
 	fieldExpr, fieldTy, _ := fl.memberFieldExpr(basePtr, innerTy, step)
 	if idx == len(steps)-1 && onTerminalMember != nil {
 		onTerminalMember(fieldExpr, fieldTy)
@@ -2312,16 +2307,7 @@ func (fl *funcLowerer) lowerOptChainBorrowMode(recv ast.Expr, optRecv *types.Opt
 	fl.tc.visit(optRecv)
 	rootPtr, rootTy := fl.lowerChainRootPtrMode(root, mutable)
 	emitUnwrapped := func(ptr Expr, elemTy types.Type) {
-		if rf, isRef := elemTy.(*types.Ref); isRef {
-			castPtr := &ExprCast{
-				Val:  &ExprDeref{Ptr: ptr, Typ: rf},
-				From: rf,
-				To:   &types.Ptr{Elem: rf.Elem},
-			}
-			onElem(castPtr, rf.Elem)
-			return
-		}
-		onElem(ptr, elemTy)
+		onElem(fl.followPayload(recv, ptr, elemTy))
 	}
 	fl.emitMemberChainStep(steps, 0, rootPtr, rootTy, func(endPtr Expr, endTy types.Type) {
 		if endOpt, isOpt := endTy.(*types.Optional); isOpt {

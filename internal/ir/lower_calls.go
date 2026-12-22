@@ -210,14 +210,7 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 				optPtr := NewLocalExpr(optPtrSlot)
 
 				fl.pushInstrBuf()
-				var unwrappedPtr Expr = optUnwrapPtrExpr(optPtr, optRecv)
-				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-					unwrappedPtr = &ExprCast{
-						Val:  &ExprDeref{Ptr: unwrappedPtr, Typ: rf},
-						From: rf,
-						To:   &types.Ptr{Elem: rf.Elem},
-					}
-				}
+				unwrappedPtr, _ := fl.followPayload(inf.MethodRecv, optUnwrapPtrExpr(optPtr, optRecv), optRecv.Elem)
 				emitCallWithUnwrapped(unwrappedPtr)
 				thenBuf := fl.popInstrBuf()
 
@@ -228,10 +221,7 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 				fl.assignLocal(recvTmp, recvOptVal)
 
 				fl.pushInstrBuf()
-				var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
-				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-					unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
-				}
+				unwrapped, _ := fl.payloadVal(inf.MethodRecv, recvTmp, optRecv)
 				emitCallWithUnwrapped(unwrapped)
 				thenBuf := fl.popInstrBuf()
 
@@ -478,6 +468,8 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 		elemTy := optRecv.Elem
 		if rf, isRef := elemTy.(*types.Ref); isRef {
 			elemTy = rf.Elem
+		} else if p := fl.info(inf.MethodRecv).Pointer; p != nil {
+			elemTy = p.Elem()
 		}
 		ifc := elemTy.(*types.Interface)
 		fl.tc.visit(optRecv)
@@ -526,14 +518,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 				optPtr := NewLocalExpr(optPtrSlot)
 
 				fl.pushInstrBuf()
-				var unwrappedPtr Expr = optUnwrapPtrExpr(optPtr, optRecv)
-				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-					unwrappedPtr = &ExprCast{
-						Val:  &ExprDeref{Ptr: unwrappedPtr, Typ: rf},
-						From: rf,
-						To:   &types.Ptr{Elem: rf.Elem},
-					}
-				}
+				unwrappedPtr, _ := fl.followPayload(inf.MethodRecv, optUnwrapPtrExpr(optPtr, optRecv), optRecv.Elem)
 				emitIfaceCallWithVal(&ExprDeref{Ptr: unwrappedPtr, Typ: ifc})
 				thenBuf := fl.popInstrBuf()
 				fl.emit(&InstrIf{Cond: optHasValuePtrExpr(optPtr, optRecv), Then: thenBuf})
@@ -542,10 +527,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 				fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
 
 				fl.pushInstrBuf()
-				var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
-				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-					unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
-				}
+				unwrapped, _ := fl.payloadVal(inf.MethodRecv, recvTmp, optRecv)
 				emitIfaceCallWithVal(unwrapped)
 				thenBuf := fl.popInstrBuf()
 				fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
@@ -970,12 +952,7 @@ func (fl *funcLowerer) lowerBuiltinMethodCall(call *ast.CallExpr, inf *sema.Expr
 			fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
 
 			fl.pushInstrBuf()
-			innerTy := optRecv.Elem
-			unwrapped := optUnwrapValExpr(recvTmp, optRecv)
-			if rf, isRef := innerTy.(*types.Ref); isRef {
-				innerTy = rf.Elem
-				unwrapped = &ExprDeref{Ptr: unwrapped, Typ: innerTy}
-			}
+			unwrapped, innerTy := fl.payloadVal(inf.MethodRecv, recvTmp, optRecv)
 			emitBuiltinWithUnwrapped(innerTy, unwrapped)
 			thenBuf := fl.popInstrBuf()
 

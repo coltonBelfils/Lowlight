@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -159,21 +160,21 @@ func propClaims(attrs []ast.Attribute, tps []ast.TypeParam) []types.PropClaim {
 }
 
 // parsePropClaim parses one `@unsafe_guarantee` argument, `P` or `P when T: A + B`. The result's
-// Prop is 0 for `Lockable`, which is an interface.
+// Prop is 0 for `Lockable` and `Pointer`, which are interfaces.
 func parsePropClaim(arg string, tps []ast.TypeParam) (types.PropClaim, string) {
 	name, cond, hasCond := strings.Cut(arg, " when ")
 	if name == "Plain" {
 		return types.PropClaim{}, "`@unsafe_guarantee(Plain)` is not allowed: the compiler must know how to copy and destroy every value"
 	}
-	if name == "Lockable" {
+	if name == "Lockable" || name == "Pointer" {
 		if hasCond {
-			return types.PropClaim{}, "`Lockable` can't have a `when` condition"
+			return types.PropClaim{}, fmt.Sprintf("`%s` can't have a `when` condition", name)
 		}
 		return types.PropClaim{}, ""
 	}
 	c := types.PropClaim{Prop: types.PropNamed(name), Cond: hasCond}
 	if c.Prop == 0 {
-		return c, fmt.Sprintf("`@unsafe_guarantee` accepts `Sendable`, `Shareable`, and `Lockable`, not %q", name)
+		return c, fmt.Sprintf("`@unsafe_guarantee` accepts `Sendable`, `Shareable`, `Lockable`, and `Pointer`, not %q", name)
 	}
 	if !hasCond {
 		return c, ""
@@ -244,6 +245,8 @@ func (a *Analyzer) checkDeclGuarantees(attrs []ast.Attribute, tps []ast.TypePara
 			if at.Name == "unsafe_guarantee" {
 				if _, err := parsePropClaim(arg, tps); err != "" {
 					a.Rep.Errorf(at.Span, "%s", err)
+				} else if arg == "Pointer" {
+					a.checkPointerDecl(at, typeWith(typeVars(tps, 0)))
 				}
 				continue
 			}
@@ -253,12 +256,8 @@ func (a *Analyzer) checkDeclGuarantees(attrs []ast.Attribute, tps []ast.TypePara
 				continue
 			}
 			// A generic type promises the property for type arguments that have it.
-			vars := make([]types.Type, len(tps))
-			symbolic := true
-			for i, tp := range tps {
-				vars[i] = &types.TypeParamVar{Name: tp.Name, PropPlain: p == types.PropPlain, Props: p &^ types.PropPlain}
-				symbolic = symbolic && !tp.IsConst
-			}
+			vars := typeVars(tps, p)
+			symbolic := !slices.ContainsFunc(tps, func(tp ast.TypeParam) bool { return tp.IsConst })
 			if !symbolic {
 				a.Rep.Errorf(at.Span, "`@guarantee` is not supported on a type with `const` parameters")
 				continue
@@ -272,6 +271,15 @@ func (a *Analyzer) checkDeclGuarantees(attrs []ast.Attribute, tps []ast.TypePara
 			}
 		}
 	}
+}
+
+// typeVars returns a type variable with property p for each type parameter.
+func typeVars(tps []ast.TypeParam, p types.Prop) []types.Type {
+	vars := make([]types.Type, len(tps))
+	for i, tp := range tps {
+		vars[i] = &types.TypeParamVar{Name: tp.Name, PropPlain: p == types.PropPlain, Props: p &^ types.PropPlain}
+	}
+	return vars
 }
 
 // checkTopVarShareable reports a top-level constant that other threads couldn't safely read (§21.3).

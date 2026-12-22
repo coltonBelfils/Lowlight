@@ -255,7 +255,7 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 		if call := lentCall(v.Value); call != nil && w.lends(call) {
 			if p, ok := w.basePlace(w.info(call).MethodRecv); ok && p.base != baseOwned {
 				h := w.hold(p, v.Span, fmt.Sprintf("%q", v.Name))
-				if _, isRef := pointee(sym.Type); !isRef {
+				if _, isRef := w.a.pointee(sym.Type); !isRef {
 					p = p.step("*", sym.Type)
 					p.from = append(p.from[:len(p.from):len(p.from)], h)
 					w.names[sym] = p
@@ -698,12 +698,12 @@ func (w *fieldWalker) arg(e ast.Expr, p types.FuncParam) fieldArg {
 	}
 	var ok bool
 	// A reference passed as a reference is copied; passed as what it points at, it borrows that.
-	if _, isRef := pointee(t); isRef {
-		if _, wantsRef := pointee(p.Type); wantsRef && p.Mode == types.ModeRead {
+	if _, isRef := w.a.pointee(t); isRef {
+		if _, wantsRef := w.a.pointee(p.Type); wantsRef && p.Mode == types.ModeRead {
 			return arg
 		}
 	}
-	if _, wantsRef := pointee(p.Type); wantsRef {
+	if _, wantsRef := w.a.pointee(p.Type); wantsRef {
 		arg.place, ok = w.place(inner)
 	} else {
 		arg.place, ok = w.basePlaceFor(inner, p.Type)
@@ -798,7 +798,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 			if o, ok := t.(*types.Optional); ok {
 				t = o.Elem
 			}
-			if el, ok := pointee(t); ok {
+			if el, ok := w.a.pointee(t); ok {
 				t = el
 			}
 			if ifc, ok := t.(*types.Interface); ok {

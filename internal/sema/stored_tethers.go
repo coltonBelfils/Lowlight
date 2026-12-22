@@ -85,7 +85,7 @@ func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 		default:
 			return false
 		}
-		if _, isRef := fc.a.infoFor(e).Type.(*types.Ref); isRef {
+		if _, isRef := fc.a.infoFor(e).Type.(*types.Ref); isRef || fc.a.infoFor(e).through() {
 			return false
 		}
 	}

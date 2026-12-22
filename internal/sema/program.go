@@ -357,6 +357,9 @@ type ExprInfo struct {
 	// index expression of a user-defined or interface-typed container.
 	IndexAssignCall *ast.CallExpr
 
+	// Pointer is set when the expression's value is a pointer used for the value it points at.
+	Pointer *PointerUse
+
 	// OpMethod is the method an overloadable operator calls: `add` for `a + b` (on the binary
 	// expression), and `add_assign` or `add` for `a += b` (on the assignment target).
 	OpMethod *FuncInstance
@@ -595,6 +598,7 @@ type CheckedProgram struct {
 	GenIfaceKeyIndexable *GenericInterfaceTemplate
 	GenIfaceContainable  *GenericInterfaceTemplate
 	GenIfaceLockable     *GenericInterfaceTemplate
+	GenIfacePointer      *GenericInterfaceTemplate
 	GenIfaceSharedLock   *GenericInterfaceTemplate
 	GenIfaceWaitable     *GenericInterfaceTemplate
 	GenStructList        *GenericStructTemplate
@@ -730,6 +734,7 @@ type Analyzer struct {
 	atEnd         []func()
 
 	// The by-field rule (field_rule.go).
+	pointers       map[types.Type]*PointerType // by type; nil for a type with a wrong `target`
 	fieldFacts     map[*FuncInstance]*fieldFacts
 	litFacts       map[litKey]*fieldFacts
 	closureFacts   []*fieldFacts

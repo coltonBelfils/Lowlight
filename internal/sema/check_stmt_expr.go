@@ -1605,6 +1605,20 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 	}
 
 	switch v := inner.(type) {
+	case *ast.UnaryExpr:
+		if use := fc.a.infoFor(unwrapExprWrappers(v.Operand)).Pointer; v.Op == token.Star && use != nil && use.Raw {
+			d := diag.Diagnostic{
+				Severity: diag.Error,
+				Span:     expr.GetSpan(),
+				Full:     expr.GetSpan(),
+				Message:  fmt.Sprintf("cannot move a value of type %s out of a %s, which doesn't own it", ty, use.Own),
+			}
+			if fc.a.supportsCopy(ty) {
+				d.Hint = "write `r.copy()` instead of `*r` to copy the value"
+			}
+			fc.a.Rep.Report(d)
+		}
+
 	case *ast.IdentExpr:
 		sym := fc.a.infoFor(v).Sym
 		if sym == nil {
@@ -1716,6 +1730,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 					uBase := types.UnwrapDistinct(baseSym.Type)
 					_, isPtr := uBase.(*types.Ptr)
 					_, isRef := uBase.(*types.Ref)
+					isRef = isRef || fc.a.infoFor(baseExpr).through()
 					if !isPtr && !isRef && !typeHasCustomDrop(baseSym.Type) {
 						if fc.checkPartialMoveFrom(baseSym, inner, expr) {
 							fc.moves[baseSym] = MoveMoved
@@ -1735,6 +1750,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 					uBase := types.UnwrapDistinct(baseTy)
 					_, isPtr := uBase.(*types.Ptr)
 					_, isRef := uBase.(*types.Ref)
+					isRef = isRef || fc.a.infoFor(baseExpr).through()
 					_, isLval, _, _ := fc.analyzePlace(baseExpr)
 					if !isPtr && !isRef && !typeHasCustomDrop(baseTy) && !isLval {
 						if !baseTy.IsPlain() {
@@ -1777,6 +1793,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				uBase := types.UnwrapDistinct(baseTy)
 				_, isPtr := uBase.(*types.Ptr)
 				_, isRef := uBase.(*types.Ref)
+				isRef = isRef || fc.a.infoFor(baseExpr).through()
 				if !isPtr && !isRef && baseTy != nil && !typeHasCustomDrop(baseTy) {
 					_ = isEnumPayload
 					if id, isId := baseExpr.(*ast.IdentExpr); isId {
@@ -2033,6 +2050,10 @@ func (fc *funcChecker) ensureDataMutForMutablePlace(e ast.Expr) {
 }
 
 func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMut bool, immutReason string) {
+	if fc.a.infoFor(e).through() {
+		// What a pointer points at can be changed, also when the pointer itself can't.
+		return fc.rootSymbolOfExpr(e), true, true, ""
+	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
 		sym := fc.lookupVar(v.Name)
@@ -2224,7 +2245,7 @@ func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
 	if d == 0 {
 		return 0
 	}
-	if inf := fc.a.infoFor(e); inf != nil && inf.Type != nil && inf.Type != types.TypeInvalid && !typeIsTypeParam(inf.Type) && !typeMayHoldArenaRef(inf.Type) {
+	if t := fc.a.infoFor(e).OwnType(); t != nil && t != types.TypeInvalid && !typeIsTypeParam(t) && !typeMayHoldArenaRef(t) {
 		return 0
 	}
 	return d
@@ -2480,6 +2501,9 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 	}
 	printable := expected.Equals(types.TypeString) && fc.a.Prog != nil && fc.a.Prog.IfacePrintable != nil && fc.a.ImplementsInterface(got, fc.a.Prog.IfacePrintable)
 	hint, fix := mismatchHint(expected, got, fc.a.ImplementsInterface, printable)
+	if h := fc.a.pointerHint(got, expected); h != "" {
+		hint, fix = h, ""
+	}
 	fc.a.Rep.Report(diag.Diagnostic{
 		Severity: diag.Error,
 		Span:     span,
@@ -3256,6 +3280,9 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 	// Special shorthand: `map[key] = value` (Spec §5.7: shorthand for `map.insert(own k, own v)`)!
 	if idx, isIdx := s.Target.(*ast.IndexExpr); isIdx && s.Op == token.Assign && s.FallbackUnwind == nil {
 		baseTy := fc.checkExpr(idx.Base, true)
+		if _, builtin := baseTy.(*types.Ref); !builtin {
+			baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
+		}
 		if mapTy, isMap := types.CollView(baseTy).(*types.Map); isMap {
 			fc.a.requireCollMethod(baseTy, "insert", idx.Span)
 			if s.MutMark {
@@ -3550,6 +3577,7 @@ func (fc *funcChecker) packedMemberInfo(e ast.Expr) (string, types.Type, bool) {
 				uBase = types.UnwrapDistinct(r.Elem)
 				baseIsPtrOrRef = true
 			}
+			baseIsPtrOrRef = baseIsPtrOrRef || fc.a.infoFor(bExpr).through()
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
 				insidePacked = true
 			}
@@ -3581,6 +3609,7 @@ func (fc *funcChecker) packedMemberInfo(e ast.Expr) (string, types.Type, bool) {
 				uBase = types.UnwrapDistinct(r.Elem)
 				baseIsPtrOrRef = true
 			}
+			baseIsPtrOrRef = baseIsPtrOrRef || fc.a.infoFor(rExpr).through()
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
 				insidePacked = true
 			}
@@ -4174,6 +4203,7 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 		return types.TypeInvalid
 	}
 	inf := fc.a.infoFor(e)
+	inf.Pointer = nil
 
 	if m := variantShorthandOf(e); m != nil && !fc.variantShorthandResolves(m, e, expected) {
 		inf.Type = types.TypeInvalid
@@ -4216,7 +4246,7 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 
 	case *ast.InterpStringExpr:
 		for _, sub := range v.Exprs {
-			subTy := fc.checkExpr(sub, true)
+			subTy := fc.throughPrinted(sub, fc.checkExpr(sub, true))
 			if subTy != types.TypeInvalid && !fc.a.supportsToString(subTy) {
 				if _, isOpt := subTy.(*types.Optional); isOpt {
 					fc.a.Rep.ErrorWithHint(
@@ -4493,10 +4523,15 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 		return sub
 
 	case token.Star:
+		sub := fc.checkExpr(u.Operand, true)
+		if p := fc.a.pointerType(sub); p != nil {
+			fc.follow(u.Operand, []*PointerType{p}, true)
+			inf.Type = p.Elem
+			return p.Elem
+		}
 		if fc.unsafeDepth == 0 {
 			fc.a.Rep.Errorf(u.Span, "raw pointer dereference `*p` requires `unsafe`")
 		}
-		sub := fc.checkExpr(u.Operand, true)
 		pt, ok := sub.(*types.Ptr)
 		if !ok {
 			if sub != types.TypeInvalid {
@@ -4659,7 +4694,7 @@ func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) t
 							fmt.Sprintf("numbers never convert implicitly; convert one side, e.g. `%s(...)`", lty.String()),
 						)
 					} else {
-						fc.a.Rep.Errorf(b.Span, "cannot compare mismatched types %s and %s", lty.String(), rty.String())
+						fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), fc.a.pointerOperandHint(lty, rty))
 					}
 				}
 			}
@@ -4700,7 +4735,7 @@ func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) t
 						fmt.Sprintf("numbers never convert implicitly; convert one side, e.g. `%s(...)`", lty.String()),
 					)
 				} else {
-					fc.a.Rep.Errorf(b.Span, "cannot compare mismatched types %s and %s", lty.String(), rty.String())
+					fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), fc.a.pointerOperandHint(lty, rty))
 				}
 			} else if !fc.a.supportsCmp(lty) {
 				fc.a.Rep.Errorf(b.Span, "ordering operator `%s` is not defined on %s (type does not implement Comparable)", b.Op.String(), lty.String())
@@ -4752,6 +4787,11 @@ func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) t
 		return types.TypeInvalid
 	}
 	if !lty.Equals(rty) {
+		if h := fc.a.pointerOperandHint(lty, rty); h != "" {
+			fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("mismatched operand types %s and %s for `%s`", lty, rty, b.Op), h)
+			inf.Type = lty
+			return lty
+		}
 		fc.a.Rep.Errorf(b.Span, "mismatched operand types %s and %s for `%s` (use explicit conversion like `%s(...)`)",
 			lty.String(), rty.String(), b.Op.String(), lty.String())
 		inf.Type = lty
@@ -5331,6 +5371,9 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		innerTy = refTy.Elem
 		inf.DerefStructPtr = true
 	}
+	innerTy = fc.through(mBase, innerTy, func(t types.Type) bool {
+		return fc.hasOwnField(t, m.Member) || m.MemberHasOpt && fc.hasOwnField(t, strings.TrimSuffix(m.Member, "?"))
+	})
 
 	wrapOptMeta := func(resTy types.Type) types.Type {
 		if isOptBase {
@@ -5466,9 +5509,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 	}
 
 	// Deref `ref[Vec]` if indexing through arena ref
-	if r, ok := baseTy.(*types.Ref); ok {
-		baseTy = r.Elem
-	}
+	baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
 
 	switch v := types.CollView(baseTy).(type) {
 	case *types.Vector:
@@ -5687,9 +5728,7 @@ func (fc *funcChecker) checkSliceExpr(sl *ast.SliceExpr) types.Type {
 		}
 	})
 
-	if rf, ok := baseTy.(*types.Ref); ok {
-		baseTy = rf.Elem
-	}
+	baseTy = fc.through(sl.Base, baseTy, nil)
 
 	switch v := baseTy.(type) {
 	case *types.Primitive:
@@ -7504,6 +7543,7 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 
 	case ast.ForIter:
 		colTy := fc.checkExpr(h.condOrIter, true)
+		colTy = fc.throughMark(h.condOrIter, colTy)
 		lockedCol = fc.rootSymbolOfExpr(h.condOrIter)
 		if (h.var1Mut || h.var2Mut) && colTy != types.TypeInvalid {
 			if !fc.rejectView(h.condOrIter, "mutably iterate over") {
@@ -9034,6 +9074,9 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	var scrutLocked []*Symbol
 	for i, s := range me.Scrutinees {
 		st := fc.checkExpr(s, true)
+		if at := fc.throughMark(s, st); at != st {
+			st, isRefScrut[i] = at, true
+		}
 		scrutRoots[i] = fc.rootSymbolOfExpr(s)
 		scrutArenaDepths[i] = fc.arenaDepthOfExpr(s)
 		if u, isOwn := s.(*ast.UnaryExpr); isOwn && u.Op == token.KwOwn {

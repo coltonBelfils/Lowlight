@@ -35,6 +35,7 @@ func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span di
 	inf.TargetFunc = fi
 	if fi != nil {
 		fc.checkLockHookUse(fi, span)
+		fc.checkTargetUse(fi, span)
 		fc.checkStdInLockCond(fi, span)
 		fc.checkMutViewElem(fi, span)
 		if fi.Mod != nil && fc.mod != nil {
@@ -122,9 +123,7 @@ func (fc *funcChecker) checkFuncConstAndComptimeAccess(fi *FuncInstance, span di
 }
 
 func (fc *funcChecker) isBracketIndexableType(base types.Type, span diag.Span) bool {
-	if r, ok := base.(*types.Ref); ok {
-		base = r.Elem
-	}
+	base = fc.a.followed(base)
 	switch v := types.CollView(base).(type) {
 	case *types.Vector, *types.StackArray, *types.Map, *types.Ptr:
 		return true
@@ -801,8 +800,12 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			}
 		}
 	}
+	through := ""
 	if isArenaRef {
-		actualRecvTy = viaRef.Elem
+		through, actualRecvTy = viaRef.String(), viaRef.Elem
+	}
+	if at := fc.through(mBase, actualRecvTy, fc.methodIsOwn(mem.Member, len(call.Args))); at != actualRecvTy {
+		through, actualRecvTy, isArenaRef = actualRecvTy.String(), at, true
 	}
 
 	if !inMatchPattern {
@@ -989,7 +992,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 					aty := fc.checkExpr(probe, true)
 					fc.probing--
 					fc.moves = savedMoves
-					matchTypeExprForInference(decl.Params[i].Type, aty, tpNames, inferred)
+					fc.a.inferFromArg(decl.Params[i].Type, aty, tpNames, inferred)
 				}
 				if expected != nil && decl.Ret != nil {
 					matchTypeExprForInference(decl.Ret, expected, tpNames, inferred)
@@ -1049,7 +1052,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 				defer fc.holdWhole(mBase, mutRecvRoot)()
 			case types.ModeOwn:
 				if isArenaRef {
-					fc.a.Rep.Errorf(call.Span, "cannot call consuming `own self` method %q through %s", mem.Member, viaRef)
+					fc.a.Rep.Errorf(call.Span, "cannot call consuming `own self` method %q through %s", mem.Member, through)
 				} else {
 					fc.consumeValue(mBase, actualRecvTy, false)
 				}
@@ -1490,7 +1493,7 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 			aty := fc.checkExpr(probe, true)
 			fc.probing--
 			fc.moves = savedMoves
-			matchTypeExprForInference(fl.Params[i].Type, aty, tpNames, inferred)
+			fc.a.inferFromArg(fl.Params[i].Type, aty, tpNames, inferred)
 		}
 		if expected != nil && fl.Ret != nil {
 			matchTypeExprForInference(fl.Ret, expected, tpNames, inferred)
@@ -1767,7 +1770,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				continue
 			}
 			// Check the inner operand of `&operand`!
-			aty := fc.checkExpr(u.Operand, true)
+			aty := fc.throughArg(u.Operand, fc.checkExpr(u.Operand, true), param.Type)
 			fc.a.infoFor(arg).Type = aty
 			fc.checkKeepScoped(u.Operand, param.Type, fmt.Sprintf("passed to parameter %q", param.Name))
 			if aty != types.TypeInvalid && !aty.Equals(param.Type) {
@@ -2156,7 +2159,7 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool
 }
 
 func (fc *funcChecker) checkReadOnlyArg(arg ast.Expr, paramTy types.Type, argNum int) types.Type {
-	aty := fc.checkExprExpect(arg, paramTy, true)
+	aty := fc.throughArg(arg, fc.checkExprExpect(arg, paramTy, true), paramTy)
 	if aty == types.TypeInvalid || paramTy == types.TypeInvalid {
 		return aty
 	}
@@ -2925,7 +2928,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 			inf.Type = types.TypeVoid
 			return true, types.TypeVoid
 		}
-		aty := fc.checkExpr(call.Args[0], true)
+		aty := fc.throughPrinted(call.Args[0], fc.checkExpr(call.Args[0], true))
 		if aty.Equals(types.TypeString) {
 			fc.markViewIfApplicable(call.Args[0], types.TypeString)
 		} else if aty != types.TypeInvalid && !fc.a.supportsToString(aty) {
@@ -3122,7 +3125,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 			inf.Type = types.TypeInt
 			return true, types.TypeInt
 		}
-		aty := fc.checkExpr(call.Args[0], true)
+		aty := fc.throughMark(call.Args[0], fc.checkExpr(call.Args[0], true))
 		effTy := aty
 		if rf, isRef := effTy.(*types.Ref); isRef {
 			effTy = rf.Elem

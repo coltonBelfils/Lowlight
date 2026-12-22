@@ -35,40 +35,22 @@ type heldLock struct {
 
 // claimsLockable reports whether t, or what it refers to, is marked `@unsafe_guarantee(Lockable)`.
 func claimsLockable(t types.Type) bool {
-	var attrs []types.Attribute
-	switch v := types.Rep(t).(type) {
-	case *types.Ref:
-		return claimsLockable(v.Elem)
-	case *types.Struct:
-		attrs = v.Attributes
-	case *types.Enum:
-		attrs = v.Attributes
-	case *types.Distinct:
-		attrs = v.Attributes
+	if r, ok := t.(*types.Ref); ok {
+		t = r.Elem
 	}
-	for _, at := range attrs {
-		if at.Name != "unsafe_guarantee" {
-			continue
-		}
-		for _, arg := range at.Args {
-			if arg == "Lockable" {
-				return true
-			}
-		}
-	}
-	return false
+	return claims(t, "Lockable")
 }
 
 // isLockInterface reports whether ifc is an instance of `Lockable[T]`, `SharedLockable[T]`, or
 // `Waitable[T]`.
 func (a *Analyzer) isLockInterface(ifc *types.Interface) bool {
+	return a.isInstance(ifc, a.Prog.GenIfaceLockable) || a.isInstance(ifc, a.Prog.GenIfaceSharedLock) || a.isInstance(ifc, a.Prog.GenIfaceWaitable)
+}
+
+// isInstance reports whether ifc is an instance of the generic interface tmpl.
+func (a *Analyzer) isInstance(ifc *types.Interface, tmpl *GenericInterfaceTemplate) bool {
 	ifc = ifc.BaseIface()
-	for _, tmpl := range []*GenericInterfaceTemplate{a.Prog.GenIfaceLockable, a.Prog.GenIfaceSharedLock, a.Prog.GenIfaceWaitable} {
-		if tmpl != nil && a.Prog.TypeSpans[ifc] == tmpl.Decl.Span && strings.HasPrefix(ifc.Name, tmpl.Decl.Name+"[") {
-			return true
-		}
-	}
-	return false
+	return tmpl != nil && a.Prog.TypeSpans[ifc] == tmpl.Decl.Span && strings.HasPrefix(ifc.Name, tmpl.Decl.Name+"[")
 }
 
 func isLockHook(name string) bool {
@@ -228,7 +210,7 @@ func (fc *funcChecker) checkLockExpr(le *ast.LockExpr, expected types.Type, need
 
 	subjTy := fc.checkExpr(le.Subject, true)
 	fc.markViewIfApplicable(le.Subject, subjTy)
-	elem, acquire, release := fc.resolveLock(le, subjTy)
+	elem, acquire, release := fc.resolveLock(le, fc.a.followed(subjTy))
 	fc.a.checkOptionalIdentRule(le.Var, le.VarIsOpt, elem, le.VarSpan, "`lock` variable")
 	root, path := fc.placePath(le.Subject)
 	id := fc.a.allocTargetID()

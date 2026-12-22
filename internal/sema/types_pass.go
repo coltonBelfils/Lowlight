@@ -1466,8 +1466,10 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 					genSlot, genLang = &a.Prog.GenIfaceSharedLock, "shared_lockable"
 				case langItem == "waitable":
 					genSlot, genLang = &a.Prog.GenIfaceWaitable, "waitable"
+				case langItem == "pointer":
+					genSlot, genLang = &a.Prog.GenIfacePointer, "pointer"
 				case langItem != "":
-					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\", \"lockable\", \"shared_lockable\"", langItem)
+					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\", \"lockable\", \"shared_lockable\", \"waitable\", \"pointer\"", langItem)
 				}
 				if genSlot != nil && *genSlot != nil && (*genSlot).Decl != td {
 					a.Rep.Errorf(td.Span, "duplicate lang item @lang(%q) (already defined at %s)", genLang, (*genSlot).Decl.Span.String())
@@ -5141,7 +5143,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 			}
 		}
 	}
-	if a.isLockInterface(ifc) && !claimsLockable(concrete) {
+	if a.isLockInterface(ifc) && !claimsLockable(concrete) || a.isPointerInterface(ifc) && !claims(concrete, "Pointer") {
 		return false
 	}
 

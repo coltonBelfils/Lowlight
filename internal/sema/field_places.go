@@ -133,14 +133,6 @@ func (a *Analyzer) reaches(p, q fieldPlace) bool {
 	return a.holdsByValue(p.typ(), q.root())
 }
 
-// pointee returns what a reference type refers to.
-func pointee(t types.Type) (types.Type, bool) {
-	if r, ok := types.UnwrapDistinct(t).(*types.Ref); ok {
-		return r.Elem, true
-	}
-	return nil, false
-}
-
 // holdsByValue reports whether a value of type t can contain one of type u. What t only refers to
 // doesn't count. A raw pointer does: std's containers own what theirs point at.
 func (a *Analyzer) holdsByValue(t, u types.Type) bool {
@@ -162,7 +154,7 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 		if t == nil || seen[typeKey(t)] {
 			return false
 		}
-		if _, ok := pointee(t); ok {
+		if _, ok := a.pointee(t); ok {
 			return false
 		}
 		seen[typeKey(t)] = true
@@ -215,6 +207,9 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 // place returns the place e names; ok is false if e is a new value.
 func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 	inf := w.info(e)
+	if inf.through() {
+		return newPlace(baseRef, inf.Pointer.Elem()), true
+	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
 		return w.symPlace(inf.Sym, inf.Type)
@@ -227,7 +222,7 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 		case token.Amp, token.KwOwn:
 			return w.place(v.Operand)
 		case token.Star:
-			if t, ok := pointee(w.info(v.Operand).Type); ok {
+			if t, ok := w.a.pointee(w.info(v.Operand).Type); ok {
 				return newPlace(baseRef, t), true
 			}
 			return newPlace(baseOwned, inf.Type), true // through a raw pointer: up to the unsafe code
@@ -279,7 +274,7 @@ func (w *fieldWalker) basePlace(e ast.Expr) (fieldPlace, bool) {
 			p = p.step("?", t)
 		}
 	}
-	if el, isRef := pointee(t); isRef {
+	if el, isRef := w.a.pointee(t); isRef {
 		return newPlace(baseRef, el), true
 	}
 	return p, ok
