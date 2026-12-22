@@ -1,0 +1,1306 @@
+package sema
+
+import (
+	"fmt"
+	"sort"
+
+	"lowlight/internal/ast"
+	"lowlight/internal/diag"
+	"lowlight/internal/token"
+	"lowlight/internal/types"
+)
+
+// The by-field rule (§7.4): while a field is read through a reference, nothing may change that field
+// on any value of the type through a reference, also not in a called function.
+//
+// The borrow checker follows variables, so it doesn't see that two references point at one value. This
+// pass does it by field instead (field_places.go), once every body is checked:
+//
+//   - fieldWalker walks each function and closure once and notes, in evaluation order, the changes and
+//     the calls, each with what is being read at that moment.
+//   - summarize works out what each function changes and which of its closure parameters it calls while
+//     something is read. Functions can be recursive, so it repeats until nothing is new.
+//   - checkFacts compares each change with what is being read.
+//
+// A parameter may be what a reference points at. Two parameters can't be the same value, because the
+// call would give one place to both (checkCallArgs). A parameter against a reference of the same type
+// is checked in the function. Against a reference to a larger value, which may contain what the
+// parameter borrows, only the caller knows: that becomes one of the function's demands.
+
+// fieldHold is a place being read or borrowed for a while.
+type fieldHold struct {
+	place fieldPlace
+	span  diag.Span
+	what  string // what reads it, for messages: "this loop"
+}
+
+// fieldEvent is a change or a call, with what is held at that point.
+type fieldEvent struct {
+	span  diag.Span
+	seq   int
+	loops []int
+	holds []*fieldHold
+	// change is what an assignment, or a `&` borrow by code outside the program, changes.
+	change *fieldPlace
+	call   *fieldCall
+}
+
+type fieldCall struct {
+	name    string
+	targets func() []*fieldFacts
+	args    []fieldArg // the receiver comes first
+	// drops is the type of a value that is made here, and so also destroyed somewhere near.
+	drops types.Type
+	// closureParam is the parameter that is called, when a function calls its own closure parameter.
+	closureParam *Symbol
+}
+
+type fieldArg struct {
+	place  fieldPlace
+	held   bool // a borrow of place, not a copy or a new value
+	mut    bool
+	stored bool // through a `&self` method that needs the place, not what is in it
+	span   diag.Span
+	// closure is a closure or function the callee may call: its literal, or a parameter passed on.
+	closure      *fieldFacts
+	closureParam *Symbol
+	closureType  *types.Func
+}
+
+// paramUse is a use of a read-only parameter. Those are passed as copied bits, so what they point at
+// may be gone after a change.
+type paramUse struct {
+	place fieldPlace
+	seq   int
+	loops []int
+	span  diag.Span
+}
+
+// changeCause says where a function makes a change, for messages.
+type changeCause struct {
+	place fieldPlace
+	span  diag.Span
+	via   *fieldFacts // the called function that makes it
+}
+
+// demand says that param and other must not overlap, because the function changes one while it reads
+// the other.
+type demand struct {
+	param fieldPlace
+	other fieldPlace
+	span  diag.Span
+}
+
+// fieldFacts is what one function or closure does.
+type fieldFacts struct {
+	name   string
+	fi     *FuncInstance
+	lit    *LambdaInfo
+	syms   []*Symbol
+	sig    []types.FuncParam
+	unsafe bool // it uses `unsafe`, so what it does to its parameters isn't known in detail
+	events []fieldEvent
+	uses   []paramUse
+
+	changes map[string]*changeCause          // through references, or in what a closure captured
+	params  map[string]*changeCause          // in `&` parameters
+	reads   map[*Symbol]map[string]fieldHold // held while calling a closure parameter
+	demands map[string]demand
+}
+
+func (f *fieldFacts) paramIndex(sym *Symbol) int {
+	for i, s := range f.syms {
+		if s == sym {
+			return i
+		}
+	}
+	return -1
+}
+
+type fieldWalker struct {
+	a      *Analyzer
+	bm     *BodyMaps
+	facts  *fieldFacts
+	names  map[*Symbol]fieldPlace      // variables that stand for a place: `if ... as`, loops
+	params map[*Symbol]types.FuncParam // of this function and the closures' around it
+	holds  []*fieldHold
+	loops  []int
+	seq    *int
+	lits   map[*Symbol]*fieldFacts // variables holding a known closure
+}
+
+func (w *fieldWalker) info(e ast.Expr) *ExprInfo {
+	if inf := w.bm.ExprInfos[e]; inf != nil {
+		return inf
+	}
+	return &ExprInfo{Type: types.TypeInvalid}
+}
+
+// checkFieldRule runs the rule over the whole program.
+func (a *Analyzer) checkFieldRule() {
+	a.fieldFacts = map[*FuncInstance]*fieldFacts{}
+	var all []*fieldFacts
+	for _, fi := range a.Prog.Funcs {
+		if fi.Body != nil && fi.BodyMaps != nil && fi.Checked {
+			all = append(all, a.walkFunc(fi)...)
+			if fi.IsDrop && fi.RecvType != nil {
+				a.dropMethods = append(a.dropMethods, fi)
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, f := range all {
+			if a.summarize(f) {
+				changed = true
+			}
+		}
+	}
+	start := a.Rep.Len()
+	for _, f := range all {
+		a.checkFacts(f)
+	}
+	a.Rep.DropRepeatsSince(start)
+}
+
+// walkFunc returns the facts of fi and of the closures in it.
+func (a *Analyzer) walkFunc(fi *FuncInstance) []*fieldFacts {
+	prev := a.curBM
+	a.curBM = fi.BodyMaps
+	defer func() { a.curBM = prev }()
+	f := &fieldFacts{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params}
+	f.init()
+	a.fieldFacts[fi] = f
+	n := len(a.closureFacts)
+	seq := 0
+	w := &fieldWalker{a: a, bm: fi.BodyMaps, facts: f, names: map[*Symbol]fieldPlace{},
+		params: map[*Symbol]types.FuncParam{}, lits: map[*Symbol]*fieldFacts{}, seq: &seq}
+	w.addParams(f)
+	w.expr(fi.Body)
+	return append([]*fieldFacts{f}, a.closureFacts[n:]...)
+}
+
+func (f *fieldFacts) init() {
+	f.changes, f.params = map[string]*changeCause{}, map[string]*changeCause{}
+	f.reads, f.demands = map[*Symbol]map[string]fieldHold{}, map[string]demand{}
+}
+
+func (w *fieldWalker) addParams(f *fieldFacts) {
+	for i, s := range f.syms {
+		if s != nil && i < len(f.sig) {
+			w.params[s] = f.sig[i]
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Walking a body
+// ----------------------------------------------------------------------------
+
+func (w *fieldWalker) hold(p fieldPlace, span diag.Span, what string) *fieldHold {
+	h := &fieldHold{place: p, span: span, what: what}
+	w.holds = append(w.holds[:len(w.holds):len(w.holds)], h)
+	return h
+}
+
+func (w *fieldWalker) event(e fieldEvent) {
+	*w.seq++
+	e.seq, e.loops, e.holds = *w.seq, w.loops, w.holds
+	w.facts.events = append(w.facts.events, e)
+}
+
+func (w *fieldWalker) change(p fieldPlace, span diag.Span) {
+	if p.base != baseOwned {
+		w.event(fieldEvent{span: span, change: &p})
+	}
+}
+
+func (w *fieldWalker) inLoop(fn func()) {
+	*w.seq++
+	prev := w.loops
+	w.loops = append(prev[:len(prev):len(prev)], *w.seq)
+	fn()
+	w.loops = prev
+}
+
+// scoped runs fn and then forgets what it started to hold.
+func (w *fieldWalker) scoped(fn func()) {
+	n := len(w.holds)
+	fn()
+	w.holds = w.holds[:n]
+}
+
+func (w *fieldWalker) stmt(s ast.Stmt) {
+	switch v := s.(type) {
+	case *ast.ExprStmt:
+		w.expr(v.Expr)
+	case *ast.UnwindStmt:
+		w.expr(v.Value)
+	case *ast.VarStmt:
+		w.expr(v.Value)
+		if v.FallbackUnwind != nil {
+			w.stmt(v.FallbackUnwind)
+		}
+		sym := w.bm.VarSymbols[v]
+		if sym == nil || v.Value == nil {
+			return
+		}
+		if !isPlain(sym.Type) {
+			w.event(fieldEvent{span: v.Span, call: &fieldCall{name: "this", drops: sym.Type}})
+		}
+		if lit, ok := stripOwn(v.Value).(*ast.FuncLit); ok {
+			w.lits[sym] = w.a.litFacts[litKey{w.bm, lit}]
+		}
+		// A result borrowed from a place keeps it borrowed until the block ends.
+		if call := lentCall(v.Value); call != nil && w.lends(call) {
+			if p, ok := w.basePlace(w.info(call).MethodRecv); ok && p.base != baseOwned {
+				h := w.hold(p, v.Span, fmt.Sprintf("%q", v.Name))
+				if _, isRef := pointee(sym.Type); !isRef {
+					p = p.step("*", sym.Type)
+					p.from = append(p.from[:len(p.from):len(p.from)], h)
+					w.names[sym] = p
+				}
+			}
+		}
+	case *ast.AssignStmt:
+		w.assign(v)
+	}
+}
+
+// lentCall returns the call whose result e is, through `??`, `unsafe` and results.
+func lentCall(e ast.Expr) *ast.CallExpr {
+	switch v := unwrapExprWrappers(e).(type) {
+	case *ast.CallExpr:
+		return v
+	case *ast.BinaryExpr:
+		if v.Op == token.QuestQuest {
+			return lentCall(v.Left)
+		}
+	}
+	return nil
+}
+
+func (w *fieldWalker) assign(v *ast.AssignStmt) {
+	targets := v.UnpackTargets
+	if !v.IsUnpack {
+		targets = []ast.Expr{v.Target}
+	}
+	inf := w.info(v.Target)
+	compound := !v.IsUnpack && v.Op != token.Assign
+	n := len(w.holds)
+	if compound {
+		// The old value is read before the right side runs.
+		if p, ok := w.place(v.Target); ok && p.base != baseOwned && !isPlain(p.typ()) {
+			w.hold(p, v.Target.GetSpan(), "this assignment")
+		}
+	}
+	w.expr(v.Value)
+	w.holds = w.holds[:n]
+	for _, t := range targets {
+		w.placeParts(t)
+		if p, ok := w.place(t); ok {
+			w.change(p, t.GetSpan())
+		} else if ie, isIndex := unwrapExprWrappers(t).(*ast.IndexExpr); isIndex {
+			if call := w.info(ie).IndexAssignCall; call != nil {
+				w.call(call)
+			}
+		}
+	}
+	if inf.OpMethod != nil {
+		w.opCall(inf.OpMethod, v.Span, v.Target, v.Value)
+	}
+	if v.FallbackUnwind != nil {
+		w.stmt(v.FallbackUnwind)
+	}
+}
+
+func (w *fieldWalker) opCall(fi *FuncInstance, span diag.Span, operands ...ast.Expr) {
+	c := &fieldCall{name: fi.Name, targets: w.a.factsOf(fi)}
+	for i, e := range operands {
+		if i < len(fi.Sig.Params) {
+			c.args = append(c.args, w.arg(e, fi.Sig.Params[i]))
+		}
+	}
+	w.event(fieldEvent{span: span, call: c})
+}
+
+// use notes that what e names is read.
+func (w *fieldWalker) use(e ast.Expr) {
+	p, ok := w.place(e)
+	if !ok || p.base != baseParam || w.params[p.param].Mode != types.ModeRead || isPlain(p.typ()) || isPlain(p.root()) {
+		return
+	}
+	*w.seq++
+	u := paramUse{place: p, seq: *w.seq, loops: w.loops, span: e.GetSpan()}
+	if w.facts.paramIndex(p.param) < 0 {
+		u.seq = 1 << 60 // captured by a closure, which may run later
+	}
+	w.facts.uses = append(w.facts.uses, u)
+}
+
+// placeParts walks the expressions inside the place e, such as indexes and calls it starts from.
+func (w *fieldWalker) placeParts(e ast.Expr) {
+	switch v := e.(type) {
+	case nil, *ast.IdentExpr:
+	case *ast.UnsafeExpr:
+		w.facts.unsafe = true
+		w.placeParts(v.Expr)
+	case *ast.UnaryExpr:
+		w.placeParts(v.Operand)
+	case *ast.MemberExpr:
+		w.placeParts(w.a.resolvedMemberBase(v))
+	case *ast.IndexExpr:
+		if c := w.info(v).IndexCall; c != nil {
+			w.expr(v)
+			return
+		}
+		w.placeParts(v.Base)
+		// The list is read again after the index, but not what it may itself be in.
+		w.scoped(func() {
+			if p, ok := w.basePlace(v.Base); ok && p.base != baseOwned {
+				if p, part := p.upToUnstable(); part {
+					w.hold(p, v.Base.GetSpan(), "this expression")
+				}
+			}
+			w.expr(v.Index)
+		})
+	case *ast.SliceExpr:
+		w.placeParts(v.Base)
+		w.scoped(func() {
+			w.holdPlace(v.Base, "this expression")
+			w.expr(v.Low)
+			w.expr(v.High)
+		})
+	default:
+		w.expr(e)
+	}
+}
+
+// holdPlace holds what e names if using it means pointing into it.
+func (w *fieldWalker) holdPlace(e ast.Expr, what string) *fieldHold {
+	if e == nil {
+		return nil
+	}
+	p, ok := w.basePlace(e)
+	if !ok || p.base == baseOwned || isPlain(p.typ()) {
+		return nil
+	}
+	return w.hold(p, e.GetSpan(), what)
+}
+
+func isPlain(t types.Type) bool {
+	return t == nil || t == types.TypeInvalid || t == types.TypeVoid || t == types.TypeNever || t.IsPlain()
+}
+
+func (w *fieldWalker) expr(e ast.Expr) {
+	switch v := e.(type) {
+	case nil:
+	case *ast.IdentExpr:
+		w.use(v)
+	case *ast.MemberExpr, *ast.SliceExpr:
+		w.use(v)
+		w.placeParts(v)
+	case *ast.IndexExpr:
+		if c := w.info(v).IndexCall; c != nil {
+			w.call(c)
+			return
+		}
+		w.use(v)
+		w.placeParts(v)
+	case *ast.UnsafeExpr:
+		w.facts.unsafe = true
+		w.expr(v.Expr)
+	case *ast.ComptimeExpr:
+		if w.bm.ComptimeVals[v] == nil {
+			w.expr(v.Expr)
+		}
+	case *ast.UnaryExpr:
+		w.expr(v.Operand)
+	case *ast.BinaryExpr:
+		w.expr(v.Left)
+		w.scoped(func() {
+			w.holdPlace(v.Left, "this expression")
+			w.expr(v.Right)
+		})
+		if fi := w.info(v).OpMethod; fi != nil {
+			w.opCall(fi, v.Span, v.Left, v.Right)
+		}
+	case *ast.InterpStringExpr:
+		w.scoped(func() { w.inOrder(v.Exprs, "this string") })
+	case *ast.VecLit:
+		w.inOrder(v.Elems, "")
+	case *ast.ArrayLit:
+		w.inOrder(v.Elems, "")
+	case *ast.SetLit:
+		w.inOrder(v.Elems, "")
+	case *ast.TupleLit:
+		w.inOrder(v.Elems, "")
+	case *ast.MapLit:
+		for _, en := range v.Entries {
+			w.expr(en.Key)
+			w.expr(en.Value)
+		}
+	case *ast.StructLit:
+		for _, f := range v.Fields {
+			w.expr(f.Value)
+		}
+	case *ast.RangeExpr:
+		w.expr(v.Low)
+		w.expr(v.High)
+	case *ast.CallExpr:
+		w.call(v)
+	case *ast.FuncLit:
+		w.closure(v)
+	case *ast.BlockExpr:
+		if v.Unsafe {
+			w.facts.unsafe = true
+		}
+		w.scoped(func() {
+			for _, s := range v.Stmts {
+				w.stmt(s)
+			}
+			w.expr(v.Tail)
+		})
+	case *ast.StmtBodyExpr:
+		w.scoped(func() { w.stmt(v.Stmt) })
+	case *ast.IfExpr:
+		w.ifExpr(v)
+	case *ast.MatchExpr:
+		w.match(v)
+	case *ast.LockExpr:
+		w.lock(v)
+	case *ast.ForExpr:
+		if u := w.bm.ComptimeForUnrolls[v]; u != nil {
+			for _, it := range u.Iters {
+				w.expr(it.Body)
+			}
+			return
+		}
+		w.loop(v.Kind, v.CondOrIter, v.RangeEnd, w.bm.ForSymbols[v], v.Var1Mut || v.Var2Mut, v.Body, v.Else)
+	case *ast.WhileExpr:
+		w.loop(v.Kind, v.CondOrIter, v.RangeEnd, w.bm.WhileSymbols[v], v.Var1Mut || v.Var2Mut, v.Body, v.Else)
+	}
+}
+
+func (w *fieldWalker) inOrder(es []ast.Expr, what string) {
+	for _, e := range es {
+		w.expr(e)
+		if what != "" {
+			w.holdPlace(e, what)
+		}
+	}
+}
+
+// bind makes sym stand for the place p, reached through h. A plain value is copied out, so its
+// variable stands for itself.
+func (w *fieldWalker) bind(sym *Symbol, p fieldPlace, h *fieldHold, mut bool) {
+	if sym == nil || !mut && isPlain(sym.Type) {
+		return
+	}
+	if h != nil {
+		p.from = append(p.from[:len(p.from):len(p.from)], h)
+	}
+	w.names[sym] = p.step("*", sym.Type)
+}
+
+func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, mut bool, body, els ast.Expr) {
+	w.scoped(func() {
+		if kind == ast.ForCond {
+			w.inLoop(func() { w.expr(iter); w.expr(body) })
+			return
+		}
+		w.expr(iter)
+		w.expr(end)
+		if kind == ast.ForIter {
+			if p, ok := w.basePlace(iter); ok && p.base != baseOwned {
+				h := w.hold(p, iter.GetSpan(), "this loop")
+				for _, s := range syms {
+					w.bind(s, p, h, mut)
+				}
+			}
+		}
+		w.inLoop(func() { w.expr(body) })
+	})
+	w.expr(els)
+}
+
+func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
+	if v.IsComptime {
+		if b, ok := w.bm.ComptimeIfBranch[v]; ok {
+			switch b {
+			case 0:
+				w.expr(v.Then)
+			case 1, 2:
+				w.expr(v.Else)
+			}
+			return
+		}
+	}
+	w.expr(v.Cond)
+	w.scoped(func() {
+		if v.CondKind != ast.IfCondBool {
+			var p fieldPlace
+			var ok bool
+			span := v.BindSpan
+			if v.Cond != nil {
+				p, ok = w.place(v.Cond)
+				span = v.Cond.GetSpan()
+			} else if orig := w.bm.IfOriginSyms[v]; orig != nil {
+				p, ok = w.symPlace(orig, orig.Type)
+			}
+			if sym := w.bm.IfUnwrapSyms[v]; ok && sym != nil && p.base != baseOwned && (v.MutUnwrap || !isPlain(sym.Type)) {
+				w.bind(sym, p, w.hold(p, span, "this `if`"), v.MutUnwrap)
+			}
+		}
+		w.expr(v.Then)
+	})
+	w.expr(v.Else)
+}
+
+func (w *fieldWalker) match(v *ast.MatchExpr) {
+	arms := v.Arms
+	if m, ok := w.bm.MatchArms[v]; ok {
+		arms = m
+	}
+	for _, s := range v.Scrutinees {
+		w.expr(s)
+	}
+	chosen, comptime := w.bm.ComptimeMatchArm[v]
+	for i, arm := range arms {
+		if comptime && i != chosen {
+			continue
+		}
+		w.scoped(func() {
+			for _, c := range arm.Cases {
+				for j, pat := range c.Patterns {
+					var s ast.Expr
+					if j < len(v.Scrutinees) {
+						s = v.Scrutinees[j]
+					}
+					w.pattern(pat, s)
+				}
+			}
+			w.expr(arm.Body)
+		})
+	}
+}
+
+func (w *fieldWalker) pattern(pat ast.Pattern, subject ast.Expr) {
+	switch p := pat.(type) {
+	case *ast.ExprPattern:
+		w.expr(p.Expr)
+	case *ast.ContainsPattern:
+		w.expr(p.Container)
+	case *ast.MethodPattern:
+		if vp := w.bm.BareVariantPatterns[p]; vp != nil {
+			w.pattern(vp, subject)
+		} else if mi := w.bm.MethodPatterns[p]; mi != nil {
+			w.call(mi.Call)
+		}
+	case *ast.VariantPattern:
+		if subject == nil {
+			return
+		}
+		place, ok := w.basePlace(subject)
+		if !ok || place.base == baseOwned {
+			return
+		}
+		for i, sym := range w.bm.PatternSyms[p] {
+			mut := i < len(p.Bindings) && p.Bindings[i].Mode == ast.PatternBindMut
+			if sym != nil && (mut || !isPlain(sym.Type)) {
+				w.bind(sym, place, w.hold(place, subject.GetSpan(), "this `match`"), mut)
+			}
+		}
+	}
+}
+
+func (w *fieldWalker) lock(v *ast.LockExpr) {
+	w.expr(v.Subject)
+	w.scoped(func() {
+		if p, ok := w.basePlace(v.Subject); ok && p.base != baseOwned {
+			w.hold(p, v.Subject.GetSpan(), "this `lock`")
+		}
+		w.expr(v.When)
+		w.expr(v.Timeout)
+		w.expr(v.Body)
+	})
+}
+
+// litKey names a closure in one instance of the function around it.
+type litKey struct {
+	bm  *BodyMaps
+	lit *ast.FuncLit
+}
+
+func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
+	if f := w.a.litFacts[litKey{w.bm, v}]; f != nil {
+		return f
+	}
+	li := w.info(v).Lambda
+	if li == nil {
+		return nil
+	}
+	f := &fieldFacts{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params}
+	f.init()
+	if w.a.litFacts == nil {
+		w.a.litFacts = map[litKey]*fieldFacts{}
+	}
+	w.a.litFacts[litKey{w.bm, v}] = f
+	w.a.closureFacts = append(w.a.closureFacts, f)
+	inner := *w
+	if li.BodyMaps != nil {
+		inner.bm = li.BodyMaps
+	}
+	// The closure runs later, when what is held here may be free again. What its caller holds while
+	// it runs is checked at the call.
+	seq := 0
+	inner.facts, inner.holds, inner.loops, inner.seq = f, nil, nil, &seq
+	inner.addParams(f)
+	prev := w.a.curBM
+	w.a.curBM = inner.bm
+	inner.expr(v.Body)
+	w.a.curBM = prev
+	// It reads its captures whenever it runs.
+	for _, u := range f.uses {
+		if u.seq == 1<<60 {
+			w.facts.uses = append(w.facts.uses, u)
+		}
+	}
+	return f
+}
+
+// lends reports whether the result of call borrows its receiver.
+func (w *fieldWalker) lends(call *ast.CallExpr) bool {
+	inf := w.info(call)
+	if inf.MethodRecv == nil {
+		return false
+	}
+	switch {
+	case inf.CallKind == CallInterfaceMethod && inf.InterfaceMeth != nil:
+		return inf.InterfaceMeth.ScopedRet
+	case inf.TargetFunc != nil && inf.TargetFunc.Sig != nil:
+		return inf.TargetFunc.Sig.ScopedRet
+	}
+	return false
+}
+
+// arg describes an argument e for a parameter p.
+func (w *fieldWalker) arg(e ast.Expr, p types.FuncParam) fieldArg {
+	arg := fieldArg{span: e.GetSpan(), mut: p.Mode == types.ModeMut && !p.Pin}
+	inner := stripArg(e)
+	t := w.info(inner).Type
+	if ft, ok := types.Rep(p.Type).(*types.Func); ok {
+		arg.closureType = ft
+		arg.closure, arg.closureParam = w.closureOf(inner)
+	}
+	if p.Mode == types.ModeOwn {
+		return arg
+	}
+	var ok bool
+	// A reference passed as a reference is copied; passed as what it points at, it borrows that.
+	if _, isRef := pointee(t); isRef {
+		if _, wantsRef := pointee(p.Type); wantsRef && p.Mode == types.ModeRead {
+			return arg
+		}
+	}
+	if _, wantsRef := pointee(p.Type); wantsRef {
+		arg.place, ok = w.place(inner)
+	} else {
+		arg.place, ok = w.basePlaceFor(inner, p.Type)
+	}
+	arg.held = ok && arg.place.base != baseOwned && (p.Mode == types.ModeMut || !isPlain(p.Type) || typeIsTypeParam(p.Type))
+	return arg
+}
+
+// basePlaceFor is basePlace, but keeps an optional whole when the parameter takes an optional.
+func (w *fieldWalker) basePlaceFor(e ast.Expr, want types.Type) (fieldPlace, bool) {
+	if _, wantsOpt := want.(*types.Optional); wantsOpt {
+		return w.place(e)
+	}
+	return w.basePlace(e)
+}
+
+func (w *fieldWalker) closureOf(e ast.Expr) (*fieldFacts, *Symbol) {
+	switch v := e.(type) {
+	case *ast.FuncLit:
+		return w.closure(v), nil
+	case *ast.IdentExpr, *ast.MemberExpr:
+		sym := w.info(v).Sym
+		if sym == nil {
+			return nil, nil
+		}
+		if sym.FuncInst != nil {
+			return w.a.fieldFacts[sym.FuncInst], nil
+		}
+		if f := w.lits[sym]; f != nil {
+			return f, nil
+		}
+		if _, ok := w.params[sym]; ok {
+			return nil, sym
+		}
+	}
+	return nil, nil
+}
+
+func (a *Analyzer) factsOf(fi *FuncInstance) func() []*fieldFacts {
+	return func() []*fieldFacts {
+		if f := a.fieldFacts[fi]; f != nil {
+			return []*fieldFacts{f}
+		}
+		return nil
+	}
+}
+
+// closuresLike returns every closure and function value in the program of type sig, for a call of one
+// that can't be followed.
+func (a *Analyzer) closuresLike(sig *types.Func) []*fieldFacts {
+	k := closureKey(sig)
+	if fs, ok := a.closuresByType[k]; ok {
+		return fs
+	}
+	var out []*fieldFacts
+	for _, f := range a.closureFacts {
+		if closureKey(f.lit.Sig) == k {
+			out = append(out, f)
+		}
+	}
+	if a.closuresByType == nil {
+		a.closuresByType = map[string][]*fieldFacts{}
+	}
+	a.closuresByType[k] = out
+	return out
+}
+
+func closureKey(f *types.Func) string {
+	k := ""
+	for _, p := range f.Params {
+		k += fmt.Sprintf("%d%s,", p.Mode, typeKey(p.Type))
+	}
+	return k + ")" + typeKey(f.Ret)
+}
+
+func (w *fieldWalker) call(v *ast.CallExpr) {
+	inf := w.info(v)
+	callee := w.a.resolvedCallee(v)
+	c := &fieldCall{name: "this call", drops: inf.Type}
+	var params []types.FuncParam
+	known := true
+	switch inf.CallKind {
+	case CallDirectFunc:
+		if inf.TargetFunc != nil {
+			c.name, c.targets, params = inf.TargetFunc.Name, w.a.factsOf(inf.TargetFunc), inf.TargetFunc.Sig.Params
+		}
+	case CallInterfaceMethod:
+		if m := inf.InterfaceMeth; m != nil {
+			c.name = m.Name
+			params = append([]types.FuncParam{{Mode: m.RecvMode, Pin: m.RecvPin, Type: types.TypeInvalid}}, m.Params...)
+			t := w.info(inf.MethodRecv).Type
+			if o, ok := t.(*types.Optional); ok {
+				t = o.Elem
+			}
+			if el, ok := pointee(t); ok {
+				t = el
+			}
+			if ifc, ok := t.(*types.Interface); ok {
+				params[0].Type = ifc
+				a, name := w.a, m.Name
+				c.targets = func() (out []*fieldFacts) {
+					for _, vt := range a.behind(ifc) {
+						for _, fi := range vt.Methods {
+							if fi != nil && fi.IsMethod && baseName(fi.Name) == name {
+								out = append(out, a.factsOf(fi)()...)
+							}
+						}
+					}
+					return out
+				}
+			}
+		}
+	case CallClosureValue:
+		w.expr(callee)
+		sig, _ := types.Rep(w.info(callee).Type).(*types.Func)
+		if sig == nil {
+			break
+		}
+		params = sig.Params
+		f, param := w.closureOf(stripArg(callee))
+		a := w.a
+		switch {
+		case f != nil:
+			c.targets = func() []*fieldFacts { return []*fieldFacts{f} }
+		case param != nil:
+			c.closureParam = param
+		default:
+			c.targets = func() []*fieldFacts { return a.closuresLike(sig) }
+		}
+	default:
+		known = false
+	}
+
+	// The arguments are evaluated in order; what an earlier one borrows stays borrowed.
+	n := len(w.holds)
+	each := func(e ast.Expr, p types.FuncParam) {
+		if _, isLit := stripArg(e).(*ast.FuncLit); isLit {
+			w.closure(stripArg(e).(*ast.FuncLit))
+		} else if p.Mode == types.ModeMut {
+			w.placeParts(stripArg(e))
+		} else {
+			w.expr(e)
+		}
+		arg := w.arg(e, p)
+		c.args = append(c.args, arg)
+		if !arg.held {
+			return
+		}
+		held := arg.place
+		if arg.mut {
+			var part bool
+			if held, part = held.upToUnstable(); !part {
+				return
+			}
+		}
+		w.hold(held, arg.span, "this call")
+	}
+	off := 0
+	if recv := inf.MethodRecv; recv != nil {
+		p := types.FuncParam{Mode: inf.MethodRecvMode, Type: w.info(recv).Type}
+		if known && len(params) > 0 {
+			p, off = params[0], 1
+		}
+		each(recv, p)
+	} else if mem, ok := callee.(*ast.MemberExpr); ok && !known && w.info(mem.Base).Type != types.TypeInvalid && w.info(mem).Sym == nil {
+		each(mem.Base, types.FuncParam{Mode: inf.MethodRecvMode, Type: w.info(mem.Base).Type})
+	}
+	for i, e := range v.Args {
+		p := types.FuncParam{Type: w.info(stripArg(e)).Type}
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp {
+			p.Mode = types.ModeMut
+		} else if ok && u.Op == token.KwOwn || inf.CallKind == CallEnumVariant {
+			p.Mode = types.ModeOwn
+		}
+		if known && i+off < len(params) {
+			p = params[i+off]
+		}
+		each(e, p)
+	}
+	w.holds = w.holds[:n]
+	w.event(fieldEvent{span: v.Span, call: c})
+}
+
+// ----------------------------------------------------------------------------
+// What functions change
+// ----------------------------------------------------------------------------
+
+// effect is a change an event makes, in terms of the function the event is in.
+type effect struct {
+	place fieldPlace
+	cause *changeCause
+	arg   int  // the argument it is made through, or -1
+	lit   bool // made by a closure given to the called function
+}
+
+func isWhole(p fieldPlace) bool { return len(p.steps) == 0 }
+
+// effects returns the changes ev makes.
+func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
+	var out []effect
+	add := func(e effect) {
+		if e.place.base == baseOwned {
+			return
+		}
+		out = append(out, e)
+	}
+	if ev.change != nil {
+		add(effect{place: *ev.change, cause: &changeCause{place: *ev.change, span: ev.span}, arg: -1})
+	}
+	c := ev.call
+	if c == nil {
+		return a.addDrops(out, ev.span)
+	}
+	whole := func() {
+		for i, arg := range c.args {
+			if arg.mut {
+				add(effect{place: arg.place, cause: &changeCause{place: arg.place, span: ev.span}, arg: i})
+			}
+		}
+	}
+	var targets []*fieldFacts
+	if c.targets != nil {
+		targets = c.targets()
+	}
+	if len(targets) == 0 {
+		whole()
+	}
+	out = a.dropEffects(out, c.drops, ev.span)
+	for _, t := range targets {
+		for _, k := range sortedKeys(t.changes) {
+			ch := t.changes[k]
+			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: t}, arg: -1})
+		}
+		for _, k := range sortedKeys(t.params) {
+			ch := t.params[k]
+			if i := t.paramIndex(ch.place.param); i >= 0 && i < len(c.args) {
+				p := c.args[i].place
+				if len(p.typs) == 0 {
+					continue
+				}
+				add(effect{place: p.after(ch.place), cause: &changeCause{place: ch.place, span: ch.span, via: t}, arg: i})
+			}
+		}
+	}
+	for _, arg := range c.args {
+		if arg.closure == nil {
+			continue
+		}
+		for _, k := range sortedKeys(arg.closure.changes) {
+			ch := arg.closure.changes[k]
+			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: arg.closure}, arg: -1, lit: true})
+		}
+	}
+	return a.addDrops(out, ev.span)
+}
+
+// addDrops adds what destroying the changed values changes: `n.guards.clear()` runs their `drop`s.
+func (a *Analyzer) addDrops(es []effect, span diag.Span) []effect {
+	for _, e := range es {
+		es = a.dropEffects(es, e.place.typ(), span)
+	}
+	return es
+}
+
+// dropEffects adds what destroying a t changes through references.
+func (a *Analyzer) dropEffects(es []effect, t types.Type, span diag.Span) []effect {
+	if isPlain(t) {
+		return es
+	}
+	for _, f := range a.droppers(t) {
+		for _, k := range sortedKeys(f.changes) {
+			ch := f.changes[k]
+			es = append(es, effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: f}, arg: -1})
+		}
+	}
+	return es
+}
+
+// droppers returns the `drop` methods of t and of what it contains.
+func (a *Analyzer) droppers(t types.Type) []*fieldFacts {
+	k := typeKey(t)
+	if fs, ok := a.dropFacts[k]; ok {
+		return fs
+	}
+	if a.dropFacts == nil {
+		a.dropFacts = map[string][]*fieldFacts{}
+	}
+	a.dropFacts[k] = nil
+	var out []*fieldFacts
+	for _, fi := range a.dropMethods {
+		if sameType(fi.RecvType, t) || a.holdsByValue(t, fi.RecvType) {
+			out = append(out, a.fieldFacts[fi])
+		}
+	}
+	a.dropFacts[k] = out
+	return out
+}
+
+// summarize updates what f changes, reads and demands from what the functions it calls do. It
+// reports whether anything is new.
+func (a *Analyzer) summarize(f *fieldFacts) bool {
+	n := len(f.changes) + len(f.params) + len(f.demands)
+	for _, r := range f.reads {
+		n += len(r)
+	}
+	if f.unsafe {
+		for i, s := range f.syms {
+			if s != nil && i < len(f.sig) && f.sig[i].Mode == types.ModeMut && !f.sig[i].Pin {
+				p := newPlace(baseParam, s.Type)
+				p.param = s
+				f.params[p.key()] = &changeCause{place: p, span: s.Span}
+			}
+		}
+	}
+	for i := range f.events {
+		ev := &f.events[i]
+		for _, e := range a.effects(f, ev) {
+			set := f.changes
+			if e.place.base == baseParam && f.paramIndex(e.place.param) >= 0 {
+				set = f.params
+			}
+			if k := e.place.key(); set[k] == nil {
+				e.cause.place = e.place
+				e.cause.span = ev.span
+				e.cause.place.from = nil
+				set[k] = e.cause
+			}
+		}
+		a.summarizeClosureCalls(f, ev)
+	}
+	a.conflicts(f, func(conflict) {})
+	m := len(f.changes) + len(f.params) + len(f.demands)
+	for _, r := range f.reads {
+		m += len(r)
+	}
+	return m != n
+}
+
+// summarizeClosureCalls notes what f reads while ev runs one of f's own closure parameters.
+func (a *Analyzer) summarizeClosureCalls(f *fieldFacts, ev *fieldEvent) {
+	c := ev.call
+	if c == nil {
+		return
+	}
+	note := func(sym *Symbol, more []fieldHold) {
+		if f.paramIndex(sym) < 0 {
+			return
+		}
+		set := f.reads[sym]
+		if set == nil {
+			set = map[string]fieldHold{}
+			f.reads[sym] = set
+		}
+		put := func(h fieldHold) {
+			if h.place.base != baseOwned {
+				if _, ok := set[h.place.key()]; !ok {
+					h.place.from = nil
+					set[h.place.key()] = h
+				}
+			}
+		}
+		for _, h := range ev.holds {
+			put(*h)
+		}
+		for _, h := range more {
+			put(h)
+		}
+		for _, u := range f.uses {
+			if u.after(ev) {
+				put(fieldHold{place: u.place, span: u.span, what: f.name})
+			}
+		}
+		if f.unsafe {
+			for i, s := range f.syms {
+				if s != nil && s != sym && i < len(f.sig) && f.sig[i].Mode != types.ModeOwn && !isPlain(s.Type) {
+					p := newPlace(baseParam, s.Type)
+					p.param = s
+					put(fieldHold{place: p, span: s.Span, what: f.name})
+				}
+			}
+		}
+	}
+	if c.closureParam != nil {
+		note(c.closureParam, nil)
+	}
+	for i, arg := range c.args {
+		if arg.closureParam != nil {
+			note(arg.closureParam, a.readsDuring(c, i))
+		}
+	}
+}
+
+// readsDuring returns what the functions called by c read while they call argument i, in terms of
+// the caller.
+func (a *Analyzer) readsDuring(c *fieldCall, i int) []fieldHold {
+	var out []fieldHold
+	if c.targets == nil {
+		// Unknown code: it may read all it was given.
+		for j, arg := range c.args {
+			if j != i && arg.held {
+				out = append(out, fieldHold{place: arg.place, span: arg.span, what: c.name})
+			}
+		}
+		return out
+	}
+	for _, t := range c.targets() {
+		if i >= len(t.syms) {
+			continue
+		}
+		reads := t.reads[t.syms[i]]
+		for _, k := range sortedKeys(reads) {
+			h := reads[k]
+			if h.place.base == baseParam {
+				j := t.paramIndex(h.place.param)
+				if j >= 0 {
+					if j >= len(c.args) || len(c.args[j].place.typs) == 0 {
+						continue
+					}
+					h.place = c.args[j].place.after(h.place)
+				}
+			}
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// after reports whether u can run after ev.
+func (u *paramUse) after(ev *fieldEvent) bool {
+	if u.seq > ev.seq {
+		return true
+	}
+	for _, l := range u.loops {
+		for _, m := range ev.loops {
+			if l == m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ----------------------------------------------------------------------------
+// Comparing changes with what is read
+// ----------------------------------------------------------------------------
+
+// conflict is a change of something that is being read.
+type conflict struct {
+	span   diag.Span // where it goes wrong
+	held   fieldPlace
+	reader string // what reads or borrows held
+	at     diag.Span
+	change fieldPlace
+	cause  *changeCause
+	stale  bool // the reader is a read-only parameter that is used later
+}
+
+// clash compares two places that must not overlap. If only f's caller can tell, it adds a demand.
+func (a *Analyzer) clash(f *fieldFacts, p, q fieldPlace, span diag.Span) bool {
+	switch {
+	case p.base == baseOwned || q.base == baseOwned || len(p.typs) == 0 || len(q.typs) == 0:
+		return false
+	case p.base == baseRef && q.base == baseRef:
+		return a.placesOverlap(p, q)
+	case p.base == baseParam && q.base == baseParam:
+		return false // the caller gave them different places
+	}
+	if p.sameRoot(q) {
+		return true
+	}
+	if !a.placesOverlap(p, q) {
+		return false
+	}
+	if q.base == baseParam {
+		p, q = q, p
+	}
+	p.from, q.from = nil, nil
+	if k := p.key() + " " + q.key(); f.demands[k].param.typs == nil {
+		f.demands[k] = demand{param: p, other: q, span: span}
+	}
+	return false
+}
+
+func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
+	for i := range f.events {
+		ev := &f.events[i]
+		effects := a.effects(f, ev)
+		for _, e := range effects {
+			for _, h := range ev.holds {
+				if !reachedThrough(e.place, h) && a.clash(f, h.place, e.place, ev.span) {
+					found(conflict{span: ev.span, held: h.place, reader: h.what, at: h.span, change: e.place, cause: e.cause})
+				}
+			}
+			if e.place.base == baseRef && !isPlain(e.place.typ()) {
+				for j := range f.uses {
+					u := &f.uses[j]
+					if u.after(ev) && u.place.sameRoot(e.place) {
+						found(conflict{span: ev.span, held: u.place, reader: u.place.param.Name, at: u.span, change: e.place, cause: e.cause, stale: true})
+						break
+					}
+				}
+			}
+		}
+		if ev.call != nil {
+			a.callConflicts(f, ev, effects, found)
+		}
+	}
+}
+
+func reachedThrough(p fieldPlace, h *fieldHold) bool {
+	for _, x := range p.from {
+		if x == h {
+			return true
+		}
+	}
+	return false
+}
+
+// callConflicts compares the arguments of a call with each other and with what the call changes.
+func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect, found func(conflict)) {
+	c := ev.call
+	for i, arg := range c.args {
+		if !arg.held {
+			continue
+		}
+		for _, e := range effects {
+			// A whole value is checked in the called function, which knows what it reads of it.
+			if e.arg == i || e.arg < 0 && isWhole(arg.place) && sameType(arg.place.root(), e.place.root()) {
+				continue
+			}
+			if a.clash(f, arg.place, e.place, ev.span) {
+				found(conflict{span: arg.span, held: arg.place, reader: "this argument", at: ev.span, change: e.place, cause: e.cause})
+			}
+		}
+		for j := i + 1; j < len(c.args); j++ {
+			other := c.args[j]
+			if other.held && arg.mut && other.mut && a.clash(f, arg.place, other.place, ev.span) {
+				found(conflict{span: other.span, held: other.place, reader: "this call", at: ev.span, change: arg.place})
+			}
+		}
+	}
+	for i, arg := range c.args {
+		if arg.closure == nil {
+			continue
+		}
+		for _, h := range a.readsDuring(c, i) {
+			for _, k := range sortedKeys(arg.closure.changes) {
+				ch := arg.closure.changes[k]
+				if a.clash(f, h.place, ch.place, ev.span) {
+					found(conflict{span: arg.span, held: h.place, reader: c.name, at: h.span, change: ch.place, cause: ch})
+				}
+			}
+		}
+	}
+	if c.targets == nil {
+		return
+	}
+	for _, t := range c.targets() {
+		for _, k := range sortedKeys(t.demands) {
+			d := t.demands[k]
+			p := d.param
+			if i := t.paramIndex(p.param); i >= 0 {
+				if i >= len(c.args) || !c.args[i].held {
+					continue
+				}
+				p = c.args[i].place.after(p)
+			}
+			if a.clash(f, p, d.other, ev.span) {
+				found(conflict{span: ev.span, held: p, reader: t.name, at: d.span, change: d.other})
+			}
+		}
+	}
+}
+
+func (a *Analyzer) checkFacts(f *fieldFacts) {
+	a.conflicts(f, func(c conflict) {
+		msg := fmt.Sprintf("this changes `%s` while %s reads `%s`, which may be the same value", c.change, c.reader, c.held)
+		if c.stale {
+			msg = fmt.Sprintf("this changes `%s`, but %q may be the same value and is used afterwards", c.change, c.reader)
+		}
+		d := diag.Diagnostic{Severity: diag.Error, Span: c.span, Full: c.span, Message: msg,
+			Hint: "read it by index, `for(i in 0..xs.len())`, or work on a copy"}
+		if c.at != c.span && c.at.Start.File != "" {
+			d.Related = append(d.Related, diag.RelatedInfo{Span: c.at, Message: "read here"})
+		}
+		if c.cause != nil && c.cause.span != c.span && c.cause.span.Start.File != "" {
+			d.Related = append(d.Related, diag.RelatedInfo{Span: c.cause.span, Message: "changed here"})
+		}
+		a.Rep.Report(d)
+	})
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}

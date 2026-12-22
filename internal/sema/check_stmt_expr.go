@@ -414,6 +414,9 @@ func (a *Analyzer) runBodyChecking() {
 	// 3. Check all concrete & monomorphized functions
 	a.checkFuncBodies()
 	a.checkKeptParams()
+	if !a.Rep.HasErrors() {
+		a.checkFieldRule()
+	}
 	// Propagate conditional generic downgrades across mutually recursive cycles.
 	a.propagateConstGenericDowngrades()
 }

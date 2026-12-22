@@ -728,6 +728,15 @@ type Analyzer struct {
 	lendEdges     []lendEdge
 	keptChecks    []keptCheck
 	atEnd         []func()
+
+	// The by-field rule (field_rule.go).
+	fieldFacts     map[*FuncInstance]*fieldFacts
+	litFacts       map[litKey]*fieldFacts
+	closureFacts   []*fieldFacts
+	closuresByType map[string][]*fieldFacts
+	byValue        map[[2]string]bool
+	dropMethods    []*FuncInstance
+	dropFacts      map[string][]*fieldFacts
 	boxed         []*VTableImpl
 	globalKeeps   []globalKeep         // see global_stores.go
 	kept          map[closureSlot]bool // parameters that functions keep for good

@@ -1,0 +1,323 @@
+package sema
+
+import (
+	"strings"
+
+	"lowlight/internal/ast"
+	"lowlight/internal/token"
+	"lowlight/internal/types"
+)
+
+// Places reached through references, for the by-field rule (field_rule.go).
+//
+// Two references may point at the same value, so what matters about `a.kids` is not the variable `a`
+// but that it is the field `kids` of some Node. A fieldPlace says that: the type of the value the last
+// reference points at, and the steps from there.
+
+type placeBase int
+
+const (
+	baseOwned placeBase = iota // a local variable or temporary: no reference points into it
+	baseRef                    // reached through a reference
+	baseParam                  // in a borrowed parameter, which may be what a reference points at
+)
+
+// fieldPlace is a place `steps` away from a value of type typs[0]. typs[i+1] is the type after steps[i].
+type fieldPlace struct {
+	base  placeBase
+	param *Symbol // for baseParam
+	steps []string
+	typs  []types.Type
+	// from holds the reads and borrows the place was reached through, such as the loop whose
+	// variable it starts with. Changing it doesn't conflict with those.
+	from []*fieldHold
+}
+
+func newPlace(base placeBase, t types.Type) fieldPlace {
+	return fieldPlace{base: base, typs: []types.Type{t}}
+}
+
+func (p fieldPlace) root() types.Type { return p.typs[0] }
+func (p fieldPlace) typ() types.Type  { return p.typs[len(p.typs)-1] }
+
+func (p fieldPlace) step(name string, t types.Type) fieldPlace {
+	p.steps = append(p.steps[:len(p.steps):len(p.steps)], name)
+	p.typs = append(p.typs[:len(p.typs):len(p.typs)], t)
+	return p
+}
+
+// after returns q, a place in a value of p's type, as a place starting where p starts.
+func (p fieldPlace) after(q fieldPlace) fieldPlace {
+	for i, s := range q.steps {
+		p = p.step(s, q.typs[i+1])
+	}
+	// In a recursive type a path can go on forever. Where it comes back to a type it has passed, it
+	// ends: that place contains the rest.
+	for j := range p.typs {
+		for i := range j {
+			if sameType(p.typs[i], p.typs[j]) {
+				p.steps, p.typs = p.steps[:j], p.typs[:j+1]
+				return p
+			}
+		}
+	}
+	return p
+}
+
+// upToUnstable returns the longest part of p whose address doesn't move when the values around it
+// change: a list's elements and an optional's or enum's payload may move or disappear. ok is false
+// if that is all of p.
+func (p fieldPlace) upToUnstable() (fieldPlace, bool) {
+	for i, s := range p.steps {
+		if s == "[]" || s == "?" || s == "*" {
+			p.steps, p.typs = p.steps[:i], p.typs[:i+1]
+			return p, true
+		}
+	}
+	return p, false
+}
+
+func (p fieldPlace) key() string {
+	k := typeKey(p.root()) + "|" + strings.Join(p.steps, ".")
+	if p.param != nil {
+		k = p.param.Name + "|" + k
+	}
+	return k
+}
+
+// String names a place for messages: `Node.kids`.
+func (p fieldPlace) String() string {
+	var b strings.Builder
+	b.WriteString(p.root().String())
+	for i, s := range p.steps {
+		if st, ok := types.Rep(p.typs[i]).(*types.Struct); ok && (st.Lang != "" || !IsExported(s)) {
+			break // how a list or another library type stores its values is of no interest
+		}
+		switch s {
+		case "[]", "?", "*":
+		default:
+			b.WriteString("." + s)
+		}
+	}
+	return b.String()
+}
+
+func typeKey(t types.Type) string {
+	if t == nil {
+		return ""
+	}
+	return t.Mangled()
+}
+
+func sameType(a, b types.Type) bool {
+	return a == b || a != nil && b != nil && typeKey(a) == typeKey(b)
+}
+
+// sameRoot reports whether p and q overlap if they start at the same value.
+func (p fieldPlace) sameRoot(q fieldPlace) bool {
+	return sameType(p.root(), q.root()) && pinPathsOverlap(p.steps, q.steps)
+}
+
+// placesOverlap reports whether p and q can be the same memory, or one can be inside the other.
+func (a *Analyzer) placesOverlap(p, q fieldPlace) bool {
+	return a.reaches(p, q) || a.reaches(q, p)
+}
+
+// reaches reports whether q can start somewhere on p's path, or inside p.
+func (a *Analyzer) reaches(p, q fieldPlace) bool {
+	for i, t := range p.typs {
+		if sameType(t, q.root()) && pinPathsOverlap(p.steps[i:], q.steps) {
+			return true
+		}
+	}
+	return a.holdsByValue(p.typ(), q.root())
+}
+
+// pointee returns what a reference type refers to.
+func pointee(t types.Type) (types.Type, bool) {
+	if r, ok := types.UnwrapDistinct(t).(*types.Ref); ok {
+		return r.Elem, true
+	}
+	return nil, false
+}
+
+// holdsByValue reports whether a value of type t can contain one of type u. What t only refers to
+// doesn't count. A raw pointer does: std's containers own what theirs point at.
+func (a *Analyzer) holdsByValue(t, u types.Type) bool {
+	k := [2]string{typeKey(t), typeKey(u)}
+	if r, ok := a.byValue[k]; ok {
+		return r
+	}
+	seen := map[string]bool{}
+	var has func(t types.Type) bool
+	any := func(ts ...types.Type) bool {
+		for _, t := range ts {
+			if t != nil && (sameType(t, u) || has(t)) {
+				return true
+			}
+		}
+		return false
+	}
+	has = func(t types.Type) bool {
+		if t == nil || seen[typeKey(t)] {
+			return false
+		}
+		if _, ok := pointee(t); ok {
+			return false
+		}
+		seen[typeKey(t)] = true
+		switch v := types.CollView(t).(type) {
+		case *types.Optional:
+			return any(v.Elem)
+		case *types.Vector:
+			return any(v.Elem)
+		case *types.StackArray:
+			return any(v.Elem)
+		case *types.Ptr:
+			return any(v.Elem)
+		case *types.Set:
+			return any(v.Elem)
+		case *types.Map:
+			return any(v.Key, v.Value)
+		case *types.Tuple:
+			return any(v.Elems...)
+		case *types.Distinct:
+			return any(v.Base)
+		case *types.Enum:
+			for _, vr := range v.Variants {
+				if any(vr.Payload) {
+					return true
+				}
+			}
+		case *types.Struct:
+			for _, f := range v.Fields {
+				if any(f.Type) {
+					return true
+				}
+			}
+		case *types.Interface:
+			for _, vt := range a.behind(v) {
+				if any(vt.Concrete) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	r := has(t)
+	if a.byValue == nil {
+		a.byValue = map[[2]string]bool{}
+	}
+	a.byValue[k] = r
+	return r
+}
+
+// place returns the place e names; ok is false if e is a new value.
+func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
+	inf := w.info(e)
+	switch v := e.(type) {
+	case *ast.IdentExpr:
+		return w.symPlace(inf.Sym, inf.Type)
+	case *ast.UnsafeExpr:
+		return w.place(v.Expr)
+	case *ast.ComptimeExpr:
+		return w.place(v.Expr)
+	case *ast.UnaryExpr:
+		switch v.Op {
+		case token.Amp, token.KwOwn:
+			return w.place(v.Operand)
+		case token.Star:
+			if t, ok := pointee(w.info(v.Operand).Type); ok {
+				return newPlace(baseRef, t), true
+			}
+			return newPlace(baseOwned, inf.Type), true // through a raw pointer: up to the unsafe code
+		}
+	case *ast.MemberExpr:
+		if inf.EnumVariant != nil || inf.EnumType != nil || inf.Sym != nil && inf.Sym.IsTopLevel {
+			return p, false
+		}
+		base := w.a.resolvedMemberBase(v)
+		p, ok = w.basePlace(base)
+		if !ok {
+			return p, false
+		}
+		return p.member(v, inf), true
+	case *ast.IndexExpr:
+		if inf.IndexCall != nil {
+			return p, false
+		}
+		p, ok = w.basePlace(v.Base)
+		if !ok {
+			return p, false
+		}
+		return p.step("[]", inf.Type), true
+	case *ast.SliceExpr:
+		return w.basePlace(v.Base)
+	case *ast.CallExpr:
+		if inf.MethodRecv != nil && (isProjectionBuiltin(inf.BuiltinName) || w.lends(v)) {
+			p, ok = w.basePlace(inf.MethodRecv)
+			if !ok {
+				return p, false
+			}
+			return p.step("*", inf.Type), true
+		}
+	}
+	return p, false
+}
+
+// basePlace is place for an expression whose value is used through `.`, `[]` or a loop: a reference
+// stands for what it points at, and an optional for what is in it.
+func (w *fieldWalker) basePlace(e ast.Expr) (fieldPlace, bool) {
+	t := w.info(e).Type
+	p, ok := w.place(e)
+	if ok {
+		t = p.typ()
+	}
+	if o, isOpt := t.(*types.Optional); isOpt {
+		t = o.Elem
+		if ok {
+			p = p.step("?", t)
+		}
+	}
+	if el, isRef := pointee(t); isRef {
+		return newPlace(baseRef, el), true
+	}
+	return p, ok
+}
+
+// symPlace returns the place a variable stands for.
+func (w *fieldWalker) symPlace(sym *Symbol, t types.Type) (fieldPlace, bool) {
+	if sym == nil || sym.FuncInst != nil || sym.GenFunc != nil || sym.ExternFn != nil {
+		return fieldPlace{}, false
+	}
+	if sym.Type != nil {
+		t = sym.Type
+	}
+	if p, ok := w.names[sym]; ok {
+		return p, true
+	}
+	if m, ok := w.params[sym]; ok && m.Mode != types.ModeOwn {
+		p := newPlace(baseParam, t)
+		p.param = sym
+		return p, true
+	}
+	return newPlace(baseOwned, t), true
+}
+
+// member returns the field or tuple element of p that m names.
+func (p fieldPlace) member(m *ast.MemberExpr, inf *ExprInfo) fieldPlace {
+	name, t := m.Member, inf.Type
+	if inf.ResolvedField != "" {
+		name = inf.ResolvedField
+	}
+	if st, ok := types.UnwrapDistinct(p.typ()).(*types.Struct); ok {
+		f, _ := st.FieldByName(name)
+		if f == nil {
+			f, _ = st.FieldByName(name + "?")
+		}
+		if f != nil {
+			name, t = f.Name, f.Type
+		}
+	}
+	return p.step(name, t)
+}
