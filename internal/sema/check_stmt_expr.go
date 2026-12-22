@@ -421,6 +421,9 @@ func (a *Analyzer) runBodyChecking() {
 	if !a.Rep.HasErrors() {
 		a.checkFieldRule()
 	}
+	if !a.Rep.HasErrors() {
+		a.checkLinks()
+	}
 	// Propagate conditional generic downgrades across mutually recursive cycles.
 	a.propagateConstGenericDowngrades()
 }

@@ -1926,6 +1926,20 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 - Resource constants are destroyed at program exit, in reverse order of initialization, unless a detached thread is still running ([§19](#19-the-runtime-contract)).
 - A panic ends the process **without** running destruction ([§9.3](#93-panics)).
 
+**References in a `drop` method.** If a type's `drop` method, or a function it calls, uses the value behind a reference ([§7.6](#76-anchors-and-references)) or calls a closure, that value must be destroyed later than the one being dropped. So what the type refers to must be declared before it, or in an outer block, and can't be in the same arena:
+
+```lowlight fragment
+define Guard struct [on: Ref[Counter]]
+bind Guard.drop = fn(&self): { self.on.n -= 1 }
+
+let arena = Arena.new()
+let counter = arena.alloc(Counter[n: 1])
+let g = Guard[on: counter]                  // ok: `g` is destroyed before `arena`
+arena.alloc(Guard[on: counter])             // error: `counter` may be destroyed before this guard
+```
+
+A `drop` method that leaves the references alone has no such limit, nor does a type without one.
+
 ### 7.6 Anchors and references
 
 An **anchor** is a value that other values depend on: an `Arena` and the `Ref[T]` references it hands out, or a collection and a view into it. Lowlight has no lifetime annotations. Instead, two contextual words in signatures ([§2.6](#26-keywords)) say which values depend on which, and the compiler keeps every dependent value inside the block that its anchor is pinned or lent for.
@@ -1981,7 +1995,20 @@ let l = arena.alloc(leaf("l", root))
 println(l.up()?.name ?? "none")
 ```
 
-A reference may be stored behind another one (`n.parent? = m`, `n.kids.push(m)`) if the value that `m` refers to lives at least as long as the one that `n` refers to. Two references into the same arena always do. This is checked for stores made in functions too: a call that could store a reference into a shorter-lived arena behind a longer-lived one is an error.
+A reference may be stored behind another one (`n.parent? = m`, `n.kids.push(m)`) if the value that `m` refers to lives at least as long as the one that `n` refers to. Two references into the same arena always do. With two arenas, values in the inner one can refer to values in the outer one, but not the other way round. That also holds for a value that was itself reached through a reference:
+
+```lowlight fragment
+let outer = Arena.new()
+let root = outer.alloc(Node[name: "root", parent?: none])
+{
+	let inner = Arena.new()
+	let leaf = inner.alloc(Node[name: "leaf", parent?: root])      // ok: `outer` lives longer
+	let twig = inner.alloc(Node[name: "twig", parent?: leaf])      // ok: the same arena
+	if(leaf.parent? as p): { p.parent? = twig }                    // error: `p` may be `root`
+}
+```
+
+The compiler follows references through variables, collections, function calls, closures and interfaces, and reports the store, or the call that makes it. It knows which *arenas* the references in an arena lead to, not which value refers to which. So a store is an error if any reference of that type in the arena could make it one, and it doesn't matter in which order the statements run. A function that uses `unsafe` can't be followed: a call is an error if its signature and the fields it changes make a bad store possible.
 
 **Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good:
 
