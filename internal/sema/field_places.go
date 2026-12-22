@@ -85,12 +85,12 @@ func (p fieldPlace) key() string {
 	return k
 }
 
-// String names a place for messages: `Node.kids`.
-func (p fieldPlace) String() string {
+// placeName names p for messages: `Node.kids`.
+func (a *Analyzer) placeName(p fieldPlace) string {
 	var b strings.Builder
 	b.WriteString(p.root().String())
 	for i, s := range p.steps {
-		if st, ok := types.Rep(p.typs[i]).(*types.Struct); ok && (st.Lang != "" || !IsExported(s)) {
+		if st, ok := types.Rep(p.typs[i]).(*types.Struct); ok && (st.Lang != "" || !IsExported(s) || a.isStdStructTemplate(st, a.Prog.GenStructList)) {
 			break // how a list or another library type stores its values is of no interest
 		}
 		switch s {
@@ -222,7 +222,7 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 		case token.Amp, token.KwOwn:
 			return w.place(v.Operand)
 		case token.Star:
-			if t, ok := w.a.pointee(w.info(v.Operand).Type); ok {
+			if t, ok := w.a.pointee(w.info(unwrapExprWrappers(v.Operand)).OwnType()); ok {
 				return newPlace(baseRef, t), true
 			}
 			return newPlace(baseOwned, inf.Type), true // through a raw pointer: up to the unsafe code

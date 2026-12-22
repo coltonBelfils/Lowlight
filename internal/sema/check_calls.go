@@ -1094,7 +1094,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		if readRecvRoot != nil {
 			fc.activeBorrows[readRecvRoot]++
 		}
-		fc.checkSignatureArgs(fi.Sig.Params[1:], call.Args, mutRecvRoot, call.Span)
+		fc.checkSignatureArgs(fi.Sig.Params[1:], call.Args, fc.changedRecv(mBase, mutRecvRoot), call.Span)
 		if readRecvRoot != nil {
 			fc.activeBorrows[readRecvRoot]--
 		}
@@ -1638,7 +1638,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	if readRecvRoot != nil {
 		fc.activeBorrows[readRecvRoot]++
 	}
-	fc.checkSignatureArgs(found.Params, call.Args, mutRoot, call.Span)
+	fc.checkSignatureArgs(found.Params, call.Args, fc.changedRecv(mBase, mutRoot), call.Span)
 	if readRecvRoot != nil {
 		fc.activeBorrows[readRecvRoot]--
 	}
@@ -1710,7 +1710,21 @@ func (fc *funcChecker) withActiveBorrowSym(enabled func() bool, expr ast.Expr, f
 	fn()
 }
 
-func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.Expr, receiverMutRoot *Symbol, callSpan diag.Span) {
+// changedRecv is the receiver of a `&self` method for checkSignatureArgs, or nil if it isn't in a
+// variable.
+type changedRecv struct {
+	root       *Symbol
+	throughRef bool
+}
+
+func (fc *funcChecker) changedRecv(place ast.Expr, root *Symbol) *changedRecv {
+	if root == nil {
+		return nil
+	}
+	return &changedRecv{root: root, throughRef: fc.isThroughRef(place)}
+}
+
+func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.Expr, recv *changedRecv, callSpan diag.Span) {
 	if len(args) != len(params) {
 		fc.a.Rep.ErrorWithHint(callSpan, fmt.Sprintf("expected %d argument(s), got %d", len(params), len(args)), arityHint(params, len(args)))
 		for _, a := range args {
@@ -1733,20 +1747,22 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	}
 
 	type mutEntry struct {
-		sym    *Symbol
-		expr   ast.Expr
-		isRecv bool // the receiver, or a scoped closure's `&` capture: not a store target
-		span   diag.Span
+		sym        *Symbol
+		expr       ast.Expr
+		isRecv     bool // the receiver, or a scoped closure's `&` capture: not a store target
+		throughRef bool // only the by-field rule applies to it
+		span       diag.Span
 	}
 	var mutRoots []mutEntry
-	if receiverMutRoot != nil {
-		mutRoots = append(mutRoots, mutEntry{sym: receiverMutRoot, isRecv: true, span: callSpan})
-		lockSym(receiverMutRoot)
+	if recv != nil {
+		mutRoots = append(mutRoots, mutEntry{sym: recv.root, isRecv: true, throughRef: recv.throughRef, span: callSpan})
+		lockSym(recv.root)
 	}
 
 	type readEntry struct {
 		sym         *Symbol
 		isPlainCopy bool
+		throughRef  bool
 		span        diag.Span
 	}
 	var readRoots []readEntry
@@ -1835,7 +1851,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			dupMut := false
 			if candRoot := fc.rootSymbolOfExpr(u.Operand); candRoot != nil {
 				for _, prev := range mutRoots {
-					if prev.sym == candRoot {
+					if prev.sym == candRoot && !prev.throughRef && !fc.isThroughRef(u.Operand) {
 						fc.a.Rep.Errorf(arg.GetSpan(), "cannot borrow %q mutably more than once in the same call", candRoot.Name)
 						dupMut = true
 						break
@@ -1864,7 +1880,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 					fmt.Sprintf("cannot pass %q as `&` to non-`pin` parameter %q while %s: values from its `pin` methods may still be live", placeName(mroot, ppath), param.Name, fc.pinnedDesc(mroot, ppath)),
 					"declare the parameter `pin &T`, or finish using those values in an inner `{ ... }` block first")
 			}
-			mutRoots = append(mutRoots, mutEntry{sym: mroot, expr: u.Operand, span: arg.GetSpan()})
+			mutRoots = append(mutRoots, mutEntry{sym: mroot, expr: u.Operand, throughRef: fc.isThroughRef(u.Operand), span: arg.GetSpan()})
 			lockSym(mroot)
 
 		case types.ModeOwn:
@@ -1907,7 +1923,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			}
 			if r := fc.rootSymbolOfExpr(arg); r != nil {
 				isPlain := aty != nil && aty.IsPlain()
-				readRoots = append(readRoots, readEntry{sym: r, isPlainCopy: isPlain, span: arg.GetSpan()})
+				readRoots = append(readRoots, readEntry{sym: r, isPlainCopy: isPlain, throughRef: fc.isThroughRef(arg), span: arg.GetSpan()})
 				if !isPlain {
 					lockSym(r)
 				}
@@ -1927,7 +1943,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			continue
 		}
 		for j := i + 1; j < len(mutRoots); j++ {
-			if mutRoots[i].sym == mutRoots[j].sym {
+			if mutRoots[i].sym == mutRoots[j].sym && !mutRoots[i].throughRef && !mutRoots[j].throughRef {
 				fc.a.Rep.Errorf(mutRoots[j].span, "cannot borrow %q mutably more than once in the same call", mutRoots[i].sym.Name)
 			}
 		}
@@ -1938,7 +1954,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	for _, mr := range mutRoots {
 		if mr.sym != nil {
 			for _, rr := range readRoots {
-				if mr.sym == rr.sym && !rr.isPlainCopy {
+				if mr.sym == rr.sym && !rr.isPlainCopy && !mr.throughRef && !rr.throughRef {
 					fc.a.Rep.Errorf(rr.span, "cannot read or borrow %q while it is also mutably borrowed (`&%s`) in the same call",
 						mr.sym.Name, mr.sym.Name)
 				}
@@ -2009,7 +2025,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 
 	// Pin owned `&Arena` arguments whenever any sibling parameter (or mutable receiver) may store `Ref[T]`,
 	// and forbid passing an inner-arena `Ref[T]` (or `&Arena`) alongside an outer interior-mutable `Ref[Node]`!
-	otherMayHoldRef := receiverMutRoot != nil && typeMayHoldArenaRef(receiverMutRoot.Type)
+	otherMayHoldRef := recv != nil && typeMayHoldArenaRef(recv.root.Type)
 	for _, p := range params {
 		if !p.Pin && typeMayHoldArenaRef(p.Type) {
 			otherMayHoldRef = true

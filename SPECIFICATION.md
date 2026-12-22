@@ -1889,8 +1889,34 @@ While a mutable borrow of a place is active, nothing else may use that place. A 
 
 1. **No two mutable borrows** of the same place in one call: `swap(&a, &a)` is an error.
 2. **No reading while mutably borrowed** in one call: `update(&state, state)` is an error when `state` is a resource. (A plain argument is copied before the call starts and is allowed.)
-3. **No mutation or moves during iteration.** Inside `for(x in xs)`, `xs` cannot be pushed to, cleared, reassigned, or moved. The same applies to an optional narrowed by `if(x?)` or `if(&x?)`, which is borrowed for the duration of the branch.
+3. **No mutation or moves during iteration.** Inside `for(x in xs)`, `xs` cannot be pushed to, cleared, reassigned, or moved. The same applies to an optional narrowed by `if(x?)` or `if(&x?)`, which is borrowed for the duration of the branch. In `if(x? as v)`, a plain `v` is a copy, so `x?` may change.
 4. **Borrows do not escape.** A borrowed parameter cannot be returned, stored in a longer-lived value, or captured by a closure. Since every borrow lasts at most one call or one branch, no lifetime annotations are needed.
+
+**Through a reference.** Two references ([§7.6](#76-anchors-and-references)) can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field, on any value of the type, through a reference.** This is the *by-field rule*.
+
+A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
+
+| | |
+|---|---|
+| `b.depth = 1`, `a.depth = 1` | fine, another field |
+| `println(b.kids.len())` | fine, only reading |
+| `a = b` | fine, the loop goes on over the kids of the old `a` |
+| `b.kids.push(x)`, `a.kids.push(x)`, `*b = other` | error |
+| calling a function that does either, however deep | error |
+
+- Replacing a value changes all its fields. Reading a field also reads what is stored inside it by value: while looping over `things: [Item]`, no `Item` can have its `name` changed through a reference. What a field only *refers* to doesn't count, so a loop over `kids: [Ref[Node]]` leaves every node's `depth` free.
+- A parameter `x: T`, `x: &T` or `self` may be what a reference leads to. This is an error, because in `n.add_all(n)` the loop would never end:
+
+  ```lowlight fragment
+  bind Node.add_all = fn(&self, other: Ref[Node]):
+  	for(k in other.kids): self.kids.push(k)     // error: `self` and `other` may be the same node
+  ```
+
+  A read-only parameter `x: T` also can't be used after such a change, since it may still show the old value.
+- An argument that borrows a field through a reference is held for the whole call: `y.rename_parent(x.name)` is an error if `rename_parent` can change any node's `name`. Two arguments that may be the same value can't both be passed as `&`.
+- For a call through an interface, every type that the program uses as that interface counts. For a closure value, every closure of that type does.
+
+To get around it, loop by index (`for(i in 0..a.kids.len())`), which copies the reference out of the list and holds nothing, or loop over a copy (`for(k in a.kids.copy())`).
 
 ### 7.5 Destruction
 
@@ -3665,6 +3691,7 @@ Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-ari
 | **bind** | declare an immutable name ([§4.2](#42-bind-const-and-let)) |
 | **body** | the block or single expression after a `:` in a function, `if`, loop, or arm ([§6.1](#61-bodies)) |
 | **borrow** | temporary access to a value without owning it; read-only by default, mutable with `&` ([§7.3](#73-parameter-modes)) |
+| **by-field rule** | while a field is read through a reference, nothing may change that field on any value of the type through a reference ([§7.4](#74-borrowing-rules)) |
 | **bound** | an interface a type parameter must satisfy, `T: Hashable` ([§8.2](#82-bounds)) |
 | **comptime** | compile-time evaluation context (`comptime expr`, `comptime if`/`for`/`match`) and `comp.*` introspection ([§4.2](#42-bind-const-and-let)) |
 | **const** | declare a compile-time constant or compile-time-capable function ([§4.2](#42-bind-const-and-let)) |

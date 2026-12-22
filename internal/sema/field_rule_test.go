@@ -20,6 +20,9 @@ define Cleaner struct [ n: Ref[Node], ]
 define Visitor interface [ visit: fn(&self), ]
 define Wiper struct [ n: Ref[Node], ]
 define Counter struct [ n: int, ]
+@unsafe_guarantee(Pointer)
+define Handle scoped struct [ _at: raw.Ptr[Node], ]
+bind Handle.target = fn(self) raw.Ptr[Node]: self._at
 
 bind node = fn(a: pin &Arena) scoped Ref[Node]: a.alloc(Node[
 	name: "n", depth: 0, pos: Pos[x: 1, label: "l"], e: E.s("x"),
@@ -29,6 +32,7 @@ bind Cleaner.drop = fn(&self): self.n.items.clear()
 bind Wiper.visit = fn(&self): self.n.items.clear()
 bind Counter.visit = fn(&self): { self.n += 1 }
 
+bind put = fn(n: Ref[Node], from: Ref[Node]): { *n = Node[name: from.name.copy(), depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], note?: none, parent?: none] }
 bind wipe = fn(n: Ref[Node]): { let q = n; q.items.clear() }
 bind wipe_deep = fn(n: Ref[Node]): wipe(n)
 bind Node.clear_items = fn(&self) int: { self.items.clear(); 1 }
@@ -48,7 +52,7 @@ bind visit_items = fn(v: &Visitor, n: Ref[Node]): for(x in n.items): { v.visit()
 bind twice = fn(f: cl()): { f(); f() }
 `
 	const pre = `let a = Arena.new(); let l = node(&a); let m = l; `
-	const same = "may be the same value"
+	const same = "may be the same"
 	for _, c := range []struct{ name, body, want string }{
 		// The programs of LOW-715.
 		{"loop", `for(x in l.items): { m.items.clear(); println(x) }`, same},
@@ -93,6 +97,28 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"stored closures", `let h = a.alloc(Hooks[on: []]); let g = h; h.on.push(cl(): { let q = g; q.on.clear() }); for(f in h.on): f()`, same},
 		{"interface", `let v = Wiper[n: m]; visit_items(&v, l)`, same},
 		{"destructor", `for(x in l.items): { { let g = Cleaner[n: m] }; println(x) }`, same},
+
+		{"whole value as an argument", `l.merge(m)`, "while it reads this argument, `Node`"},
+		{"whole value replaced", `for(k in l.kids): { *m = Node[name: "z", depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], note?: none, parent?: none]; println(k.name) }`, same},
+		{"whole value replaced in a function", `for(k in l.kids): { put(m, l); println(k.name) }`, same},
+		{"list replaced", `for(x in l.items): { let i = m; i.items = []; println(x) }`, same},
+		{"plain value replaced", `let n = a.alloc(1); let o = n; for(x in l.items): { *o = 2; println(x) }`, ""},
+		{"another pointer type", `let h = unsafe Handle[_at: raw.addr_of(*l)]; let g = h; for(x in h.items): { g.items.clear(); println(x) }`, same},
+		{"another pointer type and Ref", `let h = unsafe Handle[_at: raw.addr_of(*l)]; for(x in h.items): { m.items.clear(); println(x) }`, same},
+		{"another pointer type, other field", `let h = unsafe Handle[_at: raw.addr_of(*l)]; for(x in h.items): { m.depth = 1; println(x) }`, ""},
+
+		// The same variable. A loop, `if` or `match` reads what it refers to, so it can change meanwhile.
+		{"same variable", `for(x in l.items): { l.items.clear(); println(x) }`, same},
+		{"other field of the same variable", `for(x in l.items): { l.depth = 1; l.name += x }`, ""},
+		{"of a loop variable", `for(k in l.kids): { k.depth = 1; k.name = "k" }`, ""},
+		{"of an element", `let xs = [l, m]; for(x in xs): { xs[0].name = "z"; println(x.name) }`, ""},
+		{"list of references itself", `let xs = [l, m]; for(x in xs): { xs.push(l); println(x.name) }`, "while it is borrowed"},
+		{"walk by a variable", `let c = l; for(i in 0..9): { if(c.parent? as p): { c = p } }; println(c.name)`, ""},
+		{"walk by an optional", `let c? = l.parent?; for(i in 0..9): { if(c? as p): { c? = p.parent? } }`, ""},
+		{"variable set in an argument", `l.touch({ l = m; "z" })`, "cannot reassign"},
+		{"two fields as arguments", `two(&l.name, &l.items[0]); two(&l.items[0], &m.pos.label)`, ""},
+		{"the same field twice", `two(&l.name, &l.name)`, same},
+		{"optional that holds a string", `let o?: ?string = "a".copy(); if(o? as x): { o? = none; println(x) }`, "cannot reassign"},
 
 		// Ways around it, and everyday code.
 		{"by index", `for(i in 0..l.kids.len()): { let k = l.kids[i]; m.kids.push(k) }`, ""},

@@ -68,7 +68,7 @@ func TestRefStoredBehindRef(t *testing.T) {
 					t.Fatalf("unexpected errors:\n%s", rep.Format())
 				}
 				if out := rep.Format(); !ok && !strings.Contains(out, "cannot escape") && !strings.Contains(out, "cannot be passed alongside") &&
-					!strings.Contains(out, "holds a borrow") && !strings.Contains(out, "keeps a value") {
+					!strings.Contains(out, "holds a borrow") && !strings.Contains(out, "keeps a value") && !strings.Contains(out, "this can store something scoped to \"b\"") {
 					t.Fatalf("expected an escape error, got:\n%s", out)
 				}
 			})

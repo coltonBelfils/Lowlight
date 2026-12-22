@@ -44,6 +44,21 @@ func (inf *ExprInfo) OwnType() types.Type {
 // through reports whether the expression stands for a value that a pointer points at.
 func (inf *ExprInfo) through() bool { return inf.Pointer != nil && !inf.Pointer.Opt }
 
+// hasPointerTypes reports whether the program uses any type as a pointer.
+func (a *Analyzer) hasPointerTypes() bool {
+	for _, t := range a.Prog.Structs {
+		if a.pointerType(t) != nil {
+			return true
+		}
+	}
+	for _, t := range a.Prog.Enums {
+		if a.pointerType(t) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // claims reports whether t is marked `@unsafe_guarantee(name)`.
 func claims(t types.Type, name string) bool {
 	var attrs []types.Attribute

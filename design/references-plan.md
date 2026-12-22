@@ -94,11 +94,11 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 **Consumes:** `types.PointerElem`. **Produces:** `(a *Analyzer) checkFieldRule()`, run after every body is checked.
 
-- [ ] **3a.** What each function changes: `changes map[fieldKey]cause` per `*FuncInstance`, where `fieldKey{owner types.Type, field string}` and `field == ""` is the whole value. Fixed point over direct calls, interface methods and closure calls.
-- [ ] **3b.** What is being read: `for`, `if … as`, `match`, `&` and read-only arguments, slices, scoped results. Each is recorded with its span and the calls and changes that happen inside it.
-- [ ] **3c.** The report names both places: what reads the field, and what changes it, with the chain of calls if it is deeper than one.
-- [ ] **3d.** Tests: the programs of LOW-715, each row of section 7's table, each numbered point of 7.1, both ways around it in 7.2.
-- [ ] **3e.** Specification section 7.4 and 7.6.
+- [x] **3a.** What each function changes: `changes map[fieldKey]cause` per `*FuncInstance`, where `fieldKey{owner types.Type, field string}` and `field == ""` is the whole value. Fixed point over direct calls, interface methods and closure calls.
+- [x] **3b.** What is being read: `for`, `if … as`, `match`, `&` and read-only arguments, slices, scoped results. Each is recorded with its span and the calls and changes that happen inside it.
+- [x] **3c.** The report names both places: what reads the field, and what changes it, with the chain of calls if it is deeper than one.
+- [x] **3d.** Tests: the programs of LOW-715, each row of section 7's table, each numbered point of 7.1, both ways around it in 7.2.
+- [x] **3e.** Specification section 7.4 and 7.6.
 
 ## Task 4: loans
 

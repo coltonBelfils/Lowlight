@@ -658,10 +658,15 @@ func (s *ctState) unwindInfoFor(uw *ast.UnwindStmt) *UnwindInfo {
 }
 
 func (s *ctState) isStdLibFile(file string) bool {
-	if file == "" || s == nil || s.a == nil || s.a.Prog == nil || s.a.Prog.StdDir == "" {
+	return s != nil && s.a != nil && s.a.inStd(file)
+}
+
+// inStd reports whether file is part of the standard library.
+func (a *Analyzer) inStd(file string) bool {
+	if file == "" || a.Prog == nil || a.Prog.StdDir == "" {
 		return false
 	}
-	stdDir := filepath.Clean(s.a.Prog.StdDir)
+	stdDir := filepath.Clean(a.Prog.StdDir)
 	cleanFile := filepath.Clean(file)
 	if cleanFile == stdDir {
 		return true

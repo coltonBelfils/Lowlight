@@ -1003,7 +1003,7 @@ bind main = fn(): {
 	}
 }
 `)
-	if !strings.Contains(rep.Format(), "while it is borrowed") {
+	if !strings.Contains(rep.Format(), "this call changes `Node.edges` while this loop reads `Node.edges`") {
 		t.Fatalf("expected an error for changing a list that a loop reads, got:\n%s", rep.Format())
 	}
 }

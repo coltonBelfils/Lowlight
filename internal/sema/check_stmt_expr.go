@@ -418,11 +418,11 @@ func (a *Analyzer) runBodyChecking() {
 	// 3. Check all concrete & monomorphized functions
 	a.checkFuncBodies()
 	a.checkKeptParams()
-	if !a.Rep.HasErrors() {
+	if !a.Rep.HasErrors() && a.hasPointerTypes() {
 		a.checkFieldRule()
-	}
-	if !a.Rep.HasErrors() {
-		a.checkLinks()
+		if !a.Rep.HasErrors() {
+			a.checkLinks()
+		}
 	}
 	// Propagate conditional generic downgrades across mutually recursive cycles.
 	a.propagateConstGenericDowngrades()
@@ -2003,7 +2003,7 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s %s", action, reason)
 		return nil
 	}
-	if root != nil && fc.activeBorrows[root] > 0 {
+	if root != nil && fc.activeBorrows[root] > 0 && !fc.isThroughRef(place) {
 		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s %q while it is borrowed (e.g. by an enclosing `for` loop or `if (x?)` unwrap)", action, root.Name)
 		return nil
 	}
@@ -2224,6 +2224,57 @@ func (fc *funcChecker) copiedIndexIn(e ast.Expr) *ast.IndexExpr {
 		}
 	}
 	return nil
+}
+
+// lockRoot returns the variable that an `if`, `match` or loop over the place e keeps from changing: its
+// root, unless e is reached through a plain pointer such as a `Ref[T]`. Then the variable can change,
+// since the borrow is of what it pointed at, and the by-field rule says what may happen to that
+// (field_rule.go). Calls do lock it, so that no argument changes it before the call uses it.
+func (fc *funcChecker) lockRoot(e ast.Expr) *Symbol {
+	if fc.isThroughRef(e) {
+		return nil
+	}
+	return fc.rootSymbolOfExpr(e)
+}
+
+func (fc *funcChecker) isThroughRef(e ast.Expr) bool {
+	for e != nil {
+		if p := fc.a.infoFor(e).Pointer; p != nil {
+			for _, s := range p.Steps {
+				if s.Type.IsPlain() {
+					return true
+				}
+			}
+		}
+		switch v := e.(type) {
+		case *ast.UnaryExpr:
+			if t := fc.a.infoFor(v.Operand).Type; v.Op == token.Star && t != nil && t.IsPlain() {
+				return true
+			}
+			e = v.Operand
+		case *ast.UnsafeExpr:
+			e = v.Expr
+		case *ast.MemberExpr:
+			if IsVariantShorthand(v) {
+				return false
+			}
+			e = fc.a.resolvedMemberBase(v)
+		case *ast.IndexExpr:
+			e = v.Base
+		case *ast.SliceExpr:
+			e = v.Base
+		case *ast.CallExpr:
+			inf := fc.a.infoFor(v)
+			if isProjectionBuiltin(inf.BuiltinName) && inf.MethodRecv != nil {
+				e = inf.MethodRecv
+			} else {
+				e = fc.loanSource(v)
+			}
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
@@ -7040,8 +7091,11 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 					lockedPlace = ie.Cond
 				}
 				lockedOrigin = fc.checkMarkedPlace(lockedPlace, "mutably unwrap")
-			} else {
-				lockedOrigin = fc.rootSymbolOfExpr(ie.Cond)
+				if fc.isThroughRef(lockedPlace) {
+					lockedOrigin = nil
+				}
+			} else if !optTy.Elem.IsPlain() { // or else the name holds a copy
+				lockedOrigin = fc.lockRoot(ie.Cond)
 			}
 			bindSpan := ie.BindSpan
 			if bindSpan.Start.File == "" {
@@ -7594,7 +7648,7 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 	case ast.ForIter:
 		colTy := fc.checkExpr(h.condOrIter, true)
 		colTy = fc.throughMark(h.condOrIter, colTy)
-		lockedCol = fc.rootSymbolOfExpr(h.condOrIter)
+		lockedCol = fc.lockRoot(h.condOrIter)
 		if (h.var1Mut || h.var2Mut) && colTy != types.TypeInvalid {
 			if !fc.rejectView(h.condOrIter, "mutably iterate over") {
 				_ = fc.checkMarkedPlace(h.condOrIter, "mutably iterate over")
@@ -9135,7 +9189,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 		if u, isOwn := s.(*ast.UnaryExpr); isOwn && u.Op == token.KwOwn {
 			isExplicitOwnScrut[i] = true
 			fc.consumeValue(s, st, false)
-		} else if r := scrutRoots[i]; r != nil && st != nil && st != types.TypeInvalid && !st.IsPlain() {
+		} else if r := fc.lockRoot(s); r != nil && st != nil && st != types.TypeInvalid && !st.IsPlain() {
 			fc.activeBorrows[r]++
 			scrutLocked = append(scrutLocked, r)
 		}
@@ -9276,7 +9330,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 						}
 					}
 					r := scrutRoots[i]
-					if r != nil {
+					if r != nil && !fc.isThroughRef(me.Scrutinees[i]) {
 						if pHasMut {
 							rootMutCount[r]++
 							mutBinds = append(mutBinds, struct {

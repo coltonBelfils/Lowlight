@@ -80,7 +80,7 @@ type paramUse struct {
 type changeCause struct {
 	place fieldPlace
 	span  diag.Span
-	via   *fieldFacts // the called function that makes it
+	next  *changeCause // for a change made by a call: the same in the called function
 }
 
 // demand says that param and other must not overlap, because the function changes one while it reads
@@ -935,7 +935,7 @@ func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
 	for _, t := range targets {
 		for _, k := range sortedKeys(t.changes) {
 			ch := t.changes[k]
-			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: t}, arg: -1})
+			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: -1})
 		}
 		for _, k := range sortedKeys(t.params) {
 			ch := t.params[k]
@@ -944,7 +944,7 @@ func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
 				if len(p.typs) == 0 {
 					continue
 				}
-				add(effect{place: p.after(ch.place), cause: &changeCause{place: ch.place, span: ch.span, via: t}, arg: i})
+				add(effect{place: p.after(ch.place), cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: i})
 			}
 		}
 	}
@@ -954,7 +954,7 @@ func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
 		}
 		for _, k := range sortedKeys(arg.closure.changes) {
 			ch := arg.closure.changes[k]
-			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: arg.closure}, arg: -1, lit: true})
+			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: -1, lit: true})
 		}
 	}
 	return a.addDrops(out, ev.span)
@@ -976,7 +976,7 @@ func (a *Analyzer) dropEffects(es []effect, t types.Type, span diag.Span) []effe
 	for _, f := range a.droppers(t) {
 		for _, k := range sortedKeys(f.changes) {
 			ch := f.changes[k]
-			es = append(es, effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, via: f}, arg: -1})
+			es = append(es, effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: -1})
 		}
 	}
 	return es
@@ -1159,6 +1159,7 @@ type conflict struct {
 	change fieldPlace
 	cause  *changeCause
 	stale  bool // the reader is a read-only parameter that is used later
+	both   bool // held and change are two `&` arguments of one call
 }
 
 // clash compares two places that must not overlap. If only f's caller can tell, it adds a demand.
@@ -1230,8 +1231,9 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 			continue
 		}
 		for _, e := range effects {
-			// A whole value is checked in the called function, which knows what it reads of it.
-			if e.arg == i || e.arg < 0 && isWhole(arg.place) && sameType(arg.place.root(), e.place.root()) {
+			// Two `&` arguments are compared below. A whole value is checked in the called function,
+			// which knows what it reads of it.
+			if e.arg == i || e.arg >= 0 && arg.mut && c.args[e.arg].mut || e.arg < 0 && isWhole(arg.place) && sameType(arg.place.root(), e.place.root()) {
 				continue
 			}
 			if a.clash(f, arg.place, e.place, ev.span) {
@@ -1241,7 +1243,7 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 		for j := i + 1; j < len(c.args); j++ {
 			other := c.args[j]
 			if other.held && arg.mut && other.mut && a.clash(f, arg.place, other.place, ev.span) {
-				found(conflict{span: other.span, held: other.place, reader: "this call", at: ev.span, change: arg.place})
+				found(conflict{span: other.span, held: other.place, reader: "this argument", at: arg.span, change: arg.place, both: true})
 			}
 		}
 	}
@@ -1279,21 +1281,79 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 }
 
 func (a *Analyzer) checkFacts(f *fieldFacts) {
+	// One mistake can clash in several ways, as with the length and the elements of a list. The one with
+	// the shortest name says the most.
+	type key struct{ span, at diag.Span }
+	found := map[key]conflict{}
+	var order []key
 	a.conflicts(f, func(c conflict) {
-		msg := fmt.Sprintf("this changes `%s` while %s reads `%s`, which may be the same value", c.change, c.reader, c.held)
-		if c.stale {
-			msg = fmt.Sprintf("this changes `%s`, but %q may be the same value and is used afterwards", c.change, c.reader)
+		k := key{c.span, c.at}
+		old, ok := found[k]
+		if !ok {
+			order = append(order, k)
 		}
-		d := diag.Diagnostic{Severity: diag.Error, Span: c.span, Full: c.span, Message: msg,
-			Hint: "read it by index, `for(i in 0..xs.len())`, or work on a copy"}
-		if c.at != c.span && c.at.Start.File != "" {
-			d.Related = append(d.Related, diag.RelatedInfo{Span: c.at, Message: "read here"})
+		if !ok || len(c.change.steps) < len(old.change.steps) {
+			found[k] = c
 		}
-		if c.cause != nil && c.cause.span != c.span && c.cause.span.Start.File != "" {
-			d.Related = append(d.Related, diag.RelatedInfo{Span: c.cause.span, Message: "changed here"})
-		}
-		a.Rep.Report(d)
 	})
+	for _, k := range order {
+		a.reportConflict(found[k])
+	}
+}
+
+func (a *Analyzer) reportConflict(c conflict) {
+	d := diag.Diagnostic{Severity: diag.Error, Span: c.span, Full: c.span}
+	what, change, held := "this", a.placeName(c.change), a.placeName(c.held)
+	if c.cause != nil && c.cause.next != nil {
+		what = "this call"
+	}
+	switch {
+	case c.stale:
+		d.Message = fmt.Sprintf("%s changes `%s`, but %q may be the same value and is used afterwards", what, change, c.reader)
+		d.Hint = fmt.Sprintf("copy what you need from %q first", c.reader)
+	case c.both:
+		d.Message = fmt.Sprintf("this argument may be the same `%s` as another one that the call can change", held)
+		d.Hint = "change them in two calls, or work on a copy"
+	case c.reader == "this argument":
+		d.Message = fmt.Sprintf("the call changes `%s` while it reads this argument, `%s`, which may be the same value", change, held)
+		d.Hint = "pass a copy"
+		if isWhole(c.held) {
+			d.Hint = fmt.Sprintf("pass a copy, or let the parameter take a reference to `%s`", held)
+		}
+	default:
+		d.Message = fmt.Sprintf("%s changes `%s` while %s reads `%s`, which may be the same value", what, change, c.reader, held)
+		d.Hint = "make the change afterwards, or read from a copy"
+		if c.reader == "this loop" {
+			d.Hint = "loop by index, `for(i in 0..xs.len())`, or over a copy, `for(x in xs.copy())`"
+		}
+	}
+	note := func(span diag.Span, msg string) {
+		if span != c.span && span.Start.File != "" {
+			d.Related = append(d.Related, diag.RelatedInfo{Span: span, Message: msg})
+		}
+	}
+	if c.both {
+		note(c.at, "the other argument")
+	} else if c.reader != "this argument" {
+		note(c.at, "read here")
+	}
+	if c.cause != nil {
+		// How a call gets to the change, up to where it enters the standard library.
+		var spans []diag.Span
+		for ch := c.cause; ch != nil && !a.inStd(ch.span.Start.File); ch = ch.next {
+			if n := len(spans); n == 0 || spans[n-1] != ch.span {
+				spans = append(spans, ch.span)
+			}
+		}
+		for i, span := range spans {
+			if i < len(spans)-1 {
+				note(span, "through this call")
+			} else {
+				note(span, "changed here")
+			}
+		}
+	}
+	a.Rep.Report(d)
 }
 
 func sortedKeys[V any](m map[string]V) []string {
