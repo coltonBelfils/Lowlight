@@ -91,7 +91,7 @@ bind _hold = fn(owner: own cl() + Sendable): lock(&k in _kept): k.owners.push(ow
 // ```
 @lang("keep")
 bind keep[T: Sendable + Shareable] = fn(value: own T) view[T]: {
-	let cell = RawCell[T].new(own value)
+	let cell = raw.Cell[T].new(own value)
 	let at = cell.get()
 	unsafe _hold(cl(): _touch(cell))
 	unsafe _note_kept()

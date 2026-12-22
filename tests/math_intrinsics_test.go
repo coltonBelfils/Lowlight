@@ -36,9 +36,8 @@ func TestMathIntrinsicsParity(t *testing.T) {
 	want := results.String() + results.String() + "true\n3\n"
 	src := `
 import "std/math"
-const INPUTS: [float] = [` + strings.Join(lits, ", ") + `import "std/raw"
-
-]
+import "std/raw"
+const INPUTS: [float] = [` + strings.Join(lits, ", ") + `]
 const results = fn(inputs: [float]) [float]: {
 	let out: [float] = []
 	for(x in inputs):

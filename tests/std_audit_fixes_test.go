@@ -18,7 +18,7 @@ func TestStdCapacityOverflowPanics(t *testing.T) {
 		{"string_push_bytes", "let s = \"ab\".copy()\n\tlet t = \"cd\".copy()\n\tunsafe s.push_bytes(raw.c_str(t), 9223372036854775807)", "string length overflow"},
 	}
 	for _, tc := range cases {
-		src := "bind main = fn(): {\n\t" + tc.body + "\n}\n"
+		src := "import \"std/raw\"\nbind main = fn(): {\n\t" + tc.body + "\n}\n"
 		for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
 			rc, _, stderr := runPanicking(t, tc.name, src, backend)
 			if rc != 1 || !strings.Contains(stderr, tc.want) {

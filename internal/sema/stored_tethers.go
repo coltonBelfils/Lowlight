@@ -125,7 +125,7 @@ func storesBehind(t types.Type) bool {
 }
 
 // holdsCellOfBorrowing reports whether a borrowing value can be stored behind a read-only t: t
-// contains a `RawCell` whose value may borrow, directly or behind a raw pointer.
+// contains a `raw.Cell` whose value may borrow, directly or behind a raw pointer.
 func holdsCellOfBorrowing(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
 		st, ok := t.(*types.Struct)
@@ -141,7 +141,7 @@ func returnsBorrowing(t types.Type) bool {
 }
 
 // sharesCellOfBorrowing reports whether t is or holds a handle, such as a channel's `Sender`, to a
-// cell that other handles share: a raw pointer to something that holds a `RawCell` whose value may
+// cell that other handles share: a raw pointer to something that holds a `raw.Cell` whose value may
 // borrow. Another handle may outlive any block, so no borrow can be stored there.
 func sharesCellOfBorrowing(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {

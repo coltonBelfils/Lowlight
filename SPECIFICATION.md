@@ -482,7 +482,7 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | Package | Provides |
 |---|---|
 | `std/core` | The prelude: interfaces, collections, `Result`, `Status`, `Error` (always imported) ([§12](#12-the-prelude)) |
-| `std/raw` | Raw pointers and memory, atomics, C strings and functions, system calls ([§10](#10-unsafe-code-and-foreign-functions)) |
+| `std/raw` | Raw pointers and memory, atomics, the parts locks are built from, C strings and functions, system calls ([§10](#10-unsafe-code-and-foreign-functions)) |
 | `std/derive` | Generic `@derivable` implementations (`Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`) |
 | `std/chars` | Character classification and conversion |
 | `std/strings` | String searching, splitting, joining, padding |
@@ -494,7 +494,7 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | `std/fs` | Files and the file system |
 | `std/os` | Processes, directories, platform information |
 | `std/process` | Running programs directly, without a shell (`Command`); values kept until exit (`keep`); `interrupt_token` |
-| `std/thread` | Threads (`spawn`), scopes of tasks that may borrow (`Scope`, `TryScope`), `ThreadLocal` |
+| `std/thread` | Threads (`spawn`), scopes of tasks that may borrow (`Scope`, `TryScope`) |
 | `std/sync` | `Mutex`, `RwLock`, `Atomic`, `CancelToken`, `Barrier`, `Latch`, `Once`, `OnceCell`, `Lazy` |
 | `std/channel` | Bounded and unbounded channels |
 | `std/select` | Waiting on several channels at once |
@@ -2343,7 +2343,7 @@ The package `std/raw` holds everything that works with memory directly. None of 
 | `raw.from_addr[T](n)` | `raw.Ptr[T]` | a pointer to the address `n`, a `u64` |
 | `raw.addr_of(place)` | `raw.Ptr[T]` | the address of a variable, field, or element |
 | `raw.ref_at(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
-| `raw.view_at(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `RawCell` or other heap memory rather than at a field |
+| `raw.view_at(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `raw.Cell` or other heap memory rather than at a field |
 
 `*p = v`, `p[i] = v`, and `(*p).field = v` are ordinary assignments: they destroy the value that is there and move `v` in ([§7](#7-ownership-borrowing-and-destruction)). Memory that holds no value, because it was just allocated or its value was moved out with `read`, must be filled with `p.write(v)` instead.
 
@@ -2363,6 +2363,18 @@ A pointer to a value of the program is good for as long as the value stays where
 | `raw.copy_bytes(to, from, n)` · `raw.zero_bytes(to, n)` · `raw.fill_bytes(to, b, n)` | yes | byte operations on `raw.Ptr[u8]` |
 
 Memory from `raw.alloc` is not tracked by ownership: it must be released with `raw.free`, and values written into it are not destroyed automatically. Compile-time constant strings and `[T]` literals are stored in static read-only memory and have `cap == 0`; changing them through a raw pointer, without going through the methods that copy them first, is undefined behavior or a hardware memory fault.
+
+**Types that own memory.** `std/raw` also has the types that std's own collections and locks are built from. They are ordinary structs that release what they hold when they are destroyed.
+
+| Type | Meaning |
+|---|---|
+| `raw.Buffer[T]` | room for a number of values: `new(n)`, `cap()`, `ptr()`, and `resize(n)`. It frees the memory but doesn't know which slots hold a value, so the type that uses it must move the values out first |
+| `raw.Cell[T]` | a value that `unsafe` code may change through a read-only borrow ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)): `new(v)`, `get()` for its address, and `into_inner()` |
+| `raw.Lock` | an operating-system lock that isn't tied to a value: `lock()` and `unlock()` |
+| `raw.Parker` | puts a thread to sleep (`park`, `park_timeout(nanos)`) until another wakes it (`unpark`); `handle()` gives another handle to the same one |
+| `raw.WaitList` | the parkers of threads waiting for one thing: `add`, `remove`, `wake_one`, `wake_all` |
+| `raw.Condvar` | a condition variable for a `raw.Lock`: `wait(lock)`, `wait_timeout(lock, nanos)`, `notify_one`, `notify_all` |
+| `raw.ThreadLocal[T]` | a value that each thread has its own copy of: `new(init)`, and `get()` for the address of this thread's. A thread that C code started must call `raw.drop_thread_locals()` before it ends |
 
 **Atomic functions.** These operate on the `T` at `p: raw.Ptr[T]`, where `T` is an integer type, `bool`, or a `raw.Ptr[U]`. `p` must be aligned for `T`. All are unsafe.
 
@@ -2733,7 +2745,7 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | Package | Contents |
 |---|---|
 | `std/core` | the prelude ([§12](#12-the-prelude)), imported automatically |
-| `std/raw` | direct access to memory: `Ptr[T]`, allocation, atomics, C strings and functions, and system calls ([§10.2](#102-raw-pointers)). Compiled together with `std/core`, which is built on it, but its names need the import like those of any other package |
+| `std/raw` | direct access to memory: `Ptr[T]`, allocation, `Buffer[T]`, `Cell[T]`, atomics, the parts that locks and channels are built from (`Lock`, `Parker`, `WaitList`, `Condvar`, `ThreadLocal[T]`), C strings and functions, and system calls ([§10.2](#102-raw-pointers)). Compiled together with `std/core`, which is built on it, but its names need the import like those of any other package |
 | `std/derive` | generic `@derivable` trait implementations for `Equatable`, `Comparable`, `Hashable`, `Copyable`, and `Printable` (opt-in via `@derive(...)`) |
 | `std/chars` | character classification (`is_ascii`, `is_ascii_upper`, `is_control`, `is_punctuation`, ...), case conversion (`to_ascii_upper`), digits (`to_digit(radix)`, `from_digit`), `len_utf8` |
 | `std/strings` | `last_index_of`, `count`, `capitalize`, `repeat`, `reverse`, padding (`pad_left_char`, `center_char`), `split_whitespace`, `lines`, `join`, `chars_list`, `bytes_list`, `is_whitespace`, `is_ascii`; `ByteBuffer` for reading and writing little- and big-endian integers |
@@ -3227,7 +3239,7 @@ Lowlight's concurrency model is layered:
 Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model:
 
 - Safe code cannot data-race; this is enforced statically by the `Sendable` and `Shareable` rules ([§21.3](#213-sendable-and-shareable)).
-- Data races are possible only through `unsafe` code (`raw.Ptr[T]` or misuse of `RawCell[T]`), and any data race is undefined behavior.
+- Data races are possible only through `unsafe` code (`raw.Ptr[T]` or misuse of `raw.Cell[T]`), and any data race is undefined behavior.
 - Atomic operations ([§21.6](#216-atomics-and-memory-orderings)) synchronize as their `Ordering` specifies; `seq_cst` operations take part in a single total order.
 - The following establish *happens-before* edges, so non-atomic writes before the first operation are visible after the second:
   - releasing a lock (`Lockable.release` / `SharedLockable.release_shared`) and the next acquisition of the same lock (`acquire` / `acquire_shared`);
@@ -3252,7 +3264,7 @@ Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model
 - `raw.Ptr[T]` is **neither** `Sendable` nor `Shareable`. Any type with a `raw.Ptr[T]` field (including standard library containers) must explicitly opt in with `@unsafe_guarantee(...)`.
 - `ref[T]` is **neither** `Sendable` nor `Shareable` (it is confined to its creating thread).
 - `Arena` is `Sendable` only (not `Shareable`).
-- `RawCell[T]` is **neither** `Plain` nor `Shareable`, and is `Sendable` when `T` is; real interior-mutability types wrap it and assert `@unsafe_guarantee(Shareable ...)` when their synchronization makes that safe.
+- `raw.Cell[T]` is **neither** `Plain` nor `Shareable`, and is `Sendable` when `T` is; real interior-mutability types wrap it and assert `@unsafe_guarantee(Shareable ...)` when their synchronization makes that safe.
 - A closure literal derives its properties from its captures ([§7.7](#77-closures-and-captures)):
   - it is `Sendable` (may run on another thread) when every capture moved or copied in is `Sendable`, every capture borrowed read-only is `Shareable`, and every capture borrowed with `&` is `Sendable`. A `&` borrow gives the task exclusive access, so it could swap the value out, which moves it to another thread;
   - it is `Shareable` (may be called by several threads at once) when every capture is `Shareable` and none is borrowed with `&`.
@@ -3289,20 +3301,20 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 - **Read-only references (`view[T]`).** `view[T]` is a built-in, non-owning, read-only reference: it allows field reads and `self` methods, but no assignment and no `&self` methods, and it never destroys the value. It is plain, and it is a borrowing type ([§7.6](#76-anchors-and-references)), so functions return it as a `scoped` result tied to its source. `v.copy()` copies the value it refers to; in generic code where `T` is itself a reference type, `.copy()` on a `T` copies the reference.
 - **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns an untethered `view[T]`, usable from any thread, detached ones included. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
 
-### 21.5 Interior mutability, RawCell, and lock blocks
+### 21.5 Interior mutability, `raw.Cell`, and lock blocks
 
-- **`RawCell[T]`.** `RawCell[T]` is a non-`Plain` (move-only resource) primitive and is the **only** legal way to mutate memory reached through a read-only borrow; safe code cannot do it at all, and `unsafe` code that mutates through a read-only borrow outside `RawCell[T]` has undefined behavior. Because `RawCell[T]` is not `Plain` and suppresses LLVM `readonly`/`noalias` parameter attributes on any read-only parameter transitively containing it, compiler optimizations remain sound.
+- **`raw.Cell[T]`.** `raw.Cell[T]` is a non-`Plain` (move-only resource) primitive and is the **only** legal way to mutate memory reached through a read-only borrow; safe code cannot do it at all, and `unsafe` code that mutates through a read-only borrow outside `raw.Cell[T]` has undefined behavior. Because `raw.Cell[T]` is not `Plain` and suppresses LLVM `readonly`/`noalias` parameter attributes on any read-only parameter transitively containing it, compiler optimizations remain sound.
 - **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) raw.Ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. A type that `lock ... when` can wait on also implements `Waitable[T]` (`wait: fn(self, timeout_ns: int) bool`), which releases the exclusively held lock, sleeps until another thread releases it exclusively or the time runs out, and takes it again. These hook methods may only be called by `lock` expressions and inside the implementing type's own package.
 - **`lock` blocks.** `lock(&v in m): body` acquires an exclusive lock and binds `v` as `&T` for the block; `lock(v in rw): body` acquires a shared read lock when `rw` implements `SharedLockable[T]` (or an exclusive read-only lock otherwise). The compiler guarantees `release` runs exactly once on every exit path (including `<-` unwinds). `v` is a branch-scoped borrow that cannot be returned, stored, captured, or moved. Same-thread double locking is a compile error when visible within one function. Otherwise debug builds panic ([Appendix D](#appendix-d-runtime-traps)) and release builds do not check. The value of the `lock` expression is the value of its body.
 - **Condition waits.** `lock(&v in m) when(cond): body` waits until `cond` is true, then runs `body` with the lock held. There is no notify call: releasing an exclusive lock wakes the waiters, and each one re-acquires the lock and evaluates its own `cond` on its own thread, sleeping again if it is false. Releasing a shared lock wakes no one. The lock is held exclusively even for `lock(v in rw) when(cond)`, and its type must implement `Waitable[T]`; interface values cannot be waited on.
   - `cond` runs at least once and may run many times. It can read `v` but not change it, and it cannot move outer variables.
   - `cond` may depend only on the locked value and captured constants. Calling a clock, atomic, other lock, channel, or `CancelToken` directly in `cond` is a warning, since such state can change without a release. Breaking this rule can delay or miss a wake-up, but is never memory-unsafe.
   - `lock(&v in m) when(cond) timeout(d): body` evaluates to `?T`, which is `none` if `d` passes first; an optional body value is not wrapped again. `d` is a `time.Duration`, evaluated once before the lock is taken, and waking up does not restart it. It limits the wait for `cond`, not for the lock itself, and `cond` is checked once more after time runs out. A token-aware form also stops waiting on cancellation.
-  - An `unsafe` `Condvar` (`wait`, `wait_timeout`, `notify_one`, `notify_all`) is available to library authors.
+  - `std/raw` has the parts for library authors who build their own primitives: `raw.Lock`, `raw.Parker`, `raw.WaitList`, and `raw.Condvar` ([§10.3](#103-raw-memory)).
 
 ### 21.6 Atomics and memory orderings
 
-- **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `raw.Ptr[T]`. It is built on `RawCell[T]` and is both `Sendable` and `Shareable`.
+- **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `raw.Ptr[T]`. It is built on `raw.Cell[T]` and is both `Sendable` and `Shareable`.
 - **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `bit_and`, `bit_or`, `bit_xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. The `unsafe` functions `raw.atomic_*` ([§10.3](#103-raw-memory)) do the same operations through a `raw.Ptr[T]`.
 
 ### 21.7 Channels, select, synchronization, and thread-locals
@@ -3310,7 +3322,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 - **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none`. (`for(x in rx)`, which will end there too, waits for user-defined iteration.) If every receiver is gone, `send` fails and hands the value back. A channel can't carry a value that holds a borrow, not even between tasks of one scope ([§7.6](#76-anchors-and-references)). `send` and `recv` also have `try_` and `_timeout` forms.
 - **`select`.** `select.recv2`, `recv3`, and `recv4` wait on that many channels and return an enum to `match` on, with `try_` and `_timeout` forms. When several channels are ready, one is picked at random. There is no `select` syntax.
 - **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` returns a `scoped view[T]` (optional for `OnceCell[T]`, which may be empty). `OnceCell[T]` also has `get_or_init`, and `set`, which hands the value back if the cell already has one.
-- **Thread-locals.** Safe code has no ambient thread-local globals; `ThreadLocal[T]`, whose `get` returns a raw `raw.Ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
+- **Thread-locals.** Safe code has no ambient thread-local globals; `raw.ThreadLocal[T]`, whose `get` returns a `raw.Ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
 
 ### 21.8 Parallelism, cancellation, networking, and panics
 

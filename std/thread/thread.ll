@@ -25,7 +25,7 @@ bind _entry = extern fn(arg: raw.Ptr[u8]): unsafe {
 		raw.free(p)
 		run()
 	}
-	_drop_locals()
+	raw.drop_thread_locals()
 }
 
 // Where a thread leaves its result, owned by the thread and its handle together.
@@ -302,4 +302,16 @@ bind test_try_scope = fn(): {
 	assert("${res!}".contains("first"))
 	scope.spawn(cl(_: sync.CancelToken): !.value)
 	assert(scope.wait().is_ok())
+}
+
+bind _test_local = raw.ThreadLocal[[int]].new(cl(): [])
+
+@test("ThreadLocal")
+bind test_thread_local = fn(): unsafe {
+	(*_test_local.get()).push(1)
+	let other = spawn(cl() int: unsafe { (*_test_local.get()).push(2); (*_test_local.get()).push(3); (*_test_local.get()).len() })
+	assert(other.join() == 2 and (*_test_local.get()).len() == 1)
+	let a = raw.ThreadLocal[string].new(cl(): "a")
+	{ let b = raw.ThreadLocal[string].new(cl(): "b"); assert(*a.get() == "a" and *b.get() == "b") }
+	assert(*a.get() == "a")
 }

@@ -65,11 +65,11 @@ func TestKeptParams(t *testing.T) {
 import "std/raw"
 
 define N struct [x: int]
-define C struct [c: RawCell[[int]]]
-bind C.new = fn() C: C[c: RawCell[[int]].new([1])]
+define C struct [c: raw.Cell[[int]]]
+bind C.new = fn() C: C[c: raw.Cell[[int]].new([1])]
 bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
-define Cell[T] struct [c: RawCell[T]]
-bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: RawCell[T].new(own v)]
+define Cell[T] struct [c: raw.Cell[T]]
+bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: raw.Cell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
 define H struct [f: cl(V)]
 bind to_list = fn(v: V) [int]: [v.len()]
@@ -96,8 +96,8 @@ define Giver interface [give: fn(self, f: scoped cl(V))]
 define G struct [n: int]
 bind G.give = fn(self, f: scoped cl(V)): give(f)
 define Put interface [put: fn(self, v: V)]
-define Keep struct [l: RawCell[[V]]]
-bind Keep.new = fn() Keep: Keep[l: RawCell[[V]].new([])]
+define Keep struct [l: raw.Cell[[V]]]
+bind Keep.new = fn() Keep: Keep[l: raw.Cell[[V]].new([])]
 bind Keep.put = fn(self, v: V): unsafe { (*self.l.get()).push(v) }
 define Show interface [show: fn(self, v: V)]
 define Len struct [n: int]

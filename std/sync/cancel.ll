@@ -7,8 +7,8 @@ define _CancelState struct [
 	cancelled: Atomic[bool],
 	// Guards the fields below. `lock` of a parent may be held while looking at a child's `refs`,
 	// but never while taking the child's lock.
-	lock: RawLock,
-	waiters: WaitList,
+	lock: raw.Lock,
+	waiters: raw.WaitList,
 	children: [raw.Ptr[_CancelState]],
 	// A counted handle, or null.
 	parent: raw.Ptr[_CancelState],
@@ -19,8 +19,8 @@ bind _new_state = fn(parent: raw.Ptr[_CancelState]) raw.Ptr[_CancelState]: unsaf
 	s.write(_CancelState[
 		refs: Atomic[int].new(1),
 		cancelled: Atomic[bool].new(false),
-		lock: RawLock.new(),
-		waiters: WaitList.new(),
+		lock: raw.Lock.new(),
+		waiters: raw.WaitList.new(),
 		children: [],
 		parent: parent,
 	])
@@ -108,23 +108,23 @@ bind CancelToken.wait = fn(self): { let _ = self._wait(-1) }
 
 // Returns false if cancelled before `nanos` nanoseconds passed.
 bind CancelToken._wait = fn(self, nanos: int) bool: unsafe {
-	let parker = Parker.new()
-	self.add_waiter(raw.addr_of(parker))
+	let parker = raw.Parker.new()
+	self.add_waiter(parker)
 	let woken = self.is_cancelled() or parker.park_timeout(nanos)
-	self.remove_waiter(raw.addr_of(parker))
+	self.remove_waiter(parker)
 	not woken
 }
 
 // Adds `p` to the parkers woken by cancelling. Check [`CancelToken.is_cancelled`] after adding and
 // before parking. For library code, under the rules of [`WaitList`].
-bind CancelToken.add_waiter = fn(self, p: raw.Ptr[Parker]): unsafe {
+bind CancelToken.add_waiter = fn(self, p: raw.Parker): unsafe {
 	(*self._state).lock.lock()
 	(*self._state).waiters.add(p)
 	(*self._state).lock.unlock()
 }
 
 // Removes `p` again.
-bind CancelToken.remove_waiter = fn(self, p: raw.Ptr[Parker]): unsafe {
+bind CancelToken.remove_waiter = fn(self, p: raw.Parker): unsafe {
 	(*self._state).lock.lock()
 	(*self._state).waiters.remove(p)
 	(*self._state).lock.unlock()

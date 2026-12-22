@@ -448,16 +448,16 @@ import "std/raw"
 bind main = fn(): {
     let s = "Hello"
     unsafe {
-        let raw = raw.alloc[u8](7)
-        *raw.add(0) = u8(44)  // ','
-        *raw.add(1) = u8(32)  // ' '
-        *raw.add(2) = u8(87)  // 'W'
-        *raw.add(3) = u8(111) // 'o'
-        *raw.add(4) = u8(114) // 'r'
-        *raw.add(5) = u8(108) // 'l'
-        *raw.add(6) = u8(100) // 'd'
-        s.push_bytes(raw, 7)
-        raw.free(raw)
+        let p = raw.alloc[u8](7)
+        *p.add(0) = u8(44)  // ','
+        *p.add(1) = u8(32)  // ' '
+        *p.add(2) = u8(87)  // 'W'
+        *p.add(3) = u8(111) // 'o'
+        *p.add(4) = u8(114) // 'r'
+        *p.add(5) = u8(108) // 'l'
+        *p.add(6) = u8(100) // 'd'
+        s.push_bytes(p, 7)
+        raw.free(p)
     }
     assert(s == "Hello, World")
     assert(s.len() == 12)

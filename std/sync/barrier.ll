@@ -5,10 +5,10 @@ extern ll_rt_thread_id as _thread_id: fn() int
 // Locks `m` once `ready` is true for its value and returns a pointer to the value. Returns null,
 // with `m` unlocked, if `tok` is cancelled first.
 bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool) raw.Ptr[T]: unsafe {
-	let parker = Parker.new()
-	tok.add_waiter(raw.addr_of(parker))
+	let parker = raw.Parker.new()
+	tok.add_waiter(parker)
 	let p = m.acquire()
-	(*m._waiters.get()).add(raw.addr_of(parker))
+	(*m._waiters.get()).add(parker)
 	let ok = ready(*p)
 	while(not ok and not tok.is_cancelled()): {
 		m._unlock()
@@ -16,9 +16,9 @@ bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) b
 		let _ = m.acquire()
 		ok = ready(*p)
 	}
-	(*m._waiters.get()).remove(raw.addr_of(parker))
+	(*m._waiters.get()).remove(parker)
 	if(not ok): m._unlock()
-	tok.remove_waiter(raw.addr_of(parker))
+	tok.remove_waiter(parker)
 	if(ok): p else: raw.null[T]()
 }
 

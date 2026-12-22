@@ -1,4 +1,4 @@
-// std/core/cell — Interior mutability for `unsafe` code ([`RawCell`]).
+// std/raw/cell — Changing a value through a read-only borrow ([`Cell`]).
 
 // A value that `unsafe` code may change through a read-only borrow.
 //
@@ -10,25 +10,27 @@
 //
 // # Example
 // ```lowlight
-// define Counter struct [_hits: RawCell[int]]
+// import "std/raw"
+//
+// define Counter struct [_hits: raw.Cell[int]]
 // bind Counter.hit = fn(self): unsafe { *self._hits.get() += 1 }
 // ```
 @lang("raw_cell")
 @unsafe_guarantee(Sendable when T: Sendable)
-define RawCell[T] struct [_p: Ptr[T]]
+define Cell[T] struct [_p: Ptr[T]]
 
 // Moves `value` into a new cell.
-bind RawCell[T].new = fn(value: own T) RawCell[T]: unsafe {
+bind Cell[T].new = fn(value: own T) Cell[T]: unsafe {
 	let p = alloc[T](1)
 	p.write(own value)
-	RawCell[T][_p: p]
+	Cell[T][_p: p]
 }
 
 // Returns a pointer to the value, valid until the cell is destroyed or emptied by [`into_inner`].
-bind RawCell[T].get = fn(self) Ptr[T]: self._p
+bind Cell[T].get = fn(self) Ptr[T]: self._p
 
 // Destroys the cell and returns its value.
-bind RawCell[T].into_inner = fn(own self) T: unsafe {
+bind Cell[T].into_inner = fn(own self) T: unsafe {
 	let cell = own self
 	let value = cell._p.read()
 	free(cell._p)
@@ -36,7 +38,7 @@ bind RawCell[T].into_inner = fn(own self) T: unsafe {
 	value
 }
 
-bind RawCell[T].drop = fn(&self): unsafe {
+bind Cell[T].drop = fn(&self): unsafe {
 	if(not self._p.is_null()): {
 		let _ = self._p.read()
 		free(self._p)

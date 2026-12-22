@@ -38,7 +38,7 @@ group: Writing Lowlight
 - **Memory is freed for you**, deterministically, at the end of the owner's scope. There's no `free` in safe code, and no use-after-free or double free.
 - **No null.** A pointer-like value that may be absent is an optional, and you must check it.
 - **No undefined behavior in safe code.** Integer overflow wraps, and out-of-range indexing, division by zero, and bad shifts stop the program with a message, in debug and release builds alike.
-- **Strings are a real type**: UTF-8, with a length, growable, freed automatically. `s.c_str()` gives C a NUL-terminated pointer.
+- **Strings are a real type**: UTF-8, with a length, growable, freed automatically. `raw.c_str(s)`, from `std/raw`, gives C a NUL-terminated pointer.
 - **No preprocessor and no headers.** Packages are directories; imports are by path.
 
 ## Coming from Rust

@@ -24,11 +24,11 @@ define SetResult[T] result [
 define OnceCell[T] struct [
 	_once: Once,
 	// Holds the value once `_once` is done. It never has more than one.
-	_value: RawCell[[T]],
+	_value: raw.Cell[[T]],
 ]
 
 // Creates an empty cell.
-bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][_once: Once.new(), _value: RawCell[[T]].new([])]
+bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][_once: Once.new(), _value: raw.Cell[[T]].new([])]
 
 // Returns the value, or `none` if there is none yet. Never waits.
 bind OnceCell[T].get = fn(self) scoped ?view[T]: {

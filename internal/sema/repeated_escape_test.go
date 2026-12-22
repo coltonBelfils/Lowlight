@@ -8,7 +8,7 @@ import (
 const repeatedPrelude = `
 import "std/raw"
 
-define C struct [c: RawCell[[int]]]
+define C struct [c: raw.Cell[[int]]]
 bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
 bind later = fn(f: own cl() + Sendable): {}
 bind twice = fn(f: scoped cl()): { f(); f() }
@@ -17,7 +17,7 @@ bind test = fn(kp: raw.Ptr[[int]], c: bool, c_int: int) view[[int]]: {
 	let k = unsafe raw.view_at(kp)
 	let o = k
 	{
-		let src = C[c: RawCell[[int]].new([1])]
+		let src = C[c: raw.Cell[[int]].new([1])]
 		let v = src.view()
 		let l = k
 		`

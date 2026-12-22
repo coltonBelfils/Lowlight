@@ -4,7 +4,7 @@
 
 It is designed around a deliberate balance:
 * **Lightweight to read and write**: No lifetime annotations (`'a`), clean delimiter separation (`{ ... }` for code blocks, `[ ... ]` for data literals and type definitions), optional semicolons, expression-oriented `if` / `for` / `match` / `{}` blocks, and uniform method call syntax (UFCS).
-* **Genuinely low-level systems power**: Zero garbage collection, zero reference counting, single ownership with deterministic LIFO `Drop` destructors, monomorphized generics, stack arrays (`[N: T]` / `Array[N, T]`), dynamic vectors (`[T]` / `List[T]`), lexical region bump allocators (`Arena` + `ref[T]`) for safe pointer-speed graphs without GC, packed structs, raw pointers (`ptr[T]`) inside `unsafe { ... }`, and zero-overhead C ABI FFI (`extern`).
+* **Genuinely low-level systems power**: Zero garbage collection, zero reference counting, single ownership with deterministic LIFO `Drop` destructors, monomorphized generics, stack arrays (`[N: T]` / `Array[N, T]`), dynamic vectors (`[T]` / `List[T]`), lexical region bump allocators (`Arena` + `ref[T]`) for safe pointer-speed graphs without GC, packed structs, raw pointers (`raw.Ptr[T]`, from `std/raw`) inside `unsafe { ... }`, and zero-overhead C ABI FFI (`extern`).
 
 > [!NOTE]
 > **Branch Organization**:
@@ -194,8 +194,10 @@ const FIB_12 = fib(12)
 
 ### 6. Low-Level `unsafe`, Raw Pointers & C ABI FFI
 ```lowlight
+import "std/raw"
+
 extern "string.h"
-extern memcmp as c_memcmp: fn(a: ptr[u8], b: ptr[u8], n: u64) i32
+extern memcmp as c_memcmp: fn(a: raw.Ptr[u8], b: raw.Ptr[u8], n: u64) i32
 
 define packed WireHeader struct [
 	magic: u16,
@@ -232,7 +234,7 @@ The Go compiler is structured with clean, explicit data structures and zero exte
 | [`internal/driver/`](./internal/driver) | End-to-end compilation, cross-compilation target plumbing, and LLVM/C11 toolchain driver |
 | [`internal/format/`](./internal/format), [`internal/docgen/`](./internal/docgen), [`internal/markdown/`](./internal/markdown), [`internal/manifest/`](./internal/manifest), & [`internal/site/`](./internal/site) | AST formatter, API doc generator, CommonMark parser/renderer, `lowlight.toml` / `lowlight.lock` manifest resolver, and site builder |
 | [`editors/`](./editors) | Official IDE integrations: [VS Code](./editors/vscode), [Neovim](./editors/nvim), and [JetBrains](./editors/jetbrains) |
-| [`std/`](./std) | Standard library (`std/<pkg>/<pkg>.ll`): [`core/`](./std/core), [`chars/`](./std/chars/chars.ll), [`collections/`](./std/collections), [`derive/`](./std/derive/derive.ll), [`env/`](./std/env/env.ll), [`fs/`](./std/fs/fs.ll), [`http/`](./std/http/http.ll), [`json/`](./std/json/json.ll), [`math/`](./std/math/math.ll), [`net/`](./std/net/net.ll), [`os/`](./std/os/os.ll), [`path/`](./std/path/path.ll), [`process/`](./std/process/process.ll), [`thread/`](./std/thread/thread.ll), [`sync/`](./std/sync), [`channel/`](./std/channel/channel.ll), [`select/`](./std/select/select.ll), [`io/`](./std/io/io.ll), [`flag/`](./std/flag/flag.ll), [`pool/`](./std/pool/pool.ll), [`sort/`](./std/sort/sort.ll), [`strconv/`](./std/strconv/strconv.ll), [`strfmt/`](./std/strfmt/strfmt.ll), [`strings/`](./std/strings/strings.ll), [`term/`](./std/term/term.ll), [`test/`](./std/test/test.ll), [`time/`](./std/time/time.ll), [`unicode/`](./std/unicode/unicode.ll) |
+| [`std/`](./std) | Standard library (`std/<pkg>/<pkg>.ll`): [`core/`](./std/core), [`raw/`](./std/raw), [`chars/`](./std/chars/chars.ll), [`collections/`](./std/collections), [`derive/`](./std/derive/derive.ll), [`env/`](./std/env/env.ll), [`fs/`](./std/fs/fs.ll), [`http/`](./std/http/http.ll), [`json/`](./std/json/json.ll), [`math/`](./std/math/math.ll), [`net/`](./std/net/net.ll), [`os/`](./std/os/os.ll), [`path/`](./std/path/path.ll), [`process/`](./std/process/process.ll), [`thread/`](./std/thread/thread.ll), [`sync/`](./std/sync), [`channel/`](./std/channel/channel.ll), [`select/`](./std/select/select.ll), [`io/`](./std/io/io.ll), [`flag/`](./std/flag/flag.ll), [`pool/`](./std/pool/pool.ll), [`sort/`](./std/sort/sort.ll), [`strconv/`](./std/strconv/strconv.ll), [`strfmt/`](./std/strfmt/strfmt.ll), [`strings/`](./std/strings/strings.ll), [`term/`](./std/term/term.ll), [`test/`](./std/test/test.ll), [`time/`](./std/time/time.ll), [`unicode/`](./std/unicode/unicode.ll) |
 | [`examples/`](./examples) | 12 end-to-end showcase programs covering every language subsystem |
 | [`tests/`](./tests) | Strict test suites covering both LLVM and C11 backends, ASan/UBSan & zero-leak verification |
 

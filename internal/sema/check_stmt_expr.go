@@ -1396,7 +1396,7 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 		}
 		seen[v] = true
 		for _, f := range v.Fields {
-			// A struct may own what its raw pointers point to, as `RawCell[T]` does.
+			// A struct may own what its raw pointers point to, as `raw.Cell[T]` does.
 			ft := f.Type
 			for p, ok := ft.(*types.Ptr); ok; p, ok = ft.(*types.Ptr) {
 				ft = p.Elem

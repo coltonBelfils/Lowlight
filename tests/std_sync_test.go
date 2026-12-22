@@ -16,8 +16,9 @@ define Shared struct [
 	pair: sync.RwLock[[int]],
 	torn: sync.Atomic[int],
 	turn: sync.Mutex[int],
-	plain: sync.Mutex[bool],
-	cv: sync.Condvar,
+	plain: raw.Lock,
+	ready: raw.Cell[bool],
+	cv: raw.Condvar,
 	stop: sync.CancelSource,
 ]
 
@@ -35,7 +36,9 @@ bind worker = extern fn(arg: raw.Ptr[u8]): {
 bind ponger = extern fn(arg: raw.Ptr[u8]): unsafe {
 	let s = arg.cast[Shared]()
 	for(_ in 0..100): lock(&n in (*s).turn) when(n % 2 == 1): n += 1
-	lock(&b in (*s).plain): b = true
+	(*s).plain.lock()
+	*(*s).ready.get() = true
+	(*s).plain.unlock()
 	(*s).cv.notify_one()
 }
 
@@ -45,8 +48,9 @@ bind main = fn(): unsafe {
 		pair: sync.RwLock[[int]].new([0, 0]),
 		torn: sync.Atomic[int].new(0),
 		turn: sync.Mutex[int].new(0),
-		plain: sync.Mutex[bool].new(false),
-		cv: sync.Condvar.new(),
+		plain: raw.Lock.new(),
+		ready: raw.Cell[bool].new(false),
+		cv: raw.Condvar.new(),
 		stop: sync.CancelSource.new(),
 	]
 	let arg = raw.addr_of(shared).cast[u8]()
@@ -59,7 +63,9 @@ bind main = fn(): unsafe {
 
 	let t = thread_start(ponger, arg, raw.null[u8]())
 	for(_ in 0..100): lock(&n in shared.turn) when(n % 2 == 0): n += 1
-	lock(&b in shared.plain): { while(not b): shared.cv.wait(raw.addr_of(shared.plain)) }
+	shared.plain.lock()
+	while(not *shared.ready.get()): shared.cv.wait(shared.plain)
+	shared.plain.unlock()
 	thread_join(t)
 	println(lock(n in shared.turn): n)
 }

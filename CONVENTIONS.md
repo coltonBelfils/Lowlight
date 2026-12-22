@@ -98,7 +98,7 @@ Anything starting with `_` is private to its declaring package (all `.ll` files 
 
 - Functions and constants: `const _parse_digits = ...`, `const _BUFFER_SIZE = 4096`, `bind _query_tz = ...`
 - Types: `define _Route struct [...]`
-- Struct fields and methods: `_handle: ptr[u8]`, `bind File._close_checked = ...`
+- Struct fields and methods: `_handle: raw.Ptr[u8]`, `bind File._close_checked = ...`
 - Enum variants: `define Token enum [ ident: string, _eof ]`
 - Sealed interfaces: include an unexported method such as `_seal: fn(self) int` to prevent external packages from implementing the interface.
 
@@ -327,7 +327,7 @@ const eval_bin = fn(op: TokKind, lhs: int, rhs: int) Result[int]:
 
 ## 6. Ownership, Memory, and Data Structures
 
-Lowlight uses **Model 2A** ownership: every value is either **Plain** (implicitly copied: integers, floats, `bool`, `char`, `ptr[T]`, `ref[T]`, pure tag enums, structs of Plain fields) or a **Resource** (single-owner with deterministic LIFO `Drop`: `string`, `[T]`, `#[T]`, `#[K: V]`, structs/unions containing Resources).
+Lowlight uses **Model 2A** ownership: every value is either **Plain** (implicitly copied: integers, floats, `bool`, `char`, `raw.Ptr[T]`, `ref[T]`, pure tag enums, structs of Plain fields) or a **Resource** (single-owner with deterministic LIFO `Drop`: `string`, `[T]`, `#[T]`, `#[K: V]`, structs/unions containing Resources).
 
 ### Parameter & Receiver Modes
 

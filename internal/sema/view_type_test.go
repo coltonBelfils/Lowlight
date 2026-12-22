@@ -63,7 +63,7 @@ func TestViewTethersAndProps(t *testing.T) {
 		{"detached", "", `let h = mk(); let v = h.get(); later(cl(): println(v.x))`, "borrow"},
 		{"untethered", `bind f = fn(p: raw.Ptr[P]) view[P]: unsafe raw.view_at(p)`, `let v = f(unsafe raw.null[P]()); later(cl(): println(v.x))`, ""},
 		{"send", "", `let h = mk(); send(h.get()); share(h.get())`, ""},
-		{"not shareable", "", `let c = RawCell[int].new(1); send(unsafe raw.view_at(raw.addr_of(c)))`, "view[RawCell[int]] is not Sendable"},
+		{"not shareable", "", `let c = raw.Cell[int].new(1); send(unsafe raw.view_at(raw.addr_of(c)))`, "view[Cell[int]] is not Sendable"},
 	} {
 		runPropCase(t, c.name, viewPrelude+c.decl, c.body, c.want)
 	}

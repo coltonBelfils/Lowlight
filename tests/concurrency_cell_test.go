@@ -10,16 +10,18 @@ import (
 func TestConcurrencyRawCell(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "raw_cell", `
+import "std/raw"
+
 define Noisy struct [name: string]
 bind Noisy.drop = fn(&self): println("drop ${self.name}")
 
-define Counter struct [hits: RawCell[int]]
+define Counter struct [hits: raw.Cell[int]]
 bind Counter.hit = fn(self) int: unsafe { *self.hits.get() += 1; *self.hits.get() }
 bind hit_twice = fn(c: Counter): { c.hit(); c.hit() }
 bind TOTAL = fn(c: own Counter) int: c.hit()
 
 bind main = fn(): {
-	bind c = Counter[hits: RawCell[int].new(5)]
+	bind c = Counter[hits: raw.Cell[int].new(5)]
 	hit_twice(c)
 	bind f = fn(x: Counter) int: x.hit()
 	println(f(c))
@@ -28,11 +30,11 @@ bind main = fn(): {
 	println(before == moved.hits.get())
 	println(TOTAL(own moved))
 
-	bind names = RawCell[[string]].new(["a".copy()])
+	bind names = raw.Cell[[string]].new(["a".copy()])
 	unsafe { (*names.get()).push("b".copy()) }
 	println(names.into_inner().len())
-	bind n = RawCell[Noisy].new(Noisy[name: "cell"])
-	{ bind kept = RawCell[Noisy].new(Noisy[name: "inner"]).into_inner(); println(kept.name) }
+	bind n = raw.Cell[Noisy].new(Noisy[name: "cell"])
+	{ bind kept = raw.Cell[Noisy].new(Noisy[name: "inner"]).into_inner(); println(kept.name) }
 	println("end")
 }
 `, strings.TrimSpace(`

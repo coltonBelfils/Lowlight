@@ -63,7 +63,7 @@ bind use_wrapped = fn(a: &App, m: own cl(own cl())): { a.use(cl(n: own cl()): m(
 import "std/raw"
 import "std/sync"
 import "std/channel"
-define C struct [c: RawCell[[int]]]
+define C struct [c: raw.Cell[[int]]]
 bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
 bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])
@@ -82,7 +82,7 @@ bind send = fn(v: V): { let tx, rx = unpack channel.unbounded[V](); let _ = tx.s
 bind pass = fn(v: V, f: scoped cl(V)): f(v)
 bind pass_plain = fn(v: V, f: cl(V)): f(v)
 bind pass_fn = fn(v: V, f: fn(V)): f(v)
-bind give = fn(f: scoped cl(V)): { let s = C[c: RawCell[[int]].new([1])]; f(s.view()) }
+bind give = fn(f: scoped cl(V)): { let s = C[c: raw.Cell[[int]].new([1])]; f(s.view()) }
 define W scoped struct [v: V]
 bind W.store = fn(self): keep(self.v)
 define Go interface [go: fn(self, v: V)]
@@ -95,9 +95,9 @@ bind B.log = fn(self, v: V): println(v.len() + self.x)
 bind LOG = B[x: 1]
 bind log_to = fn(l: Log, v: V): l.log(v)
 bind log = fn(v: V): log_to(LOG, v)
-define Cell struct [c: RawCell[V]]
+define Cell struct [c: raw.Cell[V]]
 bind Cell.put = fn(self, v: V): unsafe { *self.c.get() = v }
-bind recell = fn(v: V): { let s = C[c: RawCell[[int]].new([1])]; let o = Cell[c: RawCell[V].new(v)]; o.put(s.view()) }
+bind recell = fn(v: V): { let s = C[c: raw.Cell[[int]].new([1])]; let o = Cell[c: raw.Cell[V].new(v)]; o.put(s.view()) }
 define L struct [next?: ?ref[L]]
 define H struct [n: ref[L]]
 bind H.link = fn(&self, m: ref[L]): { self.n.next? = m }
@@ -107,8 +107,8 @@ bind App.run = fn(self, next: cl()): for(m in self.mw): m(next.copy())
 bind App.use = fn(&self, m: own cl(own cl())): self.mw.push(own m)
 bind use_in = fn(a: &App, m: own cl(own cl())): a.use(own m)
 bind call = fn(f: cl()): f()
-define Box struct [c: RawCell[[cl()]]]
-bind Box.new = fn() Box: Box[c: RawCell[[cl()]].new([])]
+define Box struct [c: raw.Cell[[cl()]]]
+bind Box.new = fn() Box: Box[c: raw.Cell[[cl()]].new([])]
 bind Box.put = fn(self, f: own cl()): unsafe { (*self.c.get()).push(own f) }
 bind show = fn(v: V): println(v.len())
 bind show_with = fn(v: V): pass(v, cl(x: V): println(x.len() + v.len()))
@@ -121,7 +121,7 @@ bind enqueue = fn(j: own cl() + Sendable): lock(&g in JOBS): g.push(own j)
 bind forever = fn() V: unsafe raw.view_at(raw.null[[int]]())
 bind local = fn(v: V): { let l: [V] = []; add(&l, v); l.push(v); println(l.len()) }
 bind main = fn(): {
-	let s = C[c: RawCell[[int]].new([1])]
+	let s = C[c: raw.Cell[[int]].new([1])]
 	BODY
 }
 `, "BODY", c.body)
@@ -235,7 +235,7 @@ match(1):
 import "std/raw"
 import "std/sync"
 import "std/channel"
-define C struct [c: RawCell[[int]]]
+define C struct [c: raw.Cell[[int]]]
 bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
 define W scoped struct [v: view[[int]]]
 bind G = sync.Mutex[[view[[int]]]].new([])
@@ -246,7 +246,7 @@ bind send = fn(v: view[[int]]): { let tx, rx = unpack channel.unbounded[view[[in
 bind keep_len = fn(v: view[[int]]): lock(&g in LENS): g.push(v.len())
 EXTRA
 bind main = fn(): {
-	let s = C[c: RawCell[[int]].new([1])]
+	let s = C[c: raw.Cell[[int]].new([1])]
 	BODY
 }
 `, "EXTRA", c.extra), "BODY", c.body)

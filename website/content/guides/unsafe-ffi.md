@@ -1,6 +1,6 @@
 ---
 title: Unsafe code and C
-summary: Raw pointers, memory intrinsics, packed structs, foreign functions, and keeping unsafe code safe.
+summary: Raw pointers and memory, packed structs, foreign functions, and keeping unsafe code safe.
 order: 22
 group: Working with code
 ---
@@ -9,21 +9,25 @@ group: Working with code
 
 Lowlight's safety rules are checked by the compiler. A few operations can't be checked: following a raw pointer, managing memory by hand, and calling C. Those are marked `unsafe`, and they are the only places where memory errors are possible.
 
+Pointers and everything that works on them are in the package `std/raw`. Most programs never import it: a [`ref`](/guides/memory.html) refers to a value that lives elsewhere, a `MutView` changes part of a list, and `sync.Mutex` and `sync.Atomic` share values between threads, all without `unsafe`.
+
 ## `unsafe` is an expression prefix
 
 `unsafe` applies to one expression or one block:
 
 ```lowlight
+import "std/raw"
+
 bind main = fn(): {
 	let x = 41
-	let p = unsafe addr_of(x)
-	unsafe ptr_write(p, 42)
+	let p = unsafe raw.addr_of(x)
+	unsafe { *p = 42 }
 	println(x)
 	let total = unsafe {
-		let q = alloc_raw[int](3)
-		for(i in 0..3): ptr_write(ptr_add(q, i), i * 10)
-		let t = ptr_read(ptr_add(q, 1)) + ptr_read(ptr_add(q, 2))
-		free_raw(q)
+		let q = raw.alloc[int](3)
+		for(i in 0..3): q.add(i).write(i * 10)
+		let t = q[1] + q[2]
+		raw.free(q)
 		t
 	}
 	println(total)
@@ -39,27 +43,31 @@ Keeping `unsafe` tight makes it easy to find and review: search for `unsafe` and
 
 ## Raw pointers
 
-`ptr[T]` is a raw, nullable pointer: plain, copyable, never freed automatically. In `unsafe` code:
+`raw.Ptr[T]` is an address, or null: plain, copyable, never freed automatically. In `unsafe` code:
 
 | Operation | Meaning |
 |---|---|
-| `null_ptr[T]()` · `is_null(p)` | a null pointer; a null check |
-| `addr_of(place)` | the address of a variable or field |
-| `ptr_read(p)` · `ptr_write(p, v)` · `*p` | load and store |
-| `ptr_add(p, n)` · `p[i]` | element offset and indexing (in units of `T`) |
-| `ptr_cast[U](p)` · `ptr_addr(p)` | reinterpret; the address as an integer |
+| `*p` · `p[i]` | the value at `p`, or `i` elements further on: read it, change it, assign to it |
+| `p.read()` · `p.write(v)` | move a value out of memory, or into memory that holds none |
+| `p.add(n)` | the address `n` elements further on |
+| `p.cast[U]()` · `p.addr()` | the same address as another type; the address as a number |
+| `p.is_null()` · `raw.null[T]()` | a null check; a null pointer |
+| `raw.addr_of(place)` | the address of a variable, field, or element |
 
-## Memory intrinsics
+Assigning to `*p` destroys the value it replaces, like any assignment. Memory you just allocated holds no value yet, so fill it with `p.write(v)`.
 
-| Intrinsic | Does |
+## Raw memory
+
+| Operation | Does |
 |---|---|
-| `alloc_raw[T](n)` · `alloc_uninit[T](n)` | allocate `n` elements, zeroed or uninitialized |
-| `realloc_raw(p, n)` · `free_raw(p)` | resize and free |
-| `copy_bytes(dst, src, n)` · `zero_bytes(p, n)` · `fill_bytes(p, b, n)` | bulk memory operations |
-| `atomic_load(p, order)` · `atomic_store(p, v, order)` · `atomic_add(p, v, order)` · … | atomic operations, with an `Ordering` such as `_.seq_cst` (short for `Ordering.seq_cst`) |
-| `type.size_of[T]()` · `type.align_of[T]()` · `type.is_plain[T]()` | layout queries (safe) |
+| `raw.Buffer[T].new(n)` | makes room for `n` values and frees it when destroyed; `ptr()` is its address, `resize(n)` changes its size |
+| `raw.alloc[T](n)` · `raw.alloc_uninit[T](n)` | allocate room for `n` values by hand, zeroed or uninitialized |
+| `raw.realloc(p, n)` · `raw.free(p)` | resize and free |
+| `raw.copy_bytes(to, from, n)` · `raw.zero_bytes(p, n)` · `raw.fill_bytes(p, b, n)` | bulk memory operations |
+| `raw.atomic_load(p, order)` · `raw.atomic_store(p, v, order)` · `raw.atomic_add(p, v, order)` · … | atomic operations, with an `Ordering` such as `_.seq_cst` (short for `Ordering.seq_cst`) |
+| `type.size_of[T]()` · `type.align_of[T]()` · `type.is_plain[T]()` | layout queries (safe, and need no import) |
 
-Memory from `alloc_raw` holds raw bytes: destroying it doesn't run any destructors. Store only plain values in raw memory, or destroy resources yourself before freeing.
+Freeing memory doesn't destroy the values in it, and neither does destroying a `raw.Buffer`. Store only plain values there, or move the others out with `read` first.
 
 ## Data layout
 
@@ -80,8 +88,9 @@ bind main = fn(): println(unsafe cbrt(27.0))
 
 - `extern "header.h"` includes a C header; `extern name: fn(params) Ret` declares a function.
 - `extern name as alias: ...` gives it a different Lowlight name.
-- Parameter and return types should be plain types that match the C declaration exactly: `i32` for C `int`, `u64` for `size_t` on 64-bit systems, `ptr[u8]` for `char *`, `f64` for `double`.
-- Pass Lowlight strings as `s.c_str()`; the pointer is valid while the string is alive and unchanged.
+- Parameter and return types should be plain types that match the C declaration exactly: `i32` for C `int`, `u64` for `size_t` on 64-bit systems, `raw.Ptr[u8]` for `char *`, `f64` for `double`.
+- Pass Lowlight strings as `raw.c_str(s)`; the pointer is valid while the string is alive and unchanged. `raw.string_at(p)` copies a C string into a Lowlight one.
+- A parameter that C writes one value through can be a borrow, `x: &int`, instead of a pointer. It needs no `std/raw`.
 - C variadic functions (`printf`) can't be declared; wrap them in a fixed-parameter C function.
 - Link libraries with `c_libs` in the manifest's `[build]` or `[target.*]` tables.
 

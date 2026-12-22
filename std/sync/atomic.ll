@@ -24,11 +24,11 @@ define ExchangeResult[T] result [
 // assert(hits.load() == 1)
 // ```
 @unsafe_guarantee(Sendable, Shareable)
-define Atomic[T] struct [_cell: RawCell[T]]
+define Atomic[T] struct [_cell: raw.Cell[T]]
 
 // Creates an atomic holding `value`. [`T`] must be an integer type, `bool`, or a `raw.Ptr[U]`.
 bind Atomic[T].new = fn(value: T) Atomic[T]: {
-	let a = Atomic[T][_cell: RawCell[T].new(value)]
+	let a = Atomic[T][_cell: raw.Cell[T].new(value)]
 	let _ = a.load()
 	a
 }

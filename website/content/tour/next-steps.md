@@ -11,15 +11,17 @@ order: 13
 Lowlight is a systems language, so the machine is never out of reach. `unsafe` marks the operations the compiler cannot check: raw pointers, manual allocation, and calls to C.
 
 ```lowlight
+import "std/raw"
+
 extern "stdio.h"
-extern puts: fn(s: ptr[u8]) i32
+extern puts: fn(s: raw.Ptr[u8]) i32
 
 bind main = fn(): {
 	let msg = "Hello from C"
-	let _ = unsafe puts(msg.c_str())
+	let _ = unsafe puts(raw.c_str(msg))
 	let n = 42
-	let p = unsafe addr_of(n)
-	println(unsafe ptr_read(p))
+	let p = unsafe raw.addr_of(n)
+	println(unsafe *p)
 	println(type.size_of[int]())
 }
 ```
@@ -30,7 +32,7 @@ Hello from C
 8
 ```
 
-`unsafe` is an expression prefix, so it covers exactly the operation that needs it, not a whole region of code. See [Unsafe code and C](/guides/unsafe-ffi.html).
+`unsafe` is an expression prefix, so it covers exactly the operation that needs it, not a whole region of code. The pointer operations themselves are in the package `std/raw`. See [Unsafe code and C](/guides/unsafe-ffi.html).
 
 ## You've seen the whole language
 

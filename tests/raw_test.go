@@ -174,3 +174,43 @@ drop 1
 drop d
 drop f`)
 }
+
+// The example from raw.Buffer's documentation, with values that need destroying.
+func TestRawBuffer(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "raw_buffer", `
+import "std/raw"
+
+define Stack[T] struct [_items: raw.Buffer[T], _len: int]
+
+bind Stack[T].new = fn() Stack[T]: Stack[T][_items: raw.Buffer[T].new(0), _len: 0]
+
+bind Stack[T].push = fn(&self, value: own T): {
+	if(self._len == self._items.cap()): self._items.resize(self._len * 2 + 4)
+	unsafe self._items.ptr().add(self._len).write(own value)
+	self._len += 1
+}
+
+bind Stack[T].pop = fn(&self) ?T: {
+	if(self._len == 0): func <- none
+	self._len -= 1
+	unsafe self._items.ptr().add(self._len).read()
+}
+
+bind Stack[T].drop = fn(&self): { while(self._len > 0): { let _ = self.pop() } }
+
+define Loud struct [n: int]
+bind Loud.drop = fn(&self): println("drop ${self.n}")
+
+bind main = fn(): {
+	let s = Stack[Loud].new()
+	for(i in 0..5): s.push(Loud[n: i])
+	if(s.pop() as top): println("top ${top.n}")
+	let names = Stack[string].new()
+	for(i in 0..100): names.push("name $i")
+	println("${names.pop() ?? "none"} ${names._len}")
+	bind words = Stack[string].new()
+	println(words._len)
+}
+`, "top 4\ndrop 4\nname 99 99\n0\ndrop 3\ndrop 2\ndrop 1\ndrop 0")
+}

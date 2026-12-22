@@ -18,16 +18,16 @@ define _State[T] struct [
 	receivers: int,
 	// How many threads are blocked in a `recv`. Each takes a value that is queued before it leaves.
 	receiving: int,
-	recv_waiters: sync.WaitList,
-	send_waiters: sync.WaitList,
+	recv_waiters: raw.WaitList,
+	send_waiters: raw.WaitList,
 ]
 
 define _Chan[T] struct [
 	refs: sync.Atomic[int],
 	// The most values that can wait, 0 for a rendezvous, or -1 for no limit.
 	capacity: int,
-	lock: sync.RawLock,
-	state: RawCell[_State[T]],
+	lock: raw.Lock,
+	state: raw.Cell[_State[T]],
 ]
 
 bind _State[T].len = fn(self) int: self.front.len() + self.back.len()
@@ -108,16 +108,16 @@ bind _new[T] = fn(capacity: int) +[Sender[T], Receiver[T]]: unsafe {
 	c.write(_Chan[T][
 		refs: sync.Atomic[int].new(2),
 		capacity: capacity,
-		lock: sync.RawLock.new(),
-		state: RawCell[_State[T]].new(_State[T][
+		lock: raw.Lock.new(),
+		state: raw.Cell[_State[T]].new(_State[T][
 			front: [],
 			back: [],
 			next_id: 0,
 			senders: 1,
 			receivers: 1,
 			receiving: 0,
-			recv_waiters: sync.WaitList.new(),
-			send_waiters: sync.WaitList.new(),
+			recv_waiters: raw.WaitList.new(),
+			send_waiters: raw.WaitList.new(),
 		]),
 	])
 	+[Sender[T][_chan: c], Receiver[T][_chan: c]]
@@ -211,7 +211,7 @@ bind _expired = fn(nanos: int, deadline: int, tok: raw.Ptr[sync.CancelToken]) bo
 	nanos == 0 or (nanos > 0 and _time_left(deadline) <= 0)
 }
 
-bind _park = fn(p: sync.Parker, nanos: int, deadline: int): {
+bind _park = fn(p: raw.Parker, nanos: int, deadline: int): {
 	if(nanos < 0): p.park()
 	else: { let _ = p.park_timeout(unsafe _time_left(deadline)) }
 }
@@ -239,11 +239,10 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: raw.Ptr[sync.Canc
 	}
 
 	let deadline = if(nanos < 0): -1 else: _deadline(nanos)
-	let parker = sync.Parker.new()
-	let p = raw.addr_of(parker)
+	let parker = raw.Parker.new()
 	if(not tok.is_null()): {
 		(*c).lock.unlock()
-		(*tok).add_waiter(p)
+		(*tok).add_waiter(parker)
 		(*c).lock.lock()
 	}
 	// For a rendezvous the value waits in the queue, where a receiver can take it, and this thread
@@ -267,19 +266,19 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: raw.Ptr[sync.Canc
 			}
 		}
 		if(sent or gone or _expired(nanos, deadline, tok)): while <-
-		(*s).send_waiters.remove(p)
-		(*s).send_waiters.add(p)
+		(*s).send_waiters.remove(parker)
+		(*s).send_waiters.add(parker)
 		(*c).lock.unlock()
 		_park(parker, nanos, deadline)
 		(*c).lock.lock()
 	}
-	(*s).send_waiters.remove(p)
+	(*s).send_waiters.remove(parker)
 	if(not sent and cap == 0): {
 		let v? = (*s).take_back(id)
 		held.push(v? ?? panic("value lost"))
 	}
 	(*c).lock.unlock()
-	if(not tok.is_null()): (*tok).remove_waiter(p)
+	if(not tok.is_null()): (*tok).remove_waiter(parker)
 	if(sent): func <- !.value
 	let back = held.must_swap_remove(0)
 	if(gone): !.closed(own back) else: !.full(own back)
@@ -358,24 +357,23 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) Re
 	(*c).lock.lock()
 	if((*s).len() == 0 and (*s).senders > 0 and nanos != 0): {
 		let deadline = if(nanos < 0): -1 else: _deadline(nanos)
-		let parker = sync.Parker.new()
-		let p = raw.addr_of(parker)
+		let parker = raw.Parker.new()
 		if(not tok.is_null()): {
 			(*c).lock.unlock()
-			(*tok).add_waiter(p)
+			(*tok).add_waiter(parker)
 			(*c).lock.lock()
 		}
 		(*s).receiving += 1
 		while((*s).len() == 0 and (*s).senders > 0 and not _expired(nanos, deadline, tok)): {
-			(*s).recv_waiters.remove(p)
-			(*s).recv_waiters.add(p)
+			(*s).recv_waiters.remove(parker)
+			(*s).recv_waiters.add(parker)
 			(*c).lock.unlock()
 			_park(parker, nanos, deadline)
 			(*c).lock.lock()
 		}
 		(*s).receiving -= 1
-		(*s).recv_waiters.remove(p)
-		if(not tok.is_null()): (*tok).remove_waiter(p)
+		(*s).recv_waiters.remove(parker)
+		if(not tok.is_null()): (*tok).remove_waiter(parker)
 	}
 	let v? = (*s).pop()
 	let open = (*s).senders > 0
@@ -387,9 +385,8 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) Re
 }
 
 // Adds `p` to the parkers woken when a value arrives or the channel closes, or moves it to the end
-// if it is there. A wake-up takes it off again. For library code, under the rules of
-// [`sync.WaitList`].
-bind Receiver[T].add_waiter = fn(self, p: raw.Ptr[sync.Parker]): unsafe {
+// if it is there. A wake-up takes it off again. For library code.
+bind Receiver[T].add_waiter = fn(self, p: raw.Parker): unsafe {
 	let s = (*self._chan).state.get()
 	(*self._chan).lock.lock()
 	(*s).recv_waiters.remove(p)
@@ -398,7 +395,7 @@ bind Receiver[T].add_waiter = fn(self, p: raw.Ptr[sync.Parker]): unsafe {
 }
 
 // Removes `p`. If it was woken but a value is still there, another waiting receiver is woken instead.
-bind Receiver[T].remove_waiter = fn(self, p: raw.Ptr[sync.Parker]): unsafe {
+bind Receiver[T].remove_waiter = fn(self, p: raw.Parker): unsafe {
 	let s = (*self._chan).state.get()
 	(*self._chan).lock.lock()
 	(*s).recv_waiters.remove(p)

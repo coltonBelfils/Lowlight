@@ -34,13 +34,15 @@ bind main = fn(): {
 
 ## 2. Strings
 
-C strings are pointers to NUL-terminated bytes. `s.c_str()` gives one for a Lowlight string; it is valid as long as the string is alive and unchanged:
+C strings are pointers to NUL-terminated bytes. The package `std/raw` has the pointer type, `raw.Ptr[T]`, and `raw.c_str(s)`, which gives the address of a Lowlight string's bytes. It is valid as long as the string is alive and unchanged:
 
 ```lowlight
-extern "string.h"
-extern strlen: fn(s: ptr[u8]) u64
+import "std/raw"
 
-bind c_length = fn(s: string) int: int(unsafe strlen(s.c_str()))
+extern "string.h"
+extern strlen: fn(s: raw.Ptr[u8]) u64
+
+bind c_length = fn(s: string) int: int(unsafe strlen(raw.c_str(s)))
 
 bind main = fn(): {
 	println(c_length("hello"))
@@ -57,24 +59,20 @@ bind main = fn(): {
 
 ## 3. Buffers
 
-When C writes into memory you provide, allocate it with the raw memory intrinsics and free it yourself:
+When C writes into memory you provide, use a `raw.Buffer`, which frees it for you:
 
 ```lowlight
+import "std/raw"
+
 extern "string.h"
-extern strcpy: fn(dst: ptr[u8], src: ptr[u8]) ptr[u8]
-extern strcat: fn(dst: ptr[u8], src: ptr[u8]) ptr[u8]
-extern strlen: fn(s: ptr[u8]) u64
+extern strcpy: fn(dst: raw.Ptr[u8], src: raw.Ptr[u8]) raw.Ptr[u8]
+extern strcat: fn(dst: raw.Ptr[u8], src: raw.Ptr[u8]) raw.Ptr[u8]
 
 bind c_join = fn(a: string, b: string) string: {
-	let cap = a.len() + b.len() + 1
-	let buf = unsafe alloc_raw[u8](cap)
-	let _ = unsafe strcpy(buf, a.c_str())
-	let _ = unsafe strcat(buf, b.c_str())
-	let n = int(unsafe strlen(buf))
-	let out = ""
-	for(i in 0..n): out.push_byte(unsafe ptr_read(unsafe ptr_add(buf, i)))
-	unsafe free_raw(buf)
-	out
+	let buf = raw.Buffer[u8].new(a.len() + b.len() + 1)
+	let _ = unsafe strcpy(buf.ptr(), raw.c_str(a))
+	let _ = unsafe strcat(buf.ptr(), raw.c_str(b))
+	raw.string_at(buf.ptr())
 }
 
 bind main = fn(): println(c_join("hello, ", "world"))
@@ -84,9 +82,9 @@ bind main = fn(): println(c_join("hello, ", "world"))
 hello, world
 ```
 
-- `alloc_raw[u8](n)` returns a `ptr[u8]` to `n` bytes; `free_raw` releases it. Nothing frees raw memory automatically: that is what makes it raw.
-- `ptr_add(p, i)` advances a pointer by `i` elements, and `ptr_read` loads through it.
-- The bytes are copied into `out` before `free_raw`, so the returned string owns its own memory.
+- `raw.Buffer[u8].new(n)` makes room for `n` bytes, and `buf.ptr()` is their address, a `raw.Ptr[u8]`. The room must be big enough for what C writes, including the zero byte at the end: C doesn't check.
+- `raw.string_at(p)` copies a C string into a Lowlight string, so the result doesn't depend on the buffer, which is freed at the end of the function.
+- `raw.alloc[u8](n)` and `raw.free(p)` do the same by hand, for memory that has to outlive the function. Nothing frees that memory automatically: that is what makes it raw.
 - `let _ = ...` explicitly discards the pointer that `strcpy` and `strcat` return.
 
 C **variadic** functions such as `printf` and `snprintf` cannot be declared with `extern`: their calling convention differs from fixed-parameter functions on several platforms. Wrap them in a small C function with fixed parameters, or use the Lowlight standard library (`std/strfmt` formats numbers).
@@ -110,9 +108,9 @@ For a one-off build, pass flags through the C compiler with `--cc` and environme
 Inside an `unsafe` expression, you take responsibility for:
 
 - pointers being valid, aligned, and pointing to live memory of the right type;
-- memory allocated with `alloc_raw` being freed exactly once;
+- memory allocated with `raw.alloc` being freed exactly once;
 - C functions being called according to their documentation.
 
 Everything outside `unsafe` keeps Lowlight's guarantees. A wrapper like `c_length` is safe only if its `unsafe` part is correct for **every** input, which is why wrappers should be small enough to verify by reading.
 
-Read [Unsafe code and C](/guides/unsafe-ffi.html) for pointers, packed structs, and the full list of intrinsics.
+Read [Unsafe code and C](/guides/unsafe-ffi.html) for pointers, packed structs, and more of what `std/raw` offers.

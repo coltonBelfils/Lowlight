@@ -17,8 +17,8 @@ define Shape interface [area: fn(self) int]
 define Sq struct [s: int]
 bind Sq.area = fn(self) int: self.s * self.s
 define E enum [a, b: string]
-define H[T] struct [v: RawCell[T]]
-bind H[T].new = fn(v: own T) H[T]: H[T][v: RawCell[T].new(own v)]
+define H[T] struct [v: raw.Cell[T]]
+bind H[T].new = fn(v: own T) H[T]: H[T][v: raw.Cell[T].new(own v)]
 bind H[T].get = fn(pin self) scoped view[T]: unsafe raw.view_at(self.v.get())
 bind first = fn(v: view[[string]]) int: v[0].len()
 define W struct [v: view[P], n: int]

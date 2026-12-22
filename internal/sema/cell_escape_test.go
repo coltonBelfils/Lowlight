@@ -7,8 +7,8 @@ import (
 
 const cellEscapePrelude = `import "std/raw"
 import "std/sync"
-define Cell[T] struct [c: RawCell[T]]
-bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: RawCell[T].new(own v)]
+define Cell[T] struct [c: raw.Cell[T]]
+bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: raw.Cell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
 define Handle[T] struct [p: raw.Ptr[Cell[T]]]
 bind Handle[T].new = fn() Handle[T]: Handle[T][p: unsafe raw.null[Cell[T]]()]

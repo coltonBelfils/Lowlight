@@ -8,8 +8,8 @@ import (
 // A mutex with a condition variable, built the way std will build it.
 const whenMutex = syncExterns + `
 @unsafe_guarantee(Lockable, Sendable when T: Sendable, Shareable when T: Sendable)
-define Mutex[T] struct [m: raw.Ptr[u8], c: raw.Ptr[u8], cell: RawCell[T]]
-bind Mutex[T].new = fn(v: own T) Mutex[T]: unsafe { Mutex[T][m: mutex_new(), c: cond_new(), cell: RawCell[T].new(own v)] }
+define Mutex[T] struct [m: raw.Ptr[u8], c: raw.Ptr[u8], cell: raw.Cell[T]]
+bind Mutex[T].new = fn(v: own T) Mutex[T]: unsafe { Mutex[T][m: mutex_new(), c: cond_new(), cell: raw.Cell[T].new(own v)] }
 bind Mutex[T].acquire = fn(self) raw.Ptr[T]: { unsafe { mutex_lock(self.m) }; self.cell.get() }
 bind Mutex[T].release = fn(self): unsafe { cond_notify_all(self.c); mutex_unlock(self.m) }
 bind Mutex[T].wait = fn(self, timeout_ns: int) bool: unsafe {
