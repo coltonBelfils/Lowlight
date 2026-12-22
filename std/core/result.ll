@@ -9,7 +9,7 @@
 // Names holding a `Result` end in `!`. Handle it with a result chain:
 //
 // ```lowlight
-// let cfg = load(path): default err(own e): func <- err(e.wrap("loading settings"))
+// let cfg = load(path): default err(own e): func <- !.err(e.wrap("loading settings"))
 // let port = parse_port(raw) ?? 8080
 // ```
 //
@@ -24,9 +24,9 @@ define Result[T] result [
 ]
 
 // A failed [`Result`] holding a new [`Error`] with message `msg`, recorded at the call site.
-// Shorthand for `err(Error.new(msg))` where no `Result` type is expected.
+// Shorthand for `!.err(Error.new(msg))` where no `Result` type is expected.
 @track_caller
-const Result[T].fail_msg = fn(msg: string) Result[T]: err(Error.new(msg))
+const Result[T].fail_msg = fn(msg: string) Result[T]: !.err(Error.new(msg))
 
 // Reports whether this result holds a value, without consuming it.
 const Result[T].is_ok = fn(self) bool:
@@ -85,15 +85,15 @@ const Result[T].unwrap_err = fn(own self) Error:
 @track_caller
 const Result[T].wrap_err = fn(own self, msg: string) Result[T]:
 	match(own self):
-		when value(own val): value(own val)
-		default err(own e): err(e.wrap(msg))
+		when value(own val): !.value(own val)
+		default err(own e): !.err(e.wrap(msg))
 
 // Adds the caller's location to a failure's trace, passing a value through unchanged.
 @track_caller
 const Result[T].trace_err = fn(own self) Result[T]:
 	match(own self):
-		when value(own val): value(own val)
-		default err(own e): err(e.trace())
+		when value(own val): !.value(own val)
+		default err(own e): !.err(e.trace())
 
 // The result of an operation that produces nothing when it succeeds, such as writing or
 // removing a file: [`Status.value`] (no payload) or a failure ([`Status.err`]).
@@ -103,7 +103,7 @@ const Result[T].trace_err = fn(own self) Result[T]:
 //
 // ```lowlight
 // fs.write_file(path, text): default panic
-// fs.write_file(path, text): default err(own e): func <- err(e.wrap("saving \"$path\""))
+// fs.write_file(path, text): default err(own e): func <- !.err(e.wrap("saving \"$path\""))
 // ```
 //
 // Operations whose callers need to tell failures apart declare their own unit result instead,
@@ -119,7 +119,7 @@ define Status result [
 
 // A failed [`Status`] holding a new [`Error`] with message `msg`, recorded at the call site.
 @track_caller
-const Status.fail_msg = fn(msg: string) Status: err(Error.new(msg))
+const Status.fail_msg = fn(msg: string) Status: !.err(Error.new(msg))
 
 // Reports whether this status is a success, without consuming it.
 const Status.is_ok = fn(self) bool:
@@ -175,19 +175,19 @@ const Status.unwrap_err = fn(own self) Error:
 @track_caller
 const Status.wrap_err = fn(own self, msg: string) Status:
 	match(own self):
-		when value: value
-		default err(own e): err(e.wrap(msg))
+		when value: !.value
+		default err(own e): !.err(e.wrap(msg))
 
 // Adds the caller's location to a failure's trace, passing success through unchanged.
 @track_caller
 const Status.trace_err = fn(own self) Status:
 	match(own self):
-		when value: value
-		default err(own e): err(e.trace())
+		when value: !.value
+		default err(own e): !.err(e.trace())
 
 @test("core Result: inspection, context, and assertions")
 bind test_core_result_methods = fn(): {
-	let ok!: Result[int] = value(21)
+	let ok!: Result[int] = !.value(21)
 	let bad!: Result[int] = Result[int].fail_msg("no number")
 	assert(ok!.is_ok() and not ok!.is_err(), "value is ok")
 	assert(bad!.is_err() and not bad!.is_ok(), "err is an error")
@@ -199,7 +199,7 @@ bind test_core_result_methods = fn(): {
 		bad!.wrap_err("parsing").unwrap_err().summary() == "parsing: no number",
 		"wrap_err adds context",
 	)
-	let one!: Result[int] = value(1)
+	let one!: Result[int] = !.value(1)
 	assert(one!.wrap_err("ctx").unwrap() == 1, "wrap_err keeps values")
 	let traced! = Result[int].fail_msg("deep").trace_err()
 	assert(traced!.unwrap_err().frames().len() == 2, "trace_err adds a frame")
@@ -209,7 +209,7 @@ bind test_core_result_methods = fn(): {
 
 @test("core Status: chains, inspection, and assertions")
 bind test_core_status = fn(): {
-	let ok!: Status = value
+	let ok!: Status = !.value
 	let bad!: Status = Status.fail_msg("disk full")
 	assert(ok!.is_ok() and not ok!.is_err(), "value is ok")
 	assert(bad!.is_err() and not bad!.is_ok(), "err is an error")

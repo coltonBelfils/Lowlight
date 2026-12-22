@@ -995,6 +995,14 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 		}
 		return &cp, true
 
+	case *ast.LockExpr:
+		cp := *v
+		cp.Subject, _ = ex.expandExprWithBM(v.Subject, bm, false, false)
+		cp.When, _ = ex.expandExprWithBM(v.When, bm, false, false)
+		cp.Timeout, _ = ex.expandExprWithBM(v.Timeout, bm, false, false)
+		cp.Body = ex.expandBodyWithBM(v.Body, bm, isVoid)
+		return &cp, true
+
 	case *ast.WhileExpr:
 		cp := *v
 		cp.CondOrIter, _ = ex.expandExprWithBM(v.CondOrIter, bm, false, false)
@@ -1369,6 +1377,10 @@ func (ex *astExpander) expandTypeExpr(te ast.TypeExpr) ast.TypeExpr {
 		cp := *v
 		cp.Elem = ex.expandTypeExpr(v.Elem)
 		return &cp
+	case *ast.PropType:
+		cp := *v
+		cp.Elem = ex.expandTypeExpr(v.Elem)
+		return &cp
 	case *ast.VectorType:
 		cp := *v
 		cp.Elem = ex.expandTypeExpr(v.Elem)
@@ -1593,6 +1605,8 @@ func exprContainsLoopUnwind(e ast.Expr) bool {
 		return exprContainsLoopUnwind(v.Cond) || exprContainsLoopUnwind(v.Then) || exprContainsLoopUnwind(v.Else)
 	case *ast.ForExpr:
 		return exprContainsLoopUnwind(v.CondOrIter) || exprContainsLoopUnwind(v.RangeEnd) || exprContainsLoopUnwind(v.Else)
+	case *ast.LockExpr:
+		return exprContainsLoopUnwind(v.Subject) || exprContainsLoopUnwind(v.When) || exprContainsLoopUnwind(v.Timeout) || exprContainsLoopUnwind(v.Body)
 	case *ast.WhileExpr:
 		return exprContainsLoopUnwind(v.CondOrIter) || exprContainsLoopUnwind(v.RangeEnd) || exprContainsLoopUnwind(v.Else)
 	case *ast.MatchExpr:
@@ -1812,7 +1826,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 		if elem == nil {
 			return nil
 		}
-		return &ast.NamedType{Name: "ref", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
+		return &ast.NamedType{Name: v.Name(), TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
 	case *types.ConstValue:
 		ce := constValueToASTExpr(v)
 		if ce == nil {
@@ -1849,7 +1863,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 		}
 		return &ast.NamedType{Module: ex.nominalModAlias(v), Name: stripGenericSuffix(v.Name), TypeArgs: targs, Span: expandSynthSpan}
 	case *types.Interface:
-		return &ast.NamedType{Module: ex.nominalModAlias(v), Name: stripGenericSuffix(v.Name), Span: expandSynthSpan}
+		return withPropSuffix(&ast.NamedType{Module: ex.nominalModAlias(v), Name: stripGenericSuffix(v.Name), Span: expandSynthSpan}, v.Props, expandSynthSpan)
 	case *types.Func:
 		params := make([]ast.Param, 0, len(v.Params))
 		for _, p := range v.Params {
@@ -1876,7 +1890,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 				retAST = &ast.ScopedType{Elem: retAST, Span: expandSynthSpan}
 			}
 		}
-		return &ast.FuncType{Params: params, Ret: retAST, Closure: v.Closure, Span: expandSynthSpan}
+		return withPropSuffix(&ast.FuncType{Params: params, Ret: retAST, Closure: v.Closure, Span: expandSynthSpan}, v.Props, expandSynthSpan)
 	}
 	return nil
 }
@@ -2284,6 +2298,8 @@ func exprContainsFuncUnwind(e ast.Expr) bool {
 		return exprContainsFuncUnwind(v.Cond) || exprContainsFuncUnwind(v.Then) || exprContainsFuncUnwind(v.Else)
 	case *ast.ForExpr:
 		return exprContainsFuncUnwind(v.Body) || exprContainsFuncUnwind(v.Else)
+	case *ast.LockExpr:
+		return exprContainsFuncUnwind(v.Subject) || exprContainsFuncUnwind(v.When) || exprContainsFuncUnwind(v.Timeout) || exprContainsFuncUnwind(v.Body)
 	case *ast.WhileExpr:
 		return exprContainsFuncUnwind(v.Body) || exprContainsFuncUnwind(v.Else)
 	case *ast.MatchExpr:

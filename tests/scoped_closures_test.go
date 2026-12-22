@@ -72,3 +72,18 @@ bind main = fn(): {
 		}
 	}
 }
+
+// A closure that only overwrites a variable still captures it.
+func TestScopedClosureOverwrite(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "scoped_overwrite", `
+bind run = fn(f: scoped cl()): f()
+bind main = fn(): {
+	let n = 1
+	let s = "a".copy()
+	run(cl(): { &n = 5 })
+	run(cl(): run(cl(): { &s = "b".copy() }))
+	println("$n $s")
+}
+`, "5 b")
+}

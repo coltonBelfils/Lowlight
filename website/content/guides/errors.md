@@ -95,14 +95,14 @@ Most code doesn't need a custom result type. The prelude's `Result[T]` has `valu
 
 ```lowlight
 bind read_port = fn(text: string) Result[int]: {
-	let n = parse_int(text) ?? func <- err(Error.coded("syntax", "'$text' is not a number"))
-	value(n)
+	let n = parse_int(text) ?? func <- !.err(Error.coded("syntax", "'$text' is not a number"))
+	!.value(n)
 }
 
 bind load = fn(text: string) Result[int]: {
 	let port = read_port(text):
-		default err(own e): func <- err(e.wrap("reading the port"))
-	value(port)
+		default err(own e): func <- !.err(e.wrap("reading the port"))
+	!.value(port)
 }
 
 bind main = fn(): {
@@ -126,7 +126,7 @@ true
 The propagation idiom is a one-line chain:
 
 ```lowlight fragment
-let cfg = load_config(path): default err(own e): func <- err(e.wrap("starting server"))
+let cfg = load_config(path): default err(own e): func <- !.err(e.wrap("starting server"))
 ```
 
 There is deliberately no shorter operator: passing a failure on is a decision, and the line shows where it happens and what context it adds. Add context that the inner function couldn't know ("starting server", "for user 42"), not a restatement of the error.
@@ -140,10 +140,10 @@ Use a precise result type next to the operation, and convert to `Result[T]` wher
 ```lowlight fragment
 bind fetch_text = fn(url: string) Result[string]: {
 	let body = fetch(url):
-		when not_found(p): func <- err(Error.coded("not_found", "no page at $p"))
-		when timed_out(s): func <- err(Error.coded("timeout", "gave up after ${s}s"))
-		default refused: func <- err(Error.new("connection refused"))
-	value(body)
+		when not_found(p): func <- !.err(Error.coded("not_found", "no page at $p"))
+		when timed_out(s): func <- !.err(Error.coded("timeout", "gave up after ${s}s"))
+		default refused: func <- !.err(Error.new("connection refused"))
+	!.value(body)
 }
 ```
 

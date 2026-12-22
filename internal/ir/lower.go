@@ -18,6 +18,12 @@ import (
 // making monomorphized types, temporary lifetimes, move zeroing, and LIFO scope/unwind
 // Drop sequences completely explicit before C11 emission.
 func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
+	return LowerWith(prog, LowerOptions{Release: release, TestMode: testMode})
+}
+
+// LowerWith is Lower with every option.
+func LowerWith(prog *sema.CheckedProgram, opts LowerOptions) *Program {
+	release, testMode := opts.Release, opts.TestMode
 	tc := newTypeCollector()
 	tc.skipTestOnly = !testMode
 	// skipFunc reports functions that only compile-time or test code can reach.
@@ -136,6 +142,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		VTables:       vtables,
 		Release:       release,
 		TestMode:      testMode,
+		DebugInfo:     opts.DebugInfo,
 		TargetTriple:  prog.Target.Triple,
 	}
 
@@ -145,6 +152,7 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 		seen:        make(map[string]bool),
 		testMode:    testMode,
 		usedLambdas: make(map[*sema.LambdaInfo]bool),
+		closureIn:   make(map[*sema.LambdaInfo]string),
 	}
 
 	// 1. Lower top-level `bind` & `const` bindings (omitting `@comptime_only` symbols)
@@ -169,6 +177,8 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 					Type:       tv.Sym.Type,
 					IsConst:    true,
 					StaticInit: sv,
+					File:       tv.Decl.Span.Start.File,
+					Line:       tv.Decl.Span.Start.Line,
 				})
 				continue
 			}
@@ -186,6 +196,8 @@ func Lower(prog *sema.CheckedProgram, release bool, testMode bool) *Program {
 			Locals:    fl.locals,
 			InitInstr: fl.rootInstrs(),
 			InitExpr:  EnsureExpr(exprStr, tv.Sym.Type),
+			File:      tv.Decl.Span.Start.File,
+			Line:      tv.Decl.Span.Start.Line,
 		})
 	}
 
@@ -264,6 +276,7 @@ type mirScope struct {
 	isForNoElse        bool
 	isFunc             bool
 	ownedLocals        []*Local
+	onExit             func() // emits code every exit from this scope runs before its own drops
 
 	// breakFlag, when set, is assigned true by any break (`for <-` / `while <-` / labeled)
 	// that leaves this loop, so a following `else` can tell a break from normal completion.
@@ -311,6 +324,9 @@ type funcLowerer struct {
 	emitStack     [][]Instr
 	usedLabels    map[string]bool
 	nextTempID    int
+	debugName     string
+	scope         *DebugScope
+	pos           diag.Pos // the last position marked, with debug info
 
 	currFunc      *sema.FuncInstance
 	callerFileLoc *Local
@@ -350,6 +366,7 @@ func lowerFuncInstance(
 ) *Function {
 	fl := newFuncLowerer(prog, fi.BodyMaps, tc, release, registerThunk)
 	fl.currFunc = fi
+	fl.debugName = fi.Name
 	var params []*Local
 
 	fnScope := fl.pushScope(fi.FuncTargetID, "", "", nil, nil, true)
@@ -371,7 +388,7 @@ func lowerFuncInstance(
 			fnScope.ownedLocals = append(fnScope.ownedLocals, pLoc)
 		}
 		params = append(params, pLoc)
-		fl.symLocals[sym] = pLoc
+		fl.bindLocal(sym, pLoc)
 	}
 
 	if fi.TrackCaller {
@@ -415,6 +432,7 @@ func lowerFuncInstance(
 	}
 	return &Function{
 		Name:           fi.Name,
+		DebugName:      fl.debugName,
 		CName:          fi.CName,
 		PkgID:          pkgID,
 		IsGeneric:      isGeneric,
@@ -441,6 +459,7 @@ func lowerLambda(
 	registerThunk *thunkRegistry,
 ) *Function {
 	fl := newFuncLowerer(prog, li.BodyMaps, tc, release, registerThunk)
+	fl.debugName = closureDebugName(registerThunk, li)
 	envLocal := &Local{CName: "_ll_env", Type: &types.Ptr{Elem: types.TypeVoid}}
 	envTyped := &ExprCast{
 		Val:  NewLocalExpr(envLocal),
@@ -481,28 +500,34 @@ func lowerLambda(
 			fnScope.ownedLocals = append(fnScope.ownedLocals, pLoc)
 		}
 		params = append(params, pLoc)
-		fl.symLocals[sym] = pLoc
+		fl.bindLocal(sym, pLoc)
 	}
 
 	fl.lowerFunctionBody(li.Lit.Body, li.Sig.Ret, fnScope)
 
 	return &Function{
-		Name:    li.CName,
-		CName:   li.CName,
-		Params:  params,
-		RetType: li.Sig.Ret,
-		Locals:  fl.locals,
-		Body:    pruneUnusedLabels(fl.rootInstrs(), fl.usedLabels),
+		Name:      li.CName,
+		DebugName: fl.debugName,
+		CName:     li.CName,
+		Params:    params,
+		RetType:   li.Sig.Ret,
+		Locals:    fl.locals,
+		Body:      pruneUnusedLabels(fl.rootInstrs(), fl.usedLabels),
 		// An `extern fn` literal captures nothing and is called by C, so it takes no environment.
 		IsLambda:   !li.Sig.Extern,
 		LambdaInfo: li,
+		File:       li.Lit.Span.Start.File,
+		Line:       li.Lit.Span.Start.Line,
+		Col:        li.Lit.Span.Start.Col,
 	}
 }
 
 func (fl *funcLowerer) lowerFunctionBody(body ast.Expr, retTy types.Type, fnScope *mirScope) {
+	fl.markExpr(body)
 	if retTy.Equals(types.TypeVoid) {
 		fl.lowerVoidExpr(body)
 		fl.flushStmtTemps()
+		fl.markEnd(body)
 		if !endsWithTerm(fl.curInstrs()) {
 			fl.popScopeEmitDrops()
 			fl.emit(&InstrReturn{})
@@ -523,6 +548,7 @@ func (fl *funcLowerer) lowerFunctionBody(body ast.Expr, retTy types.Type, fnScop
 	}
 
 	valExpr := fl.lowerExprOwned(body, retTy)
+	fl.markEnd(body)
 	fl.assignLocal(retSlot, valExpr)
 	fl.flushStmtTemps()
 	if !endsWithTerm(fl.curInstrs()) {
@@ -538,6 +564,9 @@ func (fl *funcLowerer) lowerFunctionBody(body ast.Expr, retTy types.Type, fnScop
 // -----------------------------------------------------------------------------
 
 func (fl *funcLowerer) emit(ins Instr) {
+	if z, ok := ins.(*InstrZero); ok && z.Var != nil && z.Var.Debug != nil {
+		z.Var.Debug.Moved = true
+	}
 	top := len(fl.emitStack) - 1
 	fl.emitStack[top] = append(fl.emitStack[top], ins)
 }
@@ -722,6 +751,9 @@ func (fl *funcLowerer) popScopeEmitDrops() {
 	top := len(fl.scopes) - 1
 	sc := fl.scopes[top]
 	fl.scopes = fl.scopes[:top]
+	if sc.onExit != nil {
+		sc.onExit()
+	}
 	for i := len(sc.ownedLocals) - 1; i >= 0; i-- {
 		loc := sc.ownedLocals[i]
 		fl.emit(&InstrDrop{Var: loc, VarName: loc.CName, Type: loc.Type, MovedFlag: loc.MovedFlag})
@@ -731,6 +763,9 @@ func (fl *funcLowerer) popScopeEmitDrops() {
 func (fl *funcLowerer) emitDropsDownTo(stopIdx int) {
 	for s := len(fl.scopes) - 1; s >= stopIdx; s-- {
 		sc := fl.scopes[s]
+		if sc.onExit != nil {
+			sc.onExit()
+		}
 		for i := len(sc.heldTemps) - 1; i >= 0; i-- {
 			t := sc.heldTemps[i]
 			fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
@@ -832,9 +867,13 @@ func pruneUnusedLabels(ins []Instr, used map[string]bool) []Instr {
 // -----------------------------------------------------------------------------
 
 func (fl *funcLowerer) lowerStmt(st ast.Stmt) {
+	if st != nil && fl.debugInfo() {
+		fl.mark(st.GetSpan().Start)
+	}
 	switch s := st.(type) {
 	case *ast.VarStmt:
 		fl.lowerVarStmt(s)
+		fl.declared(s)
 	case *ast.AssignStmt:
 		fl.lowerAssignStmt(s)
 	case *ast.UnwindStmt:
@@ -867,7 +906,7 @@ func (fl *funcLowerer) lowerVarStmt(s *ast.VarStmt) {
 		loc.MovedLocal = &Local{CName: loc.MovedFlag, Type: types.TypeBool}
 	}
 	fl.locals = append(fl.locals, loc)
-	fl.symLocals[sym] = loc
+	fl.bindLocal(sym, loc)
 
 	if s.FallbackUnwind != nil {
 		// `let a = opt_expr ?? <unwind>` / `let a = res_expr ?? <unwind>`
@@ -967,7 +1006,7 @@ func (fl *funcLowerer) extractOwnedOptionalInto(optSlot *Local, optTy *types.Opt
 }
 
 func (fl *funcLowerer) coerceUnpackedElem(valExpr Expr, srcTy, dstTy types.Type) Expr {
-	if dstTy == nil || srcTy == nil || srcTy.Equals(dstTy) {
+	if dstTy == nil || srcTy == nil || types.Rep(srcTy).Equals(types.Rep(dstTy)) {
 		return valExpr
 	}
 	if ifc, isIfc := dstTy.(*types.Interface); isIfc {
@@ -998,7 +1037,7 @@ func (fl *funcLowerer) lowerUnpackVarStmt(s *ast.VarStmt) {
 			loc.MovedLocal = &Local{CName: loc.MovedFlag, Type: types.TypeBool}
 		}
 		fl.locals = append(fl.locals, loc)
-		fl.symLocals[sym] = loc
+		fl.bindLocal(sym, loc)
 		locs[i] = loc
 	}
 
@@ -1941,6 +1980,7 @@ type thunkRegistry struct {
 	seen        map[string]bool
 	testMode    bool
 	usedLambdas map[*sema.LambdaInfo]bool
+	closureIn   map[*sema.LambdaInfo]string // the function a closure is written in, for debug info
 }
 
 func lowerStaticData(sd *sema.StaticData, tc *typeCollector, reg *thunkRegistry) *StaticVal {

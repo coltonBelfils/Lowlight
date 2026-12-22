@@ -51,6 +51,13 @@ type Program struct {
 	// (LLVM `contract` flags), matching C11's -ffp-contract=on. Set for --release builds
 	// unless --strict-fp asks for IEEE-exact separate rounding.
 	FPContract bool
+
+	// DebugInfo makes lowering record source positions and variable names, and the LLVM backend
+	// emit DWARF from them.
+	DebugInfo bool
+	// DebugPrefixMap replaces the start of the paths debug info records: each pair is an old prefix
+	// and its replacement. The first that matches applies.
+	DebugPrefixMap [][2]string
 }
 
 // StaticThunk records a top-level static function referenced as a first-class closure value.
@@ -85,6 +92,19 @@ type Global struct {
 	Locals     []*Local
 	InitInstr  []Instr
 	InitExpr   Expr
+	File       string // where it is declared, for debug info
+	Line       int
+
+	// ThreadLocal gives each thread its own copy, starting as StaticInit, or zeroed without one.
+	// It can't have InitInstr or InitExpr, which would run on the main thread only, and it is
+	// never dropped. It is writable, unlike an IsConst global.
+	ThreadLocal bool
+}
+
+// HasRuntimeInit reports whether `main` initializes the global before running the program, and
+// drops it afterwards.
+func (gl *Global) HasRuntimeInit() bool {
+	return gl.StaticInit == nil && !gl.ThreadLocal
 }
 
 // StaticStructField holds a single statically initialized field of a baked struct constant.
@@ -131,11 +151,15 @@ type Local struct {
 	// address reaches a call (a struct returned through a hidden pointer) the C compiler cannot
 	// prove the zeroing dead, which costs a memset per use in a loop.
 	NoZeroInit bool
+	// Debug describes a variable the program declares. It is nil for compiler temporaries, and
+	// without Program.DebugInfo.
+	Debug *DebugVar
 }
 
 // Function is a lowered function, method, or lambda body in MIR.
 type Function struct {
 	Name           string
+	DebugName      string // what a debugger calls it
 	CName          string
 	PkgID          string
 	IsGeneric      bool
@@ -352,7 +376,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 		return
 	}
 
-	switch v := t.(type) {
+	switch v := types.Rep(t).(type) {
 	case *types.Primitive:
 		return
 	case *types.Ptr:

@@ -318,7 +318,8 @@ func buildTwoPhase(
 		if opts.TargetTriple != "" {
 			a = append(a, "--target="+opts.TargetTriple)
 		}
-		return append(a, opts.optArgs()...)
+		a = append(a, opts.optArgs()...)
+		return append(a, opts.debugMapArgs(tmpDir)...)
 	}
 
 	srcExt := ".ll"
@@ -429,5 +430,5 @@ func buildTwoPhase(
 		return stats, fmt.Errorf("%s Phase 2 link failed (%s %s):\n%s\n%w",
 			strings.ToUpper(string(backend)), cc, strings.Join(linkArgs, " "), strings.TrimSpace(linkStderr.String()), runErr)
 	}
-	return stats, nil
+	return stats, opts.finishDebugMap(absOut, checked.Target)
 }

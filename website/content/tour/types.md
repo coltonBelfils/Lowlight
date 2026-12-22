@@ -88,6 +88,8 @@ bind main = fn(): println(turn_right(Direction.west) == Direction.north)
 true
 ```
 
+Where the enum type is already known, `_` stands for its name: `turn_right(_.north)` means `turn_right(Direction.north)`. The full name always works too, and it is needed where nothing else gives the type, as in `let d = Direction.north`.
+
 Variants can also **carry a value**, making the enum a tagged union. Each variant carries at most one value; use a struct or tuple for more:
 
 ```lowlight

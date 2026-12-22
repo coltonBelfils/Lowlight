@@ -276,12 +276,12 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
+		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let stream = unsafe _os_popen(cmd_z.c_str(), "r".c_str())
 		if(unsafe (stream == null_ptr[u8]())):
-			func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
+			func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		let out_str = ""
 		let read_failed = false
 		let read_err = 0
@@ -310,11 +310,11 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 		let raw_close = int(unsafe _os_pclose(stream))
 		if(read_failed): {
 			set_last_errno(read_err)
-			func <- err(error_from_errno(read_err, "failed reading output from `$cmd`"))
+			func <- !.err(error_from_errno(read_err, "failed reading output from `$cmd`"))
 		}
 		let status = _decode_wait_status(raw_close)
-		if(status < 0): func <- err(error_from_errno(last_errno(), "failed to wait for `$cmd`"))
-		value(_exec_result(own out_str, status))
+		if(status < 0): func <- !.err(error_from_errno(last_errno(), "failed to wait for `$cmd`"))
+		!.value(_exec_result(own out_str, status))
 	} else: {
 		let _ = cmd.len()
 		err(Error.new("process execution is unsupported on this target"))
@@ -330,12 +330,12 @@ bind system_run = fn(cmd: string) Result[int]: {
 	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
+		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
-		if(status < 0): func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
-		value(if(status >= 256): -1 else: status)
+		if(status < 0): func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
+		!.value(if(status >= 256): -1 else: status)
 	} else: {
 		let _ = cmd.len()
 		err(Error.new("process execution is unsupported on this target"))
@@ -351,12 +351,12 @@ bind system_run_status = fn(cmd: string) Result[ExecResult]: {
 	let cmd_z = cmd._nul_terminated()
 	if(cmd.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "invalid command: interior NUL byte"))
+		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
-		if(status < 0): func <- err(error_from_errno(last_errno(), "failed to run `$cmd`"))
-		value(_exec_result("", status))
+		if(status < 0): func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
+		!.value(_exec_result("", status))
 	} else: {
 		let _ = cmd.len()
 		err(Error.new("process execution is unsupported on this target"))
@@ -401,7 +401,7 @@ bind mkdir = fn(path: string) MkdirResult: {
 	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "failed to create directory \"$path\""))
+		func <- !.err(error_from_errno(22, "failed to create directory \"$path\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -412,11 +412,11 @@ bind mkdir = fn(path: string) MkdirResult: {
 			set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _os_mkdir(path_z.c_str(), i32(493)) == i32(0)): func <- value
+			if(unsafe _os_mkdir(path_z.c_str(), i32(493)) == i32(0)): func <- !.value
 			last_errno()
 		}
 		let e = error_from_errno(code, "failed to create directory \"$path\"")
-		if(errno_name(code) == "EEXIST"): exists(e) else: err(e)
+		if(errno_name(code) == "EEXIST"): !.exists(e) else: !.err(e)
 	} else: err(Error.new("mkdir is unsupported on this target"))
 }
 
@@ -451,10 +451,10 @@ bind _is_dir = fn(path: string) bool: {
 // Fails if `path` is empty, if `path` or one of its parents exists but isn't a directory, or if
 // a directory can't be created, with the OS's description.
 bind mkdir_p = fn(path: string) Status: {
-	if(path.len() == 0): func <- err(Error.new("cannot create a directory with an empty path"))
+	if(path.len() == 0): func <- !.err(Error.new("cannot create a directory with an empty path"))
 	if(path.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "invalid path: interior NUL byte"))
+		func <- !.err(error_from_errno(22, "invalid path: interior NUL byte"))
 	}
 	let target = path.copy()
 	for(target.len() > 1 and target.byte_at(target.len() - 1) == u8(47)):
@@ -468,15 +468,15 @@ bind mkdir_p = fn(path: string) Status: {
 		mkdir(sub):
 			when exists(_): {
 				if(_is_dir(sub)): next <-
-				func <- err(
+				func <- !.err(
 					Error.new(
 						"failed to create directory \"$target\": \"$sub\" exists and is not a directory"
 					)
 				)
 			}
-			default err(own e): func <- err(e.wrap("failed to create directory \"$target\""))
+			default err(own e): func <- !.err(e.wrap("failed to create directory \"$target\""))
 	}
-	value
+	!.value
 }
 
 bind _is_dot_or_dotdot = fn(clean: string) bool:
@@ -579,9 +579,9 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 			while(urc < i32(0) and last_errno() == 4): {
 				urc = _os_unlinkat(i32(parent_fd), name_ptr, i32(0))
 			}
-			if(urc == i32(0)): func <- value
+			if(urc == i32(0)): func <- !.value
 			let uerr = last_errno()
-			if(uerr == 2): func <- value
+			if(uerr == 2): func <- !.value
 			// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 			let dfd = _os_openat(i32(parent_fd), name_ptr, i32(17826048))
 			while(dfd < i32(0) and last_errno() == 4): {
@@ -589,10 +589,10 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 			}
 			if(dfd < i32(0)): {
 				let oerr = last_errno()
-				if(oerr == 2): func <- value
+				if(oerr == 2): func <- !.value
 				let code = if(oerr == 62): oerr else: uerr
 				set_last_errno(code)
-				func <- err(error_from_errno(code, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(code, "failed to remove \"$display_path\""))
 			}
 			// Duplicate dfd before fdopendir so closedir releases DIR buffers prior
 			// to child recursion while dfd remains open as the inode anchor.
@@ -601,7 +601,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				let derr = last_errno()
 				let _ = _os_close(dfd)
 				set_last_errno(derr)
-				func <- err(error_from_errno(derr, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(derr, "failed to remove \"$display_path\""))
 			}
 			let d = _os_fdopendir(dup_fd)
 			if(is_null(d)): {
@@ -609,7 +609,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				let _ = _os_close(dup_fd)
 				let _ = _os_close(dfd)
 				set_last_errno(derr)
-				func <- err(error_from_errno(derr, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(derr, "failed to remove \"$display_path\""))
 			}
 			let children: [string] = []
 			let read_err = 0
@@ -627,7 +627,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 			if(read_err != 0): {
 				let _ = _os_close(dfd)
 				set_last_errno(read_err)
-				func <- err(error_from_errno(read_err, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(read_err, "failed to remove \"$display_path\""))
 			}
 			let first_code = 0
 			let first_msg = ""
@@ -646,19 +646,19 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				set_last_errno(first_code)
 				let name = errno_name(first_code)
 				let out_err = Error.coded(own name, own first_msg)
-				func <- err(own out_err)
+				func <- !.err(own out_err)
 			}
 			let rrc = _os_unlinkat(i32(parent_fd), name_ptr, i32(128))
 			while(rrc < i32(0) and last_errno() == 4): {
 				rrc = _os_unlinkat(i32(parent_fd), name_ptr, i32(128))
 			}
-			if(rrc == i32(0)): value
+			if(rrc == i32(0)): !.value
 			else: {
 				let rerr = last_errno()
-				if(rerr == 2): value
+				if(rerr == 2): !.value
 				else: {
 					set_last_errno(rerr)
-					err(error_from_errno(rerr, "failed to remove \"$display_path\""))
+					!.err(error_from_errno(rerr, "failed to remove \"$display_path\""))
 				}
 			}
 		}
@@ -674,28 +674,28 @@ bind _remove_all_impl = fn(path: string) Status: {
 	let target = path.copy()
 	for(target.len() > 1 and target.byte_at(target.len() - 1) == u8(47)):
 		target = target[0..target.len() - 1]
-	if(target == "/"): func <- err(Error.new("refusing to remove the root directory"))
+	if(target == "/"): func <- !.err(Error.new("refusing to remove the root directory"))
 	if(_is_dot_or_dotdot(target)): {
 		set_last_errno(22)
-		func <- err(Error.new("refusing to remove \".\" or \"..\" directory component in \"$path\""))
+		func <- !.err(Error.new("refusing to remove \".\" or \"..\" directory component in \"$path\""))
 	}
 	let at_fdcwd = comptime if(comp.TARGET.os == comp.TargetOs.darwin): -2 else: -100
 	unsafe _remove_all_at(at_fdcwd, target.c_str(), path)
 }
 
 bind remove_all = fn(path: string) Status: {
-	if(path.len() == 0): func <- err(Error.new("cannot remove an empty path"))
+	if(path.len() == 0): func <- !.err(Error.new("cannot remove an empty path"))
 	if(path.contains_byte(u8(0))): {
 		set_last_errno(22)
-		func <- err(error_from_errno(22, "invalid path: interior NUL byte"))
+		func <- !.err(error_from_errno(22, "invalid path: interior NUL byte"))
 	}
 	let clean = path.copy()
 	for(clean.len() > 1 and clean.byte_at(clean.len() - 1) == u8(47)):
 		clean = clean[0..clean.len() - 1]
-	if(clean == "/"): func <- err(Error.new("refusing to remove the root directory"))
+	if(clean == "/"): func <- !.err(Error.new("refusing to remove the root directory"))
 	if(_is_dot_or_dotdot(clean)): {
 		set_last_errno(22)
-		func <- err(Error.new("refusing to remove \".\" or \"..\" directory component in \"$path\""))
+		func <- !.err(Error.new("refusing to remove \".\" or \"..\" directory component in \"$path\""))
 	}
 	_remove_all_impl(clean)
 }

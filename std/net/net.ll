@@ -793,9 +793,9 @@ bind TcpStream.is_open = fn(self) bool: self._fd >= 0
 // Fails if the stream is closed or the send fails (for example, the peer reset the connection),
 // with the OS's description.
 bind TcpStream.send = fn(&self, data: string) Result[int]: {
-	if(self._fd < 0): func <- err(Error.new("send on closed TcpStream"))
+	if(self._fd < 0): func <- !.err(Error.new("send on closed TcpStream"))
 	let res = unsafe raw_send_all(self._fd, data.c_str(), data.len())
-	if(res == 0): value(data.len()) else: err(os.error_from_errno(os.last_errno(), "failed to send"))
+	if(res == 0): !.value(data.len()) else: !.err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
 // The most bytes one `recv`/`recv_bytes` call asks the OS for. A single read never returns more
@@ -819,7 +819,7 @@ const _recv_limit = fn(max_len: int) int:
 // [`RecvResult.eof`] when the peer has closed the connection, [`RecvResult.timeout`] when no
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string]: {
-	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
+	if(self._fd < 0): func <- !.err(Error.new("recv on closed TcpStream"))
 	let limit = _recv_limit(max_len)
 	unsafe {
 		let raw = alloc_raw[u8](limit)
@@ -827,13 +827,13 @@ bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string
 		if(n <= 0): {
 			let code = os.last_errno()
 			free_raw(raw)
-			if(n == 0): func <- eof(Error.new("connection closed by peer"))
-			if(n == -2): func <- timeout(Error.new("no data within $timeout_ms ms"))
-			func <- err(os.error_from_errno(code, "failed to receive"))
+			if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
+			if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
+			func <- !.err(os.error_from_errno(code, "failed to receive"))
 		}
 		let out = str_from_raw(raw, n)
 		free_raw(raw)
-		value(own out)
+		!.value(own out)
 	}
 }
 
@@ -842,10 +842,10 @@ bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string
 // # Errors
 // Fails if the stream is closed or the send fails, with the OS's description.
 bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
-	if(self._fd < 0): func <- err(Error.new("send on closed TcpStream"))
-	if(data.len() == 0): func <- value(0)
+	if(self._fd < 0): func <- !.err(Error.new("send on closed TcpStream"))
+	if(data.len() == 0): func <- !.value(0)
 	let res = unsafe raw_send_all(self._fd, data.data, data.len())
-	if(res == 0): value(data.len()) else: err(os.error_from_errno(os.last_errno(), "failed to send"))
+	if(res == 0): !.value(data.len()) else: !.err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
 // Reads up to `max_len` bytes (defaulting to `4096` when `max_len <= 0`) as raw bytes, waiting up
@@ -856,23 +856,23 @@ bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
 // [`RecvResult.eof`] when the peer has closed the connection, [`RecvResult.timeout`] when no
 // data arrives within `timeout_ms`, and [`RecvResult.err`] on a closed stream or a failed read.
 bind TcpStream.recv_bytes = fn(&self, max_len: int, timeout_ms: int) RecvResult[[u8]]: {
-	if(self._fd < 0): func <- err(Error.new("recv on closed TcpStream"))
+	if(self._fd < 0): func <- !.err(Error.new("recv on closed TcpStream"))
 	let limit = _recv_limit(max_len)
 	unsafe {
 		let out = List[u8].with_capacity(limit)
 		let n = raw_recv(self._fd, out.data, limit, timeout_ms)
 		if(n <= 0): {
 			let code = os.last_errno()
-			if(n == 0): func <- eof(Error.new("connection closed by peer"))
-			if(n == -2): func <- timeout(Error.new("no data within $timeout_ms ms"))
-			func <- err(os.error_from_errno(code, "failed to receive"))
+			if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
+			if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
+			func <- !.err(os.error_from_errno(code, "failed to receive"))
 		}
 		out.len = n
 		if(limit > 65536 and n * 4 < limit): {
 			let shrunk = out.copy()
-			func <- value(own shrunk)
+			func <- !.value(own shrunk)
 		}
-		value(own out)
+		!.value(own out)
 	}
 }
 
@@ -894,7 +894,7 @@ define Shutdown enum [
 // # Errors
 // Fails if the stream is closed or the OS rejects the call (for example, if not connected).
 bind TcpStream.shutdown = fn(&self, how: Shutdown) Status: {
-	if(self._fd < 0): func <- err(Error.new("shutdown on closed TcpStream"))
+	if(self._fd < 0): func <- !.err(Error.new("shutdown on closed TcpStream"))
 	let code = match(how):
 		when read: 0
 		when write: 1
@@ -905,7 +905,7 @@ bind TcpStream.shutdown = fn(&self, how: Shutdown) Status: {
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		int(unsafe _net_shutdown(i32(self._fd), i32(code)))
 	} else: -1
-	if(rc == 0): value else: err(Error.new("failed to shut down TCP stream"))
+	if(rc == 0): !.value else: !.err(Error.new("failed to shut down TCP stream"))
 }
 
 // Returns the remote address as `"a.b.c.d:port"` or `"[v6]:port"`, or `none` if unknown.
@@ -920,7 +920,7 @@ bind TcpStream.local_addr = fn(self) ?string: local_addr_of(self._fd)
 // # Errors
 // Fails if the stream is closed or the socket does not support the option.
 bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
-	if(self._fd < 0): func <- err(Error.new("set_nodelay on closed TcpStream"))
+	if(self._fd < 0): func <- !.err(Error.new("set_nodelay on closed TcpStream"))
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
 			let opt = alloc_raw[i32](1)
@@ -933,7 +933,7 @@ bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 			r
 		}
 	} else: -1
-	if(rc == 0): value else: err(Error.new("failed to set TCP_NODELAY"))
+	if(rc == 0): !.value else: !.err(Error.new("failed to set TCP_NODELAY"))
 }
 
 // Formats the IP address in IPv4 or IPv6 socket address `sa` as text (`"127.0.0.1"`, `"::1"`),
@@ -1096,14 +1096,14 @@ bind format_ipv6 = fn(groups: [int]) string: {
 // [`ConnectResult.err`] for anything else, with the OS's description.
 bind TcpStream.connect = fn(host: string, port: int, timeout_ms: int) ConnectResult: {
 	let client_fd = _raw_tcp_connect(host, port, timeout_ms)
-	if(client_fd >= 0): func <- value(TcpStream[_fd: client_fd])
-	if(client_fd == -1): func <- not_found(Error.coded("not_found", "failed to resolve host \"$host\""))
+	if(client_fd >= 0): func <- !.value(TcpStream[_fd: client_fd])
+	if(client_fd == -1): func <- !.not_found(Error.coded("not_found", "failed to resolve host \"$host\""))
 	let code = os.last_errno()
 	let e = os.error_from_errno(code, "failed to connect to $host:$port")
 	match(os.errno_name(code)):
-		when "ECONNREFUSED": refused(e)
-		when "ETIMEDOUT", "EINPROGRESS", "EAGAIN": timeout(e)
-		default: err(e)
+		when "ECONNREFUSED": !.refused(e)
+		when "ETIMEDOUT", "EINPROGRESS", "EAGAIN": !.timeout(e)
+		default: !.err(e)
 }
 
 // Bound, listening TCP server socket.
@@ -1154,10 +1154,10 @@ bind TcpListener.listen = fn(host: string, port: int) ListenResult: {
 	if(sfd < 0): {
 		let code = os.last_errno()
 		let e = os.error_from_errno(code, "failed to listen on $host:$port")
-		func <- if(os.errno_name(code) == "EADDRINUSE"): in_use(e) else: err(e)
+		func <- if(os.errno_name(code) == "EADDRINUSE"): !.in_use(e) else: !.err(e)
 	}
 	let actual_port = raw_tcp_port(sfd)
-	value(TcpListener[
+	!.value(TcpListener[
 		_fd: sfd,
 		_bound_port: if(actual_port > 0): actual_port else: port,
 	])
@@ -1169,11 +1169,11 @@ bind TcpListener.listen = fn(host: string, port: int) ListenResult: {
 // [`AcceptResult.timeout`] if no connection arrives within `timeout_ms`; [`AcceptResult.err`]
 // on a closed listener or a failed accept, with the OS's description.
 bind TcpListener.accept = fn(&self, timeout_ms: int) AcceptResult: {
-	if(self._fd < 0): func <- err(Error.new("accept on closed TcpListener"))
+	if(self._fd < 0): func <- !.err(Error.new("accept on closed TcpListener"))
 	let cfd = raw_tcp_accept(self._fd, timeout_ms)
-	if(cfd >= 0): value(TcpStream[_fd: cfd])
-	else if(cfd == -2): timeout(Error.new("no connection within $timeout_ms ms"))
-	else: err(os.error_from_errno(os.last_errno(), "failed to accept a connection"))
+	if(cfd >= 0): !.value(TcpStream[_fd: cfd])
+	else if(cfd == -2): !.timeout(Error.new("no connection within $timeout_ms ms"))
+	else: !.err(os.error_from_errno(os.last_errno(), "failed to accept a connection"))
 }
 
 // Pair of interconnected bidirectional [`TcpStream`] endpoints.
@@ -1208,7 +1208,7 @@ bind socketpair = fn() Result[SocketPair]: {
 			if(rc != 0): {
 				let code = os.last_errno()
 				free_raw(sv)
-				func <- err(os.error_from_errno(code, "failed to create a socket pair"))
+				func <- !.err(os.error_from_errno(code, "failed to create a socket pair"))
 			}
 			let f0 = int(ptr_read(sv))
 			let f1 = int(ptr_read(ptr_add(sv, 1)))
@@ -1220,7 +1220,7 @@ bind socketpair = fn() Result[SocketPair]: {
 				second: TcpStream[_fd: f1],
 			]
 		}
-		value(own pair)
+		!.value(own pair)
 	} else: err(Error.new("socketpair is unsupported on this target"))
 }
 
@@ -1241,7 +1241,7 @@ bind listen_tcp = fn(host: string, port: int) ListenResult: TcpListener.listen(h
 bind lookup_host = fn(host: string) Result[[string]]: {
 	let host_z = host._nul_terminated()
 	if(host.len() == 0 or host.contains_byte(u8(0))):
-		func <- err(Error.coded("invalid_host", "invalid host name \"$host\""))
+		func <- !.err(Error.coded("invalid_host", "invalid host name \"$host\""))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let hints = unsafe alloc_raw[u8](48)
 		unsafe fill_bytes(hints, u8(0), 48)
@@ -1256,7 +1256,7 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 		unsafe free_raw(hints)
 		if(gai_rc != i32(0) or unsafe is_null(res0)): {
 			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
-			func <- err(
+			func <- !.err(
 				Error.coded(
 					"lookup_failed",
 					"cannot resolve \"$host\" (getaddrinfo error ${int(gai_rc)})",
@@ -1275,7 +1275,7 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 			}
 			_net_freeaddrinfo(res0)
 		}
-		value(own out)
+		!.value(own out)
 	} else: err(Error.new("lookup_host is unsupported on this target"))
 }
 

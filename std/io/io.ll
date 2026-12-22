@@ -70,10 +70,10 @@ bind read_all[R: Reader] = fn(r: &R) Result[[u8]]: {
 	let out: [u8] = []
 	for(true): {
 		let n = r.read(&out, _CHUNK):
-			default err(own e): func <- err(e)
+			default err(own e): func <- !.err(e)
 		if(n == 0): for <-
 	}
-	value(own out)
+	!.value(own out)
 }
 
 // Writes all of `data` to `w`, calling [`Writer.write`] until every byte is written.
@@ -85,11 +85,11 @@ bind write_all[W: Writer] = fn(w: &W, data: [u8]) Status: {
 	let off = 0
 	while(off < data.len()): {
 		let n = w.write(data[off..data.len()]):
-			default err(own e): func <- err(e)
-		if(n <= 0): func <- err(Error.new("short write: wrote $off of ${data.len()} bytes"))
+			default err(own e): func <- !.err(e)
+		if(n <= 0): func <- !.err(Error.new("short write: wrote $off of ${data.len()} bytes"))
 		off += n
 	}
-	value
+	!.value
 }
 
 // Copies everything `src` produces into `dst`, in 32 KiB chunks, and returns the number of
@@ -104,13 +104,13 @@ bind copy[R: Reader, W: Writer] = fn(src: &R, dst: &W) Result[int]: {
 	for(true): {
 		buf.clear()
 		let n = src.read(&buf, _CHUNK):
-			default err(own e): func <- err(e.wrap("copy failed reading after $total bytes"))
+			default err(own e): func <- !.err(e.wrap("copy failed reading after $total bytes"))
 		if(n == 0): for <-
 		write_all(&dst, buf):
-			default err(own e): func <- err(e.wrap("copy failed writing after $total bytes"))
+			default err(own e): func <- !.err(e.wrap("copy failed writing after $total bytes"))
 		total += n
 	}
-	value(total)
+	!.value(total)
 }
 
 // -----------------------------------------------------------------------------
@@ -173,9 +173,9 @@ const _MAX_READ_CHUNK = 16777216
 // Reads at most `max` bytes (and at most 16 MiB) from file descriptor `fd` into `buf`, retrying
 // on `EINTR`.
 bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
-	if(max <= 0): func <- value(0)
+	if(max <= 0): func <- !.value(0)
 	let want = if(max > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max
-	if(buf.len > 9223372036854775807 - want): func <- err(Error.new("failed to read $what: buffer is too large"))
+	if(buf.len > 9223372036854775807 - want): func <- !.err(Error.new("failed to read $what: buffer is too large"))
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
 		unsafe {
 			buf.reserve(buf.len + want)
@@ -184,12 +184,12 @@ bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
 				if(n < 0): {
 					let e = os.last_errno()
 					if(e == 4): next <-
-					func <- err(os.error_from_errno(e, "failed to read $what"))
+					func <- !.err(os.error_from_errno(e, "failed to read $what"))
 				}
 				buf.len += n
-				func <- value(n)
+				func <- !.value(n)
 			}
-			value(0)
+			!.value(0)
 		}
 	else: {
 		let _ = fd
@@ -210,13 +210,13 @@ bind _fd_write = fn(fd: i32, data: ptr[u8], count: int, what: string) Result[int
 				if(n < 0): {
 					let e = os.last_errno()
 					if(e == 4): next <-
-					func <- err(os.error_from_errno(e, "failed to write $what after $off bytes"))
+					func <- !.err(os.error_from_errno(e, "failed to write $what after $off bytes"))
 				}
 				if(n == 0):
-					func <- err(Error.new("short write to $what: wrote $off of $count bytes"))
+					func <- !.err(Error.new("short write to $what: wrote $off of $count bytes"))
 				off += n
 			}
-			value(off)
+			!.value(off)
 		}
 	} else: {
 		let _ = fd
@@ -229,8 +229,8 @@ bind _fd_write = fn(fd: i32, data: ptr[u8], count: int, what: string) Result[int
 bind _stdio_flush = fn(what: string) Status:
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
 		if(unsafe _io_fflush(null_ptr[u8]()) != i32(0)):
-			err(os.error_from_errno(os.last_errno(), "failed to flush $what"))
-		else: value
+			!.err(os.error_from_errno(os.last_errno(), "failed to flush $what"))
+		else: !.value
 	else: value
 
 // Reads at most `max` bytes of standard input, appending them to `buf`, and returns how many were
@@ -247,7 +247,7 @@ bind Stdin.read = fn(&self, buf: &[u8], max: int) Result[int]:
 // # Errors
 // Fails if the write fails (for example, a closed pipe), with the OS's description.
 bind Stdout.write = fn(&self, data: [u8]) Result[int]: {
-	if(data.len() == 0): func <- value(0)
+	if(data.len() == 0): func <- !.value(0)
 	unsafe _fd_write(self._fd, data.data, data.len(), "standard output")
 }
 
@@ -256,7 +256,7 @@ bind Stdout.write = fn(&self, data: [u8]) Result[int]: {
 // # Errors
 // Fails if the write fails, with the OS's description.
 bind Stdout.write_string = fn(&self, s: string) Result[int]: {
-	if(s.len() == 0): func <- value(0)
+	if(s.len() == 0): func <- !.value(0)
 	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard output")
 }
 
@@ -272,7 +272,7 @@ bind Stdout.flush = fn(&self) Status: _stdio_flush("standard output")
 // # Errors
 // Fails if the write fails, with the OS's description.
 bind Stderr.write = fn(&self, data: [u8]) Result[int]: {
-	if(data.len() == 0): func <- value(0)
+	if(data.len() == 0): func <- !.value(0)
 	unsafe _fd_write(self._fd, data.data, data.len(), "standard error")
 }
 
@@ -281,7 +281,7 @@ bind Stderr.write = fn(&self, data: [u8]) Result[int]: {
 // # Errors
 // Fails if the write fails, with the OS's description.
 bind Stderr.write_string = fn(&self, s: string) Result[int]: {
-	if(s.len() == 0): func <- value(0)
+	if(s.len() == 0): func <- !.value(0)
 	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard error")
 }
 
@@ -307,13 +307,13 @@ define _TestReader struct [
 
 @test_only
 bind _TestReader.read = fn(&self, buf: &[u8], max: int) Result[int]: {
-	if(self.fail_at >= 0 and self.pos >= self.fail_at): func <- err(Error.new("reader broke"))
+	if(self.fail_at >= 0 and self.pos >= self.fail_at): func <- !.err(Error.new("reader broke"))
 	let n = self.data.len() - self.pos
 	if(n > max): n = max
 	if(n > self.step): n = self.step
 	for(i in 0..n): buf.push(self.data[self.pos + i])
 	self.pos += n
-	value(n)
+	!.value(n)
 }
 
 // A writer that accepts at most `step` bytes per call, and none once `cap` is reached.
@@ -327,11 +327,11 @@ define _TestWriter struct [
 
 @test_only
 bind _TestWriter.write = fn(&self, data: [u8]) Result[int]: {
-	if(self.broken): func <- err(Error.new("writer broke"))
+	if(self.broken): func <- !.err(Error.new("writer broke"))
 	let n = if(data.len() > self.step): self.step else: data.len()
 	if(self.cap >= 0 and self.got.len() + n > self.cap): n = self.cap - self.got.len()
 	for(i in 0..n): self.got.push(data[i])
-	value(n)
+	!.value(n)
 }
 
 @test_only

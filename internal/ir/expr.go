@@ -3,6 +3,7 @@ package ir
 import (
 	"fmt"
 
+	"lowlight/internal/diag"
 	"lowlight/internal/sema"
 	"lowlight/internal/token"
 	"lowlight/internal/types"
@@ -264,6 +265,7 @@ type ExprCall struct {
 	Callee Expr
 	Args   []Expr
 	Typ    types.Type
+	Pos    diag.Pos // where the call is written; set only with Program.DebugInfo
 }
 
 func (*ExprCall) irExpr() {}
@@ -507,6 +509,59 @@ type ExprFloatBits struct {
 func (*ExprFloatBits) irExpr() {}
 func (e *ExprFloatBits) Type() types.Type {
 	return e.Typ
+}
+
+// AtomicOp is the operation an ExprAtomic performs.
+type AtomicOp int
+
+const (
+	AtomicLoad AtomicOp = iota
+	AtomicStore
+	AtomicSwap
+	AtomicAdd
+	AtomicSub
+	AtomicAnd
+	AtomicOr
+	AtomicXor
+	AtomicMin
+	AtomicMax
+	AtomicCompareExchange
+	AtomicFence
+)
+
+// AtomicOrder is a memory ordering, one for each variant of std/core's `Ordering`
+// (SPECIFICATION.md §21.6).
+type AtomicOrder int
+
+const (
+	OrderRelaxed AtomicOrder = iota
+	OrderAcquire
+	OrderRelease
+	OrderAcqRel
+	OrderSeqCst
+)
+
+// ExprAtomic is one atomic operation on the `Elem` (an integer, `bool` or `ptr[T]`) at `Ptr`.
+// Every operation but a store and a fence gives the value that was there before it; a
+// compare-exchange stored `Val` if that equals `Expected`. Integer arithmetic wraps.
+//
+// It has side effects, so lowering assigns its result to a temporary right away.
+type ExprAtomic struct {
+	Op        AtomicOp
+	Ptr       Expr // nil for a fence
+	Val       Expr // nil for a load or a fence
+	Expected  Expr // compare-exchange only
+	Elem      types.Type
+	Order     AtomicOrder
+	FailOrder AtomicOrder // compare-exchange only: the ordering when nothing is stored
+}
+
+func (*ExprAtomic) irExpr() {}
+func (e *ExprAtomic) Type() types.Type {
+	if e.Op == AtomicStore || e.Op == AtomicFence {
+		return types.TypeVoid
+	}
+	return e.Elem
 }
 
 // ExprConst references a statically evaluated constant value (baked into `.rodata` when

@@ -76,10 +76,16 @@ type Symbol struct {
 	ConstEmbeds          []EmbeddedFileInfo
 	ConstAttemptedEmbeds []string
 	ScopeDepth    int
+	Origin        *Symbol // the variable a `&` binding points into (stored_tethers.go)
 	ArenaDepth    int // > 0 if this value is tethered (a `ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
+	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
+	Lit           *LambdaInfo // the closure literal a local variable was declared with
+	IsCallerClosure bool // a closure parameter of a closure, or a variable declared with one
 	IsPinParam    bool // a `pin` parameter or `pin self` receiver: the caller's anchor, pinned for the whole body
 	IsLendAnchor  bool // the non-`pin` receiver of a method with a `scoped` result: values lent from it may be returned
 	IsScopedParam bool // a `scoped` closure parameter: it may borrow the caller's locals, so it cannot escape the call
+	HoldsScoped   bool // a local that a `scoped` `+ Sendable` closure was moved into (sendable_scoped.go)
+	OutlivesCall  bool // a closure parameter whose argument holds no borrow (detached_sends.go)
 	DeclFuncDepth int // function/lambda nesting level where declared
 	MustUse       bool
 	Deprecated    bool
@@ -226,6 +232,7 @@ type BodyMaps struct {
 	UnpackVarSymbols map[*ast.VarStmt][]*Symbol
 	ForSymbols       map[*ast.ForExpr][2]*Symbol   // [Var1Sym, Var2Sym]
 	WhileSymbols     map[*ast.WhileExpr][2]*Symbol // [Var1Sym, Var2Sym]
+	Locks            map[*ast.LockExpr]*LockInfo
 	IfUnwrapSyms     map[*ast.IfExpr]*Symbol
 	IfOriginSyms     map[*ast.IfExpr]*Symbol
 	PatternSyms      map[*ast.VariantPattern][]*Symbol
@@ -256,6 +263,7 @@ func NewBodyMaps() *BodyMaps {
 		UnpackVarSymbols:    make(map[*ast.VarStmt][]*Symbol),
 		ForSymbols:          make(map[*ast.ForExpr][2]*Symbol),
 		WhileSymbols:        make(map[*ast.WhileExpr][2]*Symbol),
+		Locks:               make(map[*ast.LockExpr]*LockInfo),
 		IfUnwrapSyms:        make(map[*ast.IfExpr]*Symbol),
 		IfOriginSyms:        make(map[*ast.IfExpr]*Symbol),
 		PatternSyms:         make(map[*ast.VariantPattern][]*Symbol),
@@ -279,7 +287,8 @@ type Capture struct {
 	OuterSym *Symbol
 	Moved    bool // true when a Resource variable moved into the closure
 	// Borrowed captures (scoped closures, §7.7) hold a pointer to the outer variable: Type is then
-	// `ptr[Elem]`. Mut is set for `&name` entries, which the closure may mutate.
+	// `ptr[Elem]`. Mut is set when the closure changes the outer variable (`&name`), or its own copy
+	// of one it took (`own name`).
 	Borrowed bool
 	Mut      bool
 	Elem     types.Type
@@ -297,6 +306,7 @@ type LambdaInfo struct {
 	FuncTargetID int
 	BodyMaps     *BodyMaps
 	ComptimeOnly bool
+	Keeps        []keptParam // parameters the body stores outside the closure
 }
 
 // CallKind classifies how a `*ast.CallExpr` is lowered in MIR/Codegen.
@@ -323,6 +333,7 @@ type ExprInfo struct {
 	BoxInterface *types.Interface // non-nil if concrete value is implicitly/explicitly boxed or borrowed as Interface
 	BorrowAsView bool             // true if string literal, slice, or stack array is passed as zero-copy view
 	MovedLocal   *Symbol          // non-nil if evaluating this expression moves ownership out of a local variable
+	MovesField   bool             // `own x.field`: moves the field out of owned local x, which is then moved
 
 	// Call resolution (for *ast.CallExpr)
 	CallKind       CallKind
@@ -583,15 +594,21 @@ type CheckedProgram struct {
 	GenIfaceIndexable    *GenericInterfaceTemplate
 	GenIfaceKeyIndexable *GenericInterfaceTemplate
 	GenIfaceContainable  *GenericInterfaceTemplate
+	GenIfaceLockable     *GenericInterfaceTemplate
+	GenIfaceSharedLock   *GenericInterfaceTemplate
+	GenIfaceWaitable     *GenericInterfaceTemplate
 	GenStructList        *GenericStructTemplate
 	GenStructArray       *GenericStructTemplate
 	GenStructSet         *GenericStructTemplate
+	GenStructMutView     *GenericStructTemplate
+	GenStructRawCell     *GenericStructTemplate
 	GenStructMap         *GenericStructTemplate
 	GenStructRange       *GenericStructTemplate
 	StructArena          *types.Struct // std/core's `@lang("arena")` Arena
 	EnumTargetOs         *types.Enum   // std/core's `@lang("target_os")` TargetOs
 	EnumTargetArch       *types.Enum   // std/core's `@lang("target_arch")` TargetArch
 	EnumEndian           *types.Enum   // std/core's `@lang("target_endian")` Endian
+	EnumOrdering         *types.Enum   // std/core's `@lang("ordering")` Ordering
 	StructTarget         *types.Struct // std/core's `@lang("target_info")` Target
 	EnumTypeKind         *types.Enum   // std/core's `@lang("comp_type_kind")` TypeKind
 	StructAttrInfo       *types.Struct // std/core's `@lang("comp_attr_info")` AttrInfo
@@ -704,6 +721,18 @@ type Analyzer struct {
 	topVarStack          []*TopVarInit
 	orderedTopVars       []*TopVarInit
 	deferredIfaceChecks   []deferredIfaceCheck
+
+	// Borrows kept through closures and interfaces (kept_params.go).
+	closureParams map[*Symbol]closureSlot
+	lends         map[closureSlot]bool
+	lendEdges     []lendEdge
+	keptChecks    []keptCheck
+	atEnd         []func()
+	boxed         []*VTableImpl
+	globalKeeps   []globalKeep         // see global_stores.go
+	kept          map[closureSlot]bool // parameters that functions keep for good
+	storedSlots   map[closureSlot]bool // closure parameters that go where they can't be followed
+	storedKeeps   []storedKeep
 	monoDepth             int
 	localTypeScopes       []map[string]types.Type
 	comptimeEvalActive    map[*Symbol]bool
@@ -798,7 +827,7 @@ type constGenericDep struct {
 type deferredIfaceCheck struct {
 	Concrete     types.Type
 	Iface        *types.Interface
-	RequirePlain bool
+	RequireProp types.Prop // a type property to check instead of Iface
 	Span         diag.Span
 	Context      string
 }

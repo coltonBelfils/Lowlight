@@ -44,6 +44,10 @@ func TestStandardLibraryInlineSuites(t *testing.T) {
 		"process",
 		"io",
 		"flag",
+		"sync",
+		"thread",
+		"channel",
+		"select",
 	}
 
 	for _, pkg := range stdPackages {

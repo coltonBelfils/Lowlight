@@ -50,7 +50,7 @@ bind tokenize = fn(src: string) Result[[Token]]: {
 			let start = i
 			while(i < src.len() and (char(src[i]).is_digit() or char(src[i]) == '.')): i += 1
 			let text = src[start..i]
-			let n = parse_float(text) ?? func <- err(Error.new("bad number '$text'"))
+			let n = parse_float(text) ?? func <- !.err(Error.new("bad number '$text'"))
 			tokens.push(Token.num(n))
 			next <-
 		}
@@ -58,10 +58,10 @@ bind tokenize = fn(src: string) Result[[Token]]: {
 			when '+', '-', '*', '/': tokens.push(Token.op(c))
 			when '(': tokens.push(Token.lparen)
 			when ')': tokens.push(Token.rparen)
-			default: func <- err(Error.new("unexpected '$c' at offset $i"))
+			default: func <- !.err(Error.new("unexpected '$c' at offset $i"))
 		i += 1
 	}
-	value(tokens)
+	!.value(tokens)
 }
 ```
 
@@ -69,8 +69,8 @@ Things to notice:
 
 - `src[i]` is a byte (`u8`); `char(...)` converts it. The input here is ASCII, so bytes and characters coincide.
 - `next <-` skips to the next iteration of the `while` loop, like `continue`.
-- `parse_float(text) ?? func <- err(...)` either produces the number or leaves the function with an error, in one line.
-- `value(tokens)` and `err(...)` construct the two members of `Result`. Since the function's return type is a `Result`, the members can be named bare.
+- `parse_float(text) ?? func <- !.err(...)` either produces the number or leaves the function with an error, in one line.
+- `!.value(tokens)` and `!.err(...)` construct the two members of `Result`. The `!` stands for the result type expected there, here the function's return type.
 
 ## The grammar
 
@@ -103,7 +103,7 @@ bind Parser.peek = fn(self) ?Token: self.tokens.get(self.pos)
 
 ```lowlight fragment
 bind Parser.expr = fn(&self) Result[float]: {
-	let left = self.term(): default err(own e): func <- err(e)
+	let left = self.term(): default err(own e): func <- !.err(e)
 	while(true): {
 		let t = self.peek() ?? while <-
 		let o = match(t):
@@ -111,14 +111,14 @@ bind Parser.expr = fn(&self) Result[float]: {
 			default: while <-
 		if(o != '+' and o != '-'): while <-
 		self.pos += 1
-		let right = self.term(): default err(own e): func <- err(e)
+		let right = self.term(): default err(own e): func <- !.err(e)
 		left = if(o == '+'): left + right else: left - right
 	}
-	value(left)
+	!.value(left)
 }
 ```
 
-The line `self.term(): default err(own e): func <- err(e)` is a **result chain**. It evaluates to the term's value, or, if `term` failed, passes the same error on to our caller. You'll write this line a lot; it's Lowlight's explicit form of "propagate the error".
+The line `self.term(): default err(own e): func <- !.err(e)` is a **result chain**. It evaluates to the term's value, or, if `term` failed, passes the same error on to our caller. You'll write this line a lot; it's Lowlight's explicit form of "propagate the error".
 
 `while <-` leaves the loop when there is no operator to consume. Notice that `match` is an expression here: it produces the operator character, or leaves the loop.
 
@@ -126,7 +126,7 @@ The line `self.term(): default err(own e): func <- err(e)` is a **result chain**
 
 ```lowlight fragment
 bind Parser.term = fn(&self) Result[float]: {
-	let left = self.factor(): default err(own e): func <- err(e)
+	let left = self.factor(): default err(own e): func <- !.err(e)
 	while(true): {
 		let t = self.peek() ?? while <-
 		let o = match(t):
@@ -134,11 +134,11 @@ bind Parser.term = fn(&self) Result[float]: {
 			default: while <-
 		if(o != '*' and o != '/'): while <-
 		self.pos += 1
-		let right = self.factor(): default err(own e): func <- err(e)
-		if(o == '/' and right == 0.0): func <- err(Error.coded("div_zero", "division by zero"))
+		let right = self.factor(): default err(own e): func <- !.err(e)
+		if(o == '/' and right == 0.0): func <- !.err(Error.coded("div_zero", "division by zero"))
 		left = if(o == '*'): left * right else: left / right
 	}
-	value(left)
+	!.value(left)
 }
 ```
 
@@ -148,22 +148,22 @@ bind Parser.term = fn(&self) Result[float]: {
 
 ```lowlight fragment
 bind Parser.factor = fn(&self) Result[float]: {
-	let t = self.peek() ?? func <- err(Error.new("unexpected end of input"))
+	let t = self.peek() ?? func <- !.err(Error.new("unexpected end of input"))
 	self.pos += 1
 	match(t):
-		when num(n): value(n)
+		when num(n): !.value(n)
 		when op(c): {
-			if(c != '-'): func <- err(Error.new("unexpected '$c'"))
-			let v = self.factor(): default err(own e): func <- err(e)
-			value(-v)
+			if(c != '-'): func <- !.err(Error.new("unexpected '$c'"))
+			let v = self.factor(): default err(own e): func <- !.err(e)
+			!.value(-v)
 		}
 		when lparen: {
-			let v = self.expr(): default err(own e): func <- err(e)
-			if(self.peek() != Token.rparen): func <- err(Error.new("missing ')'"))
+			let v = self.expr(): default err(own e): func <- !.err(e)
+			if(self.peek() != Token.rparen): func <- !.err(Error.new("missing ')'"))
 			self.pos += 1
-			value(v)
+			!.value(v)
 		}
-		default rparen: err(Error.new("unexpected ')'"))
+		default rparen: !.err(Error.new("unexpected ')'"))
 }
 ```
 
@@ -195,7 +195,7 @@ bind tokenize = fn(src: string) Result[[Token]]: {
 			let start = i
 			while(i < src.len() and (char(src[i]).is_digit() or char(src[i]) == '.')): i += 1
 			let text = src[start..i]
-			let n = parse_float(text) ?? func <- err(Error.new("bad number '$text'"))
+			let n = parse_float(text) ?? func <- !.err(Error.new("bad number '$text'"))
 			tokens.push(Token.num(n))
 			next <-
 		}
@@ -203,10 +203,10 @@ bind tokenize = fn(src: string) Result[[Token]]: {
 			when '+', '-', '*', '/': tokens.push(Token.op(c))
 			when '(': tokens.push(Token.lparen)
 			when ')': tokens.push(Token.rparen)
-			default: func <- err(Error.new("unexpected '$c' at offset $i"))
+			default: func <- !.err(Error.new("unexpected '$c' at offset $i"))
 		i += 1
 	}
-	value(tokens)
+	!.value(tokens)
 }
 
 define Parser struct [
@@ -217,7 +217,7 @@ define Parser struct [
 bind Parser.peek = fn(self) ?Token: self.tokens.get(self.pos)
 
 bind Parser.expr = fn(&self) Result[float]: {
-	let left = self.term(): default err(own e): func <- err(e)
+	let left = self.term(): default err(own e): func <- !.err(e)
 	while(true): {
 		let t = self.peek() ?? while <-
 		let o = match(t):
@@ -225,14 +225,14 @@ bind Parser.expr = fn(&self) Result[float]: {
 			default: while <-
 		if(o != '+' and o != '-'): while <-
 		self.pos += 1
-		let right = self.term(): default err(own e): func <- err(e)
+		let right = self.term(): default err(own e): func <- !.err(e)
 		left = if(o == '+'): left + right else: left - right
 	}
-	value(left)
+	!.value(left)
 }
 
 bind Parser.term = fn(&self) Result[float]: {
-	let left = self.factor(): default err(own e): func <- err(e)
+	let left = self.factor(): default err(own e): func <- !.err(e)
 	while(true): {
 		let t = self.peek() ?? while <-
 		let o = match(t):
@@ -240,38 +240,38 @@ bind Parser.term = fn(&self) Result[float]: {
 			default: while <-
 		if(o != '*' and o != '/'): while <-
 		self.pos += 1
-		let right = self.factor(): default err(own e): func <- err(e)
-		if(o == '/' and right == 0.0): func <- err(Error.coded("div_zero", "division by zero"))
+		let right = self.factor(): default err(own e): func <- !.err(e)
+		if(o == '/' and right == 0.0): func <- !.err(Error.coded("div_zero", "division by zero"))
 		left = if(o == '*'): left * right else: left / right
 	}
-	value(left)
+	!.value(left)
 }
 
 bind Parser.factor = fn(&self) Result[float]: {
-	let t = self.peek() ?? func <- err(Error.new("unexpected end of input"))
+	let t = self.peek() ?? func <- !.err(Error.new("unexpected end of input"))
 	self.pos += 1
 	match(t):
-		when num(n): value(n)
+		when num(n): !.value(n)
 		when op(c): {
-			if(c != '-'): func <- err(Error.new("unexpected '$c'"))
-			let v = self.factor(): default err(own e): func <- err(e)
-			value(-v)
+			if(c != '-'): func <- !.err(Error.new("unexpected '$c'"))
+			let v = self.factor(): default err(own e): func <- !.err(e)
+			!.value(-v)
 		}
 		when lparen: {
-			let v = self.expr(): default err(own e): func <- err(e)
-			if(self.peek() != Token.rparen): func <- err(Error.new("missing ')'"))
+			let v = self.expr(): default err(own e): func <- !.err(e)
+			if(self.peek() != Token.rparen): func <- !.err(Error.new("missing ')'"))
 			self.pos += 1
-			value(v)
+			!.value(v)
 		}
-		default rparen: err(Error.new("unexpected ')'"))
+		default rparen: !.err(Error.new("unexpected ')'"))
 }
 
 bind calc = fn(src: string) Result[float]: {
-	let tokens = tokenize(src): default err(own e): func <- err(e)
+	let tokens = tokenize(src): default err(own e): func <- !.err(e)
 	let p = Parser[tokens: own tokens, pos: 0]
-	let v = p.expr(): default err(own e): func <- err(e)
-	if(p.pos < p.tokens.len()): func <- err(Error.new("unexpected input after the expression"))
-	value(v)
+	let v = p.expr(): default err(own e): func <- !.err(e)
+	if(p.pos < p.tokens.len()): func <- !.err(Error.new("unexpected input after the expression"))
+	!.value(v)
 }
 
 bind main = fn(): {

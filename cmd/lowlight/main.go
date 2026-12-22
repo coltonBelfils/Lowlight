@@ -166,6 +166,7 @@ func runCLI(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1
 		}
+		opts.DebugDefault = true
 		if opts.Workspace {
 			return runWorkspaceBuild(opts)
 		}
@@ -200,6 +201,12 @@ func runCLI(args []string) int {
 			return 1
 		}
 		return code
+
+	case "debug":
+		return runDebug(rest)
+
+	case "dap":
+		return runDap(rest)
 
 	case "init":
 		return runInit(rest, os.Stdout, os.Stderr)
@@ -349,6 +356,15 @@ func runWorkspaceBuild(opts driver.Options) int {
 	return exitCode
 }
 
+// addDebugPrefixMap adds an OLD=NEW pair from --debug-prefix-map.
+func addDebugPrefixMap(opts *driver.Options, m string) error {
+	if old, _, ok := strings.Cut(m, "="); !ok || old == "" {
+		return fmt.Errorf("--debug-prefix-map needs OLD=NEW, not %q", m)
+	}
+	opts.DebugPrefixMap = append(opts.DebugPrefixMap, m)
+	return nil
+}
+
 func parseCommonFlags(args []string, allowOut, allowProgArgs, allowAllTargets bool) (driver.Options, []string, error) {
 	var opts driver.Options
 	if cflags := os.Getenv("LOWLIGHT_CFLAGS"); cflags != "" {
@@ -371,6 +387,8 @@ flagLoop:
 			opts.Native = true
 		case "--strict-fp":
 			opts.StrictFP = true
+		case "-g", "--debug-info":
+			opts.DebugInfo = true
 		case "--workspace":
 			opts.Workspace = true
 		case "--locked":
@@ -418,6 +436,14 @@ flagLoop:
 			}
 			i++
 			opts.TargetTriple = args[i]
+		case "--debug-prefix-map":
+			if i+1 >= len(args) {
+				return opts, nil, fmt.Errorf("missing argument for --debug-prefix-map")
+			}
+			i++
+			if err := addDebugPrefixMap(&opts, args[i]); err != nil {
+				return opts, nil, err
+			}
 		case "--all-targets":
 			if !allowAllTargets {
 				return opts, nil, fmt.Errorf("--all-targets is only supported on `lowlight check`")
@@ -457,6 +483,12 @@ flagLoop:
 			}
 			if strings.HasPrefix(arg, "--target=") {
 				opts.TargetTriple = strings.TrimPrefix(arg, "--target=")
+				continue
+			}
+			if m, ok := strings.CutPrefix(arg, "--debug-prefix-map="); ok {
+				if err := addDebugPrefixMap(&opts, m); err != nil {
+					return opts, nil, err
+				}
 				continue
 			}
 			if strings.HasPrefix(arg, "--package=") {
@@ -534,6 +566,8 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			opts.Native = true
 		case "--strict-fp":
 			opts.StrictFP = true
+		case "-g", "--debug-info":
+			opts.DebugInfo = true
 		case "--json":
 			opts.TestJSON = true
 		case "--list":
@@ -585,6 +619,14 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			}
 			i++
 			opts.TargetTriple = args[i]
+		case "--debug-prefix-map":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("missing argument for --debug-prefix-map")
+			}
+			i++
+			if err := addDebugPrefixMap(&opts, args[i]); err != nil {
+				return opts, err
+			}
 		case "-run", "--run":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("missing argument for %s", arg)
@@ -624,6 +666,12 @@ func parseTestFlags(args []string) (driver.Options, error) {
 			}
 			if strings.HasPrefix(arg, "--target=") {
 				opts.TargetTriple = strings.TrimPrefix(arg, "--target=")
+				continue
+			}
+			if m, ok := strings.CutPrefix(arg, "--debug-prefix-map="); ok {
+				if err := addDebugPrefixMap(&opts, m); err != nil {
+					return opts, err
+				}
 				continue
 			}
 			if strings.HasPrefix(arg, "--package=") {
@@ -688,9 +736,13 @@ func printUsage(w *os.File) {
 	fmt.Fprint(w, `Lowlight v1.0 Compiler & Package Manager
 
 Usage:
-  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>]
-  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>] [-- <args...>]
-  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path...>]
+  lowlight build     [-o <bin>] [-p <pkg>|--workspace] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [-g] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>]
+  lowlight run       [-p <pkg>] [--locked] [--offline] [--backend <llvm|c11>] [--target <triple>] [--release] [-g] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path>] [-- <args...>]
+  lowlight test      [-p <pkg>|--workspace] [--locked] [--offline] [-run <regex>] [--list] [--json] [--backend <llvm|c11>] [--target <triple>] [--release] [-g] [--opt <level>] [--native] [--strict-fp] [--cc <compiler>] [<path...>]
+  lowlight debug     [build flags] [<path>] [-- <args...>]   run a program in lldb
+  lowlight debug     --test [-run <regex>] [test flags] [<path>]
+  lowlight debug     --attach <pid> | --core <file> <binary>
+  lowlight dap                                               debug adapter for editors (stdio)
   lowlight check     [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>|--all-targets] [<path>]
   lowlight expand    [-o <file>] [-p <pkg>|--workspace] [--locked] [--offline] [--target <triple>] [<path>]
   lowlight emit-llvm [-o <file.ll>] [-p <pkg>] [--locked] [--offline] [--target <triple>] [--release] [<path>]
@@ -725,6 +777,8 @@ Flags:
   --target <triple> Target triple for cross-compilation (e.g. "aarch64-unknown-linux-gnu")
   --all-targets     Check across all canonical platform targets (lowlight check)
   --release         Optimize (-O2); bounds, division, and shift checks stay on
+  -g, --debug-info  Include debug info (default for lowlight build without --release)
+  --debug-prefix-map OLD=NEW  Record paths under OLD as under NEW in debug info (repeatable)
   --strict-fp       Never fuse float multiply-add into FMA (on by default only in --release)
   --native          Tune code for this machine's CPU (-mcpu=native / -march=native); not with --target
   --opt <level>     C/LLVM optimization level: 0, 1, 2, 3, s or z (default: 2 with --release, else 0)

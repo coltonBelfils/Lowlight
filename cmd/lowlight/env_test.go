@@ -125,7 +125,7 @@ func TestEnvStdPrecedence(t *testing.T) {
 
 	// Plain-text output names the source.
 	var out bytes.Buffer
-	if code := runEnv([]string{src}, &out, &out); code != 0 || !strings.Contains(out.String(), "std source:     search up from the source") {
+	if code := runEnv([]string{src}, &out, &out); code != 0 || !strings.Contains(out.String(), "std source:        search up from the source") {
 		t.Fatalf("text output (code %d):\n%s", code, out.String())
 	}
 }

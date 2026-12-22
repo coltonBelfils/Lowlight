@@ -15,8 +15,10 @@ var builtinFuncNames = []string{
 	"print", "println", "eprint", "eprintln", "panic", "assert", "exit", "abs", "min", "max", "args",
 	"caller_location", "caller_file", "caller_line", "caller_col", "parse_int", "parse_float",
 	"alloc_raw", "alloc_uninit", "realloc_raw", "free_raw",
-	"null_ptr", "is_null", "addr_of", "ptr_add", "ptr_read", "ptr_write", "ptr_cast", "ptr_addr", "ref_from_ptr", "fn_from_ptr", "syscall",
+	"null_ptr", "is_null", "addr_of", "ptr_add", "ptr_read", "ptr_write", "ptr_cast", "ptr_addr", "ref_from_ptr", "view_from_ptr", "fn_from_ptr", "syscall",
 	"copy_bytes", "zero_bytes", "fill_bytes",
+	"atomic_load", "atomic_store", "atomic_swap", "atomic_add", "atomic_sub", "atomic_and", "atomic_or",
+	"atomic_xor", "atomic_min", "atomic_max", "atomic_compare_exchange", "atomic_fence",
 }
 
 // editDistance is the Levenshtein distance between a and b.

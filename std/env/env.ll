@@ -113,17 +113,17 @@ bind current_dir = fn() Result[string]: {
 			if(not unsafe is_null(p)): {
 				let out = str_from_cstr(p)
 				unsafe free_raw(buf)
-				func <- value(own out)
+				func <- !.value(own out)
 			}
 			let code = os.last_errno()
 			unsafe free_raw(buf)
 			if(code == 34 and cap < 65536): {
 				cap *= 2
 			} else: {
-				func <- err(os.error_from_errno(code, "failed to get current working directory"))
+				func <- !.err(os.error_from_errno(code, "failed to get current working directory"))
 			}
 		}
-		err(Error.new("failed to get current working directory"))
+		!.err(Error.new("failed to get current working directory"))
 	} else: {
 		err(Error.new("current_dir is unsupported on this target"))
 	}
@@ -158,7 +158,7 @@ bind executable_path = fn() Result[string]: {
 				let out = str_from_cstr(buf)
 				unsafe free_raw(buf)
 				unsafe free_raw(size_ptr)
-				func <- value(own out)
+				func <- !.value(own out)
 			}
 			let needed = int(unsafe ptr_read(size_ptr))
 			unsafe free_raw(buf)
@@ -166,10 +166,10 @@ bind executable_path = fn() Result[string]: {
 				cap = needed
 			} else: {
 				unsafe free_raw(size_ptr)
-				func <- err(Error.new("failed to determine executable path"))
+				func <- !.err(Error.new("failed to determine executable path"))
 			}
 		}
-		err(Error.new("failed to determine executable path"))
+		!.err(Error.new("failed to determine executable path"))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let cap = 4096
 		for(true): {

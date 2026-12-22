@@ -277,6 +277,9 @@ func NewOptional(elem Type) *Optional {
 	if opt, ok := elem.(*Optional); ok {
 		return opt
 	}
+	if st, ok := elem.(*Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 && st.TypeArgs[0] != nil {
+		elem = &Vector{Elem: st.TypeArgs[0]}
+	}
 	return &Optional{Elem: elem}
 }
 
@@ -288,7 +291,7 @@ func (o *Optional) IsBoxed() bool {
 	return false
 }
 
-func (o *Optional) String() string  { return "?" + o.Elem.String() }
+func (o *Optional) String() string  { return "?" + propParens(o.Elem) }
 func (o *Optional) Mangled() string { return "opt_" + o.Elem.Mangled() }
 func (o *Optional) Equals(other Type) bool {
 	ot, ok := other.(*Optional)
@@ -455,16 +458,25 @@ func (p *Ptr) Equals(other Type) bool {
 }
 func (p *Ptr) IsPlain() bool { return true }
 
-// Ref represents a region-checked arena reference `ref[Elem]`.
+// Ref represents a tether-checked reference: an arena's `ref[Elem]`, or the read-only `view[Elem]`.
 type Ref struct {
-	Elem Type
+	Elem     Type
+	ReadOnly bool // `view[Elem]`
 }
 
-func (r *Ref) String() string  { return "ref[" + r.Elem.String() + "]" }
-func (r *Ref) Mangled() string { return "ref_" + r.Elem.Mangled() }
+// Name returns the type's name without its argument: `ref` or `view`.
+func (r *Ref) Name() string {
+	if r.ReadOnly {
+		return "view"
+	}
+	return "ref"
+}
+
+func (r *Ref) String() string  { return r.Name() + "[" + r.Elem.String() + "]" }
+func (r *Ref) Mangled() string { return r.Name() + "_" + r.Elem.Mangled() }
 func (r *Ref) Equals(other Type) bool {
 	o, ok := other.(*Ref)
-	return ok && r.Elem.Equals(o.Elem)
+	return ok && r.ReadOnly == o.ReadOnly && r.Elem.Equals(o.Elem)
 }
 func (r *Ref) IsPlain() bool { return true }
 
@@ -498,6 +510,7 @@ type Struct struct {
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
+	Claims            []PropClaim // `@unsafe_guarantee` properties
 	Doc               string
 	Fields            []StructField
 	HasCustomDrop     bool
@@ -616,6 +629,7 @@ type Enum struct {
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
+	Claims            []PropClaim // `@unsafe_guarantee` properties
 	Doc               string
 	IsTagged          bool   // true when any variant carries a payload or enum has generic type parameters
 	IsResult          bool   // declared with `define Name result [...]`: one `value` member plus failure variants
@@ -735,6 +749,7 @@ type Distinct struct {
 	IsComptimeOnly    bool
 	CompNamespaceOnly bool // declared in std/core for `comp.*` only, not exposed bare in prelude
 	Attributes        []Attribute
+	Claims            []PropClaim // `@unsafe_guarantee` properties
 	Doc               string
 	Base              Type
 }
@@ -904,6 +919,12 @@ type FuncParam struct {
 	// Scoped marks a `scoped` parameter: its borrows may not outlive the call, or, on a `pin`
 	// function, the anchor's block.
 	Scoped bool
+	// Opaque marks a parameter whose type is written with type parameters, so the function can't tell
+	// whether its value contains a `+ Sendable` closure. Not part of the function's type.
+	Opaque bool
+	// Kept marks a parameter whose value the function keeps until exit (`@lang("keep")`). Not part of
+	// the function's type.
+	Kept bool
 }
 
 // Prefix renders the parameter's mode words, e.g. `pin &` or `scoped own `.
@@ -936,6 +957,8 @@ type Func struct {
 	// Extern marks an `extern fn(...)`: a C function pointer, called with the platform's C calling
 	// convention and no closure environment.
 	Extern bool
+	// Props are the properties in a closure type's `+` suffix (§3.17).
+	Props Prop
 }
 
 func (f *Func) String() string {
@@ -950,13 +973,28 @@ func (f *Func) String() string {
 		kw = "extern fn"
 	}
 	if f.Ret == nil || f.Ret.Equals(TypeVoid) {
-		return kw + "(" + strings.Join(ps, ", ") + ")"
+		return kw + "(" + strings.Join(ps, ", ") + ")" + f.Props.suffix()
 	}
-	ret := f.Ret.String()
+	ret := propParens(f.Ret)
 	if f.ScopedRet {
 		ret = "scoped " + ret
 	}
-	return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), ret)
+	return fmt.Sprintf("%s(%s) %s%s", kw, strings.Join(ps, ", "), ret, f.Props.suffix())
+}
+
+// propParens is t.String(), in parentheses if it ends in a `+` suffix of its own.
+func propParens(t Type) string {
+	switch v := t.(type) {
+	case *Func:
+		if v.Props != 0 {
+			return "(" + t.String() + ")"
+		}
+	case *Interface:
+		if v.Props != 0 {
+			return "(" + t.String() + ")"
+		}
+	}
+	return t.String()
 }
 
 // SameSignature reports whether f and o take and return the same types, ignoring fn vs cl.
@@ -981,7 +1019,7 @@ func (f *Func) AsClosure() *Func {
 func (f *Func) Mangled() string {
 	var sb strings.Builder
 	if f.Closure {
-		sb.WriteString("cl")
+		sb.WriteString("cl" + f.Props.mangle())
 	} else if f.Extern {
 		sb.WriteString("xfn")
 	} else {
@@ -1017,7 +1055,7 @@ func (f *Func) Mangled() string {
 
 func (f *Func) Equals(other Type) bool {
 	o, ok := other.(*Func)
-	return ok && f.Closure == o.Closure && f.Extern == o.Extern && f.SameSignature(o)
+	return ok && f.Closure == o.Closure && f.Extern == o.Extern && f.Props == o.Props && f.SameSignature(o)
 }
 
 func (f *Func) IsPlain() bool {
@@ -1059,10 +1097,16 @@ type Interface struct {
 	Methods           []InterfaceMethod
 	DerivableMethods  map[string]string // optional `@derivable(method: impl_name)` mappings
 	UsesSelf          bool              // if true (e.g. Copyable), usable as generic bound `[T: Copyable]`, not runtime fat pointer
+
+	// Props are the properties in an interface value type's `+` suffix (§3.17). Such a type is a
+	// copy of the declared interface (base), made by WithProps.
+	Props    Prop
+	base     *Interface
+	variants map[Prop]*Interface
 }
 
-func (i *Interface) String() string  { return i.Name }
-func (i *Interface) Mangled() string { return i.CName }
+func (i *Interface) String() string  { return i.Name + i.Props.suffix() }
+func (i *Interface) Mangled() string { return i.CName + i.Props.mangle() }
 func (i *Interface) Equals(other Type) bool {
 	o, ok := other.(*Interface)
 	return ok && i == o
@@ -1074,6 +1118,7 @@ type TypeParamVar struct {
 	Name      string
 	Bounds    []*Interface
 	PropPlain bool
+	Props     Prop // Sendable / Shareable bounds
 }
 
 func (tp *TypeParamVar) String() string  { return tp.Name }
@@ -1318,7 +1363,8 @@ func SupportsEq(t Type) bool {
 	}
 }
 
-// ContainsArenaRef reports whether `t` is `ref[U]` or transitively contains a `ref[U]`.
+// ContainsArenaRef reports whether `t` is `ref[U]` or transitively contains a `ref[U]`. A `view[U]`
+// isn't one: it may be untethered (`process.keep`), so only its tether says where it can go.
 func ContainsArenaRef(t Type) bool {
 	return containsRefVisited(t, make(map[Type]bool))
 }
@@ -1326,7 +1372,7 @@ func ContainsArenaRef(t Type) bool {
 func containsRefVisited(t Type, seen map[Type]bool) bool {
 	switch v := t.(type) {
 	case *Ref:
-		return true
+		return !v.ReadOnly || containsRefVisited(v.Elem, seen)
 	case *Ptr:
 		return containsRefVisited(v.Elem, seen)
 	case *Optional:

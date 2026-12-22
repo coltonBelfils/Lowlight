@@ -10,6 +10,7 @@
 // d.push_front(1)
 // assert(d.pop_back() == 2 and d.pop_front() == 1)
 // ```
+@unsafe_guarantee(Sendable, Shareable)
 define Deque[T] struct [
 	_data: ptr[T],
 	_cap: int,
@@ -100,9 +101,9 @@ bind Deque[T].get = fn(self, i: int) ?T:
 // Replaces the element at position `i` (the front is `0`). Fails if `i` is out of range.
 bind Deque[T].set = fn(&self, i: int, val: own T) Status: {
 	if(i < 0 or i >= self._len):
-		func <- err(Error.new("Deque.set: index $i out of bounds for length ${self._len}"))
+		func <- !.err(Error.new("Deque.set: index $i out of bounds for length ${self._len}"))
 	unsafe self._data[self._slot(i)] = own val
-	value
+	!.value
 }
 
 // Replaces the element at position `i` (the front is `0`).

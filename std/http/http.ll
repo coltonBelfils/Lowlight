@@ -370,25 +370,25 @@ bind parse_url = fn(raw: string) Result[Url]: {
 
 		if(host.starts_with("[")): {
 			// An IPv6 literal: `[addr]` or `[addr]:port`.
-			let close = host.index_of("]") ?? func <- err(Error.coded("invalid_url", "missing ']' in IPv6 host: $host"))
+			let close = host.index_of("]") ?? func <- !.err(Error.coded("invalid_url", "missing ']' in IPv6 host: $host"))
 			hostname = host[1..close]
 			let after = host[close + 1..]
 			if(after.starts_with(":")): {
 				let port_str = after[1..]
 				if(port_str.is_empty()): port = scheme_port
 				else: {
-					let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
-					if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+					let p = _parse_base10_uint(port_str) ?? func <- !.err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+					if(p < 1 or p > 65535): func <- !.err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
 					port = p
 				}
-			} else if(not after.is_empty()): func <- err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
+			} else if(not after.is_empty()): func <- !.err(Error.coded("invalid_url", "unexpected text after IPv6 host: $host"))
 		} else if(host.index_of(":") as colon): {
 			hostname = host[0..colon]
 			let port_str = host[colon + 1..]
 			if(port_str.is_empty()): port = scheme_port
 			else: {
-				let p = _parse_base10_uint(port_str) ?? func <- err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
-				if(p < 1 or p > 65535): func <- err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
+				let p = _parse_base10_uint(port_str) ?? func <- !.err(Error.coded("invalid_url", "invalid port '$port_str' in URL: $raw"))
+				if(p < 1 or p > 65535): func <- !.err(Error.coded("invalid_url", "port out of range (1..=65535): $port_str"))
 				port = p
 			}
 		} else: hostname = host.copy()
@@ -420,7 +420,7 @@ bind parse_url = fn(raw: string) Result[Url]: {
 		}
 	}
 
-	value(Url[
+	!.value(Url[
 		raw: raw.copy(),
 		scheme: scheme,
 		host: host,
@@ -595,16 +595,16 @@ bind _parse_header_lines = fn(lines: [string], start: int) Result[Headers]: {
 		let first = line.byte_at(0)
 		if(first == 32 or first == 9): {
 			let n = h._fields.len()
-			if(n == 0): func <- err(Error.coded("malformed", "header continuation line before any field"))
+			if(n == 0): func <- !.err(Error.coded("malformed", "header continuation line before any field"))
 			h._fields[n - 1].value.push(" ${line.trim()}")
 			next <-
 		}
-		let colon = line.index_of(":") ?? func <- err(Error.coded("malformed", "header line without ':': $line"))
+		let colon = line.index_of(":") ?? func <- !.err(Error.coded("malformed", "header line without ':': $line"))
 		let name = line[..colon]
-		if(not _is_token(name)): func <- err(Error.coded("malformed", "invalid header field name '$name'"))
+		if(not _is_token(name)): func <- !.err(Error.coded("malformed", "invalid header field name '$name'"))
 		h.add(name, line[colon + 1..].trim())
 	}
-	value(h)
+	!.value(h)
 }
 
 // Writes header fields as `Name: value` lines, removing CR, LF, and NUL bytes so values
@@ -754,24 +754,24 @@ bind Request.parse = fn(raw: string) Result[Request]: {
 			sep_len = 2
 		} else: {
 			if(raw.len() > _MAX_HEADER_BYTES):
-				func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
-			func <- err(Error.new("malformed HTTP request: missing header terminator"))
+				func <- !.err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
+			func <- !.err(Error.new("malformed HTTP request: missing header terminator"))
 		}
 	}
 	if(header_end > _MAX_HEADER_BYTES):
-		func <- err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
+		func <- !.err(Error.coded("malformed", "HTTP request headers exceed maximum size"))
 	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
-		func <- err(Error.coded("malformed", "HTTP request body exceeds maximum size"))
+		func <- !.err(Error.coded("malformed", "HTTP request body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
 
 	let lines = header_part.split("\n")
-	if(lines.is_empty()): func <- err(Error.new("empty request"))
+	if(lines.is_empty()): func <- !.err(Error.new("empty request"))
 
 	let req_line = (lines.get(0) ?? "").trim()
 	let parts = req_line.split(" ")
-	if(parts.len() < 2): func <- err(Error.new("invalid HTTP request line: $req_line"))
+	if(parts.len() < 2): func <- !.err(Error.new("invalid HTTP request line: $req_line"))
 
 	let method = (parts.get(0) ?? "").to_upper()
 	let raw_target = parts.get(1) ?? "/"
@@ -788,9 +788,9 @@ bind Request.parse = fn(raw: string) Result[Request]: {
 		query: #[],
 	]
 
-	let headers = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
+	let headers = _parse_header_lines(lines, 1): default err(own e): func <- !.err(e)
 
-	value(Request[
+	!.value(Request[
 		method: method,
 		url: parsed_url.raw.copy(),
 		path: parsed_url.path.copy(),
@@ -884,29 +884,29 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 			sep_len = 2
 		} else: {
 			if(raw.len() > _MAX_HEADER_BYTES):
-				func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
-			func <- err(Error.new("malformed HTTP response: missing header terminator"))
+				func <- !.err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
+			func <- !.err(Error.new("malformed HTTP response: missing header terminator"))
 		}
 	}
 	if(header_end > _MAX_HEADER_BYTES):
-		func <- err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
+		func <- !.err(Error.coded("malformed", "HTTP response headers exceed maximum size"))
 	if(raw.len() - (header_end + sep_len) > _MAX_BODY_BYTES):
-		func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
+		func <- !.err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 
 	let header_part = raw[0..header_end]
 	let body_part = raw[header_end + sep_len..raw.len()]
 
 	let lines = header_part.split("\n")
-	if(lines.is_empty()): func <- err(Error.new("empty response"))
+	if(lines.is_empty()): func <- !.err(Error.new("empty response"))
 
 	let status_line = (lines.get(0) ?? "").trim()
 	let parts = status_line.split(" ")
-	if(parts.len() < 2): func <- err(Error.new("invalid HTTP status line: $status_line"))
+	if(parts.len() < 2): func <- !.err(Error.new("invalid HTTP status line: $status_line"))
 
 	let proto = parts.get(0) ?? "HTTP/1.1"
 	let code_str = parts.get(1) ?? ""
-	let status_code = _parse_base10_uint(code_str) ?? func <- err(Error.coded("malformed", "invalid HTTP status code: $code_str"))
-	if(status_code < 100 or status_code > 999): func <- err(Error.coded("malformed", "HTTP status code out of range (100..=999): $code_str"))
+	let status_code = _parse_base10_uint(code_str) ?? func <- !.err(Error.coded("malformed", "invalid HTTP status code: $code_str"))
+	if(status_code < 100 or status_code > 999): func <- !.err(Error.coded("malformed", "HTTP status code out of range (100..=999): $code_str"))
 
 	let status_msg = ""
 	if(parts.len() >= 3): {
@@ -915,19 +915,19 @@ bind Response.parse = fn(raw: string) Result[Response]: {
 		status_msg = msg_parts.join(" ")
 	} else: status_msg = status_text(status_code)
 
-	let headers = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
+	let headers = _parse_header_lines(lines, 1): default err(own e): func <- !.err(e)
 	let body = body_part.copy()
 	let te_vals = headers.values("transfer-encoding")
 	if(not te_vals.is_empty() and _is_chunked(te_vals.join(","))): {
 		let decoded = _scan_chunked(body_part):
-			when incomplete: func <- err(Error.coded("malformed", "chunked body is incomplete"))
-			default malformed(why): func <- err(Error.coded("malformed", "malformed chunked body: $why"))
+			when incomplete: func <- !.err(Error.coded("malformed", "chunked body is incomplete"))
+			default malformed(why): func <- !.err(Error.coded("malformed", "malformed chunked body: $why"))
 		let text, _, trailers = unpack decoded
 		for(f in trailers): headers.add(f.name, f.value)
 		body = own text
 	}
 
-	value(Response[
+	!.value(Response[
 		status_code: status_code,
 		status: status_msg,
 		proto: proto,
@@ -1115,7 +1115,7 @@ bind _MessageReader.over_tls = fn(session: ptr[u8]) _MessageReader:
 
 // Reads more bytes into `buf`, returning how many arrived (`0` at end of stream).
 bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
-	if(self.eof): func <- value(0)
+	if(self.eof): func <- !.value(0)
 	let chunk_size = 8192
 	let n = unsafe {
 		let chunk = alloc_raw[u8](chunk_size)
@@ -1125,13 +1125,13 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 		free_raw(chunk)
 		got
 	}
-	if(n == -2): func <- err(Error.coded("timeout", "timeout waiting for HTTP data"))
+	if(n == -2): func <- !.err(Error.coded("timeout", "timeout waiting for HTTP data"))
 	if(n < 0): {
 		self.failed = true
-		func <- err(Error.new("connection error while reading HTTP data"))
+		func <- !.err(Error.new("connection error while reading HTTP data"))
 	}
 	if(n == 0): self.eof = true else: self.received = true
-	value(n)
+	!.value(n)
 }
 
 // Reports whether a `Transfer-Encoding` value ends with the `chunked` coding.
@@ -1161,45 +1161,45 @@ bind _scan_chunked = fn(data: string) _ChunkScan: {
 	let pos = 0
 	while(true): {
 		let eol = _line_end(data, pos) ?? {
-			if(data.len() - pos > _MAX_HEADER_BYTES): func <- malformed("chunk header exceeds maximum size")
-			func <- incomplete
+			if(data.len() - pos > _MAX_HEADER_BYTES): func <- !.malformed("chunk header exceeds maximum size")
+			func <- !.incomplete
 		}
-		if(eol - pos > _MAX_HEADER_BYTES): func <- malformed("chunk header exceeds maximum size")
+		if(eol - pos > _MAX_HEADER_BYTES): func <- !.malformed("chunk header exceeds maximum size")
 		let size_line = data[pos..eol].trim()
 		let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
-		let size = _parse_hex_uint(hex) ?? func <- malformed("invalid chunk size '$hex'")
-		if(size < 0): func <- malformed("negative chunk size")
-		if(size > _MAX_BODY_BYTES - body.len()): func <- malformed("chunked body exceeds maximum size")
+		let size = _parse_hex_uint(hex) ?? func <- !.malformed("invalid chunk size '$hex'")
+		if(size < 0): func <- !.malformed("negative chunk size")
+		if(size > _MAX_BODY_BYTES - body.len()): func <- !.malformed("chunked body exceeds maximum size")
 		pos = eol + 1
 		if(size == 0): {
 			let trailers: [HeaderField] = []
 			let trailer_bytes = 0
 			while(true): {
 				let tl_end = _line_end(data, pos) ?? {
-					if(data.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
-					func <- incomplete
+					if(data.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- !.malformed("chunked trailers exceed maximum size")
+					func <- !.incomplete
 				}
 				let line_len = tl_end - pos
-				if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- malformed("chunked trailers exceed maximum size")
+				if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- !.malformed("chunked trailers exceed maximum size")
 				trailer_bytes += line_len + 1
 				let line = data[pos..tl_end].trim()
 				pos = tl_end + 1
 				if(line.is_empty()): while <-
 				if(line.index_of(":") as c): trailers.push(HeaderField[name: line[..c].trim(), value: line[c + 1..].trim()])
 			}
-			func <- value(+[own body, pos, own trailers])
+			func <- !.value(+[own body, pos, own trailers])
 		}
-		if(data.len() - pos < size + 1): func <- incomplete
+		if(data.len() - pos < size + 1): func <- !.incomplete
 		body.push(data[pos..pos + size])
 		pos += size
 		if(data.byte_at(pos) == 13): {
-			if(data.len() - pos < 2): func <- incomplete
-			if(data.byte_at(pos + 1) != 10): func <- malformed("missing line break after chunk data")
+			if(data.len() - pos < 2): func <- !.incomplete
+			if(data.byte_at(pos + 1) != 10): func <- !.malformed("missing line break after chunk data")
 			pos += 2
 		} else if(data.byte_at(pos) == 10): pos += 1
-		else: func <- malformed("missing line break after chunk data")
+		else: func <- !.malformed("missing line break after chunk data")
 	}
-	incomplete
+	!.incomplete
 }
 
 // Returns the status code from a response status line, or `0`.
@@ -1226,7 +1226,7 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 		else if(self.buf[skip..].starts_with("\n")): skip += 1
 		else: while <-
 	}
-	if(skip > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
+	if(skip > _MAX_HEADER_BYTES): func <- !.err(Error.coded("malformed", "HTTP headers exceed maximum size"))
 	if(skip > 0): self.buf = self.buf[skip..].copy()
 
 	// 1. The header block.
@@ -1245,17 +1245,17 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 			sep_len = 2
 			while <-
 		}
-		if(self.buf.len() >= _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
-		let n = self.fill(timeout_ms): default err(own e): func <- err(e)
+		if(self.buf.len() >= _MAX_HEADER_BYTES): func <- !.err(Error.coded("malformed", "HTTP headers exceed maximum size"))
+		let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
 		if(n == 0): {
-			if(self.buf.trim().is_empty()): func <- err(Error.coded("eof", "connection closed before an HTTP message"))
-			func <- err(Error.coded("malformed", "connection closed in the middle of HTTP headers"))
+			if(self.buf.trim().is_empty()): func <- !.err(Error.coded("eof", "connection closed before an HTTP message"))
+			func <- !.err(Error.coded("malformed", "connection closed in the middle of HTTP headers"))
 		}
 	}
-	if(head_end > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "HTTP headers exceed maximum size"))
+	if(head_end > _MAX_HEADER_BYTES): func <- !.err(Error.coded("malformed", "HTTP headers exceed maximum size"))
 	let lines = self.buf[..head_end].split("\n")
 	let start_line = (lines.get(0) ?? "").trim()
-	let fields = _parse_header_lines(lines, 1): default err(own e): func <- err(e)
+	let fields = _parse_header_lines(lines, 1): default err(own e): func <- !.err(e)
 	let body_start = head_end + sep_len
 
 	// 2. Decide how the body is framed.
@@ -1267,8 +1267,8 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 	if(not is_response and not te_vals.is_empty()): {
 		// RFC 9112 §6.3: a request whose last coding is not chunked has no reliable length, and
 		// one with both Transfer-Encoding and Content-Length is a smuggling attempt. Reject both.
-		if(not chunked): func <- err(Error.coded("malformed", "request Transfer-Encoding does not end with chunked"))
-		if(not fields.values("content-length").is_empty()): func <- err(Error.coded("malformed", "request has both Transfer-Encoding and Content-Length"))
+		if(not chunked): func <- !.err(Error.coded("malformed", "request Transfer-Encoding does not end with chunked"))
+		if(not fields.values("content-length").is_empty()): func <- !.err(Error.coded("malformed", "request has both Transfer-Encoding and Content-Length"))
 	}
 	let body = ""
 	let consumed = body_start
@@ -1283,19 +1283,19 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 			let eol = -1
 			while(eol < 0): {
 				if(_line_end(self.buf, pos) as found): {
-					if(found - pos > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunk header exceeds maximum size"))
+					if(found - pos > _MAX_HEADER_BYTES): func <- !.err(Error.coded("malformed", "chunk header exceeds maximum size"))
 					eol = found
 					while <-
 				}
-				if(self.buf.len() - pos > _MAX_HEADER_BYTES): func <- err(Error.coded("malformed", "chunk header exceeds maximum size"))
-				let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-				if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
+				if(self.buf.len() - pos > _MAX_HEADER_BYTES): func <- !.err(Error.coded("malformed", "chunk header exceeds maximum size"))
+				let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+				if(n == 0): func <- !.err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
 			}
 			let size_line = self.buf[pos..eol].trim()
 			let hex = if(size_line.index_of(";") as semi): size_line[..semi].trim() else: size_line.copy()
-			let size = _parse_hex_uint(hex) ?? func <- err(Error.coded("malformed", "malformed chunked body: invalid chunk size '$hex'"))
-			if(size < 0): func <- err(Error.coded("malformed", "malformed chunked body: negative chunk size"))
-			if(size > _MAX_BODY_BYTES - body.len()): func <- err(Error.coded("malformed", "chunked body exceeds maximum size"))
+			let size = _parse_hex_uint(hex) ?? func <- !.err(Error.coded("malformed", "malformed chunked body: invalid chunk size '$hex'"))
+			if(size < 0): func <- !.err(Error.coded("malformed", "malformed chunked body: negative chunk size"))
+			if(size > _MAX_BODY_BYTES - body.len()): func <- !.err(Error.coded("malformed", "chunked body exceeds maximum size"))
 			pos = eol + 1
 			if(size == 0): {
 				let trailers: [HeaderField] = []
@@ -1304,16 +1304,16 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 					let tl_end = -1
 					while(tl_end < 0): {
 						if(_line_end(self.buf, pos) as found): {
-							if(found - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+							if(found - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- !.err(Error.coded("malformed", "chunked trailers exceed maximum size"))
 							tl_end = found
 							while <-
 						}
-						if(self.buf.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
-						let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-						if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of chunked trailers"))
+						if(self.buf.len() - pos > _MAX_HEADER_BYTES - trailer_bytes): func <- !.err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+						let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+						if(n == 0): func <- !.err(Error.coded("malformed", "connection closed in the middle of chunked trailers"))
 					}
 					let line_len = tl_end - pos
-					if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- err(Error.coded("malformed", "chunked trailers exceed maximum size"))
+					if(line_len >= _MAX_HEADER_BYTES - trailer_bytes): func <- !.err(Error.coded("malformed", "chunked trailers exceed maximum size"))
 					trailer_bytes += line_len + 1
 					let line = self.buf[pos..tl_end].trim()
 					pos = tl_end + 1
@@ -1338,25 +1338,25 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 				if(rem > 0): {
 					self.buf = ""
 					pos = 0
-					let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-					if(n == 0): func <- err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
+					let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+					if(n == 0): func <- !.err(Error.coded("malformed", "connection closed in the middle of a chunked body"))
 				}
 			}
 			while(self.buf.len() - pos < 1): {
-				let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-				if(n == 0): func <- err(Error.coded("malformed", "connection closed before chunk line break"))
+				let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+				if(n == 0): func <- !.err(Error.coded("malformed", "connection closed before chunk line break"))
 			}
 			if(self.buf.byte_at(pos) == 13): {
 				while(self.buf.len() - pos < 2): {
-					let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-					if(n == 0): func <- err(Error.coded("malformed", "connection closed before chunk line break"))
+					let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+					if(n == 0): func <- !.err(Error.coded("malformed", "connection closed before chunk line break"))
 				}
-				if(self.buf.byte_at(pos + 1) != 10): func <- err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
+				if(self.buf.byte_at(pos + 1) != 10): func <- !.err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
 				pos += 2
 			} else if(self.buf.byte_at(pos) == 10): {
 				pos += 1
 			} else: {
-				func <- err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
+				func <- !.err(Error.coded("malformed", "malformed chunked body: missing line break after chunk data"))
 			}
 		}
 	} else if(fields.get("content-length") as _): {
@@ -1364,25 +1364,25 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 		let length = -1
 		for(cl_hdr in fields.values("content-length")): {
 			for(part in cl_hdr.split(",")): {
-				let v = _parse_base10_uint(part.trim()) ?? func <- err(Error.coded("malformed", "invalid Content-Length '$cl_hdr'"))
-				if(v < 0 or (length >= 0 and v != length)): func <- err(Error.coded("malformed", "conflicting or invalid Content-Length '$cl_hdr'"))
-				if(v > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP body exceeds maximum size"))
+				let v = _parse_base10_uint(part.trim()) ?? func <- !.err(Error.coded("malformed", "invalid Content-Length '$cl_hdr'"))
+				if(v < 0 or (length >= 0 and v != length)): func <- !.err(Error.coded("malformed", "conflicting or invalid Content-Length '$cl_hdr'"))
+				if(v > _MAX_BODY_BYTES): func <- !.err(Error.coded("malformed", "HTTP body exceeds maximum size"))
 				length = v
 			}
 		}
-		if(length < 0): func <- err(Error.coded("malformed", "missing Content-Length value"))
+		if(length < 0): func <- !.err(Error.coded("malformed", "missing Content-Length value"))
 		while(self.buf.len() - body_start < length): {
-			let n = self.fill(timeout_ms): default err(own e): func <- err(e)
-			if(n == 0): func <- err(Error.coded("malformed", "connection closed before the body was complete"))
+			let n = self.fill(timeout_ms): default err(own e): func <- !.err(e)
+			if(n == 0): func <- !.err(Error.coded("malformed", "connection closed before the body was complete"))
 		}
 		body = self.buf[body_start..body_start + length].copy()
 		consumed = body_start + length
 	} else if(is_response): {
 		while(not self.eof): {
-			if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
-			let _ = self.fill(timeout_ms): default err(own e): func <- err(e)
+			if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- !.err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
+			let _ = self.fill(timeout_ms): default err(own e): func <- !.err(e)
 		}
-		if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
+		if(self.buf.len() - body_start > _MAX_BODY_BYTES): func <- !.err(Error.coded("malformed", "HTTP response body exceeds maximum size"))
 		body = self.buf[body_start..].copy()
 		consumed = self.buf.len()
 		fields.set("Content-Length", "${body.len()}")
@@ -1394,7 +1394,7 @@ bind _MessageReader.read_message = fn(&self, request_method: string, timeout_ms:
 	msg.push("\r\n")
 	msg.push(body)
 	self.buf = self.buf[consumed..].copy()
-	value(own msg)
+	!.value(own msg)
 }
 
 // Reads one HTTP message from `fd` (compatibility wrapper around [`_MessageReader`]).
@@ -1404,6 +1404,7 @@ bind _read_http_message = fn(fd: int, timeout_ms: int) Result[string]: {
 }
 
 // _TlsSession wraps an active TLS session and ensures proper cleanup via Drop.
+@unsafe_guarantee(Sendable)
 define _TlsSession struct [
 	_raw: ptr[u8]
 ]
@@ -1426,9 +1427,9 @@ bind _TlsSession.close = fn(&self):
 
 bind _TlsSession.send = fn(&self, data: string) Result[int]: {
 	let is_null = unsafe (self._raw == null_ptr[u8]())
-	if(is_null): func <- err(Error.new("send on closed TLS session"))
+	if(is_null): func <- !.err(Error.new("send on closed TLS session"))
 	let res = unsafe sys_tls_send_all(self._raw, data.c_str(), data.len())
-	if(res == 0): value(data.len()) else: err(Error.new("failed to send data over TLS"))
+	if(res == 0): !.value(data.len()) else: !.err(Error.new("failed to send data over TLS"))
 }
 
 // ============================================================================
@@ -1462,7 +1463,7 @@ bind _Conn.usable_for = fn(&self, origin: string) bool: {
 bind _Conn.send = fn(&self, data: string) Result[int]: {
 	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- self.tls.send(data)
 	if(&self.stream? as s): s.send(data)
-	else: err(Error.new("send on closed connection"))
+	else: !.err(Error.new("send on closed connection"))
 }
 
 bind _Conn.reader = fn(self) _MessageReader: {
@@ -1506,7 +1507,7 @@ bind Client.copy = fn(self) Client: Client[
 // ```lowlight
 // let resp = http.get(url):
 // 	when unreachable(_), timeout(_): func <- retry_later()
-// 	default err(own e): func <- err(e)
+// 	default err(own e): func <- !.err(e)
 // ```
 @must_use
 define RequestResult result [
@@ -1550,17 +1551,17 @@ bind Client.do_with = fn(&self, req: Request, transport: cl(&Client, Request) Re
 	let hops = 0
 	while(true): {
 		let resp = transport(&self, cur):
-			when unreachable(own e): func <- unreachable(e)
-			when timeout(own e): func <- timeout(e)
-			default err(own e): func <- err(e)
-		if(not is_redirect(resp.status_code) or self.max_redirects <= 0): func <- value(resp)
-		let location = resp.header("location") ?? func <- value(resp)
-		if(hops >= self.max_redirects): func <- err(
+			when unreachable(own e): func <- !.unreachable(e)
+			when timeout(own e): func <- !.timeout(e)
+			default err(own e): func <- !.err(e)
+		if(not is_redirect(resp.status_code) or self.max_redirects <= 0): func <- !.value(resp)
+		let location = resp.header("location") ?? func <- !.value(resp)
+		if(hops >= self.max_redirects): func <- !.err(
 			Error.coded("too_many_redirects", "stopped after ${self.max_redirects} redirects")
 		)
-		let base = parse_url(cur.url): default err(own e): func <- err(e.wrap("invalid request URL: ${cur.url}"))
+		let base = parse_url(cur.url): default err(own e): func <- !.err(e.wrap("invalid request URL: ${cur.url}"))
 		let next_url = resolve_reference(base, location)
-		let next_base = parse_url(next_url): default err(own e): func <- err(e.wrap("invalid redirect target: $location"))
+		let next_base = parse_url(next_url): default err(own e): func <- !.err(e.wrap("invalid redirect target: $location"))
 		let code = resp.status_code
 		let method = if(code == 303 and cur.method != "HEAD"): "GET"
 		else if((code == 301 or code == 302) and cur.method == "POST"): "GET"
@@ -1577,7 +1578,7 @@ bind Client.do_with = fn(&self, req: Request, transport: cl(&Client, Request) Re
 		cur = own next
 		hops += 1
 	}
-	err(Error.new("redirect loop ended unexpectedly"))
+	!.err(Error.new("redirect loop ended unexpectedly"))
 }
 
 // Reports whether `Authorization` and `Cookie` headers may follow a redirect from `from` to `to`:
@@ -1662,7 +1663,7 @@ const _uses_tls = fn(u: Url) bool: u.scheme == "https"
 // Sends one request over the network without following redirects.
 bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 	let u = parse_url(req.url):
-		default err(own e): func <- err(e.wrap("invalid request URL: ${req.url}"))
+		default err(own e): func <- !.err(e.wrap("invalid request URL: ${req.url}"))
 	let is_tls = _uses_tls(u)
 	let host = if(not u.hostname.is_empty()): u.hostname.copy() else: "127.0.0.1"
 	let port = if(u.port > 0): u.port
@@ -1695,28 +1696,28 @@ bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 			if(not (reader.eof or reader.failed) or reader.received): func <- result!
 		}
 		client._conn = _Conn.closed()
-		if(not _is_repeatable(mut_req.method)): func <- err(
+		if(not _is_repeatable(mut_req.method)): func <- !.err(
 			Error.coded("closed", "the server closed the connection before answering")
 		)
 	}
 	client._conn = _Conn.closed()
 
 	let stream = net.TcpStream.connect(host, port, client.timeout_ms):
-		when not_found(own e): func <- unreachable(e.wrap("connection failed"))
-		when refused(own e): func <- unreachable(e.wrap("connection failed"))
-		when timeout(own e): func <- timeout(e.wrap("connection failed"))
-		default err(own e): func <- err(e.wrap("connection failed"))
+		when not_found(own e): func <- !.unreachable(e.wrap("connection failed"))
+		when refused(own e): func <- !.unreachable(e.wrap("connection failed"))
+		when timeout(own e): func <- !.timeout(e.wrap("connection failed"))
+		default err(own e): func <- !.err(e.wrap("connection failed"))
 	let raw_sess = unsafe null_ptr[u8]()
 	if(is_tls): {
 		let avail = unsafe sys_tls_available()
-		if(avail == 0): func <- err(
+		if(avail == 0): func <- !.err(
 			Error.new(
 				"HTTPS requires libssl (OpenSSL 1.1 / 3.0), which could not be loaded dynamically"
 			)
 		)
 		raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
 		let is_null = unsafe (raw_sess == null_ptr[u8]())
-		if(is_null): func <- err(
+		if(is_null): func <- !.err(
 			Error.new("TLS handshake failed connecting to $host:$port")
 		)
 	}
@@ -1724,7 +1725,7 @@ bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 	client._conn.send(wire):
 		default err(own e): {
 			client._conn = _Conn.closed()
-			func <- err(e.wrap("failed to send HTTP request"))
+			func <- !.err(e.wrap("failed to send HTTP request"))
 		}
 	let reader = client._conn.reader()
 	_client_read_response(&client, &reader, mut_req)
@@ -1754,16 +1755,16 @@ bind _client_read_response = fn(client: &Client, reader: &_MessageReader, req: R
 	let resp = Response.parse(raw_resp):
 		default err(own e): {
 			client._conn = _Conn.closed()
-			func <- err(e.wrap("failed to parse HTTP response"))
+			func <- !.err(e.wrap("failed to parse HTTP response"))
 		}
 	let keep = raw_resp.starts_with("HTTP/1.1 ") and resp.status_code >= 200 and not reader.eof and reader.buf.is_empty()
 	if(not keep or _says_close(req.headers) or _says_close(resp.headers)): client._conn = _Conn.closed()
-	value(own resp)
+	!.value(own resp)
 }
 
 // A failure reading a response: `timeout` when the reader timed out, otherwise `err`.
 bind _read_failure = fn(e: own Error, context: string) RequestResult:
-	if(e.has_code("timeout")): timeout(e.wrap(context)) else: err(e.wrap(context))
+	if(e.has_code("timeout")): !.timeout(e.wrap(context)) else: !.err(e.wrap(context))
 bind Client._send_method = fn(&self, method: string, url: string, content_type?: ?string, body: string) RequestResult: {
 	let req = Request.new(method, url, body)
 	if(content_type? as ct): req.set_header("Content-Type", ct)
@@ -1901,16 +1902,16 @@ bind Server.listen = fn(&self) ListenResult: {
 
 	if(self.addr.starts_with("[")): {
 		// An IPv6 address: `[addr]` or `[addr]:port`.
-		let close = self.addr.index_of("]") ?? func <- err(Error.new("invalid server address ${self.addr}"))
+		let close = self.addr.index_of("]") ?? func <- !.err(Error.new("invalid server address ${self.addr}"))
 		host = self.addr[1..close]
 		let rest = self.addr[close + 1..].trim()
 		if(rest.starts_with(":")): {
 			let p_str = rest[1..].trim()
-			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
-			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			let p = _parse_base10_uint(p_str) ?? func <- !.err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- !.err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
 			port = p
 		} else if(not rest.is_empty()): {
-			func <- err(Error.coded("invalid_addr", "invalid server address ${self.addr}"))
+			func <- !.err(Error.coded("invalid_addr", "invalid server address ${self.addr}"))
 		}
 	} else if(not self.addr.is_empty()): {
 		let colon? = self.addr.index_of(":")
@@ -1918,13 +1919,13 @@ bind Server.listen = fn(&self) ListenResult: {
 			let h = self.addr[0..colon].trim()
 			if(not h.is_empty()): host = h
 			let p_str = self.addr[colon + 1..self.addr.len()].trim()
-			let p = _parse_base10_uint(p_str) ?? func <- err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
-			if(p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
+			let p = _parse_base10_uint(p_str) ?? func <- !.err(Error.coded("invalid_addr", "invalid server port '${p_str}' in ${self.addr}"))
+			if(p > 65535): func <- !.err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${p_str}"))
 			port = p
 		} else: {
 			let trimmed = self.addr.trim()
 			if(parse_int(trimmed) as p): {
-				if(p < 0 or p > 65535): func <- err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${trimmed}"))
+				if(p < 0 or p > 65535): func <- !.err(Error.coded("invalid_addr", "server port out of range (0..=65535): ${trimmed}"))
 				port = p
 			} else: host = self.addr.copy()
 		}
@@ -1936,12 +1937,12 @@ bind Server.listen = fn(&self) ListenResult: {
 	if(sfd < 0): {
 		let code = os.last_errno()
 		let e = os.error_from_errno(code, "failed to listen on ${self.addr}")
-		func <- if(os.errno_name(code) == "EADDRINUSE"): in_use(e) else: err(e)
+		func <- if(os.errno_name(code) == "EADDRINUSE"): !.in_use(e) else: !.err(e)
 	}
 	self.listener_fd = sfd
 	let actual_port = net.raw_tcp_port(sfd)
 	self.port = if(actual_port > 0): actual_port else: port
-	value(self.port)
+	!.value(self.port)
 }
 
 // Formats the remote address of a connected socket, or returns an empty string when unknown.
@@ -2001,15 +2002,15 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 // [`ServeOneResult.err`] if listening or accepting fails.
 bind Server.serve_one = fn(&self, handler: cl(Request, &ResponseWriter), timeout_ms: int) ServeOneResult: {
 	if(self.listener_fd < 0): self.listen():
-		when in_use(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when in_use(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 	let client_fd = net.raw_tcp_accept(self.listener_fd, timeout_ms)
 	if(client_fd < 0): {
-		if(client_fd == -2): func <- timeout(Error.new("no connection within $timeout_ms ms"))
-		func <- err(os.error_from_errno(os.last_errno(), "failed to accept a connection"))
+		if(client_fd == -2): func <- !.timeout(Error.new("no connection within $timeout_ms ms"))
+		func <- !.err(os.error_from_errno(os.last_errno(), "failed to accept a connection"))
 	}
 	let ok = self.serve_conn(client_fd, handler)
-	value(ok)
+	!.value(ok)
 }
 
 // Runs the accept loop, handling connections sequentially with `handler`.
@@ -2025,12 +2026,12 @@ bind Server.serve_one = fn(&self, handler: cl(Request, &ResponseWriter), timeout
 // Returns an error if listening fails, or a `"closed"` error if the listener is closed.
 bind Server.serve = fn(&self, handler: cl(Request, &ResponseWriter), max_requests: int) Result[int]: {
 	if(self.listener_fd < 0): self.listen():
-		when in_use(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when in_use(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 	let served = 0
 	let backoff_ms = 0
 	while(max_requests <= 0 or served < max_requests): {
-		if(self.listener_fd < 0): func <- err(Error.coded("closed", "server listener is closed"))
+		if(self.listener_fd < 0): func <- !.err(Error.coded("closed", "server listener is closed"))
 		let client_fd = net.raw_tcp_accept(self.listener_fd, -1)
 		if(client_fd < 0): {
 			backoff_ms = _next_accept_backoff(backoff_ms)
@@ -2040,7 +2041,7 @@ bind Server.serve = fn(&self, handler: cl(Request, &ResponseWriter), max_request
 		backoff_ms = 0
 		if(self.serve_conn(client_fd, handler)): served += 1
 	}
-	value(served)
+	!.value(served)
 }
 
 // Returns the next accept-retry delay in milliseconds: 5 ms after the first failure, then
@@ -2052,8 +2053,8 @@ const _next_accept_backoff = fn(prev_ms: int) int:
 bind listen_and_serve = fn(addr: string, handler: cl(Request, &ResponseWriter)) Status: {
 	let s = Server.new(addr)
 	s.serve(handler, 0):
-		default err(own e): func <- err(e.wrap("server error"))
-	value
+		default err(own e): func <- !.err(e.wrap("server error"))
+	!.value
 }
 
 // Starts a [`Server`] bound to `addr` and dispatches requests through `mux`.
@@ -2094,16 +2095,16 @@ bind test_handler = fn(handler: cl(Request, &ResponseWriter), req: Request) Resp
 // `handler`, serializes the reply, and parses the client-side [`Response`].
 bind test_roundtrip = fn(handler: cl(Request, &ResponseWriter), req: Request) Result[Response]: {
 	let pair = net.socketpair():
-		default err(own e): func <- err(e.wrap("socketpair failed"))
+		default err(own e): func <- !.err(e.wrap("socketpair failed"))
 
 	pair.first.send(req.format()):
-		default err(own e): func <- err(e.wrap("failed to send request to socketpair"))
+		default err(own e): func <- !.err(e.wrap("failed to send request to socketpair"))
 
 	let srv_reader = _MessageReader.plain(pair.second.raw_fd())
 	let srv_wire = srv_reader.read_message("", 2000):
-		default err(own e): func <- err(e.wrap("server failed to read request"))
+		default err(own e): func <- !.err(e.wrap("server failed to read request"))
 	let srv_req = Request.parse(srv_wire):
-		default err(own e): func <- err(e.wrap("server failed to parse request"))
+		default err(own e): func <- !.err(e.wrap("server failed to parse request"))
 
 	let rw = ResponseWriter.new()
 	handler(srv_req, &rw)
@@ -2111,11 +2112,11 @@ bind test_roundtrip = fn(handler: cl(Request, &ResponseWriter), req: Request) Re
 	let resp_wire = resp.format()
 
 	pair.second.send(resp_wire):
-		default err(own e): func <- err(e.wrap("server failed to send response"))
+		default err(own e): func <- !.err(e.wrap("server failed to send response"))
 
 	let client_reader = _MessageReader.plain(pair.first.raw_fd())
 	let client_wire = client_reader.read_message(req.method, 2000):
-		default err(own e): func <- err(e.wrap("client failed to read response"))
+		default err(own e): func <- !.err(e.wrap("client failed to read response"))
 	Response.parse(client_wire)
 }
 
@@ -2469,7 +2470,7 @@ bind _fake_transport = fn(c: &Client, r: Request) RequestResult: {
 		when "/keep": resp.set_header("Location", "/kept")
 		when "/loop": resp.set_header("Location", "/loop")
 		default: {}
-	value(resp)
+	!.value(resp)
 }
 
 @test("http Client follows redirects with the right method, body, and headers")

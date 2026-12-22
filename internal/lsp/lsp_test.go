@@ -3450,3 +3450,35 @@ bind f = fn(nums: [int]): {
 	h.request("shutdown", nil, nil)
 	h.notify("exit", nil)
 }
+
+func TestLSPDebugCodeLenses(t *testing.T) {
+	src := "bind main = fn(): {}\n\n@test(\"one\")\nbind test_one = fn(): {\n\tassert(true, \"x\")\n}\n\n@test(\"two\")\nbind test_two = fn(): {\n\tassert(true, \"y\")\n}\n"
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			h := newHarness(t)
+			var initResp lsp.InitializeResult
+			opts, _ := json.Marshal(map[string]any{"lowlight": map[string]any{"debugLenses": enabled}})
+			h.request("initialize", lsp.InitializeParams{RootURI: lsp.PathToURI(t.TempDir()), InitializationOptions: opts}, &initResp)
+			h.notify("initialized", map[string]any{})
+			path := filepath.Join(t.TempDir(), "app_test.ll")
+			uri := lsp.PathToURI(path)
+			h.notify("textDocument/didOpen", lsp.DidOpenTextDocumentParams{TextDocument: lsp.TextDocumentItem{URI: uri, LanguageID: "lowlight", Version: 1, Text: src}})
+			_ = h.waitDiagnostics(uri)
+			var lenses []lsp.CodeLens
+			h.request("textDocument/codeLens", lsp.CodeLensParams{TextDocument: lsp.TextDocumentIdentifier{URI: uri}}, &lenses)
+			var debug []string
+			for _, l := range lenses {
+				if l.Command != nil && strings.HasPrefix(l.Command.Command, "lowlight.debug") {
+					debug = append(debug, fmt.Sprintf("%d %s %v", l.Range.Start.Line, l.Command.Command, l.Command.Arguments[1:]))
+				}
+			}
+			want := ""
+			if enabled {
+				want = "3 lowlight.debugTest [test_one] | 8 lowlight.debugTest [test_two] | 0 lowlight.debugFile []"
+			}
+			if got := strings.Join(debug, " | "); got != want {
+				t.Errorf("debug lenses: %s\nwant %s", got, want)
+			}
+		})
+	}
+}

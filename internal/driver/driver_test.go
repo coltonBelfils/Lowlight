@@ -389,8 +389,8 @@ func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	if libs := targetSystemLibs(manifest.ParseTarget("aarch64-apple-darwin")); len(libs) != 2 || libs[0] != "-lm" || libs[1] != "-ldl" {
 		t.Fatalf("expected darwin system libs [-lm -ldl], got %v", libs)
 	}
-	if libs := targetSystemLibs(manifest.ParseTarget("x86_64-unknown-linux-gnu")); len(libs) != 2 || libs[0] != "-lm" || libs[1] != "-ldl" {
-		t.Fatalf("expected linux system libs [-lm -ldl], got %v", libs)
+	if libs := targetSystemLibs(manifest.ParseTarget("x86_64-unknown-linux-gnu")); strings.Join(libs, " ") != "-lm -ldl -lpthread" {
+		t.Fatalf("expected linux system libs [-lm -ldl -lpthread], got %v", libs)
 	}
 	if libs := targetSystemLibs(manifest.ParseTarget("x86_64-pc-windows-msvc")); len(libs) != 0 {
 		t.Fatalf("expected no POSIX system libs on windows, got %v", libs)
@@ -807,7 +807,7 @@ func TestTargetLinkFlags(t *testing.T) {
 		suffix string
 	}{
 		{"aarch64-apple-darwin", []string{"-lm", "-ldl"}, ""},
-		{"x86_64-unknown-linux-gnu", []string{"-lm", "-ldl"}, ""},
+		{"x86_64-unknown-linux-gnu", []string{"-lm", "-ldl", "-lpthread"}, ""},
 		{"x86_64-pc-windows-msvc", nil, ".exe"},
 		{"x86_64-w64-windows-gnu", nil, ".exe"},
 	}
@@ -946,9 +946,11 @@ func TestOptFlagArgsAndCacheKey(t *testing.T) {
 		opts Options
 		want string
 	}{
-		{Options{}, "-g -O0"},
+		{Options{}, "-O0"},
+		{Options{DebugInfo: true}, "-g -O0"},
+		{Options{Release: true, DebugInfo: true}, "-g -O2"},
 		{Options{Release: true}, "-O2"},
-		{Options{OptLevel: "3"}, "-g -O3"},
+		{Options{OptLevel: "3"}, "-O3"},
 		{Options{Release: true, OptLevel: "s"}, "-Os"},
 		{Options{Release: true, OptLevel: "z"}, "-Oz"},
 	}
@@ -972,6 +974,51 @@ func TestOptFlagArgsAndCacheKey(t *testing.T) {
 	k3 := computeObjCacheKey(BackendLLVM, "cc", "v", "", true, "3", false, nil, nil, pu)
 	if k2 == k3 {
 		t.Fatalf("expected computeObjCacheKey to change with the optimization level")
+	}
+}
+
+func TestDebugInfoDefaults(t *testing.T) {
+	plain, withManifest := t.TempDir(), t.TempDir()
+	for _, dir := range []string{plain, withManifest} {
+		if err := os.WriteFile(filepath.Join(dir, "main.ll"), []byte("bind main = fn(): {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	toml := "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[build]\ndebug_info = %s\n"
+	cases := []struct {
+		name     string
+		opts     Options
+		manifest string
+		want     bool
+	}{
+		{"run", Options{}, "", false},
+		{"run -g", Options{DebugInfo: true}, "", true},
+		{"build", Options{DebugDefault: true}, "", true},
+		{"build --release", Options{DebugDefault: true, Release: true, ReleaseSet: true}, "", false},
+		{"build --release -g", Options{DebugDefault: true, Release: true, ReleaseSet: true, DebugInfo: true}, "", true},
+		{"manifest off", Options{DebugDefault: true}, "false", false},
+		{"manifest off, -g", Options{DebugDefault: true, DebugInfo: true}, "false", true},
+		{"manifest on, --release", Options{DebugDefault: true, Release: true, ReleaseSet: true}, "true", true},
+	}
+	for _, c := range cases {
+		dir := plain
+		if c.manifest != "" {
+			dir = withManifest
+			if err := os.WriteFile(filepath.Join(dir, "lowlight.toml"), []byte(fmt.Sprintf(toml, c.manifest)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.opts.EntryPath = filepath.Join(dir, "main.ll")
+		got, _, err := ResolveOptions(c.opts)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got.DebugInfo != c.want {
+			t.Errorf("%s: DebugInfo = %t, want %t", c.name, got.DebugInfo, c.want)
+		}
+	}
+	if (Options{}).objCacheOptKey() == (Options{DebugInfo: true}).objCacheOptKey() {
+		t.Error("debug info does not change the object cache key")
 	}
 }
 

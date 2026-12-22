@@ -1575,6 +1575,11 @@ func (s *Server) buildPopulateStructLitAction(
 				walk(v.RangeEnd)
 				walk(v.Body)
 				walk(v.Else)
+			case *ast.LockExpr:
+				walk(v.Subject)
+				walk(v.When)
+				walk(v.Timeout)
+				walk(v.Body)
 			case *ast.WhileExpr:
 				walk(v.CondOrIter)
 				walk(v.RangeEnd)
@@ -1900,7 +1905,7 @@ func (s *Server) collectRefactorActions(
 	// 3. Flip `if (cond): A else: B`
 	s.tryFlipIfElseAction(uri, src, enclosing.body, selStart, addAction)
 
-	// 3b. Convert `: default panic` result chain to `default err(own e): func <- err(e.wrap(...))`
+	// 3b. Convert `: default panic` result chain to `default err(own e): func <- !.err(e.wrap(...))`
 	s.tryDefaultPanicToPropagateAction(uri, src, ind, prog, mod, enclosing.decl, enclosing.bm, enclosing.body, selStart, addAction)
 
 	// 4. Extract expression into `let` / `bind` (when a valid sub-expression inside a statement in a BlockExpr is targeted)
@@ -2141,6 +2146,11 @@ func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) b
 			walkExpr(v.RangeEnd)
 			walkExpr(v.Body)
 			walkExpr(v.Else)
+		case *ast.LockExpr:
+			walkExpr(v.Subject)
+			walkExpr(v.When)
+			walkExpr(v.Timeout)
+			walkExpr(v.Body)
 		case *ast.WhileExpr:
 			if (v.Var1Mut || v.Var2Mut) && exprRootSym(bm, v.CondOrIter) == target {
 				mutated = true
@@ -2271,13 +2281,13 @@ func (s *Server) tryDefaultPanicToPropagateAction(
 	armText := ""
 	switch {
 	case subjErr.Kind == types.VariantUnit && retErr.Kind == types.VariantUnit:
-		armText = "default err: func <- err"
+		armText = "default err: func <- !.err"
 	case subjErr.Kind != types.VariantUnit && retErr.Kind != types.VariantUnit &&
 		subjErr.Payload != nil && retErr.Payload != nil && subjErr.Payload.Equals(retErr.Payload):
 		if st, ok := subjErr.Payload.(*types.Struct); ok && st.Name == "Error" {
-			armText = "default err(own e): func <- err(e.wrap(\"todo\"))"
+			armText = "default err(own e): func <- !.err(e.wrap(\"todo\"))"
 		} else {
-			armText = "default err(own e): func <- err(own e)"
+			armText = "default err(own e): func <- !.err(own e)"
 		}
 	default:
 		return
@@ -2426,6 +2436,13 @@ func (s *Server) tryToggleBlockBracesAction(uri, src, ind string, body ast.Expr,
 				}
 				return checkBody("for", v.Body)
 			}
+		case *ast.LockExpr:
+			if v.Body != nil && spanContainsOffset(v.Body.GetSpan(), off) {
+				if walk(v.Body) {
+					return true
+				}
+				return checkBody("lock", v.Body)
+			}
 		case *ast.WhileExpr:
 			if v.Body != nil && spanContainsOffset(v.Body.GetSpan(), off) {
 				if walk(v.Body) {
@@ -2495,6 +2512,8 @@ func (s *Server) tryFlipIfElseAction(uri, src string, body ast.Expr, off int, ad
 				}
 			}
 		case *ast.ForExpr:
+			walk(v.Body)
+		case *ast.LockExpr:
 			walk(v.Body)
 		case *ast.WhileExpr:
 			walk(v.Body)
@@ -2809,6 +2828,8 @@ func (s *Server) tryExtractVariableAction(uri, src string, body ast.Expr, selSta
 		case *ast.IfExpr:
 			return walkBlk(v.Then) || walkBlk(v.Else)
 		case *ast.ForExpr:
+			return walkBlk(v.Body)
+		case *ast.LockExpr:
 			return walkBlk(v.Body)
 		case *ast.WhileExpr:
 			return walkBlk(v.Body)

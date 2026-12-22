@@ -598,6 +598,34 @@ bind Array[T].stable_sort = fn(&self):
 bind Array[T].stable_sort_by = fn(&self, cmp_fn: cl(T, T) int):
 	_stable_sort_by_ptr(self.data, self.len, cmp_fn)
 
+// -----------------------------------------------------------------------------
+// MutView[T] Sorting
+// -----------------------------------------------------------------------------
+
+// Sorts the viewed elements in place in ascending order using depth-bounded Introsort.
+bind MutView[T].sort = fn(&self): {
+	if(self.len() <= 1): func <-
+	_sort_range(self.as_ptr(), 0, self.len() - 1, _max_depth(self.len()))
+}
+
+// Sorts the viewed elements in place using custom comparator `cmp_fn`.
+//
+// - `cmp_fn`: Returns `< 0` when `a < b`, `0` when equal, or `> 0` when `a > b`.
+bind MutView[T].sort_by = fn(&self, cmp_fn: cl(T, T) int): {
+	if(self.len() <= 1): func <-
+	_sort_by_range(self.as_ptr(), 0, self.len() - 1, _max_depth(self.len()), cmp_fn)
+}
+
+// Sorts the viewed elements in place while preserving the relative order of equal keys.
+bind MutView[T].stable_sort = fn(&self):
+	_stable_sort_ptr(self.as_ptr(), self.len())
+
+// Sorts the viewed elements in place using `cmp_fn` while preserving relative order of equal keys.
+//
+// - `cmp_fn`: Returns `< 0` when `a < b`, `0` when equal, or `> 0` when `a > b`.
+bind MutView[T].stable_sort_by = fn(&self, cmp_fn: cl(T, T) int):
+	_stable_sort_by_ptr(self.as_ptr(), self.len(), cmp_fn)
+
 // Reports whether elements in the array are sorted in non-decreasing ascending order.
 bind Array[T].is_sorted = fn(self) bool:
 	_is_sorted_ptr(self.data, self.len)

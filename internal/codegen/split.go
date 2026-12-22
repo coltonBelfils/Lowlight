@@ -295,6 +295,7 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 		if _, isSelf := t.(*types.SelfPlaceholder); isSelf {
 			return
 		}
+		t = types.Rep(t)
 		key := t.Mangled()
 		if usedTypes[key] {
 			return
@@ -598,6 +599,11 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 			walkExpr(v.Dst)
 			walkExpr(v.Src)
 			walkExpr(v.Count)
+		case *ir.ExprAtomic:
+			markType(v.Elem)
+			walkExpr(v.Ptr)
+			walkExpr(v.Expected)
+			walkExpr(v.Val)
 		case *ir.ExprSizeOf:
 			markType(v.QueryType)
 		case *ir.ExprAlignOf:

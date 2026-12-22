@@ -11,9 +11,9 @@ define Parsed result [
 ]
 
 bind parse = fn(s: string) Parsed: {
-	if(s.is_empty()): func <- empty
-	if(parse_int(s) as n): func <- value(n)
-	not_a_number(s.copy())
+	if(s.is_empty()): func <- !.empty
+	if(parse_int(s) as n): func <- !.value(n)
+	!.not_a_number(s.copy())
 }
 
 bind main = fn(): {

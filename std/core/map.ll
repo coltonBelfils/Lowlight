@@ -29,6 +29,7 @@ define _MapSlot[K: Hashable, V] struct [
 // assert(ages.get("alice") == 30)
 // ```
 @lang("map")
+@unsafe_guarantee(Sendable, Shareable)
 define Map[K: Hashable, V] struct [
 	// Bucket index table mapping hashes to entry indices (`-1` empty, `-2` tombstone).
 	buckets: ptr[int],

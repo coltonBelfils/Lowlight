@@ -73,13 +73,28 @@ type funcChecker struct {
 	scopes             []*scopeFrame
 	moves              map[*Symbol]MoveState
 	activeBorrows      map[*Symbol]int
+	scopedMoves        []diag.Span                 // where scoped closures only one thread may run were moved (sendable_scoped.go)
+	wholeBorrows       map[*Symbol]int             // the part of activeBorrows that only holds a pointer to the whole variable (reentry.go)
+	pinUse             bool                        // the place being checked for mutation is for a `pin` receiver or parameter
 	pins               map[*Symbol][]pinEntry      // pinned places under each root, each until the end of a scope depth (§7.6)
 	lent               map[*Symbol][]lendState     // places lent to a `scoped` result of a non-`pin` method (or a pin task), by root
+	heldLocks          []heldLock                  // `lock` expressions being checked, innermost last (lock.go)
+	borrowingParam     *Symbol                     // a parameter that may bring a borrow other threads can use (detached_sends.go)
+	inLockCond         bool                        // checking a `when` condition
+	inLockHook         bool                        // checking the hook calls a `lock` makes
+	loops              []*loopFrame                // open loops, innermost last (loop_borrows.go)
+	lastLoop           *loopFrame                  // the loop closed last
+	base               *lambdaFrame                // the function itself, as global_stores.go sees it
+	below              int                         // > 0: arenaDepthOfExpr ignores tethers of this depth or more
+	scrutOuter         int                         // Symbol.OuterDepth for the bindings of the pattern being checked
+	pendingClosures    map[ast.Expr]pendingClosure // closure uses not followed yet (kept_params.go)
+	raised             []*Symbol                   // variables that storing a value tethered (repeated_escape.go)
 	readPaths          map[*ast.IdentExpr][]string // field path read from a variable (`c.count` -> ["count"]), for path-precise lend checks
 	lendCallDepth      map[*ast.CallExpr]int       // tether depth of a lending call's result: the block the lend ends with
 	scopedLits         map[*ast.FuncLit]bool       // closure literals passed directly to a `scoped` parameter
 	pendingScopedLits  []scopedLitUse              // scoped closures among the arguments of the call just checked
 	placeMarked        bool                        // the place being checked for mutation carries an explicit `&` (§7.7)
+	allowOptChainPlace bool                        // true while checking the `&self` receiver of a `?.` method call
 	checkedMarks       map[*ast.MemberExpr]bool    // `(&x)` / `(own x)` marks already checked
 	mutUnwrapOrigin    map[*Symbol]*Symbol         // maps unwrapped `&user` -> `user?` so mutating `user` is allowed while reassigning `user?` is blocked
 	cfStack            []*cfTarget
@@ -337,6 +352,20 @@ type lambdaFrame struct {
 	scoped    bool             // a closure passed directly to a `scoped` parameter: captures borrow
 	mutSyms   map[*Symbol]bool // captures the body changes through a `&` mark (`&x += 1`, `f(&x)`, `(&x).push(v)`)
 	ownSyms   map[*Symbol]bool // captures the body takes with an `own` mark (`own x`, `(own x).m()`)
+
+	ownChanged map[*Symbol]bool // captures in ownSyms whose own copy the body changes (`(own x).push(v)`)
+	unpinned   map[*Symbol]bool // captures the body changes other than through `pin` methods and parameters
+
+	// See reentry.go.
+	reenter   bool        // a parameter may hold a way back to this closure
+	leadsBack []diag.Span // uses of locals that may hold one
+	reentries []reentry
+
+	// See kept_params.go. Values from `pin` and `scoped` parameters have depth paramDepth+1.
+	paramDepth int
+	params     []*Symbol
+	sig        []types.FuncParam
+	keeps      []keptParam
 }
 
 // scopedLitUse is a scoped closure literal checked as an argument of the current call, and the
@@ -348,16 +377,11 @@ type scopedLitUse struct {
 
 func (a *Analyzer) runBodyChecking() {
 	a.inBodyPass = true
+	a.closureParams, a.lends, a.storedSlots = map[*Symbol]closureSlot{}, map[closureSlot]bool{}, map[closureSlot]bool{}
 	for i := 0; i < len(a.deferredIfaceChecks); i++ {
 		chk := a.deferredIfaceChecks[i]
-		if chk.RequirePlain {
-			if chk.Concrete != nil && chk.Concrete != types.TypeInvalid && !chk.Concrete.IsPlain() {
-				if chk.Context != "" {
-					a.Rep.Errorf(chk.Span, "type %s is not Plain (%s)", chk.Concrete.String(), chk.Context)
-				} else {
-					a.Rep.Errorf(chk.Span, "type %s is not Plain", chk.Concrete.String())
-				}
-			}
+		if chk.RequireProp != 0 {
+			a.requireProps(chk.Concrete, chk.RequireProp, chk.Span, chk.Context)
 			continue
 		}
 		if !a.ImplementsInterface(chk.Concrete, chk.Iface) {
@@ -368,6 +392,8 @@ func (a *Analyzer) runBodyChecking() {
 			}
 		}
 	}
+
+	a.checkGuarantees()
 
 	// 1. Check struct field default expressions
 	a.checkStructDefaults()
@@ -387,6 +413,7 @@ func (a *Analyzer) runBodyChecking() {
 
 	// 3. Check all concrete & monomorphized functions
 	a.checkFuncBodies()
+	a.checkKeptParams()
 	// Propagate conditional generic downgrades across mutually recursive cycles.
 	a.propagateConstGenericDowngrades()
 }
@@ -433,6 +460,7 @@ func (a *Analyzer) checkStructDefaults() {
 				}
 			}
 		}
+		fc.flushClosures()
 		fc.popScope()
 		a.curBM = prevBM
 	}
@@ -699,7 +727,9 @@ func (a *Analyzer) resolveTopVar(sym *Symbol) {
 			a.Rep.Errorf(tv.Decl.Value.GetSpan(), "`const` declaration %q cannot hold a runtime closure value", tv.Sym.Name)
 		}
 	}
+	fc.flushClosures()
 	a.checkOptionalIdentRule(tv.Sym.Name, tv.Decl.IsOptName, tv.Sym.Type, tv.Decl.Span, "top-level bind")
+	a.checkTopVarShareable(tv)
 	if !tv.Sym.ComptimeOnly && tv.Sym.Type != nil && tv.Sym.Type != types.TypeInvalid {
 		if ctTy := types.FindComptimeOnlyType(tv.Sym.Type); ctTy != nil {
 			kindWord := "bind"
@@ -801,6 +831,8 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 
 	fc := a.newFuncChecker(fi.Mod, fi.TypeSubst)
 	fc.curFn = fi
+	fc.pushScope() // depths 1 and 2 stand for the caller (global_stores.go)
+	fc.pushScope()
 	fc.pushScope()
 	fc.pushConstSubstSymbols()
 
@@ -833,9 +865,18 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc && fi.Sig.ScopedRet && !hasPinParam(fi.Sig.Params) {
 			sym.IsLendAnchor = true
 		}
+		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc {
+			fc.noteParam(sym, recvParam(fp))
+		} else {
+			fc.noteParam(sym, fp)
+		}
 		fi.ParamSyms = append(fi.ParamSyms, sym)
+		if closureType(fp.Type) != nil {
+			a.closureParams[sym] = closureSlot{fn: fi, param: i}
+		}
 		fc.moves[sym] = MoveAlive
 	}
+	fc.tetherFuncParams(fi)
 	fc.scopedReturnOK = sigAllowsScopedReturn(fi.Sig, fi.IsMethod && !fi.IsStaticAssoc && !hasPinParam(fi.Sig.Params))
 
 	// A `scoped` result must be able to carry a tether (§7.6): `ref[T]`, a type declared `scoped`, or a
@@ -845,7 +886,7 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		a.Rep.ErrorWithHint(
 			fi.DeclSpan,
 			fmt.Sprintf("function %q has a `scoped` result of type %s, which cannot borrow from an anchor", fi.Name, fi.Sig.Ret.String()),
-			"a `scoped` result must be `ref[T]`, a type declared `scoped` (`define Name scoped struct [...]`), or contain one; otherwise drop `scoped`",
+			"a `scoped` result must be `ref[T]`, `view[T]`, a type declared `scoped` (`define Name scoped struct [...]`), or contain one; otherwise drop `scoped`",
 		)
 	}
 
@@ -864,7 +905,7 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		id:              fnTargetID,
 		kind:            cfFunc,
 		funcDepth:       fc.funcDepth,
-		outerScopeDepth: 0,
+		outerScopeDepth: 1,
 		expectedType:    fi.Sig.Ret,
 		isInferredFunc:  fi.RetInferred,
 	}
@@ -899,6 +940,10 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 	}
 
 	fc.cfStack = fc.cfStack[:len(fc.cfStack)-1]
+	fc.flushClosures()
+	fc.noteGlobalKeeps(fi)
+	fc.popScope()
+	fc.popScope()
 	fc.popScope()
 }
 
@@ -1134,6 +1179,9 @@ func (fc *funcChecker) placePath(e ast.Expr) (*Symbol, []string) {
 	case *ast.UnsafeExpr:
 		return fc.placePath(v.Expr)
 	case *ast.MemberExpr:
+		if IsVariantShorthand(v) {
+			return nil, nil
+		}
 		root, path := fc.placePath(fc.a.resolvedMemberBase(v))
 		return root, append(append([]string(nil), path...), v.Member)
 	case *ast.IndexExpr:
@@ -1334,7 +1382,12 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 		}
 		seen[v] = true
 		for _, f := range v.Fields {
-			if typeMayHoldArenaRefVisited(f.Type, seen) {
+			// A struct may own what its raw pointers point to, as `RawCell[T]` does.
+			ft := f.Type
+			for p, ok := ft.(*types.Ptr); ok; p, ok = ft.(*types.Ptr) {
+				ft = p.Elem
+			}
+			if typeMayHoldArenaRefVisited(ft, seen) {
 				return true
 			}
 		}
@@ -1439,6 +1492,7 @@ func (fc *funcChecker) checkSymReadableAt(sym *Symbol, span diag.Span, path []st
 		return
 	}
 	if checkLent {
+		fc.noteLoopUse(loopUse{sym: sym, path: path, span: span, action: "use", lends: lendsExclusive})
 		if l, ok := fc.lentAt(sym, path, true); ok {
 			fc.reportLent(sym, l, span, "use")
 		}
@@ -1481,12 +1535,12 @@ func (fc *funcChecker) checkConsumeTopLevelSym(sym *Symbol, expr ast.Expr, ty ty
 
 // checkPartialMoveFrom checks moving part of owned local baseSym (a field, element, payload, or
 // underlying value) out through place, reporting at expr. Like moving the whole variable, it needs
-// baseSym to be alive and not captured by a scoped closure, borrowed, lent, or pinned. It returns
+// baseSym to be alive and not captured by a closure, borrowed, lent, or pinned. It returns
 // false after reporting an error.
 func (fc *funcChecker) checkPartialMoveFrom(baseSym *Symbol, place, expr ast.Expr) bool {
-	if fc.capturedByScopedLambda(baseSym) {
+	if fc.capturedByLambda(baseSym) {
 		fc.a.Rep.ErrorWithHint(expr.GetSpan(),
-			fmt.Sprintf("a scoped closure can't give away part of captured %q: it may run more than once", baseSym.Name),
+			fmt.Sprintf("a closure can't give away part of captured %q: it may run more than once", baseSym.Name),
 			"copy the part instead with `.copy()`")
 		return false
 	}
@@ -1499,6 +1553,7 @@ func (fc *funcChecker) checkPartialMoveFrom(baseSym *Symbol, place, expr ast.Exp
 		return false
 	}
 	_, path := fc.placePath(place)
+	fc.noteLoopUse(loopUse{sym: baseSym, path: path, span: expr.GetSpan(), action: "move a part of", lends: lendsAny, pins: true})
 	if l, ok := fc.lentAt(baseSym, path, false); ok {
 		fc.reportLent(baseSym, l, expr.GetSpan(), "move a part of")
 		return false
@@ -1559,10 +1614,13 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			fc.checkConsumeTopLevelSym(sym, expr, ty)
 			return
 		}
-		if fc.capturedByScopedLambda(sym) {
+		if fc.capturedByLambda(sym) {
+			hint := ""
+			if fc.a.supportsCopy(ty) {
+				hint = fmt.Sprintf("pass `%s.copy()` instead", sym.Name)
+			}
 			fc.a.Rep.ErrorWithHint(expr.GetSpan(),
-				fmt.Sprintf("a scoped closure can't give away captured %q: it may run more than once", sym.Name),
-				fmt.Sprintf("pass `%s.copy()` instead", sym.Name))
+				fmt.Sprintf("a closure can't give away captured %q: it may run more than once", sym.Name), hint)
 			return
 		}
 		if sym.BindKind != BindOwned {
@@ -1583,6 +1641,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			fc.a.Rep.Errorf(expr.GetSpan(), "cannot move %q while it is actively borrowed", sym.Name)
 			return
 		}
+		fc.noteLoopUse(loopUse{sym: sym, span: expr.GetSpan(), action: "move", lends: lendsAny, pins: true})
 		if l, ok := fc.lentAt(sym, nil, false); ok && !l.exclusive {
 			fc.reportLent(sym, l, expr.GetSpan(), "move")
 			return
@@ -1606,6 +1665,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		fc.moves[sym] = MoveMoved
 		fc.a.infoFor(expr).MovedLocal = sym
 		fc.a.infoFor(inner).MovedLocal = sym
+		if fc.scopedOnce(inner) != nil {
+			fc.scopedMoves = append(fc.scopedMoves, inner.GetSpan())
+		}
 
 	case *ast.IndexExpr:
 		// Note: Map indexing `ages["Alice"]` already produces a fresh owned `?V` rvalue (cloning `V`),
@@ -1654,6 +1716,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 					if !isPtr && !isRef && !typeHasCustomDrop(baseSym.Type) {
 						if fc.checkPartialMoveFrom(baseSym, inner, expr) {
 							fc.moves[baseSym] = MoveMoved
+							fc.a.infoFor(v).MovesField = true
 						}
 						return
 					}
@@ -1674,6 +1737,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 						if !baseTy.IsPlain() {
 							fc.consumeValue(baseExpr, baseTy, false)
 						}
+						fc.a.infoFor(v).MovesField = true
 						return
 					}
 				}
@@ -1838,6 +1902,9 @@ func (fc *funcChecker) checkAssignIntoPinned(root *Symbol, place ast.Expr) {
 		return
 	}
 	pRoot, path, pinned := fc.pinnedPlace(place)
+	if pRoot == root {
+		fc.noteLoopUse(loopUse{sym: root, path: path, span: place.GetSpan(), action: "assign into", pins: true})
+	}
 	if !pinned || pRoot != root {
 		return
 	}
@@ -1863,6 +1930,26 @@ func (fc *funcChecker) checkMarkedPlace(place ast.Expr, action string) *Symbol {
 	fc.placeMarked = true
 	defer func() { fc.placeMarked = prev }()
 	return fc.checkMutablePlaceImpl(place, action, true)
+}
+
+// checkRecvPlace is checkMutablePlace for the receiver of a `&self` method call, which may carry a
+// `(&x)` or `(own x)` mark (§7.7).
+func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, pin bool, isOptChain bool) *Symbol {
+	defer func(prev bool) { fc.pinUse = prev }(fc.pinUse)
+	fc.pinUse = pin
+	defer func(prev bool) { fc.allowOptChainPlace = prev }(fc.allowOptChainPlace)
+	fc.allowOptChainPlace = isOptChain
+	action := fmt.Sprintf("call `&self` method `%s` on", mem.Member)
+	if fc.rejectView(base, action) {
+		return nil
+	}
+	switch mem.BaseMark {
+	case token.Amp:
+		return fc.checkMarkedPlace(base, action)
+	case token.KwOwn:
+		return fc.checkMutablePlace(&ast.UnaryExpr{Op: token.KwOwn, Operand: base, Span: base.GetSpan()}, action)
+	}
+	return fc.checkMutablePlace(base, action)
 }
 
 func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, checkPacked bool) *Symbol {
@@ -1891,6 +1978,7 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 	}
 	if root != nil {
 		if _, ppath := fc.placePath(place); true {
+			fc.noteLoopUse(loopUse{sym: root, path: ppath, span: place.GetSpan(), action: action, lends: lendsAny})
 			if l, ok := fc.lentAt(root, ppath, false); ok {
 				fc.reportLent(root, l, place.GetSpan(), action)
 				return nil
@@ -1963,17 +2051,26 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		return sym, true, true, ""
 
 	case *ast.MemberExpr:
-		if v.QuestDot || fc.a.infoFor(v).IsOptChain || fc.a.infoFor(v).EnumVariant != nil {
+		if fc.a.infoFor(v).EnumVariant != nil || (!fc.allowOptChainPlace && (v.QuestDot || fc.a.infoFor(v).IsOptChain)) {
 			return nil, false, false, "optional chain or enum constant"
+		}
+		if why := fc.throughView(fc.a.resolvedMemberBase(v)); why != "" {
+			return nil, true, false, why
 		}
 		if v.BaseMark == token.Amp {
 			prev := fc.placeMarked
 			fc.placeMarked = true
 			defer func() { fc.placeMarked = prev }()
 		}
+		if v.BaseMark == token.KwOwn {
+			return fc.analyzeOwnCapture(fc.a.resolvedMemberBase(v))
+		}
 		return fc.analyzePlace(fc.a.resolvedMemberBase(v))
 
 	case *ast.IndexExpr:
+		if why := fc.throughView(v.Base); why != "" {
+			return nil, true, false, why
+		}
 		if fc.a.infoFor(v).IndexCall != nil {
 			return nil, false, false, "copied element"
 		}
@@ -1988,6 +2085,9 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 			// `*p` in unsafe block is a mutable lvalue!
 			return nil, true, true, ""
 		}
+		if v.Op == token.KwOwn {
+			return fc.analyzeOwnCapture(v.Operand)
+		}
 
 	case *ast.UnsafeExpr:
 		return fc.analyzePlace(v.Expr)
@@ -2000,11 +2100,60 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 			}
 			if mem, isMem := fc.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				mBase := fc.a.resolvedMemberBase(mem)
+				if why := fc.throughView(mBase); why != "" {
+					return nil, true, false, why
+				}
 				return fc.analyzePlace(mBase)
 			}
 		}
 	}
 	return nil, false, false, "rvalue expression"
+}
+
+// throughView says why what e refers to can't be changed if e is a `view[T]`, and is "" otherwise.
+// The variable holding the view is a separate place, which may be reassigned.
+func (fc *funcChecker) throughView(e ast.Expr) string {
+	t := fc.a.infoFor(e).Type
+	if opt, ok := t.(*types.Optional); ok {
+		t = opt.Elem
+	}
+	if r, ok := types.UnwrapDistinct(t).(*types.Ref); ok && r.ReadOnly {
+		return fmt.Sprintf("a value through the read-only %s", r)
+	}
+	return ""
+}
+
+// rejectView reports changing what place refers to if place is a `view[T]`.
+func (fc *funcChecker) rejectView(place ast.Expr, action string) bool {
+	why := fc.throughView(place)
+	if why != "" {
+		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s %s", action, why)
+	}
+	return why != ""
+}
+
+// analyzeOwnCapture is analyzePlace for `own x`, where x is a variable the innermost scoped closure
+// takes: the closure may change its own copy (§7.7). `own` on anything else is not a place.
+func (fc *funcChecker) analyzeOwnCapture(e ast.Expr) (root *Symbol, isLval bool, isMut bool, immutReason string) {
+	id, ok := unwrapExprWrappers(e).(*ast.IdentExpr)
+	if !ok || len(fc.lambdaStack) == 0 {
+		return nil, false, false, "rvalue expression"
+	}
+	sym := fc.lookupVar(id.Name)
+	if sym == nil || sym.IsTopLevel || sym.DeclFuncDepth >= fc.funcDepth {
+		return nil, false, false, "rvalue expression"
+	}
+	lf := fc.lambdaStack[len(fc.lambdaStack)-1]
+	if !lf.scoped {
+		return sym, true, false, fmt.Sprintf("captured variable %q inside lambda", sym.Name)
+	}
+	fc.checkSymReadableAt(sym, id.Span, nil, false)
+	if sym.IsBind {
+		return sym, true, false, fmt.Sprintf("deeply immutable `bind` variable %q", sym.Name)
+	}
+	lf.ownChanged[sym] = true
+	lf.unpinned[sym] = lf.unpinned[sym] || !fc.pinUse
+	return sym, true, true, ""
 }
 
 // copiedIndexIn returns the `c[k]` index expression a place goes through when that element is a
@@ -2045,6 +2194,9 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 	case *ast.UnsafeExpr:
 		return fc.rootSymbolOfExpr(v.Expr)
 	case *ast.MemberExpr:
+		if IsVariantShorthand(v) {
+			return nil
+		}
 		return fc.rootSymbolOfExpr(fc.a.resolvedMemberBase(v))
 	case *ast.IndexExpr:
 		return fc.rootSymbolOfExpr(v.Base)
@@ -2065,7 +2217,7 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 // Only tether-bearing types (§7.6: `ref[T]`, types declared `scoped`, closures, interfaces, and types
 // containing them) carry a tether, so reading `v.len()` or `v.first` out of a borrowed value is free.
 func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
-	d := fc.arenaDepthOfExprRaw(e)
+	d := fc.cut(fc.arenaDepthOfExprRaw(e))
 	if d == 0 {
 		return 0
 	}
@@ -2081,8 +2233,12 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
-		if sym := fc.lookupVar(v.Name); sym != nil {
-			return sym.ArenaDepth
+		sym := fc.lookupVar(v.Name)
+		if fc.below > 0 && fc.a.infoFor(v).Sym != nil {
+			sym = fc.a.infoFor(v).Sym // its block may be closed
+		}
+		if sym != nil {
+			return sym.depthBelow(fc.below)
 		}
 	case *ast.UnsafeExpr:
 		return fc.arenaDepthOfExpr(v.Expr)
@@ -2095,7 +2251,7 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 	case *ast.SliceExpr:
 		return fc.arenaDepthOfExpr(v.Base)
 	case *ast.IfExpr:
-		if yd := fc.a.infoFor(v).YieldArenaDepth; yd > 0 {
+		if yd := fc.cut(fc.a.infoFor(v).YieldArenaDepth); yd > 0 {
 			return yd
 		}
 		d1 := fc.arenaDepthOfExpr(v.Then)
@@ -2105,12 +2261,12 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		}
 		return d2
 	case *ast.BlockExpr:
-		if yd := fc.a.infoFor(v).YieldArenaDepth; yd > 0 {
+		if yd := fc.cut(fc.a.infoFor(v).YieldArenaDepth); yd > 0 {
 			return yd
 		}
 		return fc.arenaDepthOfExpr(v.Tail)
 	case *ast.MatchExpr:
-		if yd := fc.a.infoFor(v).YieldArenaDepth; yd > 0 {
+		if yd := fc.cut(fc.a.infoFor(v).YieldArenaDepth); yd > 0 {
 			return yd
 		}
 		maxD := 0
@@ -2124,8 +2280,16 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		return fc.a.infoFor(v).YieldArenaDepth
 	case *ast.WhileExpr:
 		return fc.a.infoFor(v).YieldArenaDepth
-	case *ast.FuncLit:
+	case *ast.LockExpr:
 		return fc.a.infoFor(v).YieldArenaDepth
+	case *ast.FuncLit:
+		d := fc.cut(fc.a.infoFor(v).YieldArenaDepth)
+		if li := fc.a.infoFor(v).Lambda; d == 0 && fc.below > 0 && li != nil {
+			for _, c := range li.Captures {
+				d = max(d, c.OuterSym.depthBelow(fc.below))
+			}
+		}
+		return d
 	case *ast.BinaryExpr:
 		if v.Op == token.QuestQuest || (v.Op == token.Plus && typeMayHoldArenaRef(fc.a.infoFor(v).Type)) {
 			d1 := fc.arenaDepthOfExpr(v.Left)
@@ -2147,7 +2311,8 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		pins := fc.callPinShape(v, inf)
 		if pins.scopedRet || typeMayHoldArenaRef(inf.Type) {
 			maxD := fc.arenaDepthOfExpr(calleeExpr)
-			anchorDepth := func(e ast.Expr) int {
+			anchorDepth := func(e ast.Expr) (d int) {
+				defer func() { d = fc.cut(d) }()
 				if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp {
 					e = u.Operand
 				}
@@ -2156,8 +2321,8 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 						return root.ScopeDepth
 					}
 					// The caller's anchor: its dependents may leave this function only as a `scoped` result.
-					if root.IsPinParam && !fc.scopedReturnOK {
-						return 1
+					if root.IsPinParam {
+						return fc.pinParamDepth(root)
 					}
 				}
 				return 0
@@ -2172,9 +2337,9 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 					// this function's own anchor and the result leaves as its `scoped` result.
 					root := fc.rootSymbolOfExpr(inf.MethodRecv)
 					if root != nil && root.BindKind != BindOwned && (root.IsLendAnchor || root.IsPinParam) && fc.scopedReturnOK {
-						d = 0
+						d = fc.pinParamDepth(root)
 					}
-					if d > maxD {
+					if d = fc.cut(d); d > maxD {
 						maxD = d
 					}
 				}
@@ -2262,7 +2427,7 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 	if got == types.TypeNever {
 		return true
 	}
-	if got.Equals(expected) {
+	if got.Equals(expected) || types.DropsProps(got, expected) {
 		return true
 	}
 
@@ -2278,7 +2443,7 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 
 	// Rule C1: `T` wraps implicitly into `?T`!
 	if optExp, isOpt := expected.(*types.Optional); isOpt {
-		if got.Equals(optExp.Elem) {
+		if got.Equals(optExp.Elem) || types.DropsProps(got, optExp.Elem) {
 			if expr != nil {
 				fc.a.infoFor(expr).WrapOptional = true
 			}
@@ -2293,6 +2458,9 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 	// when `expected` is `*types.Interface` and `ImplementsInterface(got, expected)` holds is super clean!
 	if ifcExp, isIfc := expected.(*types.Interface); isIfc && !ifcExp.UsesSelf {
 		if fc.a.ImplementsInterface(got, ifcExp) {
+			if !fc.a.requireProps(got, ifcExp.Props, span, fmt.Sprintf("required by %s", ifcExp)) {
+				return false
+			}
 			fc.a.RegisterVTable(got, ifcExp)
 			if expr != nil {
 				fc.a.infoFor(expr).BoxInterface = ifcExp
@@ -2352,6 +2520,8 @@ func (fc *funcChecker) checkVoidOrDiscardedBody(e ast.Expr) types.Type {
 		return fc.checkForExpr(b, types.TypeVoid, false)
 	case *ast.WhileExpr:
 		return fc.checkWhileExpr(b, types.TypeVoid, false)
+	case *ast.LockExpr:
+		return fc.checkLockExpr(b, types.TypeVoid, false)
 	case *ast.MatchExpr:
 		return fc.checkMatchExpr(b, types.TypeVoid, false)
 	default:
@@ -2828,7 +2998,7 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 		fc.consumeValue(s.Value, optTy, false)
 		sym := fc.declareLocal(s.Name, finalTy, s.IsBind || s.IsConst, BindOwned, s.Span)
 		sym.IsConst = s.IsConst
-		sym.ArenaDepth = fc.arenaDepthOfExpr(s.Value)
+		fc.setTether(sym, fc.arenaDepthOfExpr(s.Value), s.Value)
 		fc.a.curBM.VarSymbols[s] = sym
 		if s.IsConst && fc.probing == 0 {
 			fc.flushPendingOptChainErrs()
@@ -2881,16 +3051,22 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 	}
 
 	fc.a.checkOptionalIdentRule(s.Name, s.IsOptName, declTy, s.Span, "variable")
+	holdsScoped := sendsOnce(declTy) && fc.givesScopedOnce(s.Value)
+	if !holdsScoped {
+		fc.checkKeepScoped(s.Value, declTy, "")
+	}
 	fc.consumeValue(s.Value, declTy, false)
 
 	sym := fc.declareLocal(s.Name, declTy, s.IsBind || s.IsConst, BindOwned, s.Span)
+	fc.nameClosure(sym, s.Value)
+	sym.HoldsScoped = holdsScoped
 	sym.IsConst = s.IsConst
 	if s.IsConst {
 		if fnTy, isFn := declTy.(*types.Func); isFn && fnTy.Closure {
 			fc.a.Rep.Errorf(s.Value.GetSpan(), "local `const` declaration %q cannot hold a runtime `cl` closure value", s.Name)
 		}
 	}
-	sym.ArenaDepth = fc.arenaDepthOfExpr(s.Value)
+	fc.setTether(sym, fc.arenaDepthOfExpr(s.Value), s.Value)
 	fc.a.curBM.VarSymbols[s] = sym
 	if s.IsConst && fc.probing == 0 {
 		fc.flushPendingOptChainErrs()
@@ -3023,7 +3199,7 @@ func (fc *funcChecker) checkUnpackVarStmt(s *ast.VarStmt) types.Type {
 			if valTuple, isTL := s.Value.(*ast.TupleLit); isTL && s.FallbackUnwind == nil && i < len(valTuple.Elems) {
 				elemDepth = fc.arenaDepthOfExpr(valTuple.Elems[i])
 			}
-			sym.ArenaDepth = elemDepth
+			fc.setTether(sym, elemDepth, s.Value)
 		}
 		syms[i] = sym
 	}
@@ -3090,7 +3266,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 
 			vTy := fc.checkExprExpect(s.Value, mapTy.Value, true)
 			fc.verifyAssignable(vTy, mapTy.Value, s.Value, s.Value.GetSpan(), "map value")
-			fc.consumeValue(s.Value, mapTy.Value, false)
+			fc.storeValue(s.Value, mapTy.Value, false)
 
 			mapRoot := fc.rootSymbolOfExpr(idx.Base)
 			if mapRoot != nil && fc.moves[mapRoot] != MoveAlive {
@@ -3106,17 +3282,25 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			}
 			mapArenaDepth := fc.arenaDepthOfExpr(idx.Base)
 			if maxAd > 0 {
-				if mapArenaDepth > 0 && mapArenaDepth < maxAd {
-					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map")
-				} else if mapRoot != nil && mapRoot.ScopeDepth < maxAd {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into map %q declared in an outer scope", mapRoot.Name)
+				entry := &ast.TupleLit{Elems: []ast.Expr{idx.Index, s.Value}, Span: s.Span}
+				if mapArenaDepth > 0 && mapArenaDepth < maxAd && !fc.storesInOwnMemory(idx.Base) {
+					fc.escape(entry, maxAd, mapArenaDepth, mapRoot.origin(), func() {
+						fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map")
+					})
+				} else if mapRoot != nil && mapRoot.origin().ScopeDepth < maxAd {
+					fc.escape(entry, maxAd, mapRoot.origin().ScopeDepth, mapRoot.origin(), func() {
+						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into map %q declared in an outer scope", mapRoot.Name)
+					})
 				} else if mapRoot == nil && mapArenaDepth == 0 && fc.unsafeDepth == 0 {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map target")
+					fc.escape(entry, maxAd, 0, nil, func() {
+						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map target")
+					})
 				}
 			}
 			if typeMayHoldArenaRef(mapTy.Key) || typeMayHoldArenaRef(mapTy.Value) {
 				if mapRoot != nil {
-					fc.lowerPinnedArenasTo(mapRoot.ScopeDepth)
+					fc.noteStored(mapRoot, maxAd, idx.Index, s.Value)
+					fc.lowerPinnedArenasTo(mapRoot.origin().ScopeDepth)
 				} else {
 					fc.lowerPinnedArenasTo(1)
 				}
@@ -3153,18 +3337,27 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			fc.placeMarked = s.MutMark
 			if reason := fc.markMutCapture(sym); reason != "" {
 				fc.a.Rep.Errorf(id.Span, "cannot reassign %s", reason)
+			} else {
+				// The assignment destroys the old value through a pointer, so it must not be moved.
+				fc.checkSymReadableAt(sym, id.Span, nil, false)
+				fc.recordLambdaCapture(sym, id.Span)
 			}
 			fc.placeMarked = prev
 		}
 		if fc.activeBorrows[sym] > 0 {
 			fc.a.Rep.Errorf(id.Span, "cannot reassign %q while it is borrowed", sym.Name)
 		}
+		fc.noteReentry(sym, id.Span) // destroying the old value may run a destructor that calls a closure
 		fc.a.infoFor(id).Sym = sym
 		fc.a.infoFor(id).Type = sym.Type
 		targetTy = sym.Type
 		rootSym = sym
 	} else {
 		targetTy = fc.checkExpr(s.Target, true)
+		if u, isUnary := s.Target.(*ast.UnaryExpr); isUnary && u.Op == token.KwOwn {
+			fc.a.Rep.Errorf(s.Target.GetSpan(), "cannot assign to `own` expression: `own` marks a value as taken, so change part of it or call a method on it")
+			return types.TypeVoid
+		}
 		prev := fc.placeMarked
 		fc.placeMarked = s.MutMark
 		rootSym = fc.checkMutablePlaceForAssign(s.Target, "mutate")
@@ -3173,17 +3366,21 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 
 	checkTargetArenaEscape := func(valExpr ast.Expr) {
 		exprArenaDepth := fc.arenaDepthOfExpr(valExpr)
-		placeRoot := fc.rootSymbolOfExpr(s.Target)
+		placeRoot := fc.storeRoot(s.Target)
 		targetArenaDepth := fc.arenaDepthOfExpr(s.Target)
 		if exprArenaDepth > 0 {
 			if fc.unsafeDepth > 0 {
 				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
-			} else if targetArenaDepth > 0 && targetArenaDepth < exprArenaDepth {
-				fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+			} else if targetArenaDepth > 0 && targetArenaDepth < exprArenaDepth && !fc.storesInOwnMemory(s.Target) {
+				fc.escape(valExpr, exprArenaDepth, targetArenaDepth, placeRoot, func() {
+					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < exprArenaDepth {
-				fc.reportAnchorEscape(valExpr, s.Span, placeRoot.Name)
+				fc.escape(valExpr, exprArenaDepth, placeRoot.ScopeDepth, placeRoot, func() { fc.reportAnchorEscape(valExpr, s.Span, placeRoot.Name) })
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
-				fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				fc.escape(valExpr, exprArenaDepth, 0, nil, func() {
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				})
 			}
 		}
 		if typeMayHoldArenaRef(targetTy) || exprArenaDepth > 0 {
@@ -3193,10 +3390,12 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				fc.lowerPinnedArenasTo(1)
 			}
 		}
+		fc.noteStored(fc.rootSymbolOfExpr(s.Target), exprArenaDepth, valExpr)
+		if _, whole := s.Target.(*ast.IdentExpr); whole {
+			fc.forgetClosure(rootSym, s.Target)
+		}
 		if rootSym != nil {
-			if _, isId := s.Target.(*ast.IdentExpr); isId && exprArenaDepth > rootSym.ArenaDepth {
-				rootSym.ArenaDepth = exprArenaDepth
-			}
+			rootSym.OutlivesCall = false
 		}
 	}
 
@@ -3208,7 +3407,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		} else if optTy != types.TypeInvalid {
 			fc.reportBadFallbackSubject(s.Value.GetSpan(), optTy)
 		}
-		fc.consumeValue(s.Value, optTy, false)
+		fc.storeValue(s.Value, optTy, false)
 		checkTargetArenaEscape(s.Value)
 		if rootSym != nil && s.Op == token.Assign {
 			if _, isId := s.Target.(*ast.IdentExpr); isId {
@@ -3233,7 +3432,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			})
 		}
 		fc.verifyAssignable(valTy, targetTy, s.Value, s.Value.GetSpan(), "assignment")
-		fc.consumeValue(s.Value, targetTy, false)
+		fc.storeValue(s.Value, targetTy, false)
 		checkTargetArenaEscape(s.Value)
 		if rootSym != nil {
 			if _, isId := s.Target.(*ast.IdentExpr); isId {
@@ -3277,10 +3476,12 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			if fi := fc.a.operatorMethod(targetTy, "add_assign", s.Span); fi != nil {
 				fc.checkUnalignedPackedFieldAddr(s.Target, "call `+=` operator on")
 				fc.a.infoFor(s.Target).OpMethod = fi
+				fc.checkOperatorKeep(fi, s.Target, s.Value)
 				fc.checkFuncConstAndComptimeAccess(fi, s.Span)
 			} else if fi := fc.a.operatorMethod(targetTy, "add", s.Span); fi != nil {
 				fc.checkUnalignedPackedFieldAddr(s.Target, "call `+=` operator on")
 				fc.a.infoFor(s.Target).OpMethod = fi
+				fc.checkOperatorKeep(fi, s.Target, s.Value)
 				fc.checkFuncConstAndComptimeAccess(fi, s.Span)
 			} else if !fc.a.typeParamHasBound(targetTy, fc.a.Prog.IfaceAddAssignable) && !fc.a.typeParamHasBound(targetTy, fc.a.Prog.IfaceAddable) {
 				fc.a.Rep.Errorf(s.Span, "operator `+=` is not defined on %s (implement `AddAssignable` or `Addable`)", targetTy.String())
@@ -3333,7 +3534,11 @@ func (fc *funcChecker) packedMemberInfo(e ast.Expr) (string, types.Type, bool) {
 			} else if bInf := fc.a.infoFor(v.Base); bInf != nil {
 				bTy = bInf.Type
 			}
-			uBase := types.UnwrapDistinct(bTy)
+			uBase := bTy
+			if opt, ok := uBase.(*types.Optional); ok {
+				uBase = opt.Elem
+			}
+			uBase = types.UnwrapDistinct(uBase)
 			baseIsPtrOrRef := false
 			if p, ok := uBase.(*types.Ptr); ok {
 				uBase = types.UnwrapDistinct(p.Elem)
@@ -3525,21 +3730,28 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 		if tupTy != nil && i < len(tupTy.Elems) && tTy != nil && tTy != types.TypeInvalid {
 			fc.verifyAssignable(tupTy.Elems[i], tTy, nil, tgt.GetSpan(), "assignment")
 		}
-		placeRoot := fc.rootSymbolOfExpr(tgt)
+		placeRoot := fc.storeRoot(tgt)
 		targetArenaDepth := fc.arenaDepthOfExpr(tgt)
-		elemDepth := exprArenaDepth
+		elemDepth, elem := exprArenaDepth, s.Value
 		if valTuple, isTL := s.Value.(*ast.TupleLit); isTL && s.FallbackUnwind == nil && i < len(valTuple.Elems) {
-			elemDepth = fc.arenaDepthOfExpr(valTuple.Elems[i])
+			elem = valTuple.Elems[i]
+			elemDepth = fc.arenaDepthOfExpr(elem)
 		}
 		if elemDepth > 0 && tTy != nil {
 			if fc.unsafeDepth > 0 {
 				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
-			} else if targetArenaDepth > 0 && targetArenaDepth < elemDepth {
-				fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+			} else if targetArenaDepth > 0 && targetArenaDepth < elemDepth && !fc.storesInOwnMemory(tgt) {
+				fc.escape(elem, elemDepth, targetArenaDepth, placeRoot, func() {
+					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < elemDepth {
-				fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", placeRoot.Name)
+				fc.escape(elem, elemDepth, placeRoot.ScopeDepth, placeRoot, func() {
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", placeRoot.Name)
+				})
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
-				fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				fc.escape(elem, elemDepth, 0, nil, func() {
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				})
 			}
 		}
 		if tTy != nil && (typeMayHoldArenaRef(tTy) || elemDepth > 0) {
@@ -3548,10 +3760,9 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 			} else {
 				fc.lowerPinnedArenasTo(1)
 			}
+			fc.noteStored(fc.rootSymbolOfExpr(tgt), elemDepth, elem)
 			if rSym != nil {
-				if _, isId := tgt.(*ast.IdentExpr); isId && elemDepth > rSym.ArenaDepth {
-					rSym.ArenaDepth = elemDepth
-				}
+				rSym.OutlivesCall = false
 			}
 		}
 		if rSym != nil {
@@ -3961,9 +4172,14 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 	}
 	inf := fc.a.infoFor(e)
 
+	if m := variantShorthandOf(e); m != nil && !fc.variantShorthandResolves(m, e, expected) {
+		inf.Type = types.TypeInvalid
+		return types.TypeInvalid
+	}
 	if en := types.AsResult(expected); en != nil {
-		if ty, ok := fc.checkBareResultMember(e, en); ok {
-			return ty
+		if fc.rejectBareResultMember(e, en) {
+			inf.Type = en
+			return en
 		}
 	}
 
@@ -4100,12 +4316,14 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 		if !sym.IsTopLevel && !sym.IsConstParam && sym.DeclFuncDepth < fc.funcDepth {
 			fc.recordLambdaCapture(sym, v.Span)
 		}
+		fc.noteReentry(sym, v.Span)
 		inf.Sym = sym
 		inf.Type = sym.Type
 		if sym.Type == nil {
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
+		fc.notePending(v, sym.Type)
 		return sym.Type
 
 	case *ast.UnaryExpr:
@@ -4175,6 +4393,9 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 
 	case *ast.WhileExpr:
 		return fc.checkWhileExpr(v, expected, needValue)
+
+	case *ast.LockExpr:
+		return fc.checkLockExpr(v, expected, needValue)
 
 	case *ast.MatchExpr:
 		return fc.checkMatchExpr(v, expected, needValue)
@@ -4280,7 +4501,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 					fc.a.Rep.ErrorWithHint(
 						u.Span,
 						fmt.Sprintf("cannot dereference non-pointer type %s", sub.String()),
-						"`ref[T]` dereferences automatically on `.field` and method calls; `*p` is only for raw `ptr[T]`",
+						fmt.Sprintf("`%s[T]` dereferences automatically on `.field` and method calls; `*p` is only for raw `ptr[T]`", sub.(*types.Ref).Name()),
 					)
 				} else {
 					fc.a.Rep.Errorf(u.Span, "cannot dereference non-pointer type %s", sub.String())
@@ -4539,6 +4760,7 @@ func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) t
 		// `+` on anything but a number calls its `add` method (`Addable`).
 		if fi := fc.a.operatorMethod(lty, "add", b.Span); fi != nil {
 			inf.OpMethod = fi
+			fc.checkOperatorKeep(fi, b.Left, b.Right)
 			fc.checkFuncConstAndComptimeAccess(fi, b.Span)
 		} else if !fc.a.typeParamHasBound(lty, fc.a.Prog.IfaceAddable) {
 			fc.a.Rep.Errorf(b.Span, "operator `+` is not defined on %s (implement `Addable`: `add: fn(self, other: Self) Self`)", lty.String())
@@ -4579,8 +4801,8 @@ func isAdaptableLiteral(e ast.Expr) bool {
 
 // checkOperandPairWithAdaptation allows `x + 1` where `x: u8` to adapt `1` to `u8` (and `1 + x` symmetrically)!
 func (fc *funcChecker) checkOperandPairWithAdaptation(left, right ast.Expr, expected types.Type) (types.Type, types.Type) {
-	lLit := isAdaptableLiteral(left)
-	rLit := isAdaptableLiteral(right)
+	lLit := isAdaptableLiteral(left) || variantShorthandOf(left) != nil
+	rLit := isAdaptableLiteral(right) || variantShorthandOf(right) != nil
 	if !lLit && rLit {
 		lty := fc.checkExprExpect(left, expected, true)
 		rty := fc.checkExprExpect(right, lty, true)
@@ -4592,7 +4814,10 @@ func (fc *funcChecker) checkOperandPairWithAdaptation(left, right ast.Expr, expe
 		return lty, rty
 	}
 	lty := fc.checkExprExpect(left, expected, true)
-	rty := fc.checkExprExpect(right, expected, true)
+	var rty types.Type
+	fc.withActiveBorrowSym(func() bool { return lty != nil && !lty.IsPlain() && fc.copiedIndexIn(left) == nil }, left, func() {
+		rty = fc.checkExprExpect(right, expected, true)
+	})
 	return lty, rty
 }
 
@@ -4717,6 +4942,10 @@ func (fc *funcChecker) maybeResolveIndexedMemberBase(m *ast.MemberExpr) ast.Expr
 func (fc *funcChecker) tryResolveEnumMemberTarget(m *ast.MemberExpr, expected types.Type) (*types.Enum, *GenericEnumTemplate, bool) {
 	if m.QuestDot || m.MemberHasOpt {
 		return nil, nil, false
+	}
+	if IsVariantShorthand(m) {
+		en := expectedEnum(expected)
+		return en, nil, en != nil
 	}
 	expTarget := expected
 	if opt, ok := expTarget.(*types.Optional); ok {
@@ -4972,6 +5201,7 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 						inf.Type = types.TypeInvalid
 						return types.TypeInvalid
 					}
+					fc.notePending(m, sym.Type)
 					return sym.Type
 				}
 				// If it's not a value/function symbol, check if it's an enum/type before reporting unknown module export.
@@ -5026,7 +5256,7 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		}
 		if v.Kind == types.VariantTuple {
 			fc.a.Rep.Errorf(m.Span, "variant `%s.%s` carries a payload of type %s; construct with `%s.%s(...)`",
-				en.String(), v.Name, v.Payload.String(), en.Name, v.Name)
+				en.String(), v.Name, v.Payload.String(), enumQualifier(m, en), v.Name)
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
@@ -5212,6 +5442,16 @@ func (fc *funcChecker) checkIndexExpr(idx *ast.IndexExpr) types.Type {
 	return res
 }
 
+// checkIndexOperand checks the index of `base[index]`. `xss[i][f()]` finds `xss[i]` first, so `f` must
+// not change `xss`; in `xs[f()]` the whole variable is only read afterwards.
+func (fc *funcChecker) checkIndexOperand(idx *ast.IndexExpr, want types.Type) (ty types.Type) {
+	_, whole := unwrapExprWrappers(idx.Base).(*ast.IdentExpr)
+	fc.withActiveBorrowSym(func() bool { return !whole }, idx.Base, func() {
+		ty = fc.checkExprExpect(idx.Index, want, true)
+	})
+	return ty
+}
+
 func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 	inf := fc.a.infoFor(idx)
 	fc.allowComptimeChain++
@@ -5232,13 +5472,13 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		if sl, isSl := unwrapExprWrappers(idx.Base).(*ast.SliceExpr); isSl {
 			fc.markViewIfApplicable(sl, baseTy)
 		}
-		kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+		kTy := fc.checkIndexOperand(idx, types.TypeInt)
 		fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "list index")
 		inf.Type = v.Elem
 		return v.Elem
 
 	case *types.StackArray:
-		kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+		kTy := fc.checkIndexOperand(idx, types.TypeInt)
 		fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "array index")
 		inf.Type = v.Elem
 		return v.Elem
@@ -5255,7 +5495,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 
 	case *types.Primitive:
 		if v.Kind == types.PrimString {
-			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+			kTy := fc.checkIndexOperand(idx, types.TypeInt)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "string byte index")
 			inf.Type = types.TypeU8
 			return types.TypeU8
@@ -5263,7 +5503,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 
 	case *types.Map:
 		if !fc.a.supportsCopy(v.Value) {
-			_ = fc.checkExprExpect(idx.Index, v.Key, true)
+			_ = fc.checkIndexOperand(idx, v.Key)
 			fc.a.Rep.ErrorWithHint(idx.Span,
 				fmt.Sprintf("map value type %s does not support `.copy()` for `m[k]` lookup", v.Value.String()),
 				"borrow the value in place with `m.with(k, f)` or `m.update(k, f)`")
@@ -5277,22 +5517,28 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		if fc.unsafeDepth == 0 {
 			fc.a.Rep.Errorf(idx.Span, "raw pointer indexing `p[i]` requires `unsafe`")
 		}
-		kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+		kTy := fc.checkIndexOperand(idx, types.TypeInt)
 		fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "pointer index")
 		inf.Type = v.Elem
 		return v.Elem
 
 	case *types.Struct:
 		if v.Lang == "list" && len(v.TypeArgs) == 1 {
-			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+			kTy := fc.checkIndexOperand(idx, types.TypeInt)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "list index")
 			inf.Type = v.TypeArgs[0]
 			return v.TypeArgs[0]
 		}
 		if v.Lang == "array" && len(v.TypeArgs) >= 1 {
-			kTy := fc.checkExprExpect(idx.Index, types.TypeInt, true)
+			kTy := fc.checkIndexOperand(idx, types.TypeInt)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "array index")
 			elem := v.TypeArgs[len(v.TypeArgs)-1]
+			inf.Type = elem
+			return elem
+		}
+		if elem, ok := types.MutViewElem(v); ok {
+			kTy := fc.checkIndexOperand(idx, types.TypeInt)
+			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "view index")
 			inf.Type = elem
 			return elem
 		}
@@ -5332,7 +5578,7 @@ func isBuiltinIndexBase(t types.Type) bool {
 	case *types.Primitive:
 		return v.Kind == types.PrimString
 	case *types.Struct:
-		return v.Lang == "list" || v.Lang == "array"
+		return v.Lang == "list" || v.Lang == "array" || v.Lang == "mut_view"
 	case *types.Distinct:
 		_, isTup := v.Base.(*types.Tuple)
 		return isTup
@@ -5427,14 +5673,16 @@ func (fc *funcChecker) checkIndexViaMustGet(idx *ast.IndexExpr, baseTy types.Typ
 func (fc *funcChecker) checkSliceExpr(sl *ast.SliceExpr) types.Type {
 	inf := fc.a.infoFor(sl)
 	baseTy := fc.checkExpr(sl.Base, true)
-	if sl.Low != nil {
-		loTy := fc.checkExprExpect(sl.Low, types.TypeInt, true)
-		fc.verifyAssignable(loTy, types.TypeInt, sl.Low, sl.Low.GetSpan(), "slice start")
-	}
-	if sl.High != nil {
-		hiTy := fc.checkExprExpect(sl.High, types.TypeInt, true)
-		fc.verifyAssignable(hiTy, types.TypeInt, sl.High, sl.High.GetSpan(), "slice end")
-	}
+	fc.withActiveBorrowSym(func() bool { return true }, sl.Base, func() {
+		if sl.Low != nil {
+			loTy := fc.checkExprExpect(sl.Low, types.TypeInt, true)
+			fc.verifyAssignable(loTy, types.TypeInt, sl.Low, sl.Low.GetSpan(), "slice start")
+		}
+		if sl.High != nil {
+			hiTy := fc.checkExprExpect(sl.High, types.TypeInt, true)
+			fc.verifyAssignable(hiTy, types.TypeInt, sl.High, sl.High.GetSpan(), "slice end")
+		}
+	})
 
 	if rf, ok := baseTy.(*types.Ref); ok {
 		baseTy = rf.Elem
@@ -5542,7 +5790,7 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 		for _, el := range v.Elems {
 			et := fc.checkExprExpect(el, arrTy.Elem, true)
 			fc.verifyAssignable(et, arrTy.Elem, el, el.GetSpan(), "stack array element")
-			fc.consumeValue(el, arrTy.Elem, false)
+			fc.storeValue(el, arrTy.Elem, false)
 		}
 		inf.Type = arrTy
 		return arrTy
@@ -5575,7 +5823,7 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 		elemTy = elemHint
 	} else {
 		elemTy = fc.checkExpr(v.Elems[0], true)
-		fc.consumeValue(v.Elems[0], elemTy, false)
+		fc.storeValue(v.Elems[0], elemTy, false)
 	}
 
 	for idx, el := range v.Elems {
@@ -5584,7 +5832,7 @@ func (fc *funcChecker) checkVecOrArrayLit(v *ast.VecLit, expected types.Type) ty
 		}
 		et := fc.checkExprExpect(el, elemTy, true)
 		fc.verifyAssignable(et, elemTy, el, el.GetSpan(), "list element")
-		fc.consumeValue(el, elemTy, false)
+		fc.storeValue(el, elemTy, false)
 	}
 	res := &types.Vector{Elem: elemTy}
 	fc.requireListMethod(res, "reserve", v.Span)
@@ -5619,7 +5867,7 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 		if !fc.a.supportsCopy(elemTy) {
 			fc.a.Rep.Errorf(r.Elems[0].GetSpan(), "repeated element in `[%d: value]` must support `.copy()`", sz)
 		} else {
-			fc.consumeValue(r.Elems[0], elemTy, false)
+			fc.storeValue(r.Elems[0], elemTy, false)
 		}
 		res := &types.StackArray{Size: sz, Elem: elemTy}
 		inf.Type = res
@@ -5634,7 +5882,7 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 			fc.verifyAssignable(valTy, elemHint, r.Elems[0], r.Elems[0].GetSpan(), "stack array element")
 			elemTy = elemHint
 		}
-		fc.consumeValue(r.Elems[0], elemTy, false)
+		fc.storeValue(r.Elems[0], elemTy, false)
 		res := &types.StackArray{Size: 1, Elem: elemTy}
 		inf.Type = res
 		return res
@@ -5649,7 +5897,7 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 		elemTy = elemHint
 	} else {
 		elemTy = fc.checkExpr(r.Elems[0], true)
-		fc.consumeValue(r.Elems[0], elemTy, false)
+		fc.storeValue(r.Elems[0], elemTy, false)
 	}
 	for i, el := range r.Elems {
 		if i == 0 && elemHint == nil {
@@ -5657,7 +5905,7 @@ func (fc *funcChecker) checkArrayLit(r *ast.ArrayLit, expected types.Type) types
 		}
 		et := fc.checkExprExpect(el, elemTy, true)
 		fc.verifyAssignable(et, elemTy, el, el.GetSpan(), "stack array element")
-		fc.consumeValue(el, elemTy, false)
+		fc.storeValue(el, elemTy, false)
 	}
 	res := &types.StackArray{Size: sz, Elem: elemTy}
 	inf.Type = res
@@ -5674,7 +5922,7 @@ func (fc *funcChecker) checkSetLit(s *ast.SetLit, expected types.Type) types.Typ
 	for i, el := range s.Elems {
 		if i == 0 && elemHint == nil {
 			elemTy = fc.checkExpr(el, true)
-			fc.consumeValue(el, elemTy, false)
+			fc.storeValue(el, elemTy, false)
 			continue
 		}
 		if i == 0 {
@@ -5682,7 +5930,7 @@ func (fc *funcChecker) checkSetLit(s *ast.SetLit, expected types.Type) types.Typ
 		}
 		et := fc.checkExprExpect(el, elemTy, true)
 		fc.verifyAssignable(et, elemTy, el, el.GetSpan(), "set element")
-		fc.consumeValue(el, elemTy, false)
+		fc.storeValue(el, elemTy, false)
 	}
 	if elemTy != nil && elemTy != types.TypeInvalid {
 		isH := (fc.a.Prog.IfaceHashable != nil && fc.a.ImplementsInterface(elemTy, fc.a.Prog.IfaceHashable)) || types.IsHashable(elemTy)
@@ -5715,8 +5963,8 @@ func (fc *funcChecker) checkMapLit(m *ast.MapLit, expected types.Type) types.Typ
 		if i == 0 && kHint == nil {
 			kTy = fc.checkExpr(ent.Key, true)
 			vTy = fc.checkExpr(ent.Value, true)
-			fc.consumeValue(ent.Key, kTy, false)
-			fc.consumeValue(ent.Value, vTy, false)
+			fc.storeValue(ent.Key, kTy, false)
+			fc.storeValue(ent.Value, vTy, false)
 			continue
 		}
 		if i == 0 {
@@ -5727,8 +5975,8 @@ func (fc *funcChecker) checkMapLit(m *ast.MapLit, expected types.Type) types.Typ
 		vt := fc.checkExprExpect(ent.Value, vTy, true)
 		fc.verifyAssignable(kt, kTy, ent.Key, ent.Key.GetSpan(), "map key")
 		fc.verifyAssignable(vt, vTy, ent.Value, ent.Value.GetSpan(), "map value")
-		fc.consumeValue(ent.Key, kTy, false)
-		fc.consumeValue(ent.Value, vTy, false)
+		fc.storeValue(ent.Key, kTy, false)
+		fc.storeValue(ent.Value, vTy, false)
 	}
 	if kTy != nil && kTy != types.TypeInvalid {
 		isH := (fc.a.Prog.IfaceHashable != nil && fc.a.ImplementsInterface(kTy, fc.a.Prog.IfaceHashable)) || types.IsHashable(kTy)
@@ -5801,7 +6049,7 @@ func (fc *funcChecker) checkTupleLit(v *ast.TupleLit, expected types.Type) types
 			fc.verifyAssignable(t, expElem, el, el.GetSpan(), fmt.Sprintf("tuple element %d", i))
 			targetElem = expElem
 		}
-		fc.consumeValue(el, targetElem, false)
+		fc.storeValue(el, targetElem, false)
 		elemTypes = append(elemTypes, targetElem)
 	}
 	tupTy := &types.Tuple{Elems: elemTypes}
@@ -5920,7 +6168,7 @@ func (fc *funcChecker) checkStructLit(sl *ast.StructLit, expected types.Type) ty
 		}
 		got := fc.checkExprExpect(fi.Value, sf.Type, true)
 		fc.verifyAssignable(got, sf.Type, fi.Value, fi.Value.GetSpan(), fmt.Sprintf("field %q of %s", fi.Name, st.String()))
-		fc.consumeValue(fi.Value, sf.Type, false)
+		fc.storeValue(fi.Value, sf.Type, false)
 	}
 
 	// Verify all required fields (those without default values and not `?T`) were provided!
@@ -5940,9 +6188,17 @@ func (fc *funcChecker) checkStructLit(sl *ast.StructLit, expected types.Type) ty
 }
 
 func (fc *funcChecker) inferGenericStructLit(genSt *GenericStructTemplate, sl *ast.StructLit) *types.Struct {
+	tpNames := make(map[string]bool)
+	for _, tp := range genSt.Decl.TypeParams {
+		tpNames[tp.Name] = true
+	}
+	concreteField := make(map[string]bool)
+	for _, df := range genSt.Decl.Fields {
+		concreteField[df.Name] = hasNoTypeParams(df.Type, tpNames)
+	}
 	fieldTypes := make(map[string]types.Type)
 	for _, fi := range sl.Fields {
-		if _, isNone := fi.Value.(*ast.NoneLit); isNone {
+		if needsExpectedType(fi.Value) || concreteField[fi.Name] {
 			continue
 		}
 		savedMoves := fc.cloneMoves()
@@ -5950,10 +6206,6 @@ func (fc *funcChecker) inferGenericStructLit(genSt *GenericStructTemplate, sl *a
 		fc.moves = savedMoves
 	}
 	inferred := make(map[string]types.Type)
-	tpNames := make(map[string]bool)
-	for _, tp := range genSt.Decl.TypeParams {
-		tpNames[tp.Name] = true
-	}
 	for _, df := range genSt.Decl.Fields {
 		if got, ok := fieldTypes[df.Name]; ok && got != types.TypeInvalid {
 			matchTypeExprForInference(df.Type, got, tpNames, inferred)
@@ -6030,8 +6282,8 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 				matchTypeExprForInference(p.TypeArgs[0], pt.Elem, tpNames, out)
 			}
 		}
-		if p.Name == "ref" && len(p.TypeArgs) == 1 {
-			if rf, ok := concrete.(*types.Ref); ok {
+		if (p.Name == "ref" || p.Name == "view") && len(p.TypeArgs) == 1 {
+			if rf, ok := concrete.(*types.Ref); ok && rf.Name() == p.Name {
 				matchTypeExprForInference(p.TypeArgs[0], rf.Elem, tpNames, out)
 			}
 		}
@@ -6133,6 +6385,8 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 				matchTypeExprForInference(p.Ret, fn.Ret, tpNames, out)
 			}
 		}
+	case *ast.PropType:
+		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
 	case *ast.MutBorrowType:
 		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
 	case *ast.OwnType:
@@ -6145,12 +6399,18 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 }
 
 func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.Type {
+	ty := fc.checkRepeated(fl, "closure", func() types.Type { return fc.checkFuncLitOnce(fl, expected) })
+	fc.notePending(fl, ty)
+	return ty
+}
+
+func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) types.Type {
 	inf := fc.a.infoFor(fl)
 	var ps []types.FuncParam
 	for _, p := range fl.Params {
 		pm, pt := fc.a.resolveParamType(fc.mod, p.Type, fc.subst, false)
 		fc.a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "lambda parameter")
-		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
+		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type, fc.subst))
 	}
 	var expRet types.Type
 	inferRet := false
@@ -6172,16 +6432,29 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 		scoped:    fl.Closure && fc.scopedLits[fl],
 		mutSyms:   make(map[*Symbol]bool),
 		ownSyms:   make(map[*Symbol]bool),
+
+		ownChanged: make(map[*Symbol]bool),
+		unpinned:   make(map[*Symbol]bool),
+	}
+	for _, fp := range ps {
+		lf.reenter = lf.reenter || lf.scoped && paramMayLeadBack(fp)
 	}
 	fc.lambdaStack = append(fc.lambdaStack, lf)
-	prevMarked := fc.placeMarked
-	fc.placeMarked = false
+	prevMarked, prevPinUse := fc.placeMarked, fc.pinUse
+	fc.placeMarked, fc.pinUse = false, false
 
 	prevHasArena := fc.scopedReturnOK
 	fc.scopedReturnOK = sigAllowsScopedReturn(sig, false)
-	lamOuterDepth := fc.curDepth()
+	fc.pushScope()
+	lf.paramDepth = fc.curDepth()
+	fc.pushScope()
+	lamOuterDepth := lf.paramDepth
+	if fc.scopedReturnOK {
+		lamOuterDepth++
+	}
 	fc.pushScope()
 	var paramSyms []*Symbol
+	prevBorrowing := fc.borrowingParam
 	for idx, fp := range ps {
 		bkind := BindReadBorrow
 		isBind := true
@@ -6202,9 +6475,12 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 			sym.ScopeDepth = 0
 		}
 		fc.declarePinParam(sym, fp, false)
+		fc.noteParam(sym, fp)
+		sym.IsCallerClosure = closureType(fp.Type) != nil
 		paramSyms = append(paramSyms, sym)
 		fc.moves[sym] = MoveAlive
 	}
+	lf.tetherParams(paramSyms, ps)
 
 	lamTargetID := fc.a.allocTargetID()
 	lamTarget := &cfTarget{
@@ -6223,17 +6499,20 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 		fc.a.checkCSignature(sig, fl.Span)
 	}
 	if ret != nil && ret != types.TypeInvalid && types.ContainsArenaRef(ret) && !fc.scopedReturnOK && (!fl.Closure || !prevHasArena) {
-		if fc.a.infoFor(fl.Body).Type != types.TypeNever && fc.arenaDepthOfExpr(fl.Body) == 0 {
+		if fc.a.infoFor(fl.Body).Type != types.TypeNever && fc.ownDepth(fl.Body) == 0 {
 			fc.a.Rep.Errorf(fl.Body.GetSpan(), "lambda cannot return %s containing `ref[T]` unless its result is `scoped` and it takes a `pin` parameter", ret.String())
 		}
 	}
 
 	fc.cfStack = fc.cfStack[:len(fc.cfStack)-1]
 	fc.popScope()
-	fc.scopedReturnOK = prevHasArena
+	fc.popScope()
+	fc.popScope()
+	fc.scopedReturnOK, fc.borrowingParam = prevHasArena, prevBorrowing
 	fc.lambdaStack = fc.lambdaStack[:len(fc.lambdaStack)-1]
-	fc.placeMarked = prevMarked
+	fc.placeMarked, fc.pinUse = prevMarked, prevPinUse
 	fc.funcDepth--
+	fc.reportReentries(lf)
 
 	// Apply Closure-as-Anonymous-Struct capture rules (Spec §3.12 / §7.7 / Decision A6):
 	// Plain captures copy; Resource captures MOVE out of enclosing scope!
@@ -6247,7 +6526,7 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 		if lf.scoped && lf.ownSyms[c.OuterSym] && lf.mutSyms[c.OuterSym] {
 			fc.a.Rep.ErrorWithHint(fl.Span,
 				fmt.Sprintf("this closure both takes %q (`own`) and changes it (`&`)", c.Name),
-				"a closure can't change a variable it owns; take it with `own` or change the caller's with `&`, not both")
+				fmt.Sprintf("use `own` everywhere to change the closure's own copy (`(own %s)...`), or `&` everywhere to change the caller's", c.Name))
 		}
 		if lf.scoped && !lf.ownSyms[c.OuterSym] && (lf.mutSyms[c.OuterSym] || !c.Type.IsPlain()) {
 			// Scoped closures borrow what they don't take with `own` (§7.7): `&`-marked mutably, the rest shared.
@@ -6255,7 +6534,9 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 			caps = append(caps, *c)
 			continue
 		}
+		c.Mut = lf.ownChanged[c.OuterSym]
 		if !c.Type.IsPlain() {
+			fc.noteLoopUse(loopUse{sym: c.OuterSym, span: fl.Span, action: "capture and move", lends: lendsAny, pins: true})
 			if c.OuterSym.BindKind == BindMutBorrow {
 				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture mutable borrow `%s` (closures cannot hold borrowed references)", c.Name)
 			} else if c.OuterSym.BindKind != BindOwned {
@@ -6279,6 +6560,9 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 			} else {
 				fc.moves[c.OuterSym] = MoveMoved
 				c.Moved = true
+				if (c.OuterSym.IsScopedParam || c.OuterSym.HoldsScoped) && sendsOnce(c.OuterSym.Type) {
+					fc.scopedMoves = append(fc.scopedMoves, fl.Span)
+				}
 			}
 		}
 		caps = append(caps, *c)
@@ -6299,6 +6583,12 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 		}
 	}
 
+	// A closure literal has the properties its context asks for, if its captures allow them.
+	if exp := expectedClosure(expected); fl.Closure && exp != nil && exp.Props != 0 {
+		fc.checkClosureProps(fl, caps, exp.Props)
+		sig.Props = exp.Props
+	}
+
 	li := &LambdaInfo{
 		ID:           id,
 		CName:        fmt.Sprintf("ll_lambda_%d", id),
@@ -6310,6 +6600,7 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 		FuncTargetID: lamTargetID,
 		BodyMaps:     fc.a.curBM,
 		ComptimeOnly: fc.inComptimeOnlyContext(),
+		Keeps:        lf.keeps,
 	}
 	if prev := inf.Lambda; prev != nil {
 		for i := len(fc.a.Prog.Lambdas) - 1; i >= 0; i-- {
@@ -6327,6 +6618,15 @@ func (fc *funcChecker) checkFuncLit(fl *ast.FuncLit, expected types.Type) types.
 	return sig
 }
 
+// expectedClosure returns the closure type a literal is expected to have, looking inside `?T`.
+func expectedClosure(expected types.Type) *types.Func {
+	if opt, ok := expected.(*types.Optional); ok {
+		expected = opt.Elem
+	}
+	f, _ := expected.(*types.Func)
+	return f
+}
+
 // checkScopedBorrowCapture turns a scoped closure's capture into a borrow of the outer variable (§7.7):
 // it holds a pointer, mutable for `&name` entries. The variable must not be lent, pinned or moved.
 func (fc *funcChecker) checkScopedBorrowCapture(c *Capture, mut bool, span diag.Span) {
@@ -6338,6 +6638,7 @@ func (fc *funcChecker) checkScopedBorrowCapture(c *Capture, mut bool, span diag.
 	if !mut {
 		return
 	}
+	fc.noteLoopUse(loopUse{sym: sym, span: span, action: "capture with `&`", lends: lendsAny, pins: true})
 	switch {
 	case sym.BindKind == BindReadBorrow || (sym.BindKind == BindOwned && sym.IsBind):
 		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot capture %q with `&`: it is not mutable", sym.Name),
@@ -6367,6 +6668,7 @@ func (fc *funcChecker) markMutCapture(sym *Symbol) string {
 	for _, lf := range fc.lambdaStack {
 		if sym.DeclFuncDepth < lf.funcDepth {
 			lf.mutSyms[sym] = true
+			lf.unpinned[sym] = lf.unpinned[sym] || !fc.pinUse
 		}
 	}
 	return ""
@@ -6441,10 +6743,10 @@ func (fc *funcChecker) checkMemberMark(mem *ast.MemberExpr, recvMode types.Param
 	}
 }
 
-// capturedByScopedLambda reports whether sym is captured by a scoped closure being checked.
-func (fc *funcChecker) capturedByScopedLambda(sym *Symbol) bool {
+// capturedByLambda reports whether sym is captured by a closure being checked.
+func (fc *funcChecker) capturedByLambda(sym *Symbol) bool {
 	for _, lf := range fc.lambdaStack {
-		if lf.scoped && sym.DeclFuncDepth < lf.funcDepth {
+		if sym.DeclFuncDepth < lf.funcDepth {
 			return true
 		}
 	}
@@ -6531,6 +6833,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 
 	// Check condition & set up optional unwrap scope if `if (user?)` / `if (expr as x)`
 	var lockedOrigin *Symbol
+	var lockedPlace ast.Expr // the place a `&` unwrap borrows; nil for the whole variable
 	var unwrapSym *Symbol
 	switch ie.CondKind {
 	case ast.IfCondBool:
@@ -6553,6 +6856,19 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 			fc.a.Rep.Errorf(ie.Span, "undeclared optional variable %q in `if`", ie.OptVar)
 		} else {
 			fc.checkSymReadable(orig, ie.Span)
+			fc.noteReentry(orig, ie.Span)
+			if !orig.IsTopLevel && !orig.IsConstParam && orig.DeclFuncDepth < fc.funcDepth {
+				fc.recordLambdaCapture(orig, ie.Span)
+				if ie.MutUnwrap {
+					// `&s?` is the mark that lets a scoped closure change its capture (§7.7).
+					prev := fc.placeMarked
+					fc.placeMarked = true
+					if reason := fc.markMutCapture(orig); reason != "" {
+						fc.a.Rep.Errorf(ie.Span, "cannot mutably unwrap %s", reason)
+					}
+					fc.placeMarked = prev
+				}
+			}
 			optTy, ok := orig.Type.(*types.Optional)
 			if !ok {
 				fc.a.Rep.Errorf(ie.Span, "variable %q has non-optional type %s", ie.OptVar, orig.Type.String())
@@ -6577,6 +6893,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 					BindKind:      bkind,
 					ScopeDepth:    fc.curDepth() + 1,
 					ArenaDepth:    orig.ArenaDepth,
+					OuterDepth:    orig.OuterDepth,
 					DeclFuncDepth: fc.funcDepth,
 					Span:          ie.Span,
 				}
@@ -6629,10 +6946,11 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		} else {
 			if ie.MutUnwrap {
 				if asVariantRecv != nil {
-					lockedOrigin = fc.checkMarkedPlace(asVariantRecv, "mutably unwrap")
+					lockedPlace = asVariantRecv
 				} else {
-					lockedOrigin = fc.checkMarkedPlace(ie.Cond, "mutably unwrap")
+					lockedPlace = ie.Cond
 				}
+				lockedOrigin = fc.checkMarkedPlace(lockedPlace, "mutably unwrap")
 			} else {
 				lockedOrigin = fc.rootSymbolOfExpr(ie.Cond)
 			}
@@ -6668,10 +6986,10 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				IsBind:        isBind,
 				BindKind:      bkind,
 				ScopeDepth:    fc.curDepth() + 1,
-				ArenaDepth:    fc.arenaDepthOfExpr(ie.Cond),
 				DeclFuncDepth: fc.funcDepth,
 				Span:          ie.Span,
 			}
+			fc.setTether(unwrapSym, fc.arenaDepthOfExpr(ie.Cond), ie.Cond)
 			fc.a.curBM.IfUnwrapSyms[ie] = unwrapSym
 		}
 	}
@@ -6699,6 +7017,14 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	if lockedOrigin != nil {
 		fc.activeBorrows[lockedOrigin]++
+		if ie.MutUnwrap && unwrapSym != nil {
+			if lockedPlace == nil {
+				fc.addLend(lockedOrigin, lendState{depth: fc.curDepth(), exclusive: true, binding: unwrapSym.Name})
+				fc.setOrigins(lockedOrigin)
+			} else {
+				fc.lendToBinding(lockedOrigin, lockedPlace, unwrapSym.Name)
+			}
+		}
 	}
 
 	var thenTy types.Type
@@ -7177,7 +7503,9 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 		colTy := fc.checkExpr(h.condOrIter, true)
 		lockedCol = fc.rootSymbolOfExpr(h.condOrIter)
 		if (h.var1Mut || h.var2Mut) && colTy != types.TypeInvalid {
-			_ = fc.checkMarkedPlace(h.condOrIter, "mutably iterate over")
+			if !fc.rejectView(h.condOrIter, "mutably iterate over") {
+				_ = fc.checkMarkedPlace(h.condOrIter, "mutably iterate over")
+			}
 			// Lowering promotes a copy-on-write (.rodata / view) list before handing out
 			// element pointers, which calls the list's `_data_mut`.
 			iterTy := colTy
@@ -7195,10 +7523,10 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 		sym1, sym2 = fc.resolveIterVars(h, colTy, id)
 		colAd := fc.arenaDepthOfExpr(h.condOrIter)
 		if sym1 != nil {
-			sym1.ArenaDepth = colAd
+			fc.setTether(sym1, colAd, h.condOrIter)
 		}
 		if sym2 != nil {
-			sym2.ArenaDepth = colAd
+			fc.setTether(sym2, colAd, h.condOrIter)
 		}
 	}
 	return
@@ -7304,6 +7632,12 @@ func (fc *funcChecker) resolveIterVars(h loopHeaderInfo, colTy types.Type, id in
 			}
 			return mkSym(h.var1, h.var1IsOpt, types.TypeInt, false), mkSym(h.var2, h.var2IsOpt, elem, h.var2Mut)
 		}
+		if elem, ok := types.MutViewElem(c); ok {
+			if h.var2 == "" {
+				return mkSym(h.var1, h.var1IsOpt, elem, h.var1Mut), nil
+			}
+			return mkSym(h.var1, h.var1IsOpt, types.TypeInt, false), mkSym(h.var2, h.var2IsOpt, elem, h.var2Mut)
+		}
 		if c.Lang == "array" && len(c.TypeArgs) >= 1 {
 			elem := c.TypeArgs[len(c.TypeArgs)-1]
 			if h.var2 == "" {
@@ -7323,6 +7657,10 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	if fe.IsComptime {
 		return fc.checkComptimeForExpr(fe, expected, needValue)
 	}
+	return fc.checkRepeated(fe, "loop", func() types.Type { return fc.checkForExprOnce(fe, expected, needValue) })
+}
+
+func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, needValue bool) types.Type {
 	inf := fc.a.infoFor(fe)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -7344,7 +7682,10 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		span:       fe.Span,
 	}
 
+	loop := fc.openLoop()
+	defer fc.closeLoop(loop)
 	sym1, sym2, lockedCol, isInfiniteTrue := fc.checkLoopHeader(h, id)
+	loop.headerDone(h)
 	fc.a.curBM.ForSymbols[fe] = [2]*Symbol{sym1, sym2}
 
 	var evalTy types.Type
@@ -7381,6 +7722,7 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		}
 		if lockedCol != nil {
 			fc.activeBorrows[lockedCol]++
+			fc.lendToLoopVar(h, lockedCol)
 		}
 
 		bodyTy := fc.checkVoidOrDiscardedBody(fe.Body)
@@ -7390,7 +7732,8 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		}
 		fc.popScope()
 
-		fc.checkLoopIterationMoves(preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+		fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+		fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
 		postBodyMoves := fc.cloneMoves()
 
 		var liveMaps []map[*Symbol]MoveState
@@ -7476,6 +7819,7 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	}
 	if lockedCol != nil {
 		fc.activeBorrows[lockedCol]++
+		fc.lendToLoopVar(h, lockedCol)
 	}
 
 	var bodyTy types.Type
@@ -7493,7 +7837,7 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 		if consumeTy == nil {
 			consumeTy = bodyTy
 		}
-		fc.consumeValue(fe.Body, consumeTy, false)
+		fc.storeValue(fe.Body, consumeTy, false)
 		bodyAd := fc.arenaDepthOfExpr(fe.Body)
 		if bodyAd > outerDepth {
 			fc.a.Rep.Errorf(fe.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `for` loop scope")
@@ -7503,7 +7847,8 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	}
 	fc.popScope()
 
-	fc.checkLoopIterationMoves(preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+	fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
+	fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
 	postBodyMoves := fc.cloneMoves()
 
 	mergeForMoves := func(hasElse bool, elseTy types.Type, elseMoves map[*Symbol]MoveState) {
@@ -7653,8 +7998,14 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	return targetColTy
 }
 
-func (fc *funcChecker) checkLoopIterationMoves(preLoopMoves map[*Symbol]MoveState, loopScopeDepth int, bodyDiverged bool, continueMoves []map[*Symbol]MoveState, span diag.Span) {
-	for sym, preState := range preLoopMoves {
+// checkLoopIterationMoves rejects variables that are moved when the loop's next iteration starts.
+// preLoopMoves is the state after the header.
+func (fc *funcChecker) checkLoopIterationMoves(loop *loopFrame, preLoopMoves map[*Symbol]MoveState, loopScopeDepth int, bodyDiverged bool, continueMoves []map[*Symbol]MoveState, span diag.Span) {
+	start := preLoopMoves
+	if loop.moves != nil {
+		start = loop.moves // the next iteration runs the condition again
+	}
+	for sym, preState := range start {
 		if sym.ScopeDepth >= loopScopeDepth || preState != MoveAlive {
 			continue
 		}
@@ -7668,9 +8019,13 @@ func (fc *funcChecker) checkLoopIterationMoves(preLoopMoves map[*Symbol]MoveStat
 			}
 		}
 		if moved {
+			where := "inside a loop body"
+			if preLoopMoves[sym] != MoveAlive {
+				where = "in a loop condition"
+			}
 			fc.a.Rep.ErrorWithHint(
 				span,
-				fmt.Sprintf("variable %q is moved inside a loop body without being reassigned before the next iteration", sym.Name),
+				fmt.Sprintf("variable %q is moved %s without being reassigned before the next iteration", sym.Name, where),
 				"reassign the variable on every path of the loop or `.copy()` it instead of moving",
 			)
 		}
@@ -7748,6 +8103,8 @@ func exprHasComptimeFeatures(e ast.Expr) bool {
 		return v.IsComptime || exprHasComptimeFeatures(v.Cond) || exprHasComptimeFeatures(v.Then) || exprHasComptimeFeatures(v.Else)
 	case *ast.ForExpr:
 		return v.IsComptime || exprHasComptimeFeatures(v.CondOrIter) || exprHasComptimeFeatures(v.RangeEnd) || exprHasComptimeFeatures(v.Body) || exprHasComptimeFeatures(v.Else)
+	case *ast.LockExpr:
+		return exprHasComptimeFeatures(v.Subject) || exprHasComptimeFeatures(v.When) || exprHasComptimeFeatures(v.Timeout) || exprHasComptimeFeatures(v.Body)
 	case *ast.WhileExpr:
 		return exprHasComptimeFeatures(v.CondOrIter) || exprHasComptimeFeatures(v.Body) || exprHasComptimeFeatures(v.Else)
 	case *ast.MatchExpr:
@@ -8154,7 +8511,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 					tgt.collectColType = targetColTy
 				}
 				fc.verifyAssignable(bty, expectedItemTy, iterBody, iterBody.GetSpan(), "`comptime for` iteration item")
-				fc.consumeValue(iterBody, expectedItemTy, false)
+				fc.storeValue(iterBody, expectedItemTy, false)
 				bodyAd := fc.arenaDepthOfExpr(iterBody)
 				if bodyAd > outerDepth {
 					fc.a.Rep.Errorf(iterBody.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime for` loop scope")
@@ -8315,7 +8672,11 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 	return targetColTy
 }
 
-func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, needValue bool) (ckRes types.Type) {
+func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, needValue bool) types.Type {
+	return fc.checkRepeated(we, "loop", func() types.Type { return fc.checkWhileExprOnce(we, expected, needValue) })
+}
+
+func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(we)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -8337,7 +8698,10 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 		span:       we.Span,
 	}
 
+	loop := fc.openLoop()
+	defer fc.closeLoop(loop)
 	sym1, sym2, lockedCol, isInfiniteTrue := fc.checkLoopHeader(h, id)
+	loop.headerDone(h)
 	fc.a.curBM.WhileSymbols[we] = [2]*Symbol{sym1, sym2}
 
 	var evalTy types.Type
@@ -8413,6 +8777,7 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 	}
 	if lockedCol != nil {
 		fc.activeBorrows[lockedCol]++
+		fc.lendToLoopVar(h, lockedCol)
 	}
 
 	var bodyTy types.Type
@@ -8438,7 +8803,7 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 		if consumeTy == nil {
 			consumeTy = bodyTy
 		}
-		fc.consumeValue(we.Body, consumeTy, false)
+		fc.storeValue(we.Body, consumeTy, false)
 		bodyAd := fc.arenaDepthOfExpr(we.Body)
 		if bodyAd > outerDepth {
 			fc.a.Rep.Errorf(we.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `while` loop scope")
@@ -8448,7 +8813,8 @@ func (fc *funcChecker) checkWhileExpr(we *ast.WhileExpr, expected types.Type, ne
 	}
 	fc.popScope()
 
-	fc.checkLoopIterationMoves(preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, we.Span)
+	fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, we.Span)
+	fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
 	postBodyMoves := fc.cloneMoves()
 
 	if !wantValue {
@@ -8611,6 +8977,8 @@ func isDefiniteStmtBody(e ast.Expr) bool {
 		return v.Else == nil && isDefiniteStmtBody(v.Body)
 	case *ast.WhileExpr:
 		return v.Else == nil && isDefiniteStmtBody(v.Body)
+	case *ast.LockExpr:
+		return isDefiniteStmtBody(v.Body)
 	case *ast.BlockExpr:
 		return v.Tail == nil || isDefiniteStmtBody(v.Tail)
 	case *ast.UnsafeExpr:
@@ -8630,6 +8998,8 @@ func isSearchStmtBody(e ast.Expr) bool {
 		return v.Else == nil
 	case *ast.WhileExpr:
 		return v.Else == nil
+	case *ast.LockExpr:
+		return v.Timeout != nil || isSearchStmtBody(v.Body)
 	case *ast.BlockExpr:
 		return v.Tail == nil || isSearchStmtBody(v.Tail)
 	case *ast.UnsafeExpr:
@@ -8749,6 +9119,10 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 
 		hasBindings := false
 		var activeRoots []*Symbol
+		var mutBinds []struct {
+			root  *Symbol
+			place ast.Expr
+		}
 		rootMutCount := make(map[*Symbol]int)
 		rootOwnCount := make(map[*Symbol]int)
 		rootReadCount := make(map[*Symbol]int)
@@ -8778,19 +9152,22 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					if numScrut == 1 {
 						covMap = coveredVariants1
 					}
+					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
 					pHasBind, pHasMut, pHasOwnRes := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
 					}
 					if pHasMut {
 						inf.MatchMutScrut = true
-						if !isRefScrut[i] {
+						if fc.rejectView(me.Scrutinees[i], "mutably destructure") {
+							// reported
+						} else if !isRefScrut[i] {
 							_ = fc.checkMarkedPlace(me.Scrutinees[i], "mutably destructure")
 						}
 					}
 					if pHasOwnRes {
 						if isRefScrut[i] {
-							fc.a.Rep.Errorf(arm.Span, "cannot move `own` resource payload out of arena reference `ref[%s]`", scrutTys[i].String())
+							fc.a.Rep.Errorf(arm.Span, "cannot move `own` resource payload out of %s", fc.a.infoFor(me.Scrutinees[i]).Type)
 						} else if enumScrut[i] != nil && enumScrut[i].HasCustomDrop {
 							fc.a.Rep.Errorf(arm.Span, "cannot move `own` payload out of enum %s because it implements custom `Drop`", enumScrut[i].String())
 						} else if !isExplicitOwnScrut[i] {
@@ -8801,6 +9178,10 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					if r != nil {
 						if pHasMut {
 							rootMutCount[r]++
+							mutBinds = append(mutBinds, struct {
+								root  *Symbol
+								place ast.Expr
+							}{r, me.Scrutinees[i]})
 						}
 						if pHasOwnRes {
 							rootOwnCount[r]++
@@ -8848,6 +9229,9 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 
 		for _, r := range activeRoots {
 			fc.activeBorrows[r]++
+		}
+		for _, b := range mutBinds {
+			fc.lendToBinding(b.root, b.place, fc.mutBindingName())
 		}
 
 		var aty types.Type
@@ -9181,6 +9565,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 					if numScrut == 1 {
 						covMap = coveredVariants1
 					}
+					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
 					pHasBind, pHasMut, _ := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9520,7 +9905,7 @@ func (fc *funcChecker) declareVariantPatternBinding(b ast.VariantPatternBinding,
 		isBind = true
 	}
 	sym = fc.declareLocal(b.BindName, fty, isBind, bkind, b.Span)
-	sym.ArenaDepth = scrutArenaDepth
+	sym.ArenaDepth, sym.OuterDepth = scrutArenaDepth, fc.scrutOuter
 	return sym, hasBind, hasMut, hasOwnRes
 }
 
@@ -10364,104 +10749,6 @@ func guardUnwrapElem(ty types.Type) (types.Type, bool) {
 	return nil, false
 }
 
-// checkBareResultMember resolves a bare member name of the expected result type `en`:
-// `value(x)`, `err(e)`, `missing(key)` construct payload members and `forbidden` a unit failure,
-// wherever a result is expected (return position, `func <-`, annotated `let`, arguments). This is
-// the construction counterpart of a result chain's bare failure patterns. Names that resolve to a
-// variable or function in scope are not treated as members unless they are called while also
-// naming a member, which is reported as ambiguous.
-func (fc *funcChecker) checkBareResultMember(e ast.Expr, en *types.Enum) (types.Type, bool) {
-	inf := fc.a.infoFor(e)
-	switch v := e.(type) {
-	case *ast.CallExpr:
-		id, ok := v.Callee.(*ast.IdentExpr)
-		if !ok || id.IsOpt || len(v.TypeArgs) > 0 {
-			return nil, false
-		}
-		vr, ok := en.VariantByName(id.Name)
-		if !ok {
-			return nil, false
-		}
-		samePkg := fc.a.SamePackageDir(fc.mod, en.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(en))
-		if !samePkg && !IsExported(vr.Name) {
-			if fc.lookupVar(id.Name) != nil {
-				return nil, false
-			}
-			fc.a.Rep.Errorf(v.Span, "cannot access unexported result member `%s.%s` outside its package", en.Name, vr.Name)
-			for _, a := range v.Args {
-				_ = fc.checkExpr(a, true)
-			}
-			inf.Type = types.TypeInvalid
-			return types.TypeInvalid, true
-		}
-		if fc.lookupVar(id.Name) != nil {
-			fc.a.Rep.ErrorWithHint(v.Span,
-				fmt.Sprintf("`%s(...)` is ambiguous: it names both a member of %s and a function or variable in scope", id.Name, en.String()),
-				fmt.Sprintf("write `%s.%s(...)` for the member", en.Name, id.Name))
-			for _, a := range v.Args {
-				_ = fc.checkExpr(a, true)
-			}
-			inf.Type = en
-			return en, true
-		}
-		if vr.Kind == types.VariantUnit {
-			fc.a.Rep.Report(diag.Diagnostic{
-				Severity: diag.Error,
-				Span:     v.Span,
-				Full:     v.Span,
-				Message:  fmt.Sprintf("member `%s` of %s has no payload; write `%s` without `()`", vr.Name, en.String(), vr.Name),
-				Hint:     "unit result members take no arguments; remove `()`",
-				Data:     map[string]string{"kind": "remove_parens"},
-			})
-			for _, a := range v.Args {
-				_ = fc.checkExpr(a, true)
-			}
-			inf.Type = en
-			return en, true
-		}
-		if len(v.Args) != 1 {
-			fc.a.Rep.Errorf(v.Span, "`%s(...)` expects 1 payload argument of type %s, got %d", vr.Name, vr.Payload.String(), len(v.Args))
-			for _, a := range v.Args {
-				_ = fc.checkExpr(a, true)
-			}
-			inf.Type = en
-			return en, true
-		}
-		arg := v.Args[0]
-		aty := fc.checkExprExpect(arg, vr.Payload, true)
-		fc.verifyAssignable(aty, vr.Payload, arg, arg.GetSpan(), fmt.Sprintf("%s.%s payload", en.Name, vr.Name))
-		fc.consumeValue(arg, vr.Payload, false)
-		idInf := fc.a.infoFor(id)
-		idInf.EnumType = en
-		idInf.EnumVariant = vr
-		idInf.Type = en
-		inf.CallKind = CallEnumVariant
-		inf.EnumType = en
-		inf.EnumVariant = vr
-		inf.Type = en
-		return en, true
-	case *ast.IdentExpr:
-		if v.IsOpt {
-			return nil, false
-		}
-		vr, ok := en.VariantByName(v.Name)
-		if !ok || vr.Kind != types.VariantUnit || fc.lookupVar(v.Name) != nil {
-			return nil, false
-		}
-		samePkg := fc.a.SamePackageDir(fc.mod, en.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(en))
-		if !samePkg && !IsExported(vr.Name) {
-			fc.a.Rep.Errorf(v.Span, "cannot access unexported result member `%s.%s` outside its package", en.Name, vr.Name)
-			inf.Type = types.TypeInvalid
-			return types.TypeInvalid, true
-		}
-		inf.EnumType = en
-		inf.EnumVariant = vr
-		inf.Type = en
-		return en, true
-	}
-	return nil, false
-}
-
 // reportTruthiness reports a non-`bool` condition, suggesting the explicit comparison.
 func (a *Analyzer) reportTruthiness(cond ast.Expr, ty types.Type, construct string) {
 	hint := "Lowlight has no implicit truthiness; write the comparison explicitly"
@@ -10586,6 +10873,9 @@ type lendState struct {
 	exclusive bool
 	method    string
 	task      bool // borrowed by a scoped closure handed to a `pin` method, not by a `scoped` result
+	// binding is the `&` binding (`for(&v in xs)`, `if(&x?)`, `when a(&p)`) that borrows it instead,
+	// or the variable of the `lock` that holds it, whose lend is shared.
+	binding string
 }
 
 // lend marks the place `path` under `sym` as lent by the call to method `method` until the end of the
@@ -10597,6 +10887,45 @@ func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, excl
 	d := fc.curDepth()
 	fc.lendCallDepth[call] = d
 	fc.addLend(sym, lendState{path: path, depth: d, exclusive: exclusive, method: method})
+}
+
+// lendToBinding marks `place` (a place under root) as mutably borrowed by the binding `name` until the
+// end of the current block: nothing else may use it meanwhile (§7.4).
+func (fc *funcChecker) lendToBinding(root *Symbol, place ast.Expr, name string) {
+	if root == nil {
+		return
+	}
+	fc.setOrigins(root)
+	pRoot, path := fc.placePath(place)
+	if pRoot != root {
+		path = nil
+	}
+	fc.addLend(root, lendState{path: path, depth: fc.curDepth(), exclusive: true, binding: name})
+}
+
+// mutBindingName returns the first `&` binding of the innermost block's match pattern.
+func (fc *funcChecker) mutBindingName() string {
+	var first *Symbol
+	for _, sym := range fc.scopes[len(fc.scopes)-1].vars {
+		if sym.BindKind == BindMutBorrow && (first == nil || sym.Span.Start.Offset < first.Span.Start.Offset ||
+			(sym.Span.Start.Offset == first.Span.Start.Offset && sym.Name < first.Name)) {
+			first = sym
+		}
+	}
+	if first == nil {
+		return "the `&` binding"
+	}
+	return first.Name
+}
+
+// lendToLoopVar is lendToBinding for a loop's `&` variable, if it has one.
+func (fc *funcChecker) lendToLoopVar(h loopHeaderInfo, col *Symbol) {
+	switch {
+	case h.var2Mut:
+		fc.lendToBinding(col, h.condOrIter, h.var2)
+	case h.var1Mut:
+		fc.lendToBinding(col, h.condOrIter, h.var1)
+	}
 }
 
 // addLend records l under sym unless an existing lend of the same place already covers it.
@@ -10668,6 +10997,18 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		// Name the lent place when it is only part of the variable.
 		kind = fmt.Sprintf("%s (%q)", kind, placeName(sym, l.path))
 	}
+	if l.binding != "" && !l.exclusive {
+		fc.a.Rep.ErrorWithHint(span,
+			fmt.Sprintf("cannot %s %q while it is locked", action, placeName(sym, l.path)),
+			"do this before or after the `lock`")
+		return
+	}
+	if l.binding != "" {
+		fc.a.Rep.ErrorWithHint(span,
+			fmt.Sprintf("cannot %s %q while %q mutably borrows it", action, placeName(sym, l.path), l.binding),
+			fmt.Sprintf("use %q instead, or read what you need before borrowing it", l.binding))
+		return
+	}
 	if l.task {
 		borrow := "borrowed"
 		if l.exclusive {
@@ -10701,7 +11042,7 @@ func (fc *funcChecker) declarePinParam(sym *Symbol, fp types.FuncParam, isReceiv
 		// A scoped closure may borrow the caller's locals: it is tethered to the call, so it can be
 		// called and passed on to other `scoped` parameters, but not stored, returned or captured.
 		sym.IsScopedParam = true
-		sym.ArenaDepth = 1
+		sym.ArenaDepth = callerDepth
 	}
 	if sym == nil || !fp.Pin {
 		return
@@ -10718,6 +11059,7 @@ func (fc *funcChecker) checkReassignPinned(sym *Symbol, span diag.Span) {
 	if sym == nil {
 		return
 	}
+	fc.noteLoopUse(loopUse{sym: sym, span: span, action: "reassign", lends: lendsAny, pins: true})
 	if l, ok := fc.lentAt(sym, nil, false); ok {
 		fc.reportLent(sym, l, span, "reassign")
 		return

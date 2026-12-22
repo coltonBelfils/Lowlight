@@ -669,6 +669,14 @@ func isValidPlainAttrArg(s string) bool {
 	if isValidAttrDottedIdent(s) || isPlainIntLit(s) {
 		return true
 	}
+	if prop, cond, ok := strings.Cut(s, " when "); ok { // `@unsafe_guarantee(Sendable when T: Sendable)`
+		tp, needs, _ := strings.Cut(cond, ": ")
+		ok = isValidPlainIdent(prop) && isValidPlainIdent(tp)
+		for _, n := range strings.Split(needs, " + ") {
+			ok = ok && isValidPlainIdent(n)
+		}
+		return ok
+	}
 	if key, val, ok := strings.Cut(s, ": "); ok {
 		return isValidPlainIdent(key) && (isValidAttrDottedIdent(val) || isPlainIntLit(val) || (strings.HasPrefix(val, "-") && isPlainIntLit(val[1:])))
 	}
@@ -935,7 +943,7 @@ func (p *printer) printExternFnDecl(v *ast.ExternFnDecl) {
 	if isValidPlainIdent(v.Name) || token.LookupKeyword(v.Name) != token.Ident {
 		p.write(v.Name)
 	} else {
-		p.write(`"` + escapeStringSegment(v.Name, '"', false) + `"`)
+		p.write(`"` + escapeStringSegment(v.Name, '"') + `"`)
 	}
 	if v.Alias != "" {
 		p.write(" as ")
@@ -945,7 +953,7 @@ func (p *printer) printExternFnDecl(v *ast.ExternFnDecl) {
 	p.printParamList(v.Params)
 	if v.Ret != nil {
 		p.write(" ")
-		p.printTypeExpr(v.Ret)
+		p.printTypeCore(v.Ret)
 	}
 }
 
@@ -1122,7 +1130,7 @@ func (p *printer) printInterfaceDecl(v *ast.InterfaceDecl) {
 		p.printMethodParamList(m.RecvMode, m.RecvPin, nil, m.Params)
 		if m.Ret != nil {
 			p.write(" ")
-			p.printTypeExpr(m.Ret)
+			p.printTypeCore(m.Ret)
 		}
 		if len(v.Methods) > 1 {
 			p.write(",")
@@ -1198,7 +1206,7 @@ func (p *printer) printMethodDecl(v *ast.MethodDecl) {
 	p.printMethodParamList(v.RecvMode, v.RecvPin, v.RecvExplicitTy, v.Params)
 	if v.Ret != nil {
 		p.write(" ")
-		p.printTypeExpr(v.Ret)
+		p.printTypeCore(v.Ret)
 	}
 	p.write(":")
 	p.printColonBody(v.Span.Start.Offset, v.Body, false)
@@ -1252,6 +1260,21 @@ func (p *printer) formatTypeStr(t ast.TypeExpr) string {
 	return sub.buf.String()
 }
 
+// printTypeCore prints t where a `+` property suffix needs parentheses: after `?` and as a return type.
+func (p *printer) printTypeCore(t ast.TypeExpr) {
+	switch v := t.(type) {
+	case *ast.PropType:
+		p.write("(")
+		p.printTypeExpr(v)
+		p.write(")")
+	case *ast.ScopedType:
+		p.write("scoped ")
+		p.printTypeCore(v.Elem)
+	default:
+		p.printTypeExpr(t)
+	}
+}
+
 func (p *printer) printTypeExpr(t ast.TypeExpr) {
 	if t == nil {
 		return
@@ -1273,9 +1296,14 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 			}
 			p.write("]")
 		}
+	case *ast.PropType:
+		p.printTypeCore(v.Elem)
+		for _, pr := range v.Props {
+			p.write(" + " + pr.Name)
+		}
 	case *ast.OptionalType:
 		p.write("?")
-		p.printTypeExpr(v.Elem)
+		p.printTypeCore(v.Elem)
 	case *ast.MutBorrowType:
 		p.write("&")
 		p.printTypeExpr(v.Elem)
@@ -1330,7 +1358,7 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 		p.printParamList(v.Params)
 		if v.Ret != nil {
 			p.write(" ")
-			p.printTypeExpr(v.Ret)
+			p.printTypeCore(v.Ret)
 		}
 	}
 }
@@ -1394,6 +1422,8 @@ func endsWithDanglingElseTarget(e ast.Expr) bool {
 			return true
 		}
 		return endsWithDanglingElseTarget(v.Else)
+	case *ast.LockExpr:
+		return endsWithDanglingElseTarget(v.Body)
 	case *ast.MatchExpr:
 		arms := sourceArms(v)
 		if v.DefaultPanic || len(arms) == 0 {
@@ -1552,7 +1582,7 @@ func (p *printer) printBlockExpr(blk *ast.BlockExpr) {
 
 func isUnaryOrTighterExpr(e ast.Expr) bool {
 	switch v := e.(type) {
-	case *ast.BinaryExpr, *ast.RangeExpr, *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr, *ast.StmtBodyExpr:
+	case *ast.BinaryExpr, *ast.RangeExpr, *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.LockExpr, *ast.MatchExpr, *ast.StmtBodyExpr:
 		return false
 	case *ast.UnaryExpr:
 		return isUnaryOrTighterExpr(v.Operand)
@@ -1819,6 +1849,8 @@ func (p *printer) printExpr(e ast.Expr) {
 		p.printForExpr(v)
 	case *ast.WhileExpr:
 		p.printWhileExpr(v)
+	case *ast.LockExpr:
+		p.printLockExpr(v)
 	case *ast.MatchExpr:
 		p.printMatchExpr(v)
 	}
@@ -1852,7 +1884,7 @@ func (p *printer) printStringLit(v *ast.StringLit) {
 			return
 		}
 	}
-	p.write(`"` + escapeStringSegment(v.Val, '"', false) + `"`)
+	p.write(`"` + escapeStringSegment(v.Val, '"') + `"`)
 }
 
 func (p *printer) printInterpString(v *ast.InterpStringExpr) {
@@ -1865,10 +1897,9 @@ func (p *printer) printInterpString(v *ast.InterpStringExpr) {
 			quote = p.src[start-1]
 		}
 	}
-	preserveNewline := quote == '`' && v.Span.End.Line > v.Span.Start.Line
 	p.buf.WriteByte(quote)
 	for i, seg := range v.Segments {
-		p.write(escapeStringSegment(seg, quote, preserveNewline))
+		p.write(escapeStringSegment(seg, quote))
 		if i < len(v.Exprs) {
 			ex := v.Exprs[i]
 			nextSeg := ""
@@ -1914,36 +1945,9 @@ func escapeRuneBody(r rune, quote byte) string {
 	return string(r)
 }
 
-func escapeStringSegment(s string, quote byte, preserveNewline bool) string {
+func escapeStringSegment(s string, quote byte) string {
 	if quote == '`' {
-		var sb strings.Builder
-		for _, r := range s {
-			switch r {
-			case '`':
-				sb.WriteString("\\`")
-			case '$':
-				sb.WriteString(`\$`)
-			case '\\':
-				sb.WriteString(`\\`)
-			case '\n':
-				if preserveNewline {
-					sb.WriteByte('\n')
-				} else {
-					sb.WriteString(`\n`)
-				}
-			case '\r':
-				sb.WriteString(`\r`)
-			case '\t':
-				if preserveNewline {
-					sb.WriteByte('\t')
-				} else {
-					sb.WriteString(`\t`)
-				}
-			default:
-				sb.WriteRune(r)
-			}
-		}
-		return sb.String()
+		return strings.NewReplacer("`", "\\`", "$", `\$`).Replace(s)
 	}
 	var sb strings.Builder
 	for i := 0; i < len(s); {
@@ -2098,7 +2102,7 @@ func needsBinaryChildParens(parentOp token.Kind, child ast.Expr, isRight bool, h
 			}
 		}
 		return true
-	case *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr, *ast.FuncLit:
+	case *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.LockExpr, *ast.MatchExpr, *ast.FuncLit:
 		return true
 	}
 	return false
@@ -2202,7 +2206,7 @@ func (p *printer) printRangeOperand(e ast.Expr) {
 		if prec <= 9 {
 			wrap = true
 		}
-	case *ast.RangeExpr, *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr, *ast.StmtBodyExpr:
+	case *ast.RangeExpr, *ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.LockExpr, *ast.MatchExpr, *ast.StmtBodyExpr:
 		wrap = true
 	}
 	if wrap {
@@ -2264,7 +2268,7 @@ func (p *printer) printPostfixBase(base ast.Expr) {
 func isPostfixOrPrimary(e ast.Expr) bool {
 	switch e.(type) {
 	case *ast.BinaryExpr, *ast.UnaryExpr, *ast.RangeExpr, *ast.UnsafeExpr, *ast.ComptimeExpr,
-		*ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.MatchExpr, *ast.StmtBodyExpr, *ast.FuncLit:
+		*ast.IfExpr, *ast.ForExpr, *ast.WhileExpr, *ast.LockExpr, *ast.MatchExpr, *ast.StmtBodyExpr, *ast.FuncLit:
 		return false
 	default:
 		return true
@@ -2835,7 +2839,7 @@ func (p *printer) printFuncLit(v *ast.FuncLit) {
 	p.printParamList(v.Params)
 	if v.Ret != nil {
 		p.write(" ")
-		p.printTypeExpr(v.Ret)
+		p.printTypeCore(v.Ret)
 	}
 	p.write(":")
 	p.printColonBody(v.Span.Start.Offset, v.Body, false)
@@ -3022,6 +3026,29 @@ func (p *printer) printWhileExpr(v *ast.WhileExpr) {
 	hasLeadingComment := v.Span.Start.Offset > 0 && p.hasCommentsBetweenOffsets(v.Span.Start.Offset, v.Body.GetSpan().Start.Offset)
 	p.printColonBodyGuarded(v.Span.Start.Offset, v.Body, true, v.Else != nil)
 	p.printLoopElse(v.Body, v.Else, hasLeadingComment)
+}
+
+func (p *printer) printLockExpr(v *ast.LockExpr) {
+	p.write("lock(")
+	if v.VarMut {
+		p.write("&")
+	}
+	p.write(v.Var)
+	p.write(" in ")
+	p.printExpr(v.Subject)
+	p.write(")")
+	if v.When != nil {
+		p.write(" when(")
+		p.printExpr(v.When)
+		p.write(")")
+	}
+	if v.Timeout != nil {
+		p.write(" timeout(")
+		p.printExpr(v.Timeout)
+		p.write(")")
+	}
+	p.write(":")
+	p.printColonBodyGuarded(v.Span.Start.Offset, v.Body, true, false)
 }
 
 func (p *printer) printLoopElse(body, elseExpr ast.Expr, hasLeadingComment bool) {

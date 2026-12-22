@@ -35,6 +35,8 @@ func (fl *funcLowerer) lowerVoidExpr(e ast.Expr) {
 		_ = fl.lowerForExpr(v, false)
 	case *ast.WhileExpr:
 		_ = fl.lowerWhileExpr(v, false)
+	case *ast.LockExpr:
+		_ = fl.lowerLockExpr(v, false)
 	case *ast.MatchExpr:
 		_ = fl.lowerMatchExpr(v, false)
 	default:
@@ -112,26 +114,31 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 		}
 	}
 
-	// Check `own self` field move (`self.field`)
+	// Field move out of an owned variable (`own x.field`, or `self.field` of an `own self`)
 	if mem, isMem := unwrapped.(*ast.MemberExpr); isMem {
 		memInf := fl.info(mem)
 		if memInf != nil && !memInf.IsOptChain && memInf.EnumVariant == nil && memInf.Type != nil && !memInf.Type.IsPlain() {
 			mBase := fl.resolvedMemberBase(mem)
 			mName := fl.resolvedMemberName(mem)
 			baseExpr := fl.unwrapASTWrappers(mBase)
-			if id, isId := baseExpr.(*ast.IdentExpr); isId && id.Name == "self" {
-				if selfSym := fl.info(id).Sym; selfSym != nil && selfSym.BindKind == sema.BindOwned {
-					if selfLoc, ok := fl.symLocals[selfSym]; ok {
-						if st, isSt := types.UnwrapDistinct(selfLoc.Type).(*types.Struct); isSt {
-							if sf, fIdx := st.FieldByName(mName); sf != nil {
-								fl.tc.visit(sf.Type)
-								fieldLval := &ExprField{Base: NewLocalExpr(selfLoc), FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: selfLoc.IsMutPtr}
-								mvTmp := fl.allocSlot("_ll_fmove", sf.Type)
-								fl.assignLocal(mvTmp, fieldLval)
-								fl.finishFieldOrElemMove(selfLoc, selfLoc.Type, fIdx, fieldLval, sf.Type)
-								return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
-							}
-						}
+			var baseLoc *Local
+			if id, isId := baseExpr.(*ast.IdentExpr); isId {
+				if sym := fl.info(id).Sym; (id.Name == "self" || memInf.MovesField) && sym != nil && sym.BindKind == sema.BindOwned {
+					baseLoc = fl.symLocals[sym]
+				}
+			} else if _, isSt := types.UnwrapDistinct(fl.info(mBase).Type).(*types.Struct); isSt && memInf.MovesField {
+				baseTy := fl.info(mBase).Type
+				baseLoc = fl.allocStmtTemp(baseTy, fl.lowerExprOwned(mBase, baseTy))
+			}
+			if baseLoc != nil {
+				if st, isSt := types.UnwrapDistinct(baseLoc.Type).(*types.Struct); isSt {
+					if sf, fIdx := st.FieldByName(mName); sf != nil {
+						fl.tc.visit(sf.Type)
+						fieldLval := &ExprField{Base: NewLocalExpr(baseLoc), FieldName: sf.CName, FieldIdx: fIdx, Typ: sf.Type, IsPtr: baseLoc.IsMutPtr}
+						mvTmp := fl.allocSlot("_ll_fmove", sf.Type)
+						fl.assignLocal(mvTmp, fieldLval)
+						fl.finishFieldOrElemMove(baseLoc, baseLoc.Type, fIdx, fieldLval, sf.Type)
+						return fl.applyOwnedCoercions(e, inf, NewLocalExpr(mvTmp), targetTy)
 					}
 				}
 			}
@@ -629,7 +636,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			if (bt.Lang == "list" && len(bt.TypeArgs) == 1) || (bt.Lang == "array" && len(bt.TypeArgs) >= 1) {
 				return true
 			}
-			return false
+			return bt.Lang == "mut_view"
 		case *types.Tuple:
 			return isRef || fl.isAddressable(v.Base)
 		default:
@@ -932,6 +939,14 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 	return &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: inf.Type}}
 }
 
+// mutViewFields returns the data pointer and length of the `MutView` that ptr points to.
+func mutViewFields(view *types.Struct, ptr Expr) (data, length Expr) {
+	field := func(i int) Expr {
+		return &ExprField{Base: EnsureExpr(ptr, &types.Ptr{Elem: view}), FieldName: view.Fields[i].CName, FieldIdx: i, Typ: view.Fields[i].Type, IsPtr: true}
+	}
+	return field(0), field(1)
+}
+
 func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, file string, line int) Expr {
 	saveColPtr := func(ptrTy types.Type) Expr {
 		if _, isLoc := colPtr.(*ExprLocal); isLoc {
@@ -969,6 +984,12 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 			Typ: &types.Ptr{Elem: c.Elem},
 		}
 	case *types.Struct:
+		if elem, ok := types.MutViewElem(c); ok {
+			cp := saveColPtr(&types.Ptr{Elem: c})
+			data, length := mutViewFields(c, cp)
+			checkedIdx := fl.checkedIndexExpr(idxExpr, length, file, line)
+			return &ExprAddrOf{Place: &ExprIndex{Base: data, Index: checkedIdx, Typ: elem}, Typ: &types.Ptr{Elem: elem}}
+		}
 		if c.Lang == "list" && len(c.TypeArgs) == 1 {
 			elem := c.TypeArgs[0]
 			ptrTy := &types.Ptr{Elem: c}
@@ -1075,7 +1096,11 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 		return fl.lowerMemberExpr(v, inf, forOwned)
 
 	case *ast.CallExpr:
-		return fl.lowerCallExpr(v, inf)
+		res := fl.lowerCallExpr(v, inf)
+		if c, ok := res.(*ExprCall); ok && fl.debugInfo() && c.Pos.Line == 0 {
+			c.Pos = callPos(v)
+		}
+		return res
 
 	case *ast.IndexExpr:
 		return fl.lowerIndexExpr(v, inf, forOwned)
@@ -1152,6 +1177,9 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 	case *ast.WhileExpr:
 		return fl.lowerWhileExpr(v, true)
 
+	case *ast.LockExpr:
+		return fl.lowerLockExpr(v, true)
+
 	case *ast.MatchExpr:
 		return fl.lowerMatchExpr(v, true)
 	}
@@ -1168,6 +1196,14 @@ func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
 	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
 	_, restoreOuterTemps := fl.holdOuterTemps()
 	defer restoreOuterTemps()
+
+	if outer := fl.pos; fl.debugInfo() {
+		endScope := fl.openScope(b)
+		defer func() {
+			endScope()
+			fl.emitLine(outer, true)
+		}()
+	}
 
 	inf := fl.info(b)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
@@ -1188,6 +1224,7 @@ func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
 	}
 
 	if b.Tail != nil && !endsWithTerm(fl.curInstrs()) {
+		fl.markExpr(b.Tail)
 		if !needValue || resSlot == nil {
 			fl.lowerVoidExpr(b.Tail)
 			fl.flushStmtTemps()
@@ -1205,6 +1242,9 @@ func (fl *funcLowerer) lowerBlockExpr(b *ast.BlockExpr, needValue bool) Expr {
 	}
 
 	if !endsWithTerm(fl.curInstrs()) {
+		if len(fl.scopes[len(fl.scopes)-1].ownedLocals) > 0 {
+			fl.markEnd(b)
+		}
 		fl.popScopeEmitDrops()
 	} else {
 		fl.scopes = fl.scopes[:len(fl.scopes)-1]
@@ -1224,6 +1264,9 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 	// The enclosing expression's temporaries outlive this construct (see holdOuterTemps).
 	_, restoreOuterTemps := fl.holdOuterTemps()
 	defer restoreOuterTemps()
+
+	header, leave := fl.enterConstruct(ie)
+	defer leave()
 
 	inf := fl.info(ie)
 	exitLbl := fmt.Sprintf("_ll_exit_%d", inf.TargetID)
@@ -1249,6 +1292,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 			fl.pushScope(inf.TargetID, exitLbl, "", resSlot, nil, false)
 			fl.pushInstrBuf()
 			fl.pushScope(0, "", "", nil, nil, false)
+			fl.markExpr(chosen)
 			if !needValue || resSlot == nil {
 				fl.lowerVoidExpr(chosen)
 				fl.flushStmtTemps()
@@ -1267,6 +1311,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 			}
 			chosenBody := fl.popInstrBuf()
 			fl.emit(&InstrBlock{Body: chosenBody})
+			header()
 			fl.popScopeEmitDrops()
 			fl.emit(&InstrLabel{Name: exitLbl})
 			if resSlot != nil {
@@ -1321,7 +1366,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 				IsMutPtr: ie.MutUnwrap,
 			}
 			fl.locals = append(fl.locals, uLoc)
-			fl.symLocals[unwrapSym] = uLoc
+			fl.bindLocal(unwrapSym, uLoc)
 			if ie.MutUnwrap {
 				unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapPtrExpr(origAddr, optTy), uLoc.Type)}
 			} else {
@@ -1363,7 +1408,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 			if unwrapSym != nil {
 				uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type, IsMutPtr: true}
 				fl.locals = append(fl.locals, uLoc)
-				fl.symLocals[unwrapSym] = uLoc
+				fl.bindLocal(unwrapSym, uLoc)
 				unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapPtrExpr(NewLocalExpr(ptrTmp), optTy), uLoc.Type)}
 			}
 		} else {
@@ -1377,7 +1422,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 				if unwrapSym != nil {
 					uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type}
 					fl.locals = append(fl.locals, uLoc)
-					fl.symLocals[unwrapSym] = uLoc
+					fl.bindLocal(unwrapSym, uLoc)
 					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(&ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: optTy}, optTy), uLoc.Type)}
 				}
 			} else {
@@ -1393,7 +1438,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 				if unwrapSym != nil {
 					uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type}
 					fl.locals = append(fl.locals, uLoc)
-					fl.symLocals[unwrapSym] = uLoc
+					fl.bindLocal(unwrapSym, uLoc)
 					unwrapInitInstr = &InstrAssign{Dst: NewLocalExpr(uLoc), Expr: EnsureExpr(optUnwrapValExpr(NewLocalExpr(slot), optTy), uLoc.Type)}
 				}
 			}
@@ -1417,6 +1462,8 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 		fl.emit(unwrapInitInstr)
 	}
 	fl.pushScope(0, "", "", nil, nil, false)
+	endThen := fl.openScope(ie.Then, unwrapSym)
+	fl.markExpr(ie.Then)
 	if !needValue || resSlot == nil {
 		fl.lowerVoidExpr(ie.Then)
 		fl.flushStmtTemps()
@@ -1446,6 +1493,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 	} else {
 		fl.scopes = fl.scopes[:len(fl.scopes)-1]
 	}
+	endThen()
 	thenBody := fl.popInstrBuf()
 
 	// Lower `Else` branch (if present)
@@ -1453,6 +1501,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 	if ie.Else != nil {
 		fl.pushInstrBuf()
 		fl.pushScope(0, "", "", nil, nil, false)
+		fl.markExpr(ie.Else)
 		if !needValue || resSlot == nil {
 			fl.lowerVoidExpr(ie.Else)
 			fl.flushStmtTemps()
@@ -1476,6 +1525,7 @@ func (fl *funcLowerer) lowerIfExpr(ie *ast.IfExpr, needValue bool) Expr {
 	}
 
 	fl.emit(&InstrIf{Cond: EnsureExpr(condExpr, types.TypeBool), Then: thenBody, Else: elseBody})
+	header()
 
 	// Pop outer `if` scope (dropping `bindHoldSlot` if not already unwound)
 	fl.popScopeEmitDrops()
@@ -1500,7 +1550,7 @@ func (fl *funcLowerer) lowerEnumVariantCondBind(ie *ast.IfExpr, en *types.Enum, 
 		}
 		uLoc := &Local{CName: unwrapSym.CName, Type: unwrapSym.Type, IsMutPtr: isPtr}
 		fl.locals = append(fl.locals, uLoc)
-		fl.symLocals[unwrapSym] = uLoc
+		fl.bindLocal(unwrapSym, uLoc)
 		return uLoc
 	}
 	_, isArenaRef := fl.info(recvExpr).Type.(*types.Ref)

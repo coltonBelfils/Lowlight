@@ -480,7 +480,7 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "cannot move",
+			wantErrPart: "cannot capture and move",
 		},
 		{
 			name: "inner_alloc_pushed_to_outer_vec_keeps_arena_pinned",

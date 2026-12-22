@@ -158,8 +158,8 @@ func TestLexerBacktickStrings(t *testing.T) {
 		}
 	})
 
-	t.Run("escapes and literal backslashes", func(t *testing.T) {
-		src := "let s = `\\n\\t\\0\\$\\`\\\\\\x41\\u{1F600}\\d+\\s+`\n"
+	t.Run("backslashes are literal except before a backtick or dollar", func(t *testing.T) {
+		src := "let s = `\\\"\\'\\n\\t\\0\\$\\`\\\\\\x41\\u{zz}\\d+\\\\`\\\\$`\n"
 		rep := diag.NewReporter()
 		toks := lexer.Lex("test.ll", src, rep)
 		if rep.HasErrors() {
@@ -175,7 +175,7 @@ func TestLexerBacktickStrings(t *testing.T) {
 		if strTok == nil {
 			t.Fatalf("expected StringLit token, got: %+v", toks)
 		}
-		expected := "\n\t\x00$`\\A\U0001F600\\d+\\s+"
+		expected := `\"\'\n\t\0$` + "`" + `\\\x41\u{zz}\d+\` + "`" + `\$`
 		if strTok.Text != expected {
 			t.Errorf("expected text %q, got %q", expected, strTok.Text)
 		}

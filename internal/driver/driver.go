@@ -46,6 +46,11 @@ type Options struct {
 	Backend       BackendKind // Target backend: "llvm" (default) or "c11"
 	Release       bool
 	ReleaseSet    bool   // True when Release was explicitly set on CLI so [build].release doesn't override false/true ambiguously
+	DebugInfo     bool   // -g / --debug-info: emit debug info
+	// DebugPrefixMap holds OLD=NEW pairs from --debug-prefix-map: debug info records paths that start
+	// with OLD as starting with NEW, so builds in different directories match.
+	DebugPrefixMap []string
+	DebugDefault  bool   // Emit debug info in non-release builds without being asked (`lowlight build`)
 	StrictFP      bool   // --strict-fp: never fuse float multiply-add, even in --release (-ffp-contract=off)
 	Native        bool   // Tune for the build machine's CPU (--native: -mcpu=native on arm64, else -march=native)
 	OptLevel      string // Optional C/LLVM optimization level from --opt: "0", "1", "2", "3", "s" or "z" (empty: -O2 with --release, else -O0)
@@ -68,8 +73,9 @@ type Options struct {
 	// after each build. 0 uses LOWLIGHT_OBJ_CACHE_MAX_MB or 2 GiB; negative disables eviction.
 	ObjCacheMaxBytes int64
 
-	noStdin     bool // Test binaries run in parallel get no stdin
-	ManifestCtx *manifest.ProjectContext
+	debugInfoSet bool // The manifest or a default has settled DebugInfo
+	noStdin      bool // Test binaries run in parallel get no stdin
+	ManifestCtx  *manifest.ProjectContext
 }
 
 // ValidOptLevel reports whether level is accepted by --opt.
@@ -93,11 +99,14 @@ func (o Options) effectiveOptLevel() string {
 }
 
 // optArgs returns the debug-info and optimization flags for the C/LLVM compiler.
-// Debug builds keep -g; --opt changes only the -O level.
 func (o Options) optArgs() []string {
 	var a []string
-	if !o.Release {
+	if o.DebugInfo {
 		a = append(a, "-g")
+		if o.EffectiveBackend() == BackendC11 {
+			// The columns would be those of the generated C.
+			a = append(a, "-gno-column-info")
+		}
 	}
 	a = append(a, "-O"+o.effectiveOptLevel())
 	if o.StrictFP {
@@ -131,7 +140,76 @@ func (o Options) objCacheOptKey() string {
 	if o.StrictFP {
 		k += "+strictfp"
 	}
+	if o.DebugInfo {
+		k += "+g"
+		for _, m := range o.DebugPrefixMap {
+			k += "+map:" + m
+		}
+	}
 	return k
+}
+
+func (o Options) lower(checked *sema.CheckedProgram) *ir.Program {
+	p := ir.LowerWith(checked, ir.LowerOptions{
+		Release:   o.Release,
+		TestMode:  o.TestMode,
+		DebugInfo: o.DebugInfo,
+	})
+	if o.DebugInfo && len(o.DebugPrefixMap) > 0 {
+		for _, m := range o.DebugPrefixMap {
+			old, repl, _ := strings.Cut(m, "=")
+			p.DebugPrefixMap = append(p.DebugPrefixMap, [2]string{absPathOf(old), repl})
+		}
+		// The standard library is extracted to a cache under the user's home; debuggers started by
+		// lowlight map StdPrefix back to it.
+		if checked.StdDir != "" {
+			p.DebugPrefixMap = append(p.DebugPrefixMap, [2]string{absPathOf(checked.StdDir), StdPrefix})
+		}
+	}
+	return p
+}
+
+// StdPrefix is where a build with --debug-prefix-map says the standard library is.
+const StdPrefix = "/lowlight/std"
+
+// BuildPrefix is where a build with --debug-prefix-map says its temporary files are.
+const BuildPrefix = "/lowlight/build"
+
+func absPathOf(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// debugMapArgs returns the C compiler flags that apply --debug-prefix-map to the paths the compiler
+// itself records: its working directory and tmpDir, where the build writes its sources.
+func (o Options) debugMapArgs(tmpDir string) []string {
+	if !o.DebugInfo || len(o.DebugPrefixMap) == 0 {
+		return nil
+	}
+	var a []string
+	for _, m := range o.DebugPrefixMap {
+		old, repl, _ := strings.Cut(m, "=")
+		a = append(a, "-ffile-prefix-map="+absPathOf(old)+"="+repl)
+	}
+	if tmpDir != "" {
+		a = append(a, "-ffile-prefix-map="+tmpDir+"="+BuildPrefix)
+	}
+	return append(a, "-fdebug-compilation-dir=.")
+}
+
+// finishDebugMap removes what still names the build's directories once bin is linked. On macOS the
+// executable lists the object files it was linked from, for dsymutil, which has already copied
+// their debug info into bin.dSYM by now.
+func (o Options) finishDebugMap(bin string, target manifest.TargetInfo) error {
+	if !o.DebugInfo || len(o.DebugPrefixMap) == 0 || target.OS != "darwin" {
+		return nil
+	}
+	if out, err := exec.Command("strip", "-S", bin).CombinedOutput(); err != nil {
+		return fmt.Errorf("strip -S %s: %v\n%s", bin, err, out)
+	}
+	return nil
 }
 
 func (o Options) warnOut() io.Writer {
@@ -241,6 +319,10 @@ func ResolveOptions(opts Options) (Options, *manifest.ProjectContext, error) {
 
 	// Apply [build] defaults from active manifest (falling back to workspace root manifest).
 	applyBuildManifestDefaults(&opts, ctx)
+	if opts.DebugDefault && !opts.debugInfoSet && !opts.Release {
+		opts.DebugInfo = true
+	}
+	opts.debugInfoSet = true
 	// The CLI checks --native against --target, but a manifest [build].target only shows up
 	// here (LOW-411).
 	if opts.Native && opts.TargetTriple != "" {
@@ -359,6 +441,10 @@ func applyBuildManifestDefaults(opts *Options, ctx *manifest.ProjectContext) {
 		if !opts.ReleaseSet && !opts.Release && m.Build.Release != nil {
 			opts.Release = *m.Build.Release
 			opts.ReleaseSet = true
+		}
+		if !opts.DebugInfo && !opts.debugInfoSet && m.Build.DebugInfo != nil {
+			opts.DebugInfo = *m.Build.DebugInfo
+			opts.debugInfoSet = true
 		}
 		if opts.TargetTriple == "" && m.Build.Target != "" {
 			opts.TargetTriple = m.Build.Target
@@ -510,7 +596,9 @@ func EmitC(opts Options) (string, *sema.CheckedProgram, error) {
 	if warnings != "" {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
-	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	// emit-c output has no #line: a C compiler's errors in it should point into it.
+	opts.DebugInfo = false
+	mirProg := opts.lower(checked)
 	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
@@ -536,7 +624,7 @@ func EmitLLVM(opts Options) (string, *sema.CheckedProgram, error) {
 	if warnings != "" {
 		fmt.Fprint(opts.warnOut(), warnings)
 	}
-	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg := opts.lower(checked)
 	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", nil, err
@@ -633,10 +721,25 @@ func BuildWithStats(opts Options) (string, BuildStats, error) {
 	if err != nil {
 		return "", BuildStats{}, err
 	}
+	build := buildC11
 	if opts.EffectiveBackend() == BackendLLVM {
-		return buildLLVM(opts, ctx)
+		build = buildLLVM
 	}
-	return buildC11(opts, ctx)
+	out, stats, err := build(opts, ctx)
+	if err == nil && !opts.DebugInfo {
+		removeStaleDSYM(out)
+	}
+	return out, stats, err
+}
+
+// removeStaleDSYM removes the debug info an earlier build of bin left next to it. On macOS a build
+// with debug info has clang run dsymutil, which collects the line tables and types of every object
+// file, cached ones included, in bin.dSYM.
+func removeStaleDSYM(bin string) {
+	dir := bin + ".dSYM"
+	if _, err := os.Stat(filepath.Join(dir, "Contents", "Resources", "DWARF", filepath.Base(bin))); err == nil {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, error) {
@@ -657,7 +760,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		}
 	}
 
-	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg := opts.lower(checked)
 	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
@@ -717,6 +820,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		args = append(args, "--target="+opts.TargetTriple)
 	}
 	args = append(args, opts.optArgs()...)
+	args = append(args, opts.debugMapArgs(tmpDir)...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, cFile)
 	args = append(args, mFlags...)
@@ -732,7 +836,7 @@ func buildC11(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, e
 		return "", BuildStats{}, fmt.Errorf("C11 backend compilation failed (%s %s):\n%s\n%w",
 			cc, strings.Join(args, " "), strings.TrimSpace(ccStderr.String()), runErr)
 	}
-	return absOut, BuildStats{}, nil
+	return absOut, BuildStats{}, opts.finishDebugMap(absOut, checked.Target)
 }
 
 // targetExeSuffix returns the executable file suffix for target t: ".exe" on Windows, otherwise "".
@@ -757,7 +861,11 @@ func withTargetExeSuffix(path string, t manifest.TargetInfo) string {
 
 func targetSystemLibs(t manifest.TargetInfo) []string {
 	if t.IsUnix {
-		return []string{"-lm", "-ldl"}
+		libs := []string{"-lm", "-ldl"}
+		if t.OS != "darwin" {
+			libs = append(libs, "-lpthread") // separate from libc before glibc 2.34
+		}
+		return libs
 	}
 	return nil
 }
@@ -780,7 +888,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		}
 	}
 
-	mirProg := ir.Lower(checked, opts.Release, opts.TestMode)
+	mirProg := opts.lower(checked)
 	mirProg.FPContract = opts.fpContract()
 	if err := filterTestFuncs(mirProg, opts); err != nil {
 		return "", BuildStats{}, err
@@ -835,6 +943,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		args = append(args, "--target="+opts.TargetTriple)
 	}
 	args = append(args, opts.optArgs()...)
+	args = append(args, opts.debugMapArgs(tmpDir)...)
 	mFlags, mLibs := collectManifestLinkFlags(ctx, checked.ResolvedDeps, checked.Target)
 	args = append(args, "-o", absOut, llFile)
 	args = append(args, mFlags...)
@@ -850,7 +959,7 @@ func buildLLVM(opts Options, ctx *manifest.ProjectContext) (string, BuildStats, 
 		return "", BuildStats{}, fmt.Errorf("LLVM backend compilation failed (%s %s):\n%s\n%w",
 			cc, strings.Join(args, " "), strings.TrimSpace(ccStderr.String()), runErr)
 	}
-	return absOut, BuildStats{}, nil
+	return absOut, BuildStats{}, opts.finishDebugMap(absOut, checked.Target)
 }
 
 // Run compiles a Lowlight program or package into a temporary executable and runs it immediately.
@@ -904,18 +1013,15 @@ func Run(opts Options, progArgs []string, stdout, stderr io.Writer) (int, error)
 	return 0, nil
 }
 
-// Test compiles and runs Lowlight tests for specified package directories or explicit `.ll` files.
-// Directory targets are discovered per-package (compiling all sibling `.ll` and `*_test.ll` files in each package together once).
-func Test(opts Options, stdout, stderr io.Writer) (int, error) {
-	opts.TestMode = true
-
+// testCandidates resolves opts and lists the files and package directories that may have tests.
+func testCandidates(opts Options) (_ Options, rawTargets []string, candidates []testListTarget, _ error) {
 	// Resolve enclosing manifest/workspace options (including `[build]` defaults like
 	// target triple), preserving explicit targets when neither `-p` nor `--workspace` is set.
-	rawTargets := opts.Targets
+	rawTargets = opts.Targets
 	if opts.Package != "" || opts.Workspace || (len(rawTargets) == 0 && opts.EntryPath == "") || (opts.ManifestCtx == nil && opts.SrcOverride == "") {
 		resolvedOpts, ctx, err := ResolveOptions(opts)
 		if err != nil {
-			return 1, err
+			return opts, nil, nil, err
 		}
 		explicitTargets := len(rawTargets) > 0
 		opts = resolvedOpts
@@ -939,12 +1045,6 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 		}
 	}
 
-	type testCandidate struct {
-		path                 string
-		isDir                bool
-		isExplicitSingleFile bool
-	}
-	var candidates []testCandidate
 	visited := make(map[string]bool)
 
 	isSingleExplicit := len(rawTargets) == 1
@@ -962,7 +1062,7 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 				}
 			}
 			if err != nil {
-				return 1, fmt.Errorf("cannot find file or directory %q: %w", target, err)
+				return opts, nil, nil, fmt.Errorf("cannot find file or directory %q: %w", target, err)
 			}
 		}
 
@@ -970,23 +1070,35 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 			isSingleExplicit = false
 			pkgDirs, err := discoverTestablePackageDirs(cleanTarget, targetInfo)
 			if err != nil {
-				return 1, fmt.Errorf("failed to scan directory %q: %w", target, err)
+				return opts, nil, nil, fmt.Errorf("failed to scan directory %q: %w", target, err)
 			}
 			for _, d := range pkgDirs {
 				abs, _ := filepath.Abs(d)
 				if !visited[abs] {
 					visited[abs] = true
-					candidates = append(candidates, testCandidate{path: d, isDir: true})
+					candidates = append(candidates, testListTarget{path: d, isDir: true})
 				}
 			}
 		} else {
 			abs, _ := filepath.Abs(cleanTarget)
 			if !visited[abs] {
 				visited[abs] = true
-				candidates = append(candidates, testCandidate{path: cleanTarget, isDir: false, isExplicitSingleFile: isSingleExplicit})
+				candidates = append(candidates, testListTarget{path: cleanTarget, isDir: false, isExplicitSingleFile: isSingleExplicit})
 			}
 		}
 	}
+	return opts, rawTargets, candidates, nil
+}
+
+// Test compiles and runs Lowlight tests for specified package directories or explicit `.ll` files.
+// Directory targets are discovered per-package (compiling all sibling `.ll` and `*_test.ll` files in each package together once).
+func Test(opts Options, stdout, stderr io.Writer) (int, error) {
+	opts.TestMode = true
+	opts, rawTargets, candidates, err := testCandidates(opts)
+	if err != nil {
+		return 1, err
+	}
+	targetInfo := manifest.ParseTarget(opts.TargetTriple)
 
 	if len(candidates) == 0 {
 		if opts.TestList {
@@ -1009,19 +1121,11 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 	}
 
 	if opts.TestList {
-		listInputs := make([]testListTarget, len(candidates))
-		for i, c := range candidates {
-			listInputs[i] = testListTarget{path: c.path, isDir: c.isDir}
-		}
-		return runTestList(opts, listInputs, targetInfo, stdout)
+		return runTestList(opts, candidates, targetInfo, stdout)
 	}
 
 	if opts.TestJSON {
-		jsonInputs := make([]testListTarget, len(candidates))
-		for i, c := range candidates {
-			jsonInputs[i] = testListTarget{path: c.path, isDir: c.isDir, isExplicitSingleFile: c.isExplicitSingleFile}
-		}
-		return runTestsJSON(opts, jsonInputs, targetInfo, stdout, stderr)
+		return runTestsJSON(opts, candidates, targetInfo, stdout, stderr)
 	}
 
 	// Single explicit file mode:
@@ -1060,7 +1164,7 @@ func Test(opts Options, stdout, stderr io.Writer) (int, error) {
 
 	reSummary := regexp.MustCompile(`Test results: (\d+) passed, (\d+) failed \(total (\d+)\)`)
 
-	var runnable []testCandidate
+	var runnable []testListTarget
 	for _, cand := range candidates {
 		if cand.isDir || fileMayHaveTests(cand.path) {
 			runnable = append(runnable, cand)

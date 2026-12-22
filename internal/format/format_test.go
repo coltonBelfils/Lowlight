@@ -946,3 +946,26 @@ func TestFormatTopComptimeAssert(t *testing.T) {
 		}
 	}
 }
+
+func TestEnumShorthandRoundTrip(t *testing.T) {
+	src := `bind main = fn(): {
+	let c: Color = _.green
+	paint(_.red)
+	draw(_.circle(2 + 1))
+	if(c == _.blue): func <- _.empty
+	if(c == _.red): func <- !.err(Error.new("red"))
+	!.value
+}
+`
+	if got := mustFormat(t, src, format.DefaultOptions()); got != src {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, src)
+	}
+}
+
+// A backslash in a backtick string is literal, so formatting must not add or decode any.
+func TestFormatBacktickBackslashes(t *testing.T) {
+	src := "bind f = fn(n: int) string: `\\\"\\n\\\\\t\\`\\$ $n\\\\d\\` ${n + 1}\\x41`\n"
+	if out := mustFormat(t, src, format.DefaultOptions()); out != src {
+		t.Fatalf("got %q", out)
+	}
+}

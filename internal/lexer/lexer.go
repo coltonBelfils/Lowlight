@@ -398,6 +398,10 @@ func (l *Lexer) scanOne() {
 			return
 		}
 		l.advance()
+		if l.peek() == '.' && l.peekAt(1) != '.' { // `!.member`, the result shorthand
+			l.emit(token.Ident, "!", start, l.pos())
+			return
+		}
 		l.rep.ErrorWithHint(
 			diag.Span{Start: start, End: l.pos()},
 			"unexpected '!'; logical negation in Lowlight uses 'not'",
@@ -964,102 +968,11 @@ func (l *Lexer) scanBacktickSegment(segStart diag.Pos, isFirst bool) {
 			continue
 		}
 
-		if ch == '\\' {
-			nextCh := l.peekAt(1)
-			switch nextCh {
-			case '`':
-				l.advance() // '\\'
-				l.advance() // '`'
-				sb.WriteByte('`')
-				continue
-			case '$':
-				l.advance() // '\\'
-				l.advance() // '$'
-				sb.WriteByte('$')
-				continue
-			case '\\':
-				l.advance() // '\\'
-				l.advance() // '\\'
-				sb.WriteByte('\\')
-				continue
-			case 'n':
-				l.advance()
-				l.advance()
-				sb.WriteByte('\n')
-				continue
-			case 'r':
-				l.advance()
-				l.advance()
-				sb.WriteByte('\r')
-				continue
-			case 't':
-				l.advance()
-				l.advance()
-				sb.WriteByte('\t')
-				continue
-			case '0':
-				l.advance()
-				l.advance()
-				sb.WriteByte(0)
-				continue
-			case '\'':
-				l.advance()
-				l.advance()
-				sb.WriteByte('\'')
-				continue
-			case '"':
-				l.advance()
-				l.advance()
-				sb.WriteByte('"')
-				continue
-			case 'x':
-				if isHexDigit(l.peekAt(2)) && isHexDigit(l.peekAt(3)) {
-					l.advance() // '\\'
-					l.advance() // 'x'
-					h1 := l.advance()
-					h2 := l.advance()
-					val, _ := strconv.ParseUint(string([]rune{h1, h2}), 16, 8)
-					sb.WriteByte(byte(val))
-					continue
-				}
-				l.advance()
-				sb.WriteByte('\\')
-				continue
-			case 'u':
-				if l.peekAt(2) == '{' {
-					escStart := l.pos()
-					l.advance() // '\\'
-					l.advance() // 'u'
-					l.advance() // '{'
-					hexStart := l.offset
-					for !l.eof() && isHexDigit(l.peek()) {
-						l.advance()
-					}
-					hexStr := l.src[hexStart:l.offset]
-					if l.peek() != '}' || len(hexStr) == 0 || len(hexStr) > 6 {
-						l.rep.Errorf(diag.Span{Start: escStart, End: l.pos()}, `invalid Unicode escape \u{...}`)
-						if l.peek() == '}' {
-							l.advance()
-						}
-						continue
-					}
-					l.advance() // '}'
-					val, err := strconv.ParseUint(hexStr, 16, 32)
-					if err != nil || val > unicode.MaxRune || (val >= 0xD800 && val <= 0xDFFF) {
-						l.rep.Errorf(diag.Span{Start: escStart, End: l.pos()}, "invalid Unicode scalar value in escape")
-						continue
-					}
-					sb.WriteRune(rune(val))
-					continue
-				}
-				l.advance()
-				sb.WriteByte('\\')
-				continue
-			default:
-				l.advance() // consume '\\'
-				sb.WriteByte('\\')
-				continue
-			}
+		// A backslash is literal, except that \` and \$ stand for the two characters that mean something here.
+		if next := l.peekAt(1); ch == '\\' && (next == '`' || next == '$') {
+			l.advance()
+			sb.WriteRune(l.advance())
+			continue
 		}
 
 		if ch == '$' {

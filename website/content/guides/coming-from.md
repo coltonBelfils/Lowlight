@@ -49,7 +49,7 @@ group: Writing Lowlight
 
 - **No lifetimes.** Borrows can't be stored or returned; they last for a call, a loop, or a branch. Data that must be shared uses [arenas or pools](/guides/memory.html). You give up some expressiveness and get code with no lifetime parameters at all.
 - **Moves and mutable borrows are marked at the call site**: `f(own x)`, `f(&x)`. Reading code shows every ownership change.
-- **No `?` operator.** Propagation is a one-line result chain, `default err(own e): func <- err(e.wrap("context"))`, which makes the context you add explicit.
+- **No `?` operator.** Propagation is a one-line result chain, `default err(own e): func <- !.err(e.wrap("context"))`, which makes the context you add explicit.
 - **Result types name their failures**: `define Lookup result [value: T, missing: string, forbidden]`, and a chain handles each by name.
 - **Names carry type information**: optionals end in `?` and results in `!`, enforced by the compiler.
 - **Interfaces are structural**: no `impl Trait for Type`; having the methods is enough.

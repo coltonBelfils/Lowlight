@@ -16,8 +16,8 @@ define Lookup result [
 ]
 
 bind find = fn(stock: #[string: int], item: string) Lookup:
-	if(stock.get(item) as n): value(n)
-	else: missing(item.copy())
+	if(stock.get(item) as n): !.value(n)
+	else: !.missing(item.copy())
 
 bind restock = fn(stock: &#[string: int], item: string, n: int): {
 	stock[item.copy()] = (stock.get(item) ?? 0) + n

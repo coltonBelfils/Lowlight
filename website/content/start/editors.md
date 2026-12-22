@@ -38,7 +38,7 @@ The extension finds the `lowlight` executable on your `PATH` (or in the open wor
 | `lowlight.format.indent` | `"tabs"` | `"tabs"` or `"spaces"`, when no `.lowlightfmt` is present |
 | `lowlight.format.tabWidth` | `4` | indent width |
 | `lowlight.format.lineWidth` | `100` | maximum line width |
-| `lowlight.inlayHints.types` · `.parameters` · `.captures` | `true` | show inferred types, parameter names, and each closure's captures (`[&total, names, own msg]` after `cl`) |
+| `lowlight.inlayHints.types` · `.parameters` · `.captures` | `true` | show inferred types (and the type that `_` or `!` stands for in `_.variant` and `!.member`), parameter names, and each closure's captures (`[&total, names, own msg]` after `cl`) |
 | `lowlight.target` | `""` | target triple for IDE checking, `comptime` expansion, and `setTarget` |
 | `lowlight.trace` | `false` | log language server traffic |
 

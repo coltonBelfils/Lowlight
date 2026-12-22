@@ -139,8 +139,8 @@ const path_rel = fn(base: string, target: string) Result[string]: {
 	let clean_base = path_normalize(base)
 	let clean_target = path_normalize(target)
 	if(path_is_abs(clean_base) != path_is_abs(clean_target)):
-		func <- err(Error.new("path_rel: cannot compute relative path between absolute and relative paths"))
-	if(clean_base == clean_target): func <- value(".")
+		func <- !.err(Error.new("path_rel: cannot compute relative path between absolute and relative paths"))
+	if(clean_base == clean_target): func <- !.value(".")
 
 	let b_segs = _path_split_clean(clean_base)
 	let t_segs = _path_split_clean(clean_target)
@@ -149,7 +149,7 @@ const path_rel = fn(base: string, target: string) Result[string]: {
 		common += 1
 
 	if(common < b_segs.len() and b_segs[common] == ".."):
-		func <- err(Error.new("path_rel: cannot make target relative to base"))
+		func <- !.err(Error.new("path_rel: cannot make target relative to base"))
 
 	let parts: [string] = []
 	for(_ in common..b_segs.len()): parts.push("..")
@@ -157,14 +157,14 @@ const path_rel = fn(base: string, target: string) Result[string]: {
 		let s = t_segs[i].copy()
 		parts.push(own s)
 	}
-	if(parts.len() == 0): func <- value(".")
+	if(parts.len() == 0): func <- !.value(".")
 
 	let out = string.with_capacity(clean_target.len() + 16)
 	for(i in 0..parts.len()): {
 		if(i > 0): out.push_byte(u8(47))
 		out.push(parts[i])
 	}
-	value(own out)
+	!.value(own out)
 }
 
 // -----------------------------------------------------------------------------

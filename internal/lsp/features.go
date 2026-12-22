@@ -505,6 +505,8 @@ func (s *Server) hoverInTypeExpr(prog *sema.CheckedProgram, mod *sema.Module, te
 				return s.formatInterfaceDeclHover(prog, gi.Decl)
 			}
 		}
+	case *ast.PropType:
+		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.OptionalType:
 		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.MutBorrowType:
@@ -612,6 +614,21 @@ func (s *Server) hoverInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *se
 			return s.hoverInExpr(prog, mod, bm, v.Body, offset, tok)
 		}
 		return s.hoverInExpr(prog, mod, bm, v.Else, offset, tok)
+
+	case *ast.LockExpr:
+		if spanContainsOffset(v.VarSpan, offset) && bm != nil && bm.Locks[v] != nil {
+			return s.formatSymbolHover(prog, mod, bm.Locks[v].Var)
+		}
+		if md := s.hoverInExpr(prog, mod, bm, v.Subject, offset, tok); md != "" {
+			return md
+		}
+		if md := s.hoverInExpr(prog, mod, bm, v.When, offset, tok); md != "" {
+			return md
+		}
+		if md := s.hoverInExpr(prog, mod, bm, v.Timeout, offset, tok); md != "" {
+			return md
+		}
+		return s.hoverInExpr(prog, mod, bm, v.Body, offset, tok)
 
 	case *ast.WhileExpr:
 		if bm != nil && v.Kind != ast.ForCond && v.CondOrIter != nil && offset < v.CondOrIter.GetSpan().Start.Offset {
@@ -832,6 +849,8 @@ func (s *Server) hoverInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *se
 				md = s.formatSymbolHover(prog, mod, inf.Sym)
 			} else if inf.EnumVariant != nil && inf.EnumType != nil {
 				md = s.formatEnumVariantHover(prog, mod, inf.EnumType, inf.EnumVariant)
+			} else if en, ok := inf.Type.(*types.Enum); ok && (v.Name == "_" || v.Name == "!") { // `_.variant`, `!.member`
+				md = s.formatNominalTypeHover(prog, mod, en, nil)
 			}
 			if md != "" {
 				if ev := sema.FormatComptimeExprValPreview(bm, v, 120); ev != "" && !strings.Contains(md, "compile-time value") && !strings.Contains(md, "Evaluated value") {
@@ -1235,7 +1254,7 @@ func contextualKeywordHover(src string, tok token.Token) string {
 				"Declares a **result type**: exactly one `value` member (the success payload) plus one or more failure variants.\n\n" +
 				"- Names holding a result end in `!` (`let cfg! = load(path)`).\n" +
 				"- Handle failures with a result chain (`load(path): when missing(k): ... default ...`), `??`, or `if (r! as v)`.\n" +
-				"- Construct with bare members where a result is expected: `value(x)`, `missing(k)`, `err(e)`."
+				"- Construct with `!.` where a result is expected: `!.value(x)`, `!.missing(k)`, `!.err(e)`."
 		}
 	case "panic":
 		if strings.HasSuffix(before, "default") {
@@ -1934,6 +1953,8 @@ func definitionSpanInTypeExpr(prog *sema.CheckedProgram, mod *sema.Module, te as
 				return gen.Decl.Span
 			}
 		}
+	case *ast.PropType:
+		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.OptionalType:
 		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.MutBorrowType:
@@ -2080,6 +2101,18 @@ func definitionSpanInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.
 			return sp
 		}
 		return definitionSpanInExpr(prog, mod, bm, v.Else, offset, tok)
+
+	case *ast.LockExpr:
+		if sp := definitionSpanInExpr(prog, mod, bm, v.Subject, offset, tok); sp.Start.File != "" {
+			return sp
+		}
+		if sp := definitionSpanInExpr(prog, mod, bm, v.When, offset, tok); sp.Start.File != "" {
+			return sp
+		}
+		if sp := definitionSpanInExpr(prog, mod, bm, v.Timeout, offset, tok); sp.Start.File != "" {
+			return sp
+		}
+		return definitionSpanInExpr(prog, mod, bm, v.Body, offset, tok)
 
 	case *ast.WhileExpr:
 		if sp := definitionSpanInExpr(prog, mod, bm, v.CondOrIter, offset, tok); sp.Start.File != "" {

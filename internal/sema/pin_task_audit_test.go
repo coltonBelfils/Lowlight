@@ -94,12 +94,12 @@ bind Shelf.view = fn(self) scoped View: View[n: self.items.len()]
 bind main = fn(): {
 	let b = Box[s: "x", n: 1]
 	run(cl(): take(own b.s))
-}`, `a scoped closure can't give away part of captured "b"`},
+}`, `a closure can't give away part of captured "b"`},
 		{"projection_in_scoped_closure", `
 bind main = fn(): {
 	let d = Name("x")
 	run(cl(): take(own d.underlying()))
-}`, `a scoped closure can't give away part of captured "d"`},
+}`, `a closure can't give away part of captured "d"`},
 		{"projection_after_move", `
 bind main = fn(): {
 	let d = Name("x")

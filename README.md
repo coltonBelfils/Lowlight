@@ -19,10 +19,14 @@ It is designed around a deliberate balance:
 * **Go 1.22+** (zero external Go dependencies; uses only the Go standard library)
 * **Clang / LLVM** (for direct LLVM IR compilation) or any **ISO C11** compiler (`cc`, `clang`, or `gcc`)
 
-### Build the Compiler
+### Build
 ```sh
-go build -o lowlight ./cmd/lowlight
+make            # the ./lowlight compiler and the docs site
+make all        # the same, plus the VS Code and JetBrains packages
+make help       # every target, including tests and editor installs
 ```
+
+To build only the compiler, run `make compiler`, or `go build -o lowlight ./cmd/lowlight` without make.
 
 ### Run Showcase Programs
 ```sh
@@ -49,7 +53,7 @@ LOWLIGHT_CHECK_LEAKS=1 ./lowlight run examples/http_server_and_client.ll
 The full documentation (a tour, tutorials, guides, Lowlight by Example, the specification, the standard library reference, and the implementation guide) is a static website generated from this repository:
 
 ```sh
-go run ./cmd/lowlight-site -o docs
+make docs
 open docs/index.html
 ```
 
@@ -97,6 +101,7 @@ Flags:
   --all-targets     Check every canonical platform target (`lowlight check`)
   --release         Optimize (-O2); bounds, division, and shift checks stay on
   --cc <compiler>   C/LLVM compiler executable (default: $LOWLIGHT_CC, $CC, or clang/cc)
+  --debug-prefix-map OLD=NEW  Record paths under OLD as under NEW in debug info (repeatable); std sources are always recorded under /lowlight/std
   --stdio           Run Language Server Protocol (LSP 3.17) over stdin/stdout
   --log <file>      Append JSON-RPC LSP trace logs to <file>
 ```
@@ -227,7 +232,7 @@ The Go compiler is structured with clean, explicit data structures and zero exte
 | [`internal/driver/`](./internal/driver) | End-to-end compilation, cross-compilation target plumbing, and LLVM/C11 toolchain driver |
 | [`internal/format/`](./internal/format), [`internal/docgen/`](./internal/docgen), [`internal/markdown/`](./internal/markdown), [`internal/manifest/`](./internal/manifest), & [`internal/site/`](./internal/site) | AST formatter, API doc generator, CommonMark parser/renderer, `lowlight.toml` / `lowlight.lock` manifest resolver, and site builder |
 | [`editors/`](./editors) | Official IDE integrations: [VS Code](./editors/vscode), [Neovim](./editors/nvim), and [JetBrains](./editors/jetbrains) |
-| [`std/`](./std) | Standard library (`std/<pkg>/<pkg>.ll`): [`core/`](./std/core), [`chars/`](./std/chars/chars.ll), [`collections/`](./std/collections), [`derive/`](./std/derive/derive.ll), [`env/`](./std/env/env.ll), [`fs/`](./std/fs/fs.ll), [`http/`](./std/http/http.ll), [`json/`](./std/json/json.ll), [`math/`](./std/math/math.ll), [`net/`](./std/net/net.ll), [`os/`](./std/os/os.ll), [`path/`](./std/path/path.ll), [`process/`](./std/process/process.ll), [`io/`](./std/io/io.ll), [`flag/`](./std/flag/flag.ll), [`pool/`](./std/pool/pool.ll), [`sort/`](./std/sort/sort.ll), [`strconv/`](./std/strconv/strconv.ll), [`strfmt/`](./std/strfmt/strfmt.ll), [`strings/`](./std/strings/strings.ll), [`term/`](./std/term/term.ll), [`test/`](./std/test/test.ll), [`time/`](./std/time/time.ll), [`unicode/`](./std/unicode/unicode.ll) |
+| [`std/`](./std) | Standard library (`std/<pkg>/<pkg>.ll`): [`core/`](./std/core), [`chars/`](./std/chars/chars.ll), [`collections/`](./std/collections), [`derive/`](./std/derive/derive.ll), [`env/`](./std/env/env.ll), [`fs/`](./std/fs/fs.ll), [`http/`](./std/http/http.ll), [`json/`](./std/json/json.ll), [`math/`](./std/math/math.ll), [`net/`](./std/net/net.ll), [`os/`](./std/os/os.ll), [`path/`](./std/path/path.ll), [`process/`](./std/process/process.ll), [`thread/`](./std/thread/thread.ll), [`sync/`](./std/sync), [`channel/`](./std/channel/channel.ll), [`select/`](./std/select/select.ll), [`io/`](./std/io/io.ll), [`flag/`](./std/flag/flag.ll), [`pool/`](./std/pool/pool.ll), [`sort/`](./std/sort/sort.ll), [`strconv/`](./std/strconv/strconv.ll), [`strfmt/`](./std/strfmt/strfmt.ll), [`strings/`](./std/strings/strings.ll), [`term/`](./std/term/term.ll), [`test/`](./std/test/test.ll), [`time/`](./std/time/time.ll), [`unicode/`](./std/unicode/unicode.ll) |
 | [`examples/`](./examples) | 12 end-to-end showcase programs covering every language subsystem |
 | [`tests/`](./tests) | Strict test suites covering both LLVM and C11 backends, ASan/UBSan & zero-leak verification |
 
@@ -236,7 +241,8 @@ The Go compiler is structured with clean, explicit data structures and zero exte
 ## Running the Test Suite
 
 ```sh
-go test -v ./...
+make test       # go test ./... and the std suites on both backends
+make ci         # everything CI runs
 ```
 
 The test suite runs:

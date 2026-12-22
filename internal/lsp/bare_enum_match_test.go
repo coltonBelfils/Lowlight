@@ -16,7 +16,7 @@ define Expr enum [
 ]
 
 bind make_res = fn(ok: bool) Result[string]:
-	if (ok): value("ok") else: err(Error.new("bad"))
+	if (ok): !.value("ok") else: !.err(Error.new("bad"))
 
 bind describe = fn(e: own Expr, r!: own Result[string]) string: {
 	let part = match (own e):

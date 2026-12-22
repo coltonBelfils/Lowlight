@@ -73,21 +73,21 @@ bind parse = fn(text: string) ParseResult: {
 	for(i, raw in text.split("\n")): {
 		let line = raw.trim()
 		if(line.is_empty() or line.starts_with("#")): next <-
-		let eq = line.index_of("=") ?? func <- syntax(i + 1)
+		let eq = line.index_of("=") ?? func <- !.syntax(i + 1)
 		let key = line[..eq].trim()
 		let val = line[eq + 1..].trim()
 		match(key):
 			when "host": host? = val.copy()
-			when "port": port = parse_int(val) ?? func <- bad_value(+["port", val.copy()])
-			when "debug": debug = parse_bool(val) ?? func <- bad_value(+["debug", val.copy()])
-			default: func <- bad_value(+["key", key.copy()])
+			when "port": port = parse_int(val) ?? func <- !.bad_value(+["port", val.copy()])
+			when "debug": debug = parse_bool(val) ?? func <- !.bad_value(+["debug", val.copy()])
+			default: func <- !.bad_value(+["key", key.copy()])
 	}
-	let host = host? ?? func <- missing("host")
-	value(Config[host: own host, port: port, debug: debug])
+	let host = host? ?? func <- !.missing("host")
+	!.value(Config[host: own host, port: port, debug: debug])
 }
 ```
 
-Each failure is one expression: `?? func <- syntax(i + 1)` means "use the value, or return this failure". An unwind after `??` must be the whole right-hand side of a `let`, `bind`, or assignment, which keeps these exits easy to spot at the start of a line. `syntax(...)`, `bad_value(...)`, and `value(...)` are the result's members, named bare because the function returns a `ParseResult`.
+Each failure is one expression: `?? func <- !.syntax(i + 1)` means "use the value, or return this failure". An unwind after `??` must be the whole right-hand side of a `let`, `bind`, or assignment, which keeps these exits easy to spot at the start of a line. `!.syntax(...)`, `!.bad_value(...)`, and `!.value(...)` build the result's members; the `!` stands for `ParseResult`, which the function returns.
 
 `host?` and `port?` start as `none` and get filled in. A bare `none` has no type of its own, so they are annotated. At the end, a missing `host` is a failure while a missing `port` defaults to 80.
 
@@ -122,17 +122,17 @@ bind parse = fn(text: string) ParseResult: {
 	for(i, raw in text.split("\n")): {
 		let line = raw.trim()
 		if(line.is_empty() or line.starts_with("#")): next <-
-		let eq = line.index_of("=") ?? func <- syntax(i + 1)
+		let eq = line.index_of("=") ?? func <- !.syntax(i + 1)
 		let key = line[..eq].trim()
 		let val = line[eq + 1..].trim()
 		match(key):
 			when "host": host? = val.copy()
-			when "port": port = parse_int(val) ?? func <- bad_value(+["port", val.copy()])
-			when "debug": debug = parse_bool(val) ?? func <- bad_value(+["debug", val.copy()])
-			default: func <- bad_value(+["key", key.copy()])
+			when "port": port = parse_int(val) ?? func <- !.bad_value(+["port", val.copy()])
+			when "debug": debug = parse_bool(val) ?? func <- !.bad_value(+["debug", val.copy()])
+			default: func <- !.bad_value(+["key", key.copy()])
 	}
-	let host = host? ?? func <- missing("host")
-	value(Config[host: own host, port: port, debug: debug])
+	let host = host? ?? func <- !.missing("host")
+	!.value(Config[host: own host, port: port, debug: debug])
 }
 
 bind describe = fn(text: string) string: {
@@ -171,16 +171,16 @@ Convert at the boundary, adding context:
 ```lowlight fragment
 bind load = fn(name: string, text: string) Result[Config]: {
 	let cfg = parse(text):
-		when syntax(line): func <- err(Error.coded("syntax", "$name:$line: expected `key = value`"))
-		when missing(key): func <- err(Error.coded("missing", "$name: missing `$key`"))
-		default bad_value(kv): func <- err(Error.coded("invalid", "$name: invalid ${kv.0} '${kv.1}'"))
-	value(cfg)
+		when syntax(line): func <- !.err(Error.coded("syntax", "$name:$line: expected `key = value`"))
+		when missing(key): func <- !.err(Error.coded("missing", "$name: missing `$key`"))
+		default bad_value(kv): func <- !.err(Error.coded("invalid", "$name: invalid ${kv.0} '${kv.1}'"))
+	!.value(cfg)
 }
 
 bind start_server = fn(text: string) Result[int]: {
 	let cfg = load("server.conf", text):
-		default err(own e): func <- err(e.wrap("starting server"))
-	value(cfg.port)
+		default err(own e): func <- !.err(e.wrap("starting server"))
+	!.value(cfg.port)
 }
 ```
 

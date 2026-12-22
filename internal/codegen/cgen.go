@@ -36,6 +36,7 @@ func EmitC(prog *ir.Program) string {
 }
 
 type cEmitter struct {
+	lines       cLines // placing the lines of a function, with debug info
 	prog        *ir.Program
 	unitMode    UnitMode
 	defineFuncs map[string]bool
@@ -77,20 +78,23 @@ func (g *cEmitter) raw(s string) {
 }
 
 func (g *cEmitter) line(format string, args ...any) {
-	if len(args) == 0 {
-		g.sb.WriteString(format)
-		g.sb.WriteByte('\n')
+	text := format
+	if len(args) > 0 {
+		text = fmt.Sprintf(format, args...)
+	}
+	if g.lines.file != "" {
+		g.writeCode(text)
 		return
 	}
-	g.sb.WriteString(fmt.Sprintf(format, args...))
+	g.sb.WriteString(text)
 	g.sb.WriteByte('\n')
 }
 
 func (g *cEmitter) indentLine(indent int, format string, args ...any) {
-	for i := 0; i < indent; i++ {
-		g.sb.WriteString("    ")
+	if len(args) > 0 {
+		format = fmt.Sprintf(format, args...)
 	}
-	g.line(format, args...)
+	g.line("%s%s", strings.Repeat("    ", indent), format)
 }
 
 func (g *cEmitter) hasOptionalType(o *types.Optional) bool {
@@ -110,7 +114,15 @@ func (g *cEmitter) emitAll() {
 	} else if g.unitMode == UnitLinkMain {
 		g.line("#define LL_RT_GLOBAL")
 	}
-	g.sb.WriteString(RuntimeHeaderC11)
+	if g.prog.Release {
+		g.sb.WriteString("#define LL_RELEASE 1\n")
+	}
+	if g.prog.DebugInfo {
+		g.raw(cNoDebugMacro)
+		g.sb.WriteString(noDebugDefs(RuntimeHeaderC11))
+	} else {
+		g.sb.WriteString(RuntimeHeaderC11)
+	}
 	if len(g.prog.ExternHeaders) > 0 {
 		g.line("/* User Extern Headers */")
 		for _, hdr := range g.prog.ExternHeaders {
@@ -136,11 +148,12 @@ func (g *cEmitter) emitAll() {
 	g.emitForwardPrototypes()
 
 	// 6. Synthesized Type Lifecycle Helpers (`drop`, `copy`, `eq`, `hash`, `to_string`, collections)
-	g.emitSynthesizedTypeHelpers()
-
 	// 7. Lambda Env Helpers, Static Closure Thunks, & Interface VTables
-	g.emitLambdaAndThunkHelpers()
-	g.emitVTables()
+	g.noDebug(func() {
+		g.emitSynthesizedTypeHelpers()
+		g.emitLambdaAndThunkHelpers()
+		g.emitVTables()
+	})
 
 	// 8. Baked Compile-Time `.rodata` Arrays & Top-Level `bind`/`const` Globals
 	g.emitBakedStaticStorageAndGlobals()
@@ -151,12 +164,16 @@ func (g *cEmitter) emitAll() {
 		if g.unitMode != UnitStandalone && !fn.IsAlwaysInline && !g.defineFuncs[fn.CName] {
 			continue
 		}
-		g.emitFunction(fn)
+		if g.prog.DebugInfo && (fn.File == "" || fn.Line <= 0) {
+			g.noDebug(func() { g.emitFunction(fn) })
+		} else {
+			g.emitFunction(fn)
+		}
 	}
 
 	// 10. C11 `main` Entry Point (if `MainFunc` is present or in `TestMode`)
 	if g.unitMode != UnitPackage && (g.prog.MainFunc != nil || g.prog.TestMode) {
-		g.emitCMain()
+		g.noDebug(g.emitCMain)
 	}
 }
 
@@ -953,7 +970,9 @@ func (g *cEmitter) emitLambdaAndThunkHelpers() {
 				}
 			}
 			g.line("static inline void* %s_copy(const void* _raw) {", li.EnvCName)
-			if !allCopyable {
+			if li.CopyPanics() {
+				g.line("    (void)_raw; ll_panic_cstr(\"%s\", \"<lambda>\", 0);", sema.CopyChangingClosureMsg)
+			} else if !allCopyable {
 				g.line("    (void)_raw; ll_panic_cstr(\"closure environment is non-copyable\", \"<lambda>\", 0);")
 			} else {
 				g.line("    const %s* src = (const %s*)_raw;", li.EnvCName, li.EnvCName)
@@ -1245,7 +1264,10 @@ func paramCType(mode types.ParamMode, ty types.Type) string {
 }
 
 func (g *cEmitter) emitFunction(fn *ir.Function) {
+	placed := g.startLines(fn)
 	g.line("%s {", g.funcSignature(fn))
+	// Setting up the locals is no step of its own.
+	g.noLine()
 	if fn.IsLambda {
 		g.indentLine(1, "(void)_ll_env;")
 	}
@@ -1272,7 +1294,11 @@ func (g *cEmitter) emitFunction(fn *ir.Function) {
 	}
 
 	g.emitInstrList(1, fn.Body)
+	g.noLine()
 	g.line("}")
+	if placed {
+		g.lines = cLines{}
+	}
 	g.line("")
 }
 
@@ -1499,6 +1525,8 @@ func (g *cEmitter) emitExpr(e ir.Expr) string {
 		return fmt.Sprintf("ll_free(%s)", g.emitExpr(v.Ptr))
 	case *ir.ExprCopyBytes:
 		return fmt.Sprintf("ll_copy_bytes(%s, %s, %s)", g.emitExpr(v.Dst), g.emitExpr(v.Src), g.emitExpr(v.Count))
+	case *ir.ExprAtomic:
+		return g.emitAtomic(v)
 	case *ir.ExprSizeOf:
 		return fmt.Sprintf("((int64_t)sizeof(%s))", CType(v.QueryType))
 	case *ir.ExprAlignOf:
@@ -1740,7 +1768,7 @@ func CType(t types.Type) string {
 	case *types.Tuple:
 		return "ll_" + v.Mangled()
 	case *types.Func:
-		return "ll_" + v.Mangled()
+		return "ll_" + types.Rep(v).Mangled()
 	case *types.Interface:
 		return v.CName
 	default:
@@ -1836,6 +1864,9 @@ func isPtrRef(t types.Type) bool {
 
 func (g *cEmitter) emitInstrList(indent int, ins []ir.Instr) {
 	for _, in := range ins {
+		if !g.startInstrLine(in) {
+			continue
+		}
 		switch v := in.(type) {
 		case *ir.InstrAssign:
 			g.indentLine(indent, "%s = %s;", g.emitPlace(v.Dst), g.emitExpr(v.Expr))
@@ -1877,16 +1908,23 @@ func (g *cEmitter) emitInstrList(indent int, ins []ir.Instr) {
 
 		case *ir.InstrIf:
 			g.indentLine(indent, "if (%s) {", stripOuterParens(g.emitExpr(v.Cond)))
+			backToCond := g.branches()
 			g.emitInstrList(indent+1, v.Then)
+			backToCond()
 			if len(v.Else) > 0 {
 				g.indentLine(indent, "} else {")
 				g.emitInstrList(indent+1, v.Else)
 			}
+			backToCond()
+			g.noLine()
 			g.indentLine(indent, "}")
 
 		case *ir.InstrWhile:
 			g.indentLine(indent, "while (%s) {", stripOuterParens(g.emitExpr(v.Cond)))
+			backToCond := g.branches()
 			g.emitInstrList(indent+1, v.Body)
+			backToCond()
+			g.noLine()
 			g.indentLine(indent, "}")
 
 		case *ir.InstrBlock:
@@ -1923,13 +1961,14 @@ func (g *cEmitter) emitCMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("    ll_rt_thread_name = \"main\";")
 	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
 	g.line("    ll_install_signal_handlers();")
 	g.line("#endif")
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)
 	for _, gl := range g.prog.Globals {
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		if len(gl.InitInstr) > 0 || len(gl.Locals) > 0 {
@@ -1960,10 +1999,11 @@ func (g *cEmitter) emitCMain() {
 		g.line("    _ll_rc = (int)%s();", g.prog.MainFunc.CName)
 	}
 
+	g.line("    ll_end_if_detached(_ll_rc);")
 	// Deterministically drop top-level runtime `bind` Resource constants in reverse initialization order!
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		if !gl.Type.IsPlain() {
@@ -1980,6 +2020,7 @@ func (g *cEmitter) emitCTestMain() {
 	g.line("int main(int argc, char** argv) {")
 	g.line("    ll_rt_argc = argc;")
 	g.line("    ll_rt_argv = argv;")
+	g.line("    ll_rt_thread_name = \"main\";")
 	g.line("#if !defined(_WIN32) && !defined(__wasm__)")
 	g.line("    ll_install_signal_handlers();")
 	g.line("#endif")
@@ -1987,7 +2028,7 @@ func (g *cEmitter) emitCTestMain() {
 
 	// Initialize top-level runtime `bind` constants (`const` globals are already statically baked)
 	for _, gl := range g.prog.Globals {
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		if len(gl.InitInstr) > 0 || len(gl.Locals) > 0 {
@@ -2040,16 +2081,18 @@ func (g *cEmitter) emitCTestMain() {
 			g.line("    printf(\"=== RUN   %%s\\n\", %s);", quotedDesc)
 			g.line("    fflush(stdout);")
 			g.line("    {")
-			g.line("        int64_t _ll_allocs_before = ll_rt_live_allocs;")
+			g.line("        int64_t _ll_allocs_before = __atomic_load_n(&ll_rt_live_allocs, __ATOMIC_ACQUIRE);")
+			g.line("        int64_t _ll_kept_before = __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED);")
 			g.line("        struct timespec _ll_t0, _ll_t1;")
 			g.line("        clock_gettime(CLOCK_MONOTONIC, &_ll_t0);")
 			g.line("        if (setjmp(_ll_test_jmp) == 0) {")
 			g.line("            %s();", fn.CName)
 			g.line("            clock_gettime(CLOCK_MONOTONIC, &_ll_t1);")
 			g.line("            int64_t _ll_elapsed_us = (_ll_t1.tv_sec - _ll_t0.tv_sec) * 1000000LL + (_ll_t1.tv_nsec - _ll_t0.tv_nsec) / 1000LL;")
-			g.line("            int64_t _ll_allocs_after = ll_rt_live_allocs;")
+			g.line("            int64_t _ll_detached = __atomic_load_n(&ll_rt_detached, __ATOMIC_ACQUIRE); // still using memory")
+			g.line("            int64_t _ll_allocs_after = __atomic_load_n(&ll_rt_live_allocs, __ATOMIC_ACQUIRE);")
 			g.line("            int64_t _ll_leaked = _ll_allocs_after - _ll_allocs_before;")
-			g.line("            if (_ll_leaked > 0) {")
+			g.line("            if (_ll_leaked > 0 && _ll_detached == 0 && __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED) == _ll_kept_before) {")
 			g.line("                printf(\"--- FAIL: %%s (leaked %%lld heap allocation(s))\\n\", %s, (long long)_ll_leaked);", quotedDesc)
 			g.line("                _ll_test_failed++;")
 			g.line("            } else {")
@@ -2075,10 +2118,11 @@ func (g *cEmitter) emitCTestMain() {
 		g.line("    int _ll_rc = (_ll_test_failed > 0) ? 1 : 0;")
 	}
 
+	g.line("    ll_end_if_detached(_ll_rc);")
 	// Deterministically drop top-level runtime `bind` Resource constants in reverse initialization order!
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		if !gl.Type.IsPlain() {
@@ -2318,7 +2362,7 @@ func (g *cEmitter) emitBakedStaticStorageAndGlobals() {
 	var collected []*ir.StaticVal
 	if g.unitMode != UnitPackage {
 		for _, gl := range g.prog.Globals {
-			if gl.IsConst && gl.StaticInit != nil {
+			if !gl.HasRuntimeInit() {
 				continue
 			}
 			for _, ins := range gl.InitInstr {
@@ -2341,7 +2385,7 @@ func (g *cEmitter) emitBakedStaticStorageAndGlobals() {
 	globalInits := make(map[*ir.Global]string)
 	if g.unitMode != UnitPackage {
 		for _, gl := range g.prog.Globals {
-			if gl.IsConst && gl.StaticInit != nil {
+			if gl.StaticInit != nil {
 				globalInits[gl] = g.buildCStaticInit(gl.StaticInit, &backingDefs)
 			}
 		}
@@ -2377,7 +2421,22 @@ func (g *cEmitter) emitBakedStaticStorageAndGlobals() {
 	if len(g.prog.Globals) > 0 {
 		g.line("/* Top-Level Constants */")
 		for _, gl := range g.prog.Globals {
-			if gl.IsConst && gl.StaticInit != nil {
+			if gl.ThreadLocal {
+				init := ""
+				if v, ok := globalInits[gl]; ok {
+					init = " = " + v
+				}
+				switch g.unitMode {
+				case UnitPackage:
+					g.line("extern _Thread_local %s %s;", CType(gl.Type), gl.CName)
+				case UnitLinkMain:
+					g.line("_Thread_local %s %s%s;", CType(gl.Type), gl.CName, init)
+				default:
+					g.line("static _Thread_local %s %s%s;", CType(gl.Type), gl.CName, init)
+				}
+				continue
+			}
+			if gl.StaticInit != nil {
 				switch g.unitMode {
 				case UnitPackage:
 					g.line("extern %s %s;", CType(gl.Type), gl.CName)
@@ -2510,6 +2569,10 @@ func (g *cEmitter) collectCExprConsts(e ir.Expr, out *[]*ir.StaticVal) {
 		g.collectCExprConsts(v.Dst, out)
 		g.collectCExprConsts(v.Src, out)
 		g.collectCExprConsts(v.Count, out)
+	case *ir.ExprAtomic:
+		g.collectCExprConsts(v.Ptr, out)
+		g.collectCExprConsts(v.Expected, out)
+		g.collectCExprConsts(v.Val, out)
 	case *ir.ExprToString:
 		g.collectCExprConsts(v.Val, out)
 	case *ir.ExprDrop:

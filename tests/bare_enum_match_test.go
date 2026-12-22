@@ -578,7 +578,7 @@ bind main = fn(): {
 		default: ""
 }
 `,
-			want: "cannot move `own` resource payload out of arena reference",
+			want: "cannot move `own` resource payload out of ref[",
 		},
 		{
 			name: "mut_from_immutable_bind",

@@ -75,6 +75,7 @@ type llvmEmitter struct {
 	collectedConsts []*ir.StaticVal
 	staticValSyms   map[*ir.StaticVal]string
 	constArrCounter int
+	dbg             *debugInfo // nil without debug info
 }
 
 // fpFlags returns the fast-math flags for float add/sub/mul: `contract ` when the program
@@ -184,6 +185,8 @@ func (g *llvmEmitter) emitLabel(name string) {
 // -----------------------------------------------------------------------------
 
 func (g *llvmEmitter) emitAll() {
+	g.dbg = newDebugInfo(g)
+
 	// 1. Target DataLayout and Triple
 	g.emitHeader()
 	g.emitExternHeaders()
@@ -240,6 +243,7 @@ func (g *llvmEmitter) emitAll() {
 
 	// 13. Emit Extern Header Metadata (when `extern "<header>"` declarations exist)
 	g.emitExternHeadersMetadata()
+	g.dbg.emitMetadata()
 }
 
 func escapeLLVMMetaString(s string) string {
@@ -781,7 +785,7 @@ func (g *llvmEmitter) collectAllStrings() {
 	// Collect string literals from all expressions across functions and globals emitted in this unit
 	if g.unitMode != UnitPackage {
 		for _, gl := range g.prog.Globals {
-			if gl.IsConst && gl.StaticInit != nil {
+			if gl.StaticInit != nil {
 				g.collectStaticStrings(gl.StaticInit)
 				continue
 			}
@@ -919,6 +923,10 @@ func (g *llvmEmitter) collectExprStrings(e ir.Expr) {
 		g.collectExprStrings(v.Dst)
 		g.collectExprStrings(v.Src)
 		g.collectExprStrings(v.Count)
+	case *ir.ExprAtomic:
+		g.collectExprStrings(v.Ptr)
+		g.collectExprStrings(v.Expected)
+		g.collectExprStrings(v.Val)
 	case *ir.ExprToString:
 		g.collectExprStrings(v.Val)
 	case *ir.ExprDrop:
@@ -1020,7 +1028,7 @@ func (g *llvmEmitter) emitGlobals() {
 	globalInits := make(map[*ir.Global][2]string)
 	if g.unitMode != UnitPackage {
 		for _, gl := range g.prog.Globals {
-			if gl.IsConst && gl.StaticInit != nil {
+			if gl.StaticInit != nil {
 				cTy, cVal := g.buildLLVMStaticVal(gl.StaticInit, &backingDefs)
 				globalInits[gl] = [2]string{cTy, cVal}
 			}
@@ -1067,16 +1075,31 @@ func (g *llvmEmitter) emitGlobals() {
 		if glAlign <= 0 {
 			glAlign = 1
 		}
-		if gl.IsConst && gl.StaticInit != nil {
+		if gl.ThreadLocal {
+			ty, init := g.llvmType(gl.Type), "zeroinitializer"
+			if gi, ok := globalInits[gl]; ok {
+				ty, init = gi[0], gi[1]
+			}
+			switch g.unitMode {
+			case UnitPackage:
+				g.line("@%s = external thread_local global %s, align %d", gl.CName, ty, glAlign)
+			case UnitLinkMain:
+				g.line("@%s = thread_local global %s %s, align %d%s", gl.CName, ty, init, glAlign, g.dbg.global(gl))
+			default:
+				g.line("@%s = internal thread_local global %s %s, align %d%s", gl.CName, ty, init, glAlign, g.dbg.global(gl))
+			}
+			continue
+		}
+		if gl.StaticInit != nil {
 			switch g.unitMode {
 			case UnitPackage:
 				g.line("@%s = external constant %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 			case UnitLinkMain:
 				gi := globalInits[gl]
-				g.line("@%s = constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
+				g.line("@%s = constant %s %s, align %d%s", gl.CName, gi[0], gi[1], glAlign, g.dbg.global(gl))
 			default:
 				gi := globalInits[gl]
-				g.line("@%s = internal constant %s %s, align %d", gl.CName, gi[0], gi[1], glAlign)
+				g.line("@%s = internal constant %s %s, align %d%s", gl.CName, gi[0], gi[1], glAlign, g.dbg.global(gl))
 			}
 			continue
 		}
@@ -1084,9 +1107,9 @@ func (g *llvmEmitter) emitGlobals() {
 		case UnitPackage:
 			g.line("@%s = external global %s, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
 		case UnitLinkMain:
-			g.line("@%s = global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
+			g.line("@%s = global %s zeroinitializer, align %d%s", gl.CName, g.llvmType(gl.Type), glAlign, g.dbg.global(gl))
 		default:
-			g.line("@%s = internal global %s zeroinitializer, align %d", gl.CName, g.llvmType(gl.Type), glAlign)
+			g.line("@%s = internal global %s zeroinitializer, align %d%s", gl.CName, g.llvmType(gl.Type), glAlign, g.dbg.global(gl))
 		}
 	}
 	g.line("")
@@ -1411,7 +1434,7 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 	} else if fn.IsNoInline {
 		attrs = " noinline"
 	}
-	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s)%s {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", "), attrs))
+	headerSB.WriteString(fmt.Sprintf("define %s%s @%s(%s)%s%s {\n", linkage, retTy, fn.CName, strings.Join(paramDecls, ", "), attrs, g.dbg.beginFunction(fn, linkage != "")))
 	headerSB.WriteString("entry:\n")
 
 	var paramInitSB strings.Builder
@@ -1480,6 +1503,8 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 		}
 	}
 
+	paramInitSB.WriteString(g.dbg.declareVars(fn))
+
 	savedSB := g.sb
 	g.sb = strings.Builder{}
 	g.currentBlock = "entry"
@@ -1491,6 +1516,7 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 
 	// 4. Ensure block termination
 	if !g.isTerminated {
+		g.dbg.noLine()
 		if fn.RetType == nil || fn.RetType.Equals(types.TypeVoid) {
 			g.indentLine(1, "ret void")
 		} else {
@@ -1499,7 +1525,7 @@ func (g *llvmEmitter) emitFunction(fn *ir.Function) {
 		g.isTerminated = true
 	}
 
-	bodyStr := g.sb.String()
+	bodyStr := g.dbg.endFunction(g.sb.String())
 	g.sb = savedSB
 
 	g.sb.WriteString(headerSB.String())
@@ -1546,6 +1572,12 @@ func (g *llvmEmitter) needsPointerToStringWrapper(fn *ir.Function) bool {
 }
 
 func (g *llvmEmitter) emitInstr(instr ir.Instr) {
+	if line, ok := instr.(*ir.InstrLine); ok {
+		if g.dbg != nil {
+			g.dbg.base = *line
+		}
+		return
+	}
 	if g.isTerminated {
 		// Instructions after a terminator are unreachable unless preceded by a label
 		if _, isLabel := instr.(*ir.InstrLabel); !isLabel {
@@ -1553,6 +1585,8 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		}
 	}
 
+	g.dbg.startInstr(instr)
+	defer g.dbg.endInstr(instr)
 	switch v := instr.(type) {
 	case *ir.InstrAssign:
 		if loc, ok := v.Dst.(*ir.ExprLocal); ok && loc.Local.IsMutPtr {
@@ -1663,6 +1697,7 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		thenBlock := g.newBlockLabel("then")
 		elseBlock := g.newBlockLabel("else")
 		contBlock := g.newBlockLabel("if.cont")
+		backToCond := g.dbg.branches()
 
 		g.indentLine(1, "br i1 %s, label %%%s, label %%%s", condVal, thenBlock, elseBlock)
 		g.isTerminated = true
@@ -1678,6 +1713,7 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		}
 
 		// Else branch
+		backToCond()
 		g.emitLabel(elseBlock)
 		for _, in := range v.Else {
 			g.emitInstr(in)
@@ -1688,11 +1724,14 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		}
 
 		g.emitLabel(contBlock)
+		backToCond()
+		g.dbg.noLine()
 
 	case *ir.InstrWhile:
 		condBlock := g.newBlockLabel("while.cond")
 		bodyBlock := g.newBlockLabel("while.body")
 		endBlock := g.newBlockLabel("while.end")
+		backToCond := g.dbg.branches()
 
 		if !g.isTerminated {
 			g.indentLine(1, "br label %%%s", condBlock)
@@ -1714,6 +1753,8 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 		}
 
 		g.emitLabel(endBlock)
+		backToCond()
+		g.dbg.noLine()
 
 	case *ir.InstrBlock:
 		for _, in := range v.Body {
@@ -1722,6 +1763,7 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 
 	case *ir.InstrLabel:
 		g.emitLabel(v.Name)
+		g.dbg.noLine()
 
 	case *ir.InstrGoto:
 		g.indentLine(1, "br label %%%s", v.Label)
@@ -2391,6 +2433,7 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		return g.emitCastOp(val, from, v.To)
 
 	case *ir.ExprCall:
+		defer g.dbg.startCall(v)()
 		return g.emitCall(v)
 
 	case *ir.ExprConstructStruct:
@@ -2710,6 +2753,9 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		cntVal := g.emitExpr(v.Count)
 		g.indentLine(1, "call void @ll_copy_bytes(ptr %s, ptr %s, i64 %s)", dstVal, srcVal, cntVal)
 		return "void"
+
+	case *ir.ExprAtomic:
+		return g.emitAtomic(v)
 
 	case *ir.ExprSizeOf:
 		return fmt.Sprintf("%d", g.typeSize(v.QueryType))
@@ -3605,44 +3651,47 @@ func (g *llvmEmitter) emitStaticThunks() {
 			g.declaredFns[st.ThunkCName] = true
 			continue
 		}
-		g.line("define %s @%s(%s) {", retTy, st.ThunkCName, strings.Join(paramDecls, ", "))
-		g.line("entry:")
-		if st.CCallback {
-			// While C runs this callback, a panic ends the test run instead of jumping back to the
-			// test runner across the C frames.
-			g.indentLine(1, "%%saved = load ptr, ptr @ll_test_current_jmp, align 8")
-			g.indentLine(1, "store ptr null, ptr @ll_test_current_jmp, align 8")
-		}
-		restore := func() {
+		g.dbg.wrapper(st.TargetFunc, func(sub string, start func()) {
+			g.line("define %s @%s(%s)%s {", retTy, st.ThunkCName, strings.Join(paramDecls, ", "), sub)
+			g.line("entry:")
+			start()
 			if st.CCallback {
-				g.indentLine(1, "store ptr %%saved, ptr @ll_test_current_jmp, align 8")
+				// While C runs this callback, a panic ends the test run instead of jumping back to the
+				// test runner across the C frames.
+				g.indentLine(1, "%%saved = load ptr, ptr @ll_test_current_jmp, align 8")
+				g.indentLine(1, "store ptr null, ptr @ll_test_current_jmp, align 8")
 			}
-		}
-		targetSym := llvmGlobalRef(st.TargetCName())
-		var callParamTypes []string
-		for _, p := range st.FuncType.Params {
-			pTy := g.llvmType(p.Type)
-			if p.Mode == types.ModeMut {
-				pTy = "ptr"
+			restore := func() {
+				if st.CCallback {
+					g.indentLine(1, "store ptr %%saved, ptr @ll_test_current_jmp, align 8")
+				}
 			}
-			callParamTypes = append(callParamTypes, pTy)
-		}
-		callSig := retTy + "(" + strings.Join(callParamTypes, ", ") + ")"
-		if declSig, isExtDecl := g.declaredSigs[st.TargetCName()]; isExtDecl && declSig != "" && declSig != callSig {
-			g.indentLine(1, "%%_fn_cast = bitcast ptr %s to ptr", targetSym)
-			targetSym = "%_fn_cast"
-		}
-		if st.FuncType.Ret.Equals(types.TypeVoid) {
-			g.indentLine(1, "call void %s(%s)", targetSym, strings.Join(callArgs, ", "))
-			restore()
-			g.indentLine(1, "ret void")
-		} else {
-			g.indentLine(1, "%%t.0 = call %s %s(%s)", retTy, targetSym, strings.Join(callArgs, ", "))
-			restore()
-			g.indentLine(1, "ret %s %%t.0", retTy)
-		}
-		g.line("}")
-		g.line("")
+			targetSym := llvmGlobalRef(st.TargetCName())
+			var callParamTypes []string
+			for _, p := range st.FuncType.Params {
+				pTy := g.llvmType(p.Type)
+				if p.Mode == types.ModeMut {
+					pTy = "ptr"
+				}
+				callParamTypes = append(callParamTypes, pTy)
+			}
+			callSig := retTy + "(" + strings.Join(callParamTypes, ", ") + ")"
+			if declSig, isExtDecl := g.declaredSigs[st.TargetCName()]; isExtDecl && declSig != "" && declSig != callSig {
+				g.indentLine(1, "%%_fn_cast = bitcast ptr %s to ptr", targetSym)
+				targetSym = "%_fn_cast"
+			}
+			if st.FuncType.Ret.Equals(types.TypeVoid) {
+				g.indentLine(1, "call void %s(%s)", targetSym, strings.Join(callArgs, ", "))
+				restore()
+				g.indentLine(1, "ret void")
+			} else {
+				g.indentLine(1, "%%t.0 = call %s %s(%s)", retTy, targetSym, strings.Join(callArgs, ", "))
+				restore()
+				g.indentLine(1, "ret %s %%t.0", retTy)
+			}
+			g.line("}")
+			g.line("")
+		})
 	}
 }
 
@@ -3662,7 +3711,8 @@ func (g *llvmEmitter) emitVTables() {
 
 		// 1. drop_box
 		dropName := vtInst + "__drop"
-		g.line("define void @%s(ptr %%_data.param) {", dropName)
+		sub, at := g.dbg.interfaceDrop(vt)
+		g.line("define void @%s(ptr %%_data.param)%s {", dropName, sub)
 		g.line("entry:")
 		g.indentRaw(1, "%isNull = icmp eq ptr %_data.param, null")
 		g.indentRaw(1, "br i1 %isNull, label %done, label %doDrop")
@@ -3670,9 +3720,9 @@ func (g *llvmEmitter) emitVTables() {
 		if !vt.Concrete.IsPlain() {
 			dropFn := ir.DropFnName(vt.Concrete)
 			g.declareHelper(dropFn, "void", "ptr")
-			g.indentLine(1, "call void @%s(ptr %%_data.param)", dropFn)
+			g.indentLine(1, "call void @%s(ptr %%_data.param)%s", dropFn, at)
 		}
-		g.indentRaw(1, "call void @ll_free(ptr %_data.param)")
+		g.indentLine(1, "call void @ll_free(ptr %%_data.param)%s", at)
 		g.indentRaw(1, "br label %done")
 		g.line("done:")
 		g.indentLine(1, "ret void")
@@ -3717,113 +3767,116 @@ func (g *llvmEmitter) emitVTables() {
 			}
 
 			retTy := g.llvmType(im.Ret)
-			g.line("define %s @%s(%s) {", retTy, wName, strings.Join(paramDecls, ", "))
-			g.line("entry:")
+			g.dbg.wrapper(vt.Methods[idx], func(sub string, start func()) {
+				g.line("define %s @%s(%s)%s {", retTy, wName, strings.Join(paramDecls, ", "), sub)
+				g.line("entry:")
 
-			emitPtrContains := func(fn string, itemTy types.Type) {
-				p0Ty := g.llvmType(itemTy)
-				p0Al := g.typeAlign(itemTy)
-				g.indentLine(1, "%%_p0.addr = alloca %s, align %d", p0Ty, p0Al)
-				g.indentLine(1, "store %s %%_p0.param, ptr %%_p0.addr, align %d", p0Ty, p0Al)
-				g.declareHelper(fn, "i1", "ptr, ptr")
-				g.indentLine(1, "%%res = call i1 @%s(ptr %%_self.param, ptr %%_p0.addr)", fn)
-				g.indentLine(1, "ret i1 %%res")
+				emitPtrContains := func(fn string, itemTy types.Type) {
+					p0Ty := g.llvmType(itemTy)
+					p0Al := g.typeAlign(itemTy)
+					g.indentLine(1, "%%_p0.addr = alloca %s, align %d", p0Ty, p0Al)
+					g.indentLine(1, "store %s %%_p0.param, ptr %%_p0.addr, align %d", p0Ty, p0Al)
+					g.declareHelper(fn, "i1", "ptr, ptr")
+					g.indentLine(1, "%%res = call i1 @%s(ptr %%_self.param, ptr %%_p0.addr)", fn)
+					g.indentLine(1, "ret i1 %%res")
+					g.line("}")
+					g.line("")
+				}
+
+				if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
+					if im.Name == "len" {
+						g.indentLine(1, "ret i64 %d", arr.Size)
+						g.line("}")
+						g.line("")
+						return
+					}
+					if im.Name == "get" {
+						al := g.typeAlign(arr)
+						g.indentLine(1, "%%selfVal = load %s, ptr %%_self.param, align %d", cTy, al)
+						g.indentLine(1, "%%res = call %s @ll_arr_get__%s(%s %%selfVal, i64 %%_p0.param)", retTy, arr.Mangled(), cTy)
+						g.indentLine(1, "ret %s %%res", retTy)
+						g.line("}")
+						g.line("")
+						return
+					}
+					if im.Name == "contains" {
+						emitPtrContains("ll_arr_contains_p__"+arr.Mangled(), arr.Elem)
+						return
+					}
+				}
+				if p, isP := vt.Concrete.(*types.Primitive); isP && p.Kind == types.PrimString {
+					if im.Name == "len" {
+						g.indentRaw(1, "%lenPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 1")
+						g.indentRaw(1, "%lenVal = load i64, ptr %lenPtr, align 8")
+						g.indentRaw(1, "ret i64 %lenVal")
+						g.line("}")
+						g.line("")
+						return
+					}
+					if im.Name == "get" {
+						g.indentRaw(1, "%lenPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 1")
+						g.indentRaw(1, "%lenVal = load i64, ptr %lenPtr, align 8")
+						g.indentRaw(1, "%neg = icmp slt i64 %_p0.param, 0")
+						g.indentRaw(1, "%oob = icmp sge i64 %_p0.param, %lenVal")
+						g.indentRaw(1, "%bad = or i1 %neg, %oob")
+						g.indentRaw(1, "br i1 %bad, label %out_none, label %out_some")
+						g.line("out_none:")
+						g.indentLine(1, "ret %s zeroinitializer", retTy)
+						g.line("out_some:")
+						g.indentRaw(1, "%dataPtrPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 0")
+						g.indentRaw(1, "%dataPtr = load ptr, ptr %dataPtrPtr, align 8")
+						g.indentRaw(1, "%bytePtr = getelementptr inbounds i8, ptr %dataPtr, i64 %_p0.param")
+						g.indentRaw(1, "%byteVal = load i8, ptr %bytePtr, align 1")
+						g.indentLine(1, "%%res1 = insertvalue %s zeroinitializer, i1 1, 0", retTy)
+						g.indentLine(1, "%%res2 = insertvalue %s %%res1, i8 %%byteVal, 1", retTy)
+						g.indentLine(1, "ret %s %%res2", retTy)
+						g.line("}")
+						g.line("")
+						return
+					}
+				}
+
+				fi := vt.Methods[idx]
+				targetFn := ""
+				if fi != nil {
+					targetFn = fi.CName
+				}
+				if targetFn != "" {
+					start()
+					var recvArg string
+					if im.RecvMode == types.ModeMut {
+						recvArg = "ptr %_self.param"
+					} else {
+						al := g.typeAlign(vt.Concrete)
+						g.indentLine(1, "%%selfVal = load %s, ptr %%_self.param, align %d", cTy, al)
+						recvArg = fmt.Sprintf("%s %%selfVal", cTy)
+					}
+					allArgs := append([]string{recvArg}, callArgs...)
+					if fi.TrackCaller {
+						// See vtableCallerFile: no call site is available through dynamic dispatch.
+						entry := g.internString(vtableCallerFile)
+						allArgs = append(allArgs,
+							fmt.Sprintf("%%struct.ll_string { ptr %s, i64 %d, i64 0 }", entry.symbol, len(vtableCallerFile)),
+							"i64 0", "i64 0")
+					}
+					if im.Ret.Equals(types.TypeVoid) {
+						g.indentLine(1, "call void @%s(%s)", targetFn, strings.Join(allArgs, ", "))
+						g.indentLine(1, "ret void")
+					} else {
+						g.indentLine(1, "%%res = call %s @%s(%s)", retTy, targetFn, strings.Join(allArgs, ", "))
+						g.indentLine(1, "ret %s %%res", retTy)
+					}
+				} else if im.Name == "to_string" {
+					g.indentRaw(1, "%_tostr_res = alloca %struct.ll_string, align 8")
+					g.emitValueToStrInline("%_tostr_res", "%_self.param", vt.Concrete)
+					g.indentRaw(1, "%res = load %struct.ll_string, ptr %_tostr_res, align 8")
+					g.indentRaw(1, "ret %struct.ll_string %res")
+				} else {
+					panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
+				}
 				g.line("}")
 				g.line("")
-			}
-
-			if arr, isArr := vt.Concrete.(*types.StackArray); isArr {
-				if im.Name == "len" {
-					g.indentLine(1, "ret i64 %d", arr.Size)
-					g.line("}")
-					g.line("")
-					continue
-				}
-				if im.Name == "get" {
-					al := g.typeAlign(arr)
-					g.indentLine(1, "%%selfVal = load %s, ptr %%_self.param, align %d", cTy, al)
-					g.indentLine(1, "%%res = call %s @ll_arr_get__%s(%s %%selfVal, i64 %%_p0.param)", retTy, arr.Mangled(), cTy)
-					g.indentLine(1, "ret %s %%res", retTy)
-					g.line("}")
-					g.line("")
-					continue
-				}
-				if im.Name == "contains" {
-					emitPtrContains("ll_arr_contains_p__"+arr.Mangled(), arr.Elem)
-					continue
-				}
-			}
-			if p, isP := vt.Concrete.(*types.Primitive); isP && p.Kind == types.PrimString {
-				if im.Name == "len" {
-					g.indentRaw(1, "%lenPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 1")
-					g.indentRaw(1, "%lenVal = load i64, ptr %lenPtr, align 8")
-					g.indentRaw(1, "ret i64 %lenVal")
-					g.line("}")
-					g.line("")
-					continue
-				}
-				if im.Name == "get" {
-					g.indentRaw(1, "%lenPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 1")
-					g.indentRaw(1, "%lenVal = load i64, ptr %lenPtr, align 8")
-					g.indentRaw(1, "%neg = icmp slt i64 %_p0.param, 0")
-					g.indentRaw(1, "%oob = icmp sge i64 %_p0.param, %lenVal")
-					g.indentRaw(1, "%bad = or i1 %neg, %oob")
-					g.indentRaw(1, "br i1 %bad, label %out_none, label %out_some")
-					g.line("out_none:")
-					g.indentLine(1, "ret %s zeroinitializer", retTy)
-					g.line("out_some:")
-					g.indentRaw(1, "%dataPtrPtr = getelementptr inbounds %struct.ll_string, ptr %_self.param, i32 0, i32 0")
-					g.indentRaw(1, "%dataPtr = load ptr, ptr %dataPtrPtr, align 8")
-					g.indentRaw(1, "%bytePtr = getelementptr inbounds i8, ptr %dataPtr, i64 %_p0.param")
-					g.indentRaw(1, "%byteVal = load i8, ptr %bytePtr, align 1")
-					g.indentLine(1, "%%res1 = insertvalue %s zeroinitializer, i1 1, 0", retTy)
-					g.indentLine(1, "%%res2 = insertvalue %s %%res1, i8 %%byteVal, 1", retTy)
-					g.indentLine(1, "ret %s %%res2", retTy)
-					g.line("}")
-					g.line("")
-					continue
-				}
-			}
-
-			fi := vt.Methods[idx]
-			targetFn := ""
-			if fi != nil {
-				targetFn = fi.CName
-			}
-			if targetFn != "" {
-				var recvArg string
-				if im.RecvMode == types.ModeMut {
-					recvArg = "ptr %_self.param"
-				} else {
-					al := g.typeAlign(vt.Concrete)
-					g.indentLine(1, "%%selfVal = load %s, ptr %%_self.param, align %d", cTy, al)
-					recvArg = fmt.Sprintf("%s %%selfVal", cTy)
-				}
-				allArgs := append([]string{recvArg}, callArgs...)
-				if fi.TrackCaller {
-					// See vtableCallerFile: no call site is available through dynamic dispatch.
-					entry := g.internString(vtableCallerFile)
-					allArgs = append(allArgs,
-						fmt.Sprintf("%%struct.ll_string { ptr %s, i64 %d, i64 0 }", entry.symbol, len(vtableCallerFile)),
-						"i64 0", "i64 0")
-				}
-				if im.Ret.Equals(types.TypeVoid) {
-					g.indentLine(1, "call void @%s(%s)", targetFn, strings.Join(allArgs, ", "))
-					g.indentLine(1, "ret void")
-				} else {
-					g.indentLine(1, "%%res = call %s @%s(%s)", retTy, targetFn, strings.Join(allArgs, ", "))
-					g.indentLine(1, "ret %s %%res", retTy)
-				}
-			} else if im.Name == "to_string" {
-				g.indentRaw(1, "%_tostr_res = alloca %struct.ll_string, align 8")
-				g.emitValueToStrInline("%_tostr_res", "%_self.param", vt.Concrete)
-				g.indentRaw(1, "%res = load %struct.ll_string, ptr %_tostr_res, align 8")
-				g.indentRaw(1, "ret %struct.ll_string %res")
-			} else {
-				panic(unhandledVTableMethod(vt.Concrete, vt.Iface, im.Name))
-			}
-			g.line("}")
-			g.line("")
+			})
 		}
 
 		// 4. VTable instance
@@ -3862,6 +3915,7 @@ func (g *llvmEmitter) emitMain() {
 	var initSB strings.Builder
 	initSB.WriteString("    store i32 %argc, ptr @ll_rt_argc, align 4\n")
 	initSB.WriteString("    store ptr %argv, ptr @ll_rt_argv, align 8\n")
+	initSB.WriteString("    store ptr " + g.internString("main").symbol + ", ptr @ll_rt_thread_name, align 8\n")
 	if targetInfoForProg(g.prog).IsUnix {
 		initSB.WriteString("    call void @ll_install_signal_handlers()\n")
 	}
@@ -3870,7 +3924,7 @@ func (g *llvmEmitter) emitMain() {
 	// is lowered separately, so its temporaries' names can repeat across globals; prefix them
 	// with the global's index to keep the slots in `main` distinct.
 	for gi, gl := range g.prog.Globals {
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		for _, loc := range gl.Locals {
@@ -3904,7 +3958,7 @@ func (g *llvmEmitter) emitMain() {
 	g.currentBlock = "entry"
 
 	for gi, gl := range g.prog.Globals {
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		// Moved-flag slots are looked up by name; point the names at this global's slots.
@@ -3993,14 +4047,15 @@ func (g *llvmEmitter) emitMain() {
 			g.emitMainCleanup(rc)
 		}
 	} else {
-		// Normal execution mode
+		// Normal execution mode. main is never inlined into the entry point, which has no debug info:
+		// the optimizer drops the lines of what it inlines into such a function.
 		if g.prog.MainFunc != nil {
 			if g.prog.MainFunc.RetType == nil || g.prog.MainFunc.RetType.Equals(types.TypeVoid) {
-				g.indentLine(1, "call void @%s()", g.prog.MainFunc.CName)
+				g.indentLine(1, "call void @%s() noinline", g.prog.MainFunc.CName)
 				g.emitMainCleanup("0")
 			} else {
 				rc := g.newReg()
-				g.indentLine(1, "%s = call %s @%s()", rc, g.llvmType(g.prog.MainFunc.RetType), g.prog.MainFunc.CName)
+				g.indentLine(1, "%s = call %s @%s() noinline", rc, g.llvmType(g.prog.MainFunc.RetType), g.prog.MainFunc.CName)
 				rcI32 := g.emitCastOp(rc, g.prog.MainFunc.RetType, types.TypeI32)
 				g.emitMainCleanup(rcI32)
 			}
@@ -4024,10 +4079,11 @@ func (g *llvmEmitter) emitMain() {
 }
 
 func (g *llvmEmitter) emitMainCleanup(rcVal string) {
+	g.indentLine(1, "call void @ll_end_if_detached(i32 %s)", rcVal)
 	// Drop top-level runtime `bind` globals in reverse declaration order (`const` globals are in `.rodata`)
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]
-		if gl.IsConst && gl.StaticInit != nil {
+		if !gl.HasRuntimeInit() {
 			continue
 		}
 		if !gl.Type.IsPlain() {

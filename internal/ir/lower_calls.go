@@ -196,22 +196,47 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 			}
 		}
 
-		if !fl.lowerOptChainBorrow(inf.MethodRecv, optRecv, func(elemPtr Expr, elemTy types.Type) {
-			emitCallWithUnwrapped(&ExprDeref{Ptr: elemPtr, Typ: elemTy})
-		}) {
-			recvOptVal := fl.lowerExprRead(inf.MethodRecv)
-			recvTmp := fl.allocSlot("_ll_mopt", optRecv)
-			fl.assignLocal(recvTmp, recvOptVal)
-
-			fl.pushInstrBuf()
-			var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
-			if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
-				unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
+		isMut := inf.MethodRecvMode == types.ModeMut
+		if !fl.lowerOptChainBorrowMode(inf.MethodRecv, optRecv, isMut, func(elemPtr Expr, elemTy types.Type) {
+			if isMut {
+				emitCallWithUnwrapped(elemPtr)
+			} else {
+				emitCallWithUnwrapped(&ExprDeref{Ptr: elemPtr, Typ: elemTy})
 			}
-			emitCallWithUnwrapped(unwrapped)
-			thenBuf := fl.popInstrBuf()
+		}) {
+			if isMut {
+				optPtrSlot := fl.allocSlot("_ll_moptp", &types.Ptr{Elem: optRecv})
+				fl.assignLocal(optPtrSlot, fl.lowerLValueAddrMut(inf.MethodRecv))
+				optPtr := NewLocalExpr(optPtrSlot)
 
-			fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+				fl.pushInstrBuf()
+				var unwrappedPtr Expr = optUnwrapPtrExpr(optPtr, optRecv)
+				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
+					unwrappedPtr = &ExprCast{
+						Val:  &ExprDeref{Ptr: unwrappedPtr, Typ: rf},
+						From: rf,
+						To:   &types.Ptr{Elem: rf.Elem},
+					}
+				}
+				emitCallWithUnwrapped(unwrappedPtr)
+				thenBuf := fl.popInstrBuf()
+
+				fl.emit(&InstrIf{Cond: optHasValuePtrExpr(optPtr, optRecv), Then: thenBuf})
+			} else {
+				recvOptVal := fl.lowerExprRead(inf.MethodRecv)
+				recvTmp := fl.allocSlot("_ll_mopt", optRecv)
+				fl.assignLocal(recvTmp, recvOptVal)
+
+				fl.pushInstrBuf()
+				var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
+				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
+					unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
+				}
+				emitCallWithUnwrapped(unwrapped)
+				thenBuf := fl.popInstrBuf()
+
+				fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+			}
 		}
 		if resSlot != nil {
 			return NewLocalExpr(resSlot)
@@ -450,7 +475,11 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 
 	if inf.IsOptChain {
 		optRecv := rawRecvTy.(*types.Optional)
-		ifc := optRecv.Elem.(*types.Interface)
+		elemTy := optRecv.Elem
+		if rf, isRef := elemTy.(*types.Ref); isRef {
+			elemTy = rf.Elem
+		}
+		ifc := elemTy.(*types.Interface)
 		fl.tc.visit(optRecv)
 		fl.tc.visit(ifc)
 
@@ -487,16 +516,40 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 			}
 		}
 
-		if !fl.lowerOptChainBorrow(inf.MethodRecv, optRecv, func(elemPtr Expr, elemTy types.Type) {
+		isMut := inf.MethodRecvMode == types.ModeMut
+		if !fl.lowerOptChainBorrowMode(inf.MethodRecv, optRecv, isMut, func(elemPtr Expr, elemTy types.Type) {
 			emitIfaceCallWithVal(&ExprDeref{Ptr: elemPtr, Typ: elemTy})
 		}) {
-			recvTmp := fl.allocSlot("_ll_iopt", optRecv)
-			fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
+			if isMut {
+				optPtrSlot := fl.allocSlot("_ll_ioptp", &types.Ptr{Elem: optRecv})
+				fl.assignLocal(optPtrSlot, fl.lowerLValueAddrMut(inf.MethodRecv))
+				optPtr := NewLocalExpr(optPtrSlot)
 
-			fl.pushInstrBuf()
-			emitIfaceCallWithVal(optUnwrapValExpr(recvTmp, optRecv))
-			thenBuf := fl.popInstrBuf()
-			fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+				fl.pushInstrBuf()
+				var unwrappedPtr Expr = optUnwrapPtrExpr(optPtr, optRecv)
+				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
+					unwrappedPtr = &ExprCast{
+						Val:  &ExprDeref{Ptr: unwrappedPtr, Typ: rf},
+						From: rf,
+						To:   &types.Ptr{Elem: rf.Elem},
+					}
+				}
+				emitIfaceCallWithVal(&ExprDeref{Ptr: unwrappedPtr, Typ: ifc})
+				thenBuf := fl.popInstrBuf()
+				fl.emit(&InstrIf{Cond: optHasValuePtrExpr(optPtr, optRecv), Then: thenBuf})
+			} else {
+				recvTmp := fl.allocSlot("_ll_iopt", optRecv)
+				fl.assignLocal(recvTmp, fl.lowerExprRead(inf.MethodRecv))
+
+				fl.pushInstrBuf()
+				var unwrapped Expr = optUnwrapValExpr(recvTmp, optRecv)
+				if rf, isRef := optRecv.Elem.(*types.Ref); isRef {
+					unwrapped = &ExprDeref{Ptr: unwrapped, Typ: rf.Elem}
+				}
+				emitIfaceCallWithVal(unwrapped)
+				thenBuf := fl.popInstrBuf()
+				fl.emit(&InstrIf{Cond: optHasValueExpr(recvTmp, optRecv), Then: thenBuf})
+			}
 		}
 		if resSlot != nil {
 			return NewLocalExpr(resSlot)
@@ -883,6 +936,9 @@ func (fl *funcLowerer) emitEnumVariantIdxExpr(en *types.Enum, valExpr Expr) Expr
 // -----------------------------------------------------------------------------
 
 func (fl *funcLowerer) lowerBuiltinMethodCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
+	if inf.BuiltinName == "ref.copy" {
+		return fl.lowerExprRead(inf.MethodRecv)
+	}
 	// Optional-chained built-in method (`opt?.len()`, `opt?.to_string()`, `opt?.copy()`, etc.)!
 	if inf.IsOptChain {
 		optRecv := fl.info(inf.MethodRecv).Type.(*types.Optional)
@@ -1117,7 +1173,73 @@ func (fl *funcLowerer) emitMutBuiltinMethodOnPtr(
 	return nil
 }
 
+var atomicOps = map[string]AtomicOp{
+	"atomic_load":             AtomicLoad,
+	"atomic_store":            AtomicStore,
+	"atomic_swap":             AtomicSwap,
+	"atomic_add":              AtomicAdd,
+	"atomic_sub":              AtomicSub,
+	"atomic_and":              AtomicAnd,
+	"atomic_or":               AtomicOr,
+	"atomic_xor":              AtomicXor,
+	"atomic_min":              AtomicMin,
+	"atomic_max":              AtomicMax,
+	"atomic_compare_exchange": AtomicCompareExchange,
+	"atomic_fence":            AtomicFence,
+}
+
+var atomicOrders = map[string]AtomicOrder{
+	"relaxed": OrderRelaxed,
+	"acquire": OrderAcquire,
+	"release": OrderRelease,
+	"acq_rel": OrderAcqRel,
+	"seq_cst": OrderSeqCst,
+}
+
+// lowerAtomicCall stages each operand and the result in a slot of its own, so operands are read
+// left to right and the operation happens exactly once, where the source puts it.
+func (fl *funcLowerer) lowerAtomicCall(op AtomicOp, call *ast.CallExpr, inf *sema.ExprInfo) Expr {
+	elem, args := inf.IntrinsicType, call.Args
+	next := func(ty types.Type) Expr {
+		slot := fl.allocSlot("_ll_at", ty)
+		fl.assignLocal(slot, EnsureExpr(fl.lowerExprOwned(args[0], ty), ty))
+		args = args[1:]
+		return NewLocalExpr(slot)
+	}
+	order := func() AtomicOrder {
+		name := fl.info(args[0]).EnumVariant.Name
+		args = args[1:]
+		return atomicOrders[name]
+	}
+
+	e := &ExprAtomic{Op: op, Elem: elem}
+	if op != AtomicFence {
+		e.Ptr = next(&types.Ptr{Elem: elem})
+	}
+	if op == AtomicCompareExchange {
+		e.Expected = next(elem)
+	}
+	if op != AtomicLoad && op != AtomicFence {
+		e.Val = next(elem)
+	}
+	e.Order = order()
+	if op == AtomicCompareExchange {
+		e.FailOrder = order()
+	}
+
+	if e.Type().Equals(types.TypeVoid) {
+		fl.emit(&InstrExpr{Expr: e})
+		return nil
+	}
+	res := fl.allocSlot("_ll_at", elem)
+	fl.assignLocal(res, e)
+	return NewLocalExpr(res)
+}
+
 func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo) Expr {
+	if op, ok := atomicOps[inf.BuiltinName]; ok {
+		return fl.lowerAtomicCall(op, call, inf)
+	}
 	switch inf.BuiltinName {
 	case "size_of":
 		fl.tc.visit(inf.IntrinsicType)
@@ -1174,7 +1296,7 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 		src := fl.lowerExprRead(call.Args[0])
 		srcTy := fl.info(call.Args[0]).Type
 		return &ExprCast{Val: EnsureExpr(src, srcTy), From: srcTy, To: inf.Type}
-	case "ref_from_ptr":
+	case "ref_from_ptr", "view_from_ptr":
 		src := fl.lowerExprRead(call.Args[0])
 		srcTy := fl.info(call.Args[0]).Type
 		return &ExprCast{Val: EnsureExpr(src, srcTy), From: srcTy, To: inf.Type}

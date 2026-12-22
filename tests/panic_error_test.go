@@ -70,7 +70,7 @@ func TestPanicWithErrorSharesResultFormatting(t *testing.T) {
 	}
 	for _, tc := range cases {
 		src := "\nbind load = fn() Result[int]:\n" +
-			"\terr(Error.coded(\"not_found\", \"config missing\"))\n" +
+			"\t!.err(Error.coded(\"not_found\", \"config missing\"))\n" +
 			"bind main = fn(): {\n" +
 			"\tprintln(\"before\")\n" +
 			"\t" + tc.body + "\n" +

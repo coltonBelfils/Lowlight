@@ -1,0 +1,216 @@
+package sema
+
+import (
+	"fmt"
+
+	"lowlight/internal/ast"
+	"lowlight/internal/types"
+)
+
+// Closures that may outlive the call (§7.7, §21.4).
+//
+// A function that takes a `+ Sendable` closure without `scoped` may hand it to a detached thread, so
+// the closure must not hold a borrowing value. Callers check that for every parameter whose type
+// contains such a closure or interface (sendsAway). A function can't know where its other borrowing
+// parameters come from (a `MutView[T]`, or a `T` that is one), so where it has one, it may only pass
+// on closures that can't hold it (checkSentAway).
+
+// anyPart reports whether t or a part of it satisfies f, looking behind the raw pointers a struct
+// may own.
+func anyPart(t types.Type, seen map[types.Type]bool, f func(types.Type) bool) bool {
+	if t == nil || t == types.TypeInvalid || seen[t] {
+		return false
+	}
+	if f(t) {
+		return true
+	}
+	switch v := types.CollView(t).(type) {
+	case *types.Ptr:
+		return anyPart(v.Elem, seen, f)
+	case *types.Ref:
+		return anyPart(v.Elem, seen, f)
+	case *types.Optional:
+		return anyPart(v.Elem, seen, f)
+	case *types.Vector:
+		return anyPart(v.Elem, seen, f)
+	case *types.StackArray:
+		return anyPart(v.Elem, seen, f)
+	case *types.Set:
+		return anyPart(v.Elem, seen, f)
+	case *types.Map:
+		return anyPart(v.Key, seen, f) || anyPart(v.Value, seen, f)
+	case *types.Distinct:
+		return anyPart(v.Base, seen, f)
+	case *types.Tuple:
+		for _, el := range v.Elems {
+			if anyPart(el, seen, f) {
+				return true
+			}
+		}
+	case *types.Enum:
+		seen[t] = true
+		for _, vr := range v.Variants {
+			if anyPart(vr.Payload, seen, f) {
+				return true
+			}
+		}
+	case *types.Struct:
+		seen[t] = true
+		for _, fd := range v.Fields {
+			if anyPart(fd.Type, seen, f) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isSentClosure reports whether t is a closure or interface type that another thread may use.
+func isSentClosure(t types.Type) bool {
+	switch v := t.(type) {
+	case *types.Func:
+		return v.Closure && v.Props&(types.PropSendable|types.PropShareable) != 0
+	case *types.Interface:
+		return v.Props&(types.PropSendable|types.PropShareable) != 0
+	}
+	return false
+}
+
+// sendsAway reports whether the function may hand what it gets for p to a detached thread.
+func sendsAway(p types.FuncParam) bool {
+	return p.Kept || !p.Scoped && !p.Pin && !p.Opaque && anyPart(p.Type, map[types.Type]bool{}, isSentClosure)
+}
+
+// recvParam is fi's receiver as sendsAway sees it: in `List[T].push`, what T holds is not the
+// method's business.
+func recvParam(p types.FuncParam) types.FuncParam {
+	t := p.Type
+	if v, ok := types.CollView(t).(*types.Struct); ok {
+		for _, arg := range v.TypeArgs {
+			p.Opaque = p.Opaque || typeMayHoldArenaRef(arg)
+		}
+	} else if _, ok := t.(*types.Struct); !ok {
+		p.Opaque = true
+	}
+	return p
+}
+
+// maySendBorrow reports whether a value of type t can hold a borrowing value that other threads may use.
+func maySendBorrow(t types.Type) bool {
+	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		switch v := t.(type) {
+		case *types.Struct:
+			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
+		case *types.Enum:
+			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
+		case *types.Ref:
+			return types.MissingProp(t, types.PropSendable) == nil
+		}
+		return isSentClosure(t)
+	})
+}
+
+// noteParam records what the function being checked knows about its parameter sym.
+func (fc *funcChecker) noteParam(sym *Symbol, p types.FuncParam) {
+	if sendsAway(p) {
+		_, sym.OutlivesCall = p.Type.(*types.Func)
+	} else if !p.Scoped && maySendBorrow(p.Type) {
+		fc.borrowingParam = sym
+	}
+}
+
+// checkSentAway checks the argument for a parameter p that sendsAway.
+func (fc *funcChecker) checkSentAway(arg ast.Expr, p types.FuncParam) {
+	if fc.unsafeDepth > 0 || !sendsAway(p) {
+		return
+	}
+	if sym := fc.rootSymbolOfExpr(arg); sym != nil && (sym.IsScopedParam || sym.HoldsScoped) {
+		return // reported as a scoped closure that escapes
+	}
+	hint := "let the function finish with the closure before it returns (`scoped` on its parameter), or move owned data into the closure instead"
+	if p.Kept {
+		if fc.ownDepth(arg) > 0 || fc.borrowingParam != nil && !fc.outlivesCall(arg) {
+			fc.a.Rep.ErrorWithHint(arg.GetSpan(), "this value may hold a borrow, but it is kept until the process exits", "keep owned data instead")
+		}
+		return
+	}
+	if fc.ownDepth(arg) > 0 {
+		fc.a.Rep.ErrorWithHint(arg.GetSpan(),
+			fmt.Sprintf("this value holds a borrow, but the function may keep the `+ Sendable` closure in its %s parameter after it returns", p.Type), hint)
+		return
+	}
+	if fc.borrowingParam == nil || fc.outlivesCall(arg) {
+		return
+	}
+	fc.a.Rep.ErrorWithHint(arg.GetSpan(),
+		fmt.Sprintf("this value may hold the borrow in parameter %q, but the function may keep the `+ Sendable` closure in its %s parameter after it returns", fc.borrowingParam.Name, p.Type), hint)
+}
+
+// outlivesCall reports whether e can't hold a borrow that one of this function's parameters brought.
+func (fc *funcChecker) outlivesCall(e ast.Expr) bool {
+	switch v := stripOwn(e).(type) {
+	case *ast.IdentExpr:
+		sym := fc.lookupVar(v.Name)
+		return sym != nil && (sym.OutlivesCall || sym.IsTopLevel)
+	case *ast.FuncLit:
+		li := fc.a.infoFor(v).Lambda
+		if li == nil {
+			return true
+		}
+		for _, c := range li.Captures {
+			if !c.OuterSym.OutlivesCall && maySendBorrow(c.Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return !maySendBorrow(fc.a.infoFor(e).Type)
+}
+
+// isOpaqueParam reports whether te names its value's type only through type parameters, so the
+// function can't tell whether there is a `+ Sendable` closure in it.
+func isOpaqueParam(te ast.TypeExpr, subst map[string]types.Type) bool {
+	if len(subst) == 0 {
+		return false
+	}
+	generic, sent := false, false
+	var walk func(te ast.TypeExpr)
+	walk = func(te ast.TypeExpr) {
+		switch v := te.(type) {
+		case *ast.NamedType:
+			if _, ok := subst[v.Name]; ok && v.Module == "" {
+				generic = true
+			}
+			for _, arg := range v.TypeArgs {
+				walk(arg)
+			}
+		case *ast.OptionalType:
+			walk(v.Elem)
+		case *ast.MutBorrowType:
+			walk(v.Elem)
+		case *ast.OwnType:
+			walk(v.Elem)
+		case *ast.PinType:
+			walk(v.Elem)
+		case *ast.ScopedType:
+			walk(v.Elem)
+		case *ast.VectorType:
+			walk(v.Elem)
+		case *ast.StackArrayType:
+			walk(v.Elem)
+		case *ast.SetType:
+			walk(v.Elem)
+		case *ast.MapType:
+			walk(v.Key)
+			walk(v.Value)
+		case *ast.TupleType:
+			for _, el := range v.Elems {
+				walk(el)
+			}
+		case *ast.PropType:
+			sent = true
+		}
+	}
+	walk(te)
+	return generic && !sent
+}

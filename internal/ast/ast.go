@@ -430,6 +430,22 @@ type FuncType struct {
 	Span    diag.Span
 }
 
+// PropType: `cl() + Sendable`, a closure or interface type with type properties (§3.17).
+type PropType struct {
+	Elem  TypeExpr
+	Props []PropName
+	Span  diag.Span
+}
+
+// PropName is one property of a PropType's `+` suffix.
+type PropName struct {
+	Name string
+	Span diag.Span
+}
+
+func (*PropType) typeNode()            {}
+func (t *PropType) GetSpan() diag.Span { return t.Span }
+
 func (*FuncType) typeNode()            {}
 func (t *FuncType) GetSpan() diag.Span { return t.Span }
 
@@ -874,6 +890,22 @@ type IfExpr struct {
 
 func (*IfExpr) exprNode()            {}
 func (e *IfExpr) GetSpan() diag.Span { return e.Span }
+
+// LockExpr: `lock([&]name in subject) [when(cond) [timeout(d)]]: body` (§21.5)
+type LockExpr struct {
+	Var      string
+	VarIsOpt bool // Var was written with a `?` suffix
+	VarMut   bool // `&name`: exclusive, mutable access
+	VarSpan  diag.Span
+	Subject  Expr
+	When     Expr // nil without `when`
+	Timeout  Expr // nil without `timeout`
+	Body     Expr
+	Span     diag.Span
+}
+
+func (*LockExpr) exprNode()            {}
+func (e *LockExpr) GetSpan() diag.Span { return e.Span }
 
 type ForKind int
 

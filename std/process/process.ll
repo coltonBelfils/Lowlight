@@ -21,7 +21,10 @@
 
 import "std/env"
 import "std/fs"
+import "std/io"
 import "std/os"
+import "std/sync"
+import "std/thread"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern fork as _proc_fork: fn() i32
@@ -37,6 +40,9 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 	extern dup2 as _proc_dup2: fn(from: i32, to: i32) i32
 	extern kill as _proc_kill: fn(pid: i32, sig: i32) i32
 	extern poll as _proc_poll: fn(fds: ptr[_PollFd], count: int, timeout_ms: i32) i32
+	extern signal as _proc_signal: fn(sig: i32, handler: extern fn(i32)) ptr[u8]
+	@test_only
+	extern raise as _proc_raise: fn(sig: i32) i32
 	extern ll_rt_fcntl as _proc_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 }
 
@@ -46,6 +52,140 @@ define _PollFd struct [
 	events: i16,
 	revents: i16,
 ]
+
+// -----------------------------------------------------------------------------
+// Values that live until exit
+// -----------------------------------------------------------------------------
+
+extern ll_rt_note_kept as _note_kept: fn()
+
+// The kept values. Each closure owns one, and destroying the closure destroys the value.
+define _KeptList struct [
+	owners: [cl() + Sendable]
+]
+
+// Newest first, because a value may refer to ones kept before it.
+bind _KeptList.drop = fn(&self):
+	while(self.owners.len() > 0): {
+		let _ = self.owners.pop()
+	}
+
+bind _kept = sync.Mutex[_KeptList].new(_KeptList[owners: []])
+
+bind _touch[T] = fn(v: T): {}
+
+bind _hold = fn(owner: own cl() + Sendable): lock(&k in _kept): k.owners.push(own owner)
+
+// Moves `value` into storage that lives until the process exits, and returns a read-only reference
+// to it that any thread can use, including detached ones. Use it for setup and configuration, not
+// for data made per request: nothing frees a kept value earlier.
+//
+// Kept values are destroyed when `main` returns, newest first, unless a detached thread is still
+// running. If cleanup must happen, such as flushing a file, do it explicitly.
+//
+// # Example
+// ```lowlight
+// define Config struct [port: int]
+// bind CONFIG = process.keep(Config[port: 8080])
+// ```
+@lang("keep")
+bind keep[T: Sendable + Shareable] = fn(value: own T) view[T]: {
+	let cell = RawCell[T].new(own value)
+	let at = cell.get()
+	unsafe _hold(cl(): _touch(cell))
+	unsafe _note_kept()
+	unsafe view_from_ptr(at)
+}
+
+// -----------------------------------------------------------------------------
+// Interrupts
+// -----------------------------------------------------------------------------
+
+// Where the signal handler writes, or -1.
+bind _signal_fd = sync.Atomic[int].new(-1)
+
+comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+	// Runs in a signal handler, so it only writes a byte for the watching thread.
+	bind _on_signal = extern fn(sig: i32):
+		unsafe {
+			let code = os.last_errno()
+			let byte = u8(sig)
+			let _ = _proc_write(i32(_signal_fd.load()), addr_of(byte), 1)
+			os.set_last_errno(code)
+		}
+
+	// Makes SIGINT and SIGTERM end the process again.
+	bind _default_signals = fn():
+		unsafe {
+			let default_action = fn_from_ptr[extern fn(i32)](null_ptr[u8]())
+			let _ = _proc_signal(i32(2), default_action)
+			let _ = _proc_signal(i32(15), default_action)
+		}
+}
+
+// The thread that turns a signal into a cancelled token.
+define _Watcher struct [
+	token: sync.CancelToken,
+	// Read end and write end. Empty on targets without signals.
+	pipe: [i32],
+	threads: [thread.Thread[bool]],
+]
+
+bind _Watcher.start = fn() _Watcher: {
+	let source = sync.CancelSource.new()
+	let token = source.token()
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		let pipe = _cloexec_pipe() ?? panic("cannot watch for signals: no file descriptors left")
+		let from = pipe[0]
+		let watching = thread.spawn_named(
+			"signals",
+			cl() bool: {
+				let sig = u8(0)
+				while(unsafe _proc_read(from, addr_of(sig), 1) < 0): {}
+				if(sig != u8(0)): {
+					_default_signals()
+					source.cancel()
+				}
+				sig != u8(0)
+			},
+		)
+		_signal_fd.store(int(pipe[1]))
+		unsafe {
+			let _ = _proc_signal(i32(2), _on_signal)
+			let _ = _proc_signal(i32(15), _on_signal)
+		}
+		_Watcher[token: own token, pipe: own pipe, threads: [own watching]]
+	} else: _Watcher[token: own token, pipe: [], threads: []]
+}
+
+// At exit: a thread left running would keep top-level values from being destroyed.
+bind _Watcher.drop = fn(&self):
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		_default_signals()
+		let stop = u8(0)
+		let _ = unsafe _proc_write(self.pipe[1], addr_of(stop), 1)
+		while(not self.threads.is_empty()): {
+			let t = self.threads.pop() ?? panic("no watcher")
+			let _ = t.join()
+		}
+		for(fd in self.pipe): _close_fd(fd)
+	}
+
+bind _watcher = sync.Lazy[_Watcher].new(cl(): _Watcher.start())
+
+// Returns a token that is cancelled when the process is asked to stop: by Ctrl-C (SIGINT) or by
+// SIGTERM. Use it to shut down cleanly.
+//
+// From the first call on, the first such signal only cancels the token. The next one ends the
+// process, so a shutdown that hangs can still be interrupted. On targets without signals, the token
+// is never cancelled.
+//
+// # Example
+// ```lowlight
+// let stop = process.interrupt_token()
+// while(not stop.is_cancelled()): serve_one(stop)
+// ```
+bind interrupt_token = fn() sync.CancelToken: _watcher.get().token.handle()
 
 // -----------------------------------------------------------------------------
 // Exit status
@@ -93,6 +233,7 @@ define Command struct [
 	_env_unset: [string],
 	_clear_env: bool,
 	_capture: bool = false,
+	_pipe_stdin: bool = false,
 ]
 
 // Returns a command that runs `program` with no arguments.
@@ -143,6 +284,17 @@ bind Command.clear_env = fn(&self): {
 // write to this process's. Collect it with [`Child.wait_with_output`].
 bind Command.capture_output = fn(&self): {
 	self._capture = true
+}
+
+// Connects the program's standard input to a pipe instead of this process's standard input.
+// After [`Command.spawn`], [`Child.take_stdin`] returns the writing end.
+//
+// The first time a program is started this way, this process stops being killed by `SIGPIPE`:
+// writing to a pipe or socket whose reader is gone fails with `EPIPE` instead, as it must for
+// [`ChildStdin.write`] to report a program that exited early. Programs started afterwards still
+// get the default `SIGPIPE` behavior.
+bind Command.pipe_stdin = fn(&self): {
+	self._pipe_stdin = true
 }
 
 bind Command._remove_unset = fn(&self, key: string): {
@@ -262,7 +414,8 @@ bind _wait_pid = fn(pid: int) int:
 // # Errors
 // Fails if the program can't be started, as for [`Command.spawn`].
 bind Command.status = fn(self) Result[ExitStatus]: {
-	let child = self.spawn(): default err(own e): func <- err(e)
+	let child = self.spawn():
+		default err(own e): func <- !.err(e)
 	child.wait()
 }
 
@@ -275,23 +428,23 @@ bind Command.status = fn(self) Result[ExitStatus]: {
 bind Command.spawn = fn(self) Result[Child]: {
 	let argv = self.argv()
 	for(a in argv): if(a.contains_byte(u8(0))):
-		func <- err(os.error_from_errno(22, "invalid argument: interior NUL byte"))
+		func <- !.err(os.error_from_errno(22, "invalid argument: interior NUL byte"))
 	let child_env = self.child_env()
 	let env_strs: [string] = []
 	for(k, v in child_env): {
 		if(k.contains_byte(u8(0)) or v.contains_byte(u8(0)) or k.contains("=") or k.len() == 0):
-			func <- err(os.error_from_errno(22, "invalid environment variable `$k`"))
+			func <- !.err(os.error_from_errno(22, "invalid environment variable `$k`"))
 		env_strs.push(k + "=" + v)
 	}
 	let cwd = self.dir() ?? ""
 	if(cwd.contains_byte(u8(0))):
-		func <- err(os.error_from_errno(22, "invalid working directory: interior NUL byte"))
-	if(self._program.len() == 0): func <- err(os.error_from_errno(2, "failed to run ``"))
+		func <- !.err(os.error_from_errno(22, "invalid working directory: interior NUL byte"))
+	if(self._program.len() == 0): func <- !.err(os.error_from_errno(2, "failed to run ``"))
 
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let path_var = child_env.get("PATH") ?? env.get_env("PATH") ?? "/usr/bin:/bin"
 		let resolved = _resolve_program(self._program, path_var) ?? ""
-		if(resolved.len() == 0): func <- err(
+		if(resolved.len() == 0): func <- !.err(
 			os.error_from_errno(2, "failed to run `${self._program}`: not found on PATH")
 		)
 
@@ -313,14 +466,19 @@ bind Command.spawn = fn(self) Result[Child]: {
 		else: [i32(-1), i32(-1)]
 		let errs = if(self._capture and out.len() == 2): _cloexec_pipe() ?? []
 		else: [i32(-1), i32(-1)]
-		if(report.len() == 0 or out.len() == 0 or errs.len() == 0): {
+		let inp = if(self._pipe_stdin and errs.len() == 2): _cloexec_pipe() ?? []
+		else: [i32(-1), i32(-1)]
+		if(report.len() == 0 or out.len() == 0 or errs.len() == 0 or inp.len() == 0): {
 			let code = os.last_errno()
-			for(p in [own report, own out, own errs]): for(fd in p): _close_fd(fd)
-			func <- err(os.error_from_errno(code, own what))
+			for(p in [own report, own out, own errs, own inp]): for(fd in p): _close_fd(fd)
+			func <- !.err(os.error_from_errno(code, own what))
 		}
+		if(self._pipe_stdin): _ignore_sigpipe()
+		let reset_sigpipe = _sigpipe_ignored.load() != 0
 		let report_w = report[1]
 		let out_w = out[1]
 		let errs_w = errs[1]
+		let in_r = inp[0]
 		unsafe {
 			let argv_arr = _c_string_array(argv_c)
 			let envp_arr = _c_string_array(env_c)
@@ -329,7 +487,12 @@ bind Command.spawn = fn(self) Result[Child]: {
 			let pid = _proc_fork()
 			if(pid == i32(0)): {
 				// Child: only async-signal-safe calls from here on. dup2 clears close-on-exec.
-				let ready = (out_w < i32(0) or _proc_dup2(out_w, i32(1)) >= i32(0)) and (errs_w < i32(
+				if(reset_sigpipe): {
+					let _ = _proc_signal(i32(13), fn_from_ptr[extern fn(i32)](null_ptr[u8]()))
+				}
+				let ready = (in_r < i32(0) or _proc_dup2(in_r, i32(0)) >= i32(0)) and (out_w < i32(
+					0
+				) or _proc_dup2(out_w, i32(1)) >= i32(0)) and (errs_w < i32(
 					0
 				) or _proc_dup2(errs_w, i32(2)) >= i32(0)) and (not has_cwd or _proc_chdir(
 					cwd_c.c_str()
@@ -347,6 +510,7 @@ bind Command.spawn = fn(self) Result[Child]: {
 			_close_fd(report_w)
 			_close_fd(out_w)
 			_close_fd(errs_w)
+			_close_fd(in_r)
 			let n = 0
 			if(pid > i32(0)):
 				for(true): {
@@ -360,15 +524,20 @@ bind Command.spawn = fn(self) Result[Child]: {
 			if(pid < i32(0) or n == 4): {
 				_close_fd(out[0])
 				_close_fd(errs[0])
-				if(pid < i32(0)): func <- err(os.error_from_errno(fork_errno, own what))
+				_close_fd(inp[1])
+				if(pid < i32(0)): func <- !.err(os.error_from_errno(fork_errno, own what))
 				let _ = _wait_pid(int(pid))
-				func <- err(os.error_from_errno(child_errno, own what))
+				func <- !.err(os.error_from_errno(child_errno, own what))
 			}
-			value(
-				Child[_program: self._program.copy(), _pid: int(pid), _out: out[0], _err: errs[0]]
-			)
+			!.value(Child[
+				_program: self._program.copy(),
+				_pid: int(pid),
+				_in: inp[1],
+				_out: out[0],
+				_err: errs[0],
+			])
 		}
-	} else: err(Error.new("process execution is unsupported on this target"))
+	} else: !.err(Error.new("process execution is unsupported on this target"))
 }
 
 // -----------------------------------------------------------------------------
@@ -383,6 +552,8 @@ bind Command.spawn = fn(self) Result[Child]: {
 define Child struct [
 	_program: string,
 	_pid: int,
+	// Write end of the piped standard input, or `-1`.
+	_in: i32,
 	// Read ends of the captured streams, or `-1`.
 	_out: i32,
 	_err: i32,
@@ -398,6 +569,16 @@ define Output struct [
 	stderr: string,
 ]
 
+// The writing end of the program's standard input, if [`Command.pipe_stdin`] was set and it
+// hasn't been taken yet; `none` otherwise. The program sees end of input once the returned
+// [`ChildStdin`] is closed or dropped. [`Child.wait`] closes it if it was never taken.
+bind Child.take_stdin = fn(&self) ?ChildStdin: {
+	if(self._in < i32(0)): func <- none
+	let w = ChildStdin[_fd: self._in, _program: self._program.copy()]
+	self._in = i32(-1)
+	w
+}
+
 // The program's process id.
 bind Child.id = fn(self) int: self._pid
 
@@ -407,8 +588,9 @@ bind Child.id = fn(self) int: self._pid
 // # Errors
 // Fails if the system can't report how the program ended, with the OS's description.
 bind Child.wait = fn(&self) Result[ExitStatus]: {
-	let out = self.wait_with_output(): default err(own e): func <- err(e)
-	value(out.status)
+	let out = self.wait_with_output():
+		default err(own e): func <- !.err(e)
+	!.value(out.status)
 }
 
 // Waits for the program to finish and returns its captured output along with how it ended. The
@@ -421,6 +603,9 @@ bind Child.wait = fn(&self) Result[ExitStatus]: {
 // # Errors
 // Fails if reading the output or waiting for the program fails, with the OS's description.
 bind Child.wait_with_output = fn(&self) Result[Output]: {
+	// A program reading its input to the end would otherwise never finish.
+	_close_fd(self._in)
+	self._in = i32(-1)
 	let out = ""
 	let errs = ""
 	let read_errno = 0
@@ -462,14 +647,14 @@ bind Child.wait_with_output = fn(&self) Result[Output]: {
 	self._close_streams()
 	if(self._status? == none): {
 		let st = _wait_pid(self._pid)
-		if(st < 0): func <- err(os.error_from_errno(-st, "failed to wait for `${self._program}`"))
+		if(st < 0): func <- !.err(os.error_from_errno(-st, "failed to wait for `${self._program}`"))
 		self._status? = _exit_status_from_wait(st)
 	}
-	if(read_errno != 0): func <- err(
+	if(read_errno != 0): func <- !.err(
 		os.error_from_errno(read_errno, "failed reading output from `${self._program}`")
 	)
 	let status = self._status? ?? ExitStatus[exit_code: -1]
-	value(Output[status: status, stdout: own out, stderr: own errs])
+	!.value(Output[status: status, stdout: own out, stderr: own errs])
 }
 
 // Stops the program immediately (`SIGKILL`). Does nothing if it was already waited for. Call
@@ -478,23 +663,103 @@ bind Child.wait_with_output = fn(&self) Result[Output]: {
 // # Errors
 // Fails if the system refuses to stop the program, with the OS's description.
 bind Child.kill = fn(&self) Status: {
-	if(self._status? != none): func <- value
+	if(self._status? != none): func <- !.value
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		if(unsafe _proc_kill(i32(self._pid), i32(9)) != i32(0)):
-			func <- err(os.error_from_errno(os.last_errno(), "failed to stop `${self._program}`"))
-		value
-	} else: err(Error.new("process execution is unsupported on this target"))
+			func <- !.err(os.error_from_errno(os.last_errno(), "failed to stop `${self._program}`"))
+		!.value
+	} else: !.err(Error.new("process execution is unsupported on this target"))
 }
 
 bind Child._close_streams = fn(&self): {
+	_close_fd(self._in)
+	self._in = i32(-1)
 	_close_fd(self._out)
 	_close_fd(self._err)
 	self._out = i32(-1)
 	self._err = i32(-1)
 }
 
-// Closes the captured output streams. The program keeps running.
+// Closes the piped standard input and the captured output streams. The program keeps running.
 bind Child.drop = fn(&self): self._close_streams()
+
+// -----------------------------------------------------------------------------
+// ChildStdin
+// -----------------------------------------------------------------------------
+
+// The writing end of a program's standard input, from [`Child.take_stdin`]. It is an
+// `io.Writer` and an `io.Closer`; dropping it closes it too.
+define ChildStdin struct [
+	_fd: i32,
+	_program: string,
+]
+
+// Writes all of `data` to the program and returns the byte count, waiting while the pipe is full.
+//
+// # Errors
+// Fails if the stream is closed, or if the program has exited or closed its input (`EPIPE`), with
+// the OS's description.
+bind ChildStdin.write = fn(&self, data: [u8]) Result[int]: {
+	if(self._fd < i32(0)):
+		func <- !.err(Error.new("standard input of `${self._program}` is closed"))
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
+		unsafe {
+			let off = 0
+			while(off < data.len()): {
+				let n = _proc_write(self._fd, ptr_add(data.data, off), data.len() - off)
+				if(n < 0): {
+					let code = os.last_errno()
+					if(code == 4): next <-
+					func <- !.err(
+						os.error_from_errno(
+							code,
+							"failed writing to `${self._program}` after $off bytes",
+						)
+					)
+				}
+				off += n
+			}
+			!.value(off)
+		}
+	else: !.err(Error.new("process execution is unsupported on this target"))
+}
+
+// Writes all of `s` to the program and returns the byte count, as [`ChildStdin.write`].
+//
+// # Errors
+// Fails as [`ChildStdin.write`] does.
+bind ChildStdin.write_string = fn(&self, s: string) Result[int]: self.write(s.bytes())
+
+// Closes the stream, so the program sees end of input.
+//
+// # Errors
+// Fails if the stream is already closed.
+bind ChildStdin.close = fn(&self) Status: {
+	if(self._fd < i32(0)):
+		func <- !.err(Error.new("standard input of `${self._program}` is closed"))
+	_close_fd(self._fd)
+	self._fd = i32(-1)
+	!.value
+}
+
+// Closes the stream if it is still open.
+bind ChildStdin.drop = fn(&self): {
+	_close_fd(self._fd)
+	self._fd = i32(-1)
+}
+
+// Whether this process ignores `SIGPIPE` because of [`Command.pipe_stdin`] (1) or not (0).
+bind _sigpipe_ignored = sync.Atomic[int].new(0)
+
+// Stops `SIGPIPE` from killing this process, once.
+bind _ignore_sigpipe = fn():
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		if(_sigpipe_ignored.load() != 0): func <-
+		unsafe {
+			let _ = _proc_signal(i32(13), fn_from_ptr[extern fn(i32)](1))
+		}
+		_sigpipe_ignored.store(1)
+	}
 
 // -----------------------------------------------------------------------------
 // Tests
@@ -646,4 +911,78 @@ bind test_process_spawn = fn(): {
 	match(missing.spawn()):
 		when value(_): assert(false)
 		default err(e): assert(e.has_code("ENOENT"))
+}
+
+@test("process pipe_stdin feeds a program's standard input")
+bind test_process_pipe_stdin = fn(): {
+	let cat = Command.new("cat")
+	cat.capture_output()
+	cat.pipe_stdin()
+	let child = cat.spawn() ?? panic("spawn cat")
+	let w = child.take_stdin() ?? panic("no stdin")
+	assert(child.take_stdin() == none, "stdin is taken once")
+	io.write_all(&w, "hello ".bytes()): default panic
+	assert((w.write_string("world\n") ?? panic("write")) == 6)
+	w.close(): default panic
+	match(w.write_string("late")):
+		when value(_): assert(false, "writing after close fails")
+		default err(_): {}
+	let out = child.wait_with_output() ?? panic("wait cat")
+	assert(out.stdout == "hello world\n" and out.status.ok())
+
+	// More than a pipe holds, while the program writes it back.
+	let big = Command.new("wc")
+	big.arg("-c")
+	big.capture_output()
+	big.pipe_stdin()
+	let big_child = big.spawn() ?? panic("spawn wc")
+	let bw = big_child.take_stdin() ?? panic("no stdin")
+	let chunk: [u8] = []
+	for(_ in 0..65536): chunk.push(u8(120))
+	for(_ in 0..8): io.write_all(&bw, chunk): default panic
+	bw.close(): default panic
+	let counted = big_child.wait_with_output() ?? panic("wait wc")
+	assert(counted.stdout.trim() == "524288")
+
+	// An untaken stdin is closed by wait, so a program reading to the end finishes.
+	let untaken = Command.new("cat")
+	untaken.pipe_stdin()
+	assert((untaken.status() ?? panic("status")).ok())
+
+	// Writing to a program that has exited fails with EPIPE instead of killing this process.
+	let gone = Command.new("true")
+	gone.pipe_stdin()
+	let gone_child = gone.spawn() ?? panic("spawn true")
+	let gw = gone_child.take_stdin() ?? panic("no stdin")
+	let _ = gone_child.wait() ?? panic("wait true")
+	match(io.write_all(&gw, chunk)):
+		when value: assert(false, "the reader is gone")
+		default err(e): assert(e.has_code("EPIPE"))
+
+	// Without pipe_stdin there is nothing to take.
+	let plain = Command.new("true")
+	let plain_child = plain.spawn() ?? panic("spawn")
+	assert(plain_child.take_stdin() == none)
+	let _ = plain_child.wait()
+}
+
+@test("keep returns a reference that outlives the block")
+bind test_keep = fn(): {
+	let list = {
+		let words = ["a", "b"]
+		keep(own words)
+	}
+	let n = keep(list.len())
+	assert(list[1] == "b" and n.copy() == 2)
+}
+
+@test("interrupt_token is cancelled by a signal")
+bind test_interrupt_token = fn(): {
+	let tok = interrupt_token()
+	assert(not tok.is_cancelled())
+	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
+		assert(unsafe _proc_raise(i32(15)) == i32(0))
+		tok.wait()
+		assert(interrupt_token().is_cancelled())
+	}
 }

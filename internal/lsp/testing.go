@@ -356,6 +356,13 @@ func (s *Server) allInterfaceImplementingTargets(ifcName string, prog *sema.Chec
 // computeCodeLenses generates Code Lens annotations for all test functions and interfaces/implementations in the file.
 func (s *Server) computeCodeLenses(filePath string, src string) []CodeLens {
 	var lenses []CodeLens
+	debug := s.debugLenses()
+	lens := func(line int, title, command string, args ...any) {
+		lenses = append(lenses, CodeLens{
+			Range:   Range{Start: Position{Line: line}, End: Position{Line: line}},
+			Command: &Command{Title: title, Command: command, Arguments: args},
+		})
+	}
 
 	tests := s.findTestsInDocument(filePath, src)
 	if len(tests) > 0 {
@@ -389,6 +396,9 @@ func (s *Server) computeCodeLenses(filePath string, src string) []CodeLens {
 					Arguments: []any{filePath, t.Name},
 				},
 			})
+			if debug {
+				lens(t.Line, "Debug Test", "lowlight.debugTest", filePath, t.Name)
+			}
 		}
 	}
 
@@ -405,6 +415,9 @@ func (s *Server) computeCodeLenses(filePath string, src string) []CodeLens {
 				Arguments: []any{filePath},
 			},
 		})
+		if debug {
+			lens(mainInfo.Line, "Debug", "lowlight.debugFile", filePath)
+		}
 	}
 
 	// 3. Interface and nominal type implementation lenses

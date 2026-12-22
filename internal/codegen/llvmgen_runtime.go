@@ -177,6 +177,7 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 		{"free", "declare void @free(ptr)"},
 		{"abort", "declare void @abort()"},
 		{"exit", "declare void @exit(i32)"},
+		{"_Exit", "declare void @_Exit(i32) noreturn"},
 		{"getenv", "declare ptr @getenv(ptr)"},
 		{"strcmp", "declare i32 @strcmp(ptr, ptr)"},
 		{"strncmp", fmt.Sprintf("declare i32 @strncmp(ptr, ptr, %s)", sizeTy)},
@@ -215,6 +216,7 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 	for _, d := range decls {
 		g.declareBuiltin(d.name, d.sig)
 	}
+	g.declareThreadFns(tgt)
 	g.line("")
 
 	if len(g.prog.ExternFuncs) > 0 {
@@ -251,29 +253,33 @@ func (g *llvmEmitter) emitRuntimeAndDeclarations() {
 	switch g.unitMode {
 	case UnitPackage:
 		g.line("@ll_rt_live_allocs = external global i64, align 8")
+		g.line("@ll_rt_kept = external global i64, align 8")
 		g.line("@ll_rt_argc = external global i32, align 4")
 		g.line("@ll_rt_argv = external global ptr, align 8")
-		g.line("@ll_test_current_jmp = external global ptr, align 8")
+		g.line("@ll_test_current_jmp = external thread_local global ptr, align 8")
 		g.line("@ll_test_last_panic = external global [65536 x i8], align 1")
 		g.line("@ll_ssl_loaded = external global i32, align 4")
 		g.line("@ll_ssl_d = external global [19 x ptr], align 8")
 	case UnitLinkMain:
 		g.line("@ll_rt_live_allocs = global i64 0, align 8")
+		g.line("@ll_rt_kept = global i64 0, align 8")
 		g.line("@ll_rt_argc = global i32 0, align 4")
 		g.line("@ll_rt_argv = global ptr null, align 8")
-		g.line("@ll_test_current_jmp = global ptr null, align 8")
+		g.line("@ll_test_current_jmp = thread_local global ptr null, align 8")
 		g.line("@ll_test_last_panic = global [65536 x i8] zeroinitializer, align 1")
 		g.line("@ll_ssl_loaded = global i32 -1, align 4")
 		g.line("@ll_ssl_d = global [19 x ptr] zeroinitializer, align 8")
 	default:
 		g.line("@ll_rt_live_allocs = internal global i64 0, align 8")
+		g.line("@ll_rt_kept = internal global i64 0, align 8")
 		g.line("@ll_rt_argc = internal global i32 0, align 4")
 		g.line("@ll_rt_argv = internal global ptr null, align 8")
-		g.line("@ll_test_current_jmp = internal global ptr null, align 8")
+		g.line("@ll_test_current_jmp = internal thread_local global ptr null, align 8")
 		g.line("@ll_test_last_panic = internal global [65536 x i8] zeroinitializer, align 1")
 		g.line("@ll_ssl_loaded = internal global i32 -1, align 4")
 		g.line("@ll_ssl_d = internal global [19 x ptr] zeroinitializer, align 8")
 	}
+	g.emitThreadGlobals()
 	g.line("")
 
 	// Platform-specific helpers: stdout, stderr
@@ -405,15 +411,16 @@ entry:
 
 	emptySym := g.internString("").symbol
 	unkSym := g.internString("<unknown>").symbol
+	oomTextSym := g.internString("out of memory").symbol
 	oomSym := g.internString("lowlight panic: out of memory (requested %lld bytes)\n").symbol
 	oomReallocSym := g.internString("lowlight panic: out of memory in realloc (%lld bytes)\n").symbol
 	leakEnvSym := g.internString("LOWLIGHT_CHECK_LEAKS").symbol
 	oneSym := g.internString("1").symbol
 	leakMsgSym := g.internString("LOWLIGHT LEAK CHECK FAILED: %lld live heap allocation(s) remaining at exit\n").symbol
 	panicCstrJmpFmt := g.internString("%s:%d: %s").symbol
-	panicCstrErrFmt := g.internString("lowlight panic at %s:%d: %s\n").symbol
+	panicCstrErrFmt := g.internString("lowlight panic%s%s%s at %s:%d: %s\n").symbol
 	boundsJmpFmt := g.internString("%s:%lld: index %lld out of bounds for length %lld").symbol
-	boundsFmt := g.internString("lowlight panic at %s:%lld: index %lld out of bounds for length %lld\n").symbol
+	boundsFmt := g.internString("lowlight panic%s%s%s at %s:%lld: index %lld out of bounds for length %lld\n").symbol
 	allocNegSym := g.internString("allocation size is negative").symbol
 	allocCountNegSym := g.internString("allocation count is negative").symbol
 	allocOverflowSym := g.internString("allocation size overflow").symbol
@@ -484,16 +491,14 @@ sized:
     %%is_null = icmp eq ptr %%p, null
     br i1 %%is_null, label %%oom, label %%ok
 oom:
-    %%ll_flush_out_0 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_0)
+    call { ptr, ptr, ptr } @ll_panic_begin()
+    call void @ll_debug_panic(ptr ` + oomTextSym + `)
     %%err = call ptr @ll_rt_stderr()
     call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, i64 %%size)
     call void @abort()
     unreachable
 ok:
-    %%cur = load i64, ptr @ll_rt_live_allocs, align 8
-    %%nxt = add i64 %%cur, 1
-    store i64 %%nxt, ptr @ll_rt_live_allocs, align 8
+    atomicrmw add ptr @ll_rt_live_allocs, i64 1 monotonic, align 8
     ret ptr %%p
 }
 
@@ -517,8 +522,8 @@ sized:
     %%p_null = icmp eq ptr %%p, null
     br i1 %%p_null, label %%oom, label %%ok
 oom:
-    %%ll_flush_out_1 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_1)
+    call { ptr, ptr, ptr } @ll_panic_begin()
+    call void @ll_debug_panic(ptr ` + oomTextSym + `)
     %%err = call ptr @ll_rt_stderr()
     call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, i64 %%size)
     call void @abort()
@@ -532,9 +537,7 @@ entry:
     %%is_null = icmp eq ptr %%ptr, null
     br i1 %%is_null, label %%done, label %%do_free
 do_free:
-    %%cur = load i64, ptr @ll_rt_live_allocs, align 8
-    %%nxt = sub i64 %%cur, 1
-    store i64 %%nxt, ptr @ll_rt_live_allocs, align 8
+    atomicrmw sub ptr @ll_rt_live_allocs, i64 1 monotonic, align 8
     call void @free(ptr %%ptr)
     br label %%done
 done:
@@ -579,7 +582,7 @@ chk_val:
     %%is_one = icmp eq i32 %%cmp, 0
     br i1 %%is_one, label %%chk_leaks, label %%done
 chk_leaks:
-    %%live = load i64, ptr @ll_rt_live_allocs, align 8
+    %%live = load atomic i64, ptr @ll_rt_live_allocs acquire, align 8
     %%has_leaks = icmp ne i64 %%live, 0
     br i1 %%has_leaks, label %%fail, label %%done
 fail:
@@ -596,6 +599,16 @@ done:
 define internal void @ll_exit(i64 %%code) {
 entry:
     %%c32 = trunc i64 %%code to i32
+    %%threads = load atomic i64, ptr @ll_rt_threads monotonic, align 8
+    %%single = icmp eq i64 %%threads, 0
+    br i1 %%single, label %%plain, label %%threaded
+threaded:
+    ; Exit handlers must not run beside other threads.
+    %%out = call ptr @ll_rt_stdout()
+    call i32 @fflush(ptr %%out)
+    call void @_Exit(i32 %%c32)
+    unreachable
+plain:
     call void @exit(i32 %%c32)
     unreachable
 }
@@ -611,14 +624,19 @@ entry:
     br i1 %%in_test, label %%test_jmp, label %%fatal
 test_jmp:
     call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr %s, ptr %%f, i32 %%line, ptr %%m)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
     call void @longjmp(ptr %%jmp, i32 1)
     unreachable
 fatal:
-    %%ll_flush_out_3 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_3)
+    %%in = call { ptr, ptr, ptr } @ll_panic_begin()
+    %%in0 = extractvalue { ptr, ptr, ptr } %%in, 0
+    %%in1 = extractvalue { ptr, ptr, ptr } %%in, 1
+    %%in2 = extractvalue { ptr, ptr, ptr } %%in, 2
     %%err = call ptr @ll_rt_stderr()
-    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%f, i32 %%line, ptr %%m)
-    call void @exit(i32 1)
+    call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr `+panicCstrJmpFmt+`, ptr %%f, i32 %%line, ptr %%m)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
+    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%in0, ptr %%in1, ptr %%in2, ptr %%f, i32 %%line, ptr %%m)
+    call void @_Exit(i32 1)
     unreachable
 }
 
@@ -638,7 +656,7 @@ ok:
     ret i64 %%idx
 }
 
-define internal void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) cold noinline noreturn nounwind {
+define internal void @ll_bounds_fail(i64 %%idx, i64 %%len, ptr %%file, i64 %%line) cold noinline noreturn nounwind uwtable {
 entry:
     %%f_null = icmp eq ptr %%file, null
     %%f = select i1 %%f_null, ptr %s, ptr %%file
@@ -647,14 +665,19 @@ entry:
     br i1 %%in_test, label %%test_jmp, label %%fatal
 test_jmp:
     call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr %s, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
     call void @longjmp(ptr %%jmp, i32 1)
     unreachable
 fatal:
-    %%ll_flush_out_4 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_4)
+    %%in = call { ptr, ptr, ptr } @ll_panic_begin()
+    %%in0 = extractvalue { ptr, ptr, ptr } %%in, 0
+    %%in1 = extractvalue { ptr, ptr, ptr } %%in, 1
+    %%in2 = extractvalue { ptr, ptr, ptr } %%in, 2
     %%err = call ptr @ll_rt_stderr()
-    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
-    call void @exit(i32 1)
+    call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr `+boundsJmpFmt+`, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
+    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%in0, ptr %%in1, ptr %%in2, ptr %%f, i64 %%line, i64 %%idx, i64 %%len)
+    call void @_Exit(i32 1)
     unreachable
 }
 
@@ -721,16 +744,14 @@ sized:
     %%is_null = icmp eq ptr %%p, null
     br i1 %%is_null, label %%oom, label %%ok
 oom:
-    %%ll_flush_out_5 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_5)
+    call { ptr, ptr, ptr } @ll_panic_begin()
+    call void @ll_debug_panic(ptr ` + oomTextSym + `)
     %%err = call ptr @ll_rt_stderr()
     call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, i64 %%size)
     call void @abort()
     unreachable
 ok:
-    %%cur = load i64, ptr @ll_rt_live_allocs, align 8
-    %%nxt = add i64 %%cur, 1
-    store i64 %%nxt, ptr @ll_rt_live_allocs, align 8
+    atomicrmw add ptr @ll_rt_live_allocs, i64 1 monotonic, align 8
     ret ptr %%p
 }
 
@@ -748,6 +769,7 @@ done:
 }
 `, oomSym)
 
+	g.emitThreadRuntime()
 	g.emitArithmeticAndShiftRuntime()
 	g.emitStringAndAssertRuntime()
 	g.emitArgsAndSyscallRuntime()
@@ -915,8 +937,8 @@ func (g *llvmEmitter) emitStringAndAssertRuntime() {
 	unkSym := g.internString("<unknown>").symbol
 	panicColJmpFmt := g.internString("%.*s:%lld:%lld: %.*s").symbol
 	panicNoColJmpFmt := g.internString("%.*s:%lld: %.*s").symbol
-	panicColErrFmt := g.internString("lowlight panic at %.*s:%lld:%lld: %.*s\n").symbol
-	panicNoColErrFmt := g.internString("lowlight panic at %.*s:%lld: %.*s\n").symbol
+	panicColErrFmt := g.internString("lowlight panic%s%s%s at %.*s:%lld:%lld: %.*s\n").symbol
+	panicNoColErrFmt := g.internString("lowlight panic%s%s%s at %.*s:%lld: %.*s\n").symbol
 	strOverflowSym := g.internString("out of memory: string length overflow").symbol
 
 	fns := []string{
@@ -1273,15 +1295,27 @@ write:
     %%c1 = icmp sgt i64 %%len, 0
     %%c2 = icmp ne ptr %%data, null
     %%do_w = and i1 %%c1, %%c2
+    ; Keeps a line and its newline together when other threads print too.
+    %%do_nl = icmp ne i32 %%newline, 0
+    %%threads = load atomic i64, ptr @ll_rt_threads monotonic, align 8
+    %%shared = icmp ne i64 %%threads, 0
+    %%lock = and i1 %%do_nl, %%shared
+    br i1 %%lock, label %%do_lock, label %%text
+do_lock:
+    call void @ll_lock_stream(ptr %%out)
+    br label %%text
+text:
     br i1 %%do_w, label %%do_fwrite, label %%chk_nl
 do_fwrite:
 ` + g.cCallWithSize("call "+g.cSizeType()+" @fwrite(ptr %%data, "+g.cSizeType()+" 1, ", "len", ", ptr %%out)") + `
     br label %%chk_nl
 chk_nl:
-    %%do_nl = icmp ne i32 %%newline, 0
     br i1 %%do_nl, label %%put_nl, label %%done
 put_nl:
     call i32 @fputc(i32 10, ptr %%out)
+    br i1 %%lock, label %%unlock, label %%done
+unlock:
+    call void @ll_unlock_stream(ptr %%out)
     br label %%done
 done:
     ret void
@@ -1330,24 +1364,32 @@ test_jmp:
     br i1 %%has_col, label %%tj_col, label %%tj_nocol
 tj_col:
     call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr %s, i32 %%fl, ptr %%fd, i64 %%line, i64 %%col, i32 %%ml, ptr %%md)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
     call void @longjmp(ptr %%jmp, i32 1)
     unreachable
 tj_nocol:
     call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr %s, i32 %%fl, ptr %%fd, i64 %%line, i32 %%ml, ptr %%md)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
     call void @longjmp(ptr %%jmp, i32 1)
     unreachable
 fatal:
-    %%ll_flush_out_6 = call ptr @ll_rt_stdout()
-    call i32 @fflush(ptr %%ll_flush_out_6)
+    %%in = call { ptr, ptr, ptr } @ll_panic_begin()
+    %%in0 = extractvalue { ptr, ptr, ptr } %%in, 0
+    %%in1 = extractvalue { ptr, ptr, ptr } %%in, 1
+    %%in2 = extractvalue { ptr, ptr, ptr } %%in, 2
     %%err = call ptr @ll_rt_stderr()
     br i1 %%has_col, label %%fa_col, label %%fa_nocol
 fa_col:
-    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, i32 %%fl, ptr %%fd, i64 %%line, i64 %%col, i32 %%ml, ptr %%md)
-    call void @exit(i32 1)
+    call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr `+panicColJmpFmt+`, i32 %%fl, ptr %%fd, i64 %%line, i64 %%col, i32 %%ml, ptr %%md)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
+    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%in0, ptr %%in1, ptr %%in2, i32 %%fl, ptr %%fd, i64 %%line, i64 %%col, i32 %%ml, ptr %%md)
+    call void @_Exit(i32 1)
     unreachable
 fa_nocol:
-    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, i32 %%fl, ptr %%fd, i64 %%line, i32 %%ml, ptr %%md)
-    call void @exit(i32 1)
+    call i32 (ptr, `+g.cSizeType()+`, ptr, ...) @snprintf(ptr @ll_test_last_panic, `+g.cSizeType()+` 65536, ptr `+panicNoColJmpFmt+`, i32 %%fl, ptr %%fd, i64 %%line, i32 %%ml, ptr %%md)
+    call void @ll_debug_panic(ptr @ll_test_last_panic)
+    call i32 (ptr, ptr, ...) @fprintf(ptr %%err, ptr %s, ptr %%in0, ptr %%in1, ptr %%in2, i32 %%fl, ptr %%fd, i64 %%line, i32 %%ml, ptr %%md)
+    call void @_Exit(i32 1)
     unreachable
 }
 
@@ -1648,20 +1690,30 @@ entry:
 `, nosigpipeBody, errnoFn))
 	g.line(`define internal void @ll_tls_init() {
 entry:
-    %%done = load i32, ptr @ll_tls_init_done, align 4
-    %%already = icmp ne i32 %%done, 0
-    br i1 %%already, label %%ret, label %%start
+    ; 0: not tried, 1: a thread is loading it, 2: done.
+    %%claim = cmpxchg ptr @ll_tls_init_done, i32 0, i32 1 acquire acquire, align 4
+    %%claimed = extractvalue { i32, i1 } %%claim, 1
+    br i1 %%claimed, label %%start, label %%wait
+wait:
+    %%state = load atomic i32, ptr @ll_tls_init_done acquire, align 4
+    %%loaded = icmp eq i32 %%state, 2
+    br i1 %%loaded, label %%ret, label %%yield
+yield:
+    call void @ll_rt_thread_yield()
+    br label %%wait
+finish:
+    store atomic i32 2, ptr @ll_tls_init_done release, align 4
+    br label %%ret
 ret:
     ret void
 start:
-    store i32 1, ptr @ll_tls_init_done, align 4
 ` + candStores.String() + `    %%idx = alloca i64, align 8
     store i64 0, ptr %%idx, align 8
     br label %%loop
 loop:
     %%i = load i64, ptr %%idx, align 8
     %%more = icmp slt i64 %%i, ` + fmt.Sprint(len(libPaths)) + `
-    br i1 %%more, label %%try_dl, label %%ret
+    br i1 %%more, label %%try_dl, label %%finish
 try_dl:
     %%cp = getelementptr inbounds ptr, ptr %%cands, i64 %%i
     %%cname = load ptr, ptr %%cp, align 8
@@ -1761,7 +1813,7 @@ call_init:
     br label %%set_flag
 set_flag:
     store i32 1, ptr @ll_tls_is_avail, align 4
-    br label %%ret
+    br label %%finish
 }
 
 define internal i64 @ll_tls_available() {
@@ -2236,7 +2288,8 @@ entry:
     call i32 (ptr, ...) @printf(ptr %s, ptr %%desc)
     %%out_f = call ptr @ll_rt_stdout()
     call i32 @fflush(ptr %%out_f)
-    %%allocs_before = load i64, ptr @ll_rt_live_allocs, align 8
+    %%allocs_before = load atomic i64, ptr @ll_rt_live_allocs acquire, align 8
+    %%kept_before = load atomic i64, ptr @ll_rt_kept monotonic, align 8
     %%t0 = call i64 @ll_test_monotonic_nanos()
     store ptr %%jmp_buf, ptr @ll_test_current_jmp, align 8
     store i8 0, ptr @ll_test_last_panic, align 1
@@ -2249,9 +2302,15 @@ run_test:
     %%t1 = call i64 @ll_test_monotonic_nanos()
     %%dt_ns = sub i64 %%t1, %%t0
     %%elapsed_us = sdiv i64 %%dt_ns, 1000
-    %%allocs_after = load i64, ptr @ll_rt_live_allocs, align 8
+    %%detached = load atomic i64, ptr @ll_rt_detached acquire, align 8
+    %%allocs_after = load atomic i64, ptr @ll_rt_live_allocs acquire, align 8
     %%leaked = sub i64 %%allocs_after, %%allocs_before
-    %%has_leak = icmp sgt i64 %%leaked, 0
+    %%kept_after = load atomic i64, ptr @ll_rt_kept monotonic, align 8
+    %%none_kept = icmp eq i64 %%kept_after, %%kept_before
+    %%grew = icmp sgt i64 %%leaked, 0
+    %%none_detached = icmp eq i64 %%detached, 0
+    %%none_held = and i1 %%none_kept, %%none_detached
+    %%has_leak = and i1 %%grew, %%none_held
     br i1 %%has_leak, label %%on_leak, label %%on_pass
 on_leak:
     call i32 (ptr, ...) @printf(ptr %s, ptr %%desc, i64 %%leaked)
@@ -2415,7 +2474,7 @@ func (g *llvmEmitter) emitValueCopyInline(dstPtr, srcPtr string, t types.Type) {
 	default:
 		panic(fmt.Sprintf("ICE: no LLVM copy implementation for %s", t.String()))
 	}
-	fn := "ll_copy_p__" + t.Mangled()
+	fn := "ll_copy_p__" + types.Rep(t).Mangled()
 	g.declareHelper(fn, "void", "ptr, ptr")
 	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, dstPtr, srcPtr)
 }
@@ -2553,7 +2612,7 @@ func (g *llvmEmitter) emitValueEqInline(ptrA, ptrB string, t types.Type) string 
 	default:
 		panic(fmt.Sprintf("ICE: no LLVM eq implementation for %s", t.String()))
 	}
-	fn := "ll_eq_p__" + t.Mangled()
+	fn := "ll_eq_p__" + types.Rep(t).Mangled()
 	g.declareHelper(fn, "i1", "ptr, ptr")
 	r := g.newReg()
 	g.indentLine(1, "%s = call i1 @%s(ptr %s, ptr %s)", r, fn, ptrA, ptrB)
@@ -2613,7 +2672,7 @@ func (g *llvmEmitter) emitValueHashInline(ptrVal string, t types.Type) string {
 	default:
 		panic(fmt.Sprintf("ICE: no LLVM hash implementation for %s", t.String()))
 	}
-	fn := "ll_hash_p__" + t.Mangled()
+	fn := "ll_hash_p__" + types.Rep(t).Mangled()
 	g.declareHelper(fn, "i64", "ptr")
 	r := g.newReg()
 	g.indentLine(1, "%s = call i64 @%s(ptr %s)", r, fn, ptrVal)
@@ -2664,7 +2723,7 @@ func (g *llvmEmitter) emitValueToStrInline(outStrPtr, valPtr string, t types.Typ
 	default:
 		panic(fmt.Sprintf("ICE: no LLVM to_string implementation for %s", t.String()))
 	}
-	fn := "ll_tostr_p__" + t.Mangled()
+	fn := "ll_tostr_p__" + types.Rep(t).Mangled()
 	g.declareHelper(fn, "void", "ptr, ptr")
 	g.indentLine(1, "call void @%s(ptr %s, ptr %s)", fn, outStrPtr, valPtr)
 }
@@ -3158,7 +3217,7 @@ entry:
 
 func (g *llvmEmitter) emitDistinctHelpersLLVM(d *types.Distinct) {
 	mangled := d.Mangled()
-	baseMangled := d.Base.Mangled()
+	baseMangled := types.Rep(d.Base).Mangled()
 	tyStr := g.llvmType(d)
 	al := g.typeAlign(d)
 
@@ -3712,8 +3771,11 @@ func (g *llvmEmitter) emitLambdaEnvHelpersLLVM(li *sema.LambdaInfo) {
 	g.nextRegID = 0
 	g.line("define internal ptr @%s(ptr %%raw) {", copyFn)
 	g.line("entry:")
-	if !canCopyAll {
-		msg := g.internString("cannot copy closure capturing non-copyable resource").symbol
+	if text := "cannot copy closure capturing non-copyable resource"; !canCopyAll || li.CopyPanics() {
+		if li.CopyPanics() {
+			text = sema.CopyChangingClosureMsg
+		}
+		msg := g.internString(text).symbol
 		g.indentLine(1, "call void @ll_panic_cstr(ptr %s, ptr null, i32 0)", msg)
 		g.indentLine(1, "unreachable")
 	} else {

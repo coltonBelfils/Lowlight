@@ -146,7 +146,7 @@ bind main = fn(): {
 ```
 
 - `struct` groups named fields; build one with `Type[field: value, ...]`.
-- `enum` lists alternatives (variants); a variant may carry one value. Outside a `match`, a variant is named with its type, `Shape.circle(1.0)`; inside a `match` arm it is named bare, `when circle(r)`.
+- `enum` lists alternatives (variants); a variant may carry one value. Outside a `match`, a variant is named with its type, `Shape.circle(1.0)`, or with `_` where the type is already known, `area(_.circle(1.0))`; inside a `match` arm it is named bare, `when circle(r)`.
 - `bind Type.method = fn(self) ...` adds a method. `self` is read-only; write `&self` to mutate the receiver.
 - `match` must handle every case. The last arm always starts with `default`.
 
@@ -186,9 +186,9 @@ define Lookup result [
 ]
 
 bind find = fn(key: string) Lookup:
-	if(key == "secret"): forbidden
-	else if(key == "name"): value("Lowlight")
-	else: missing(key.copy())
+	if(key == "secret"): !.forbidden
+	else if(key == "name"): !.value("Lowlight")
+	else: !.missing(key.copy())
 
 bind greet = fn(key: string) string: {
 	let who = find(key):
@@ -207,7 +207,7 @@ bind main = fn(): {
 ```
 
 - A result type has one success member, `value`, plus failure cases.
-- Where a result is expected you name the member directly: `value(x)`, `missing(k)`, `forbidden`.
+- Where a result is expected, `!` stands for its type: `!.value(x)`, `!.missing(k)`, `!.forbidden`.
 - `expr:` followed by `when` arms is a **result chain**. It evaluates to the success value, and each arm handles a failure by producing a value or leaving with an unwind. `default panic` ends a chain when the remaining failures should never happen.
 - The standard `Result[T]` (`value: T` or `err: Error`) is used throughout the standard library, and `Status` (`value` or `err: Error`) for operations that produce nothing.
 
@@ -433,7 +433,7 @@ Moving an existing resource variable always needs `own`: `let b = own a`, `[own 
 | | assert it can't fail | `r!: default panic` |
 | | discard the failure | `r! ?? fallback` |
 | | use the value only if it succeeded | `if(r! as v): use(v) else: ...` |
-| | pass the failure up | `default err(own e): func <- err(e.wrap("context"))` |
+| | pass the failure up | `default err(own e): func <- !.err(e.wrap("context"))` |
 | a bug or broken invariant | stop the program | `panic("msg")`, `assert(cond, "msg")` |
 
 ## Attributes
@@ -492,7 +492,11 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | `std/sort` | Sorting and searching lists and arrays |
 | `std/fs` | Files and the file system |
 | `std/os` | Processes, directories, platform information |
-| `std/process` | Running programs directly, without a shell (`Command`) |
+| `std/process` | Running programs directly, without a shell (`Command`); values kept until exit (`keep`); `interrupt_token` |
+| `std/thread` | Threads (`spawn`), scopes of tasks that may borrow (`Scope`, `TryScope`), `ThreadLocal` |
+| `std/sync` | `Mutex`, `RwLock`, `Atomic`, `CancelToken`, `Barrier`, `Latch`, `Once`, `OnceCell`, `Lazy` |
+| `std/channel` | Bounded and unbounded channels |
+| `std/select` | Waiting on several channels at once |
 | `std/io` | Byte stream interfaces (`Reader`, `Writer`, `Seeker`, `Closer`) and `copy`, `read_all`, `write_all` |
 | `std/flag` | Command-line flag parsing |
 | `std/env` | Process environment variable lookup, mutation, and enumeration |
@@ -627,11 +631,11 @@ let cfg! = load_config(path)     // a result
 let total = 3                    // neither
 ```
 
-The wildcard `_` is not a name: it discards a value in unpacking and patterns, and is exempt from both rules.
+The wildcard `_` is not a name: it discards a value in unpacking and patterns, and is exempt from both rules. `_.variant` is the enum shorthand ([§3.8](#38-enums)), and `!.member` the result shorthand ([§3.9](#39-results)).
 
 **How the suffixes are lexed.**
 - `?` directly after an identifier joins it, unless it begins `??`. (`x???` lexes as `x?` followed by `??`.) `user?.name` is `user?` `.` `name`.
-- `!` directly after an identifier joins it, unless it begins `!=`. Lowlight has no prefix `!` operator (negation is `not`), so this is unambiguous: `a!=b` is `a != b`, and `cfg!.is_ok()` is `cfg!` `.` `is_ok` `(` `)`.
+- `!` directly after an identifier joins it, unless it begins `!=`. Lowlight has no prefix `!` operator (negation is `not`; `!.member` is the result shorthand, [§3.9](#39-results)), so this is unambiguous: `a!=b` is `a != b`, and `cfg!.is_ok()` is `cfg!` `.` `is_ok` `(` `)`.
 - In simple string interpolation, `$name` ends before a trailing `?` or `!`, so `"Hello $name!"` prints the exclamation mark. To interpolate a suffixed name, use braces: `"${user?.name}"`, `"${cfg!.is_ok()}"`.
 
 **Conventions** (not enforced by the compiler): types and interfaces use `PascalCase`, with acronyms written as words (`Url`, `HttpClient`); enum variants, result members, functions, variables, fields, and packages use `snake_case`; top-level constants use `SCREAMING_SNAKE_CASE`. [CONVENTIONS.md](CONVENTIONS.md) is the full style guide. A leading `_` is not a convention but a rule: it makes a declaration package-private ([§4.7](#47-visibility)).
@@ -679,7 +683,7 @@ These words are **contextual**: they have special meaning only in the positions 
 
 **Double-quoted strings** `"..."` may not contain a raw newline. Escapes are those of character literals plus `\$` (a literal dollar sign).
 
-**Backtick strings** `` `...` `` may span lines; newlines are kept as `\n`. Quotes need no escaping. `` \` `` is a backtick and `\$` a dollar sign. The usual escapes (`\n`, `\t`, `\\`, `\xHH`, `\u{...}`, ...) are decoded; any other backslash sequence, such as `\d` or `C:\path`, is kept verbatim.
+**Backtick strings** `` `...` `` may span lines; newlines are kept as `\n`. Apart from interpolation, every other character stands for itself, quotes and backslashes included: `` `\"\n` `` is the four characters `\`, `"`, `\`, `n`. The only escapes are `` \` `` for a backtick and `\$` for a dollar sign. For a backslash right before an interpolation or the closing backtick, write `${"\\"}`.
 
 **Interpolation** works in both forms:
 
@@ -864,7 +868,32 @@ define Json enum [
 ]
 ```
 
-In expressions, variants are written with the enum's name: `Json.null`, `Json.number(1.5)`. In `match` patterns they are normally written bare (`when number(n):`; [§6.5](#65-pattern-matching)). Type arguments of a generic enum are inferred from the expected type when possible. A tagged union is a resource if any payload is. It has no integer value, cannot be converted with `int(...)`, and is inspected with `match` ([§6.5](#65-pattern-matching)).
+In expressions, variants are written with the enum's name: `Json.null`, `Json.number(1.5)`, or with the shorthand below. In `match` patterns they are normally written bare (`when number(n):`; [§6.5](#65-pattern-matching)). Type arguments of a generic enum are inferred from the expected type when possible. A tagged union is a resource if any payload is. It has no integer value, cannot be converted with `int(...)`, and is inspected with `match` ([§6.5](#65-pattern-matching)).
+
+**The `_.variant` shorthand.** Where an enum type is expected, `_` stands for its name:
+
+```lowlight
+@derive(Equatable)
+define Color enum [red, green, blue]
+
+define Shape enum [empty, circle: float]
+
+bind paint = fn(c: Color) bool: c == _.green
+
+bind pick = fn(big: bool) Shape: if(big): _.circle(9.0) else: _.empty
+
+bind main = fn(): {
+	let c: Color = _.red
+	println("${paint(_.green)} ${paint(Color.green)} ${paint(c)}")
+	let s = pick(true)
+}
+```
+
+1. `_.variant` and `_.variant(payload)` mean exactly what `Enum.variant` and `Enum.variant(payload)` mean. The full name is always allowed.
+2. The enum is expected in an argument, an annotated variable or constant, an assignment, a field, a payload, an element of a collection or tuple whose type is known, a return value or `func <-`, an `if` or `match` branch that produces the enum, the right side of `??`, and either side of a binary operator such as `==` when the other side has the enum's type. An expected `?E` counts as `E`.
+3. Where no type is expected it is an error: `let c = _.green` must be `let c = Color.green` or `let c: Color = _.green`. An argument written this way does not help infer a generic function's type arguments.
+4. It names only variants, not the enum's static methods, and only of enums: results use `!.` ([§3.9](#39-results)). Patterns name variants bare, without `_.`.
+5. The `_` is never a value, even after `let _ = ...`.
 
 ### 3.9 Results
 
@@ -878,9 +907,9 @@ define Lookup result [
 ]
 
 bind find = fn(key: string) Lookup:
-	if(key == "admin"): forbidden
-	else if(key == "name"): value("Ada")
-	else: missing(key.copy())
+	if(key == "admin"): !.forbidden
+	else if(key == "name"): !.value("Ada")
+	else: !.missing(key.copy())
 
 bind main = fn(): {
 	let r! = find("name")
@@ -894,11 +923,11 @@ bind main = fn(): {
 **Rules.**
 
 1. A result declaration has exactly one member named `value` and at least one other variant (the failures). `value: T` declares the success payload; a bare `value` declares a **unit result**, for an operation that produces nothing when it succeeds. Failures are unit or single-payload variants.
-2. A result is constructed like an enum (`Lookup.value(x)`, `Lookup.missing(k)`, `Lookup.forbidden`) or, wherever a result type is expected, by its **bare member name**: `value(x)`, `missing(k)`, `forbidden`. "Expected" means the function's return value, the value of `func <-`, an annotated variable, an argument, or an `if`/`match` branch that produces the result. If a bare name also names a variable or function in scope, it is ambiguous and must be qualified.
+2. A result is constructed with its type's name (`Lookup.value(x)`, `Lookup.missing(k)`, `Lookup.forbidden`) or, wherever a result type is expected, with the **`!.` shorthand**: `!.value(x)`, `!.missing(k)`, `!.forbidden`. It is the counterpart of `_.variant` for enums and works in the same places ([§3.8](#38-enums)): `!` stands for the result type expected there, which is usually but not always the function's return type (`let a! = if(ok) Result[string]: !.value("abc") else: !.err(e)`). `_.` is only for enums and `!.` only for results. A bare member name does not construct a result; patterns are where members are bare.
 3. There is no implicit conversion into a result. A `T` or a failure payload is never wrapped automatically; every result value names its member.
 4. Names holding a result end in `!` ([§2.5](#25-identifiers)).
 5. Only result types support result chains ([§6.6](#66-result-chains)), `??` ([§5.8](#58-optional-chaining-and-fallback)), and `if(r! as v)` ([§6.2](#62-if)). They may also be inspected with an ordinary `match` on `Name.value(v)` and the failure variants.
-6. **Unit results.** A unit result's success is constructed with the bare name `value` (no parentheses). It has no value to produce, so a chain on it is a statement ([§6.6](#66-result-chains)), and `??` and `if(r! as v)` don't apply to it.
+6. **Unit results.** A unit result's success is constructed with `!.value` (no parentheses). It has no value to produce, so a chain on it is a statement ([§6.6](#66-result-chains)), and `??` and `if(r! as v)` don't apply to it.
 7. **`Result[T]`** is the prelude's general-purpose result, `define Result[T] result [value: T, err: Error]`, and **`Status`** its unit counterpart, `define Status result [value, err: Error]`. Both are marked `@must_use`. Nothing about them is special; they are ordinary result declarations ([§12.7](#127-result-and-error)).
 8. **Separate failures callers act on.** A function whose callers may need to handle one failure differently from the rest (a missing file when removing it, the end of input versus a read error) declares a result with that failure as its own member, rather than folding it into `err`. Such a failure carries an `Error` like `err` does, so no message, cause, or trace is lost (`not_found: Error`). Failures callers handle alike stay together in `err`. See `CONVENTIONS.md`.
 
@@ -1290,7 +1319,8 @@ There is no cast operator. `as` is used only in imports, `extern` aliases, and `
 | `42`, `0xFF`, `3.5`, `'c'`, `"text"`, `` `text` ``, `true`, `none` | literals ([§2.7](#27-literals)) |
 | `Type[field: value, ...]` | a struct ([§3.7](#37-structs)) |
 | `Type.variant`, `Type.variant(payload)` | an enum or result value ([§3.8](#38-enums), [§3.9](#39-results)) |
-| `value(x)`, `missing(k)` where a result is expected | a result value by its bare member ([§3.9](#39-results)) |
+| `_.variant`, `_.variant(payload)` where an enum is expected | a value of that enum ([§3.8](#38-enums)) |
+| `!.member`, `!.member(payload)` where a result is expected | a value of that result type ([§3.9](#39-results)) |
 | `[a, b]`, `[]` | a list |
 | `[N: v]`, `[N: a, b, ...]` | an array |
 | `#[a, b]`, `#[k: v]`, `#[]` | a set or a map |
@@ -1376,7 +1406,7 @@ bind main = fn(): {
 }
 ```
 
-A method called through `?.` must take `self`; `&self` and `own self` methods cannot be called through an optional chain.
+A method called through `?.` may take `self` or `&self` (when the receiver is a mutable place; nothing runs if it is `none`). Consuming `own self` methods cannot be called through an optional chain.
 
 **Fallback `??`.** `a ?? b`:
 
@@ -1676,10 +1706,10 @@ define Lookup result [
 ]
 
 bind find = fn(key: string) Lookup:
-	if(key == "a"): value("apple")
-	else if(key == "x"): forbidden
-	else if(key == "old"): expired(3)
-	else: missing(key.copy())
+	if(key == "a"): !.value("apple")
+	else if(key == "x"): !.forbidden
+	else if(key == "old"): !.expired(3)
+	else: !.missing(key.copy())
 
 bind describe = fn(key: string) string: {
 	let item = find(key):
@@ -1710,10 +1740,10 @@ bind main = fn(): {
 
    bind save = fn(path: string, text: string) Status: {
    	fs.write_file(path, text):
-   		default err(own e): func <- err(e.wrap("saving \"$path\""))
+   		default err(own e): func <- !.err(e.wrap("saving \"$path\""))
    	fs.remove_file("$path.bak"):
    		when not_found(_): {}
-   		default err(own e): func <- err(e)
+   		default err(own e): func <- !.err(e)
    	value
    }
    ```
@@ -1724,7 +1754,7 @@ bind main = fn(): {
 
    A chain that leaves a failure unhandled with no such ending is an error, as is `default panic` when nothing remains to handle.
 5. **Ownership.** The chain consumes its subject, and a resource success value is moved out of it. A subject the function doesn't own (a read-only parameter or binding) is read in place instead: the chain binds the value and failures as borrows. Such a chain can produce a plain value, or be a statement; producing a resource value would move out of the borrow, which is an error (chain on `r!.copy()` instead).
-6. **Propagation.** To pass a failure to the caller, construct the caller's result type with a bare member: `default err(own e): func <- err(e.wrap("loading"))`.
+6. **Propagation.** To pass a failure to the caller, construct the caller's result type with `!.`: `default err(own e): func <- !.err(e.wrap("loading"))`.
 7. **Nesting.** A chain ends at its `default` arm, so a chain inside a `match` arm does not absorb the `match`'s later arms.
 
 ### 6.7 Unwinds and labels
@@ -1756,7 +1786,7 @@ bind main = fn(): {
 
 **Rules.**
 
-1. An unwind is an expression of type `never`, so it can stand wherever a value is expected: `let user = find(id) ?? func <- missing(id)`.
+1. An unwind is an expression of type `never`, so it can stand wherever a value is expected: `let user = find(id) ?? func <- !.missing(id)`.
 2. An unwind cannot cross a function boundary. `func <-` inside a function literal returns from that literal.
 3. The value must match what the target produces. A bare `func <-` is allowed only in a function that returns nothing.
 4. Leaving scopes runs all pending destruction, innermost scope first, in reverse order of declaration ([§7.5](#75-destruction)).
@@ -1811,7 +1841,7 @@ A field can be moved out only of an `own self` receiver, and doing so consumes `
 - a variable captured by a closure ([§7.7](#77-closures-and-captures));
 - a payload moved out by a pattern, which says `own` in the pattern instead ([§6.5](#65-pattern-matching)).
 
-**Moves and control flow.** If a variable is moved on some paths and not others, it counts as moved afterwards and cannot be used, but it is still destroyed correctly on the paths where it was not moved. A moved `let` variable may be assigned a new value, which makes it usable again. A path that ends in an unwind or a panic does not count: moving `s` and then leaving with `func <-` leaves `s` usable after the `if`. Inside a loop body, a variable declared outside the loop may be moved only if every path through the body assigns it again before the next iteration.
+**Moves and control flow.** If a variable is moved on some paths and not others, it counts as moved afterwards and cannot be used, but it is still destroyed correctly on the paths where it was not moved. A moved `let` variable may be assigned a new value, which makes it usable again. A path that ends in an unwind or a panic does not count: moving `s` and then leaving with `func <-` leaves `s` usable after the `if`. Inside a loop body, or a condition that runs again on each iteration, a variable declared outside the loop may be moved only if every path assigns it again before the next iteration.
 
 **Copying.** `.copy()` duplicates a resource deeply. All plain types, strings, tuples and collections of `Copyable` elements provide it. A non-plain struct or enum provides it only through a `copy` method, written by hand or by `@derive(Copyable)` ([§12.2](#122-deriving-methods)).
 
@@ -1956,6 +1986,42 @@ A type is **borrowing** if it is `ref[T]`, `view[T]`, a type declared `scoped`, 
 
 **Scoped results.** A `scoped` result is **tethered** to its anchors: the `pin` receiver and `pin` arguments of the call, or the lent receiver. Its type must be borrowing: `fn(self) scoped int` is an error, since an `int` could not carry the tether into the next call. Any other call or constructor whose result type is borrowing carries the tethers of its arguments: if `v` is tethered, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. A tethered value cannot leave the block its anchor is pinned or lent in. It cannot be yielded out of that block, returned, stored into a variable, collection or field declared outside it, or captured by a closure that escapes it.
 
+Storing a tethered value in a variable, collection, field or cell that may hold one tethers that place too, so the container can't leave the block either. This includes storing through a `&` binding, a `lock` block, or a read-only method of a type with interior mutability, and a value returned by a closure passed to such a method. A loop body or closure that may run again is checked as if it does: in `for(...): { o = l; l = v }`, the second iteration would store `v` in `o`.
+
+A cell that several handles share, such as a channel, can't hold a tethered value at all, since any of the handles may outlive the block.
+
+**Values a closure or interface may keep.** A closure can store its own parameter in a captured variable or cell. Such a closure can only be given borrows that live at least as long as that variable:
+
+```lowlight fragment
+bind each = fn(ns: [ref[Node]], f: scoped cl(ref[Node])): for(n in ns): f(n)
+bind give = fn(f: scoped cl(ref[Node])): { let a = Arena.new(); f(a.alloc(Node[value: 1])) }
+
+let arena = Arena.new()
+let nodes = [arena.alloc(Node[value: 7])]
+let kept: [ref[Node]] = []
+each(nodes, cl(n: ref[Node]): (&kept).push(n))    // ok: `nodes` lives as long as `kept`
+give(cl(n: ref[Node]): (&kept).push(n))           // error: the arena `a` ends inside `give`
+```
+
+The compiler follows a closure through local variables and the functions it is passed to. It can't follow one that is stored in a field or collection, returned, or passed to an optional parameter. A closure used that way can't keep a parameter that is a `ref[T]`, a `view[T]` or a `scoped` type. It may keep a closure or interface value. If a stored closure in the program does, stored closures like it can't be called with a value that holds a borrow.
+
+A call through an interface is checked against every type the program uses as that interface. If one of them can store the argument in itself, the argument must live as long as the interface value.
+
+**Values a function keeps.** A function may store a parameter in a top-level variable, or send it through a channel. A call can't give such a parameter a value that holds a borrow, also when the function only passes it on to another one that stores it:
+
+```lowlight fragment
+bind SEEN = sync.Mutex[[view[int]]].new([])
+bind remember = fn(v: view[int]): lock(&s in SEEN): s.push(v)
+
+remember(process.keep(1))                      // ok: lives until the process exits
+let cell = sync.OnceCell[int].new()
+remember(cell.get_or_init(cl(): 1))            // error: `SEEN` outlives `cell`
+```
+
+A function that stores a `ref[T]`, `view[T]` or `scoped`-type parameter this way also can't be used as a value, except as an argument for a closure parameter, where the compiler can follow it.
+
+**Values another thread may keep.** A parameter that is not `scoped` and whose type contains a `+ Sendable` or `+ Shareable` closure or interface may hand it to a detached thread, so its argument can't hold a borrow. A function can't pass on such a borrow from one of its own parameters either, such as a `view[T]` parameter captured by a closure for `thread.spawn`, because it can't tell where the caller got it.
+
 ```lowlight fragment
 let t = {
 	let arena = Arena.new()
@@ -2000,7 +2066,7 @@ The closure value owns its captures and destroys them when it is destroyed. A cl
 
 - a variable it only reads is **borrowed** (plain values are still copied);
 - a variable with a use marked `&` is **borrowed mutably**, and the closure changes the caller's variable. Every use that changes it carries the mark: `&total += n` or `&total = v` for an assignment, `(&items).push(x)` for a method that changes its receiver, and `f(&count)` for a `&` argument, which is marked anyway;
-- a variable with a use marked `own` is **moved** into the closure: `println(own msg)`, or `(own tx).send(v)` for a method call. The closure keeps it; that use only reads it.
+- a variable with a use marked `own` is **moved** into the closure: `println(own msg)`, or `(own tx).send(v)` for a method call. The closure keeps it between calls and destroys it at the end. It may change its own copy where the use is marked `own`: `(own xs).push(x)`, `(own xs)[0] = v`, `(own p).x += 1`, `for(&x in own xs)`, or `f(&own xs)`. The variable as a whole can't be reassigned this way.
 
 ```lowlight fragment
 bind run = fn(f: scoped cl()): f()
@@ -2011,16 +2077,35 @@ let words: [string] = []
 run(cl(): { &total += names.len() })   // reads `names`, changes `total`
 run(cl(): (&words).push("x"))          // changes `words`
 run(cl(): println(own msg))            // `msg` moves into the closure
+run(cl(): (own names).push("c"))       // `names` moves into the closure, which changes it
 ```
 
 Rules:
 
-1. Changing a captured variable without a `&` mark on that use is an error, so every change to the caller's variables is visible at the change. A `&` mark on anything other than a captured variable is an error.
-2. Only a mutable variable (`let`, or a `&` parameter) can be changed through a capture.
-3. A scoped closure may run more than once, so it can't give away a variable it took: passing it to an `own` parameter or moving it with `let b = own msg` is an error (pass `msg.copy()`). A closure can't both take a variable (`own`) and change the caller's (`&`).
+1. Changing a captured variable without a `&` or `own` mark on that use is an error, so every change is visible where it happens. A `&` mark on anything other than a captured variable is an error.
+2. Only a mutable variable (`let`, or a `&` parameter) can be changed through a capture. A closure that changes any capture is not `Shareable` ([§21.3](#213-sendable-and-shareable)).
+3. A closure, scoped or not, may run more than once, so it can't give away a variable it took: passing it to an `own` parameter or moving it with `let b = own msg` is an error (pass `msg.copy()`). A closure can't both take a variable (`own`) and change the caller's (`&`).
 4. In a nested scoped closure, a `&` mark makes every enclosing scoped closure borrow the variable mutably. An `own` mark can only take a variable from the scope directly around the closure.
 5. Within one call, the usual borrow rules apply across the arguments: two closures cannot both change `x`, and one cannot change `x` while another argument reads or borrows it.
 6. In any other closure, captured variables are read-only, marked or not.
+7. A closure with a parameter that can hold a closure (a `cl`, an interface value, or a type containing one) may be called again while it is still running, because that parameter may lead back to it. The second call could change any variable the closure changes, so such a variable can't be borrowed where the closure uses a value that may lead back. Numbers, bools, chars, and structs, arrays, and tuples of them are exempt, and a `+ Shareable` closure or interface value never leads back.
+
+   ```lowlight fragment
+   visit(tree, cl(n: Node, recurse: scoped cl(Node)): {
+   	(&names).push(n.name.copy())               // fine: `names` isn't borrowed during `recurse`
+   	for(k in n.kids): recurse(k)
+   	for(&s in names): recurse(n)               // error: `names` is borrowed by the loop
+   })
+   ```
+
+   `unsafe` code that hides a closure behind a type without one (such as `ptr[u8]`) must make sure calling it can't re-enter a running closure.
+
+8. A `scoped` closure whose type has `+ Sendable` but not `+ Shareable` may change what it captures, so two threads must never run it at once:
+   - One call can't get the same closure twice if it may send one of them to another thread: `join(f, f)` and `mix(f, cl(): f())` are errors.
+   - Safe code can call it, copy it, move it into a new local variable or another closure, use it as a plain `cl()`, and pass it to a `scoped` parameter. It can't store it in another value or pass it to any other parameter, where the compiler would lose track of it.
+   - Copying it panics if it changes the caller's variables (`&`), because the copy would change the same ones. Variables it took with `own` are copied along with it.
+
+   `unsafe` code that stores or copies such a closure must keep to the same rule. If the closure only reads what it captures, add `+ Shareable` to its type; none of these limits apply then.
 
 Editors show each closure's captures as an inlay hint after `cl`, in the form `[&total, names, own msg]`.
 
@@ -2154,9 +2239,9 @@ A typical function that propagates failures:
 
 ```lowlight
 bind parse_port = fn(raw: string) Result[int]: {
-	let port = parse_int(raw) ?? func <- err(Error.coded("invalid_port", "not a number: $raw"))
-	if(port < 1 or port > 65535): func <- err(Error.coded("invalid_port", "out of range: $port"))
-	value(port)
+	let port = parse_int(raw) ?? func <- !.err(Error.coded("invalid_port", "not a number: $raw"))
+	if(port < 1 or port > 65535): func <- !.err(Error.coded("invalid_port", "out of range: $port"))
+	!.value(port)
 }
 
 bind main = fn(): {
@@ -2226,9 +2311,10 @@ bind main = fn(): {
 The following operations are **unsafe**: each is an error unless it appears inside an `unsafe` expression.
 
 - dereferencing a pointer, `*p`, `*p = v`, and indexing one, `p[i]`;
-- the pointer intrinsics: `null_ptr`, `is_null`, `addr_of`, `ptr_add`, `ptr_read`, `ptr_write`, `ptr_cast`, `ptr_addr`, `ref_from_ptr`;
+- the pointer intrinsics: `null_ptr`, `is_null`, `addr_of`, `ptr_add`, `ptr_read`, `ptr_write`, `ptr_cast`, `ptr_addr`, `ref_from_ptr`, `view_from_ptr`;
 - `syscall` ([§10.6](#106-system-calls));
 - the raw memory intrinsics: `alloc_raw`, `alloc_uninit`, `realloc_raw`, `free_raw`, `copy_bytes`, `zero_bytes`, `fill_bytes`;
+- the atomic intrinsics, `atomic_*` ([§10.3](#103-memory-intrinsics-and-rodata-invariant));
 - calling an `extern` function, or an `extern fn` value;
 - `fn_from_ptr`;
 - `s.c_str()`, which exposes a string's bytes as a `ptr[u8]`.
@@ -2252,6 +2338,7 @@ In unsafe code the programmer, not the compiler, guarantees that pointers are va
 | `ptr_cast[U](p)` | `ptr[U]` | reinterprets a pointer, or an integer address, as `ptr[U]` |
 | `ptr_addr(p)` | `u64` | the numeric address |
 | `fn_from_ptr[extern fn(...) R](p)` | `extern fn(...) R` | the C function at address `p` (a `ptr[T]` or an integer), callable; `ptr_cast` and `ptr_addr` also accept an `extern fn`, for the reverse |
+| `view_from_ptr(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `RawCell` or other heap memory rather than at a field |
 | `ref_from_ptr(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
 
 ### 10.3 Memory intrinsics and `.rodata` invariant
@@ -2266,6 +2353,20 @@ In unsafe code the programmer, not the compiler, guarantees that pointers are va
 | `copy_bytes(dst, src, n)` · `zero_bytes(dst, n)` · `fill_bytes(dst, b, n)` | yes | byte operations on `ptr[u8]` |
 
 Memory from `alloc_raw` is not tracked by ownership: it must be released with `free_raw`, and values written into it are not destroyed automatically. Compile-time constant strings and `[T]` literals backed into static `.rodata` have `cap == 0`; mutating them through `unsafe` raw pointers (`ptr_write`) without going through safe copy-on-write methods causes undefined behavior / a hardware memory fault.
+
+**Atomic intrinsics.** These operate on the `T` at `p: ptr[T]`, where `T` is an integer type, `bool`, or a `ptr[U]`. `p` must be aligned for `T`. All are unsafe.
+
+| Intrinsic | Type | Meaning |
+|---|---|---|
+| `atomic_load(p, order)` | `T` | reads the value at `p` |
+| `atomic_store(p, v, order)` | | writes `v` to `p` |
+| `atomic_swap(p, v, order)` | `T` | writes `v` and gives the old value |
+| `atomic_add` · `atomic_sub` · `atomic_min` · `atomic_max` `(p, v, order)` | `T` | update an integer and give the old value; `add` and `sub` wrap on overflow |
+| `atomic_and` · `atomic_or` · `atomic_xor` `(p, v, order)` | `T` | update an integer or `bool` and give the old value |
+| `atomic_compare_exchange(p, expected, v, success, failure)` | `T` | writes `v` if the value at `p` equals `expected`, and gives the value that was there; it never fails when they are equal |
+| `atomic_fence(order)` | | orders the memory operations around it |
+
+Each ordering must be written as a variant of the prelude enum `Ordering` ([§21.6](#216-atomics-and-memory-orderings)), such as `Ordering.acquire` or `_.acquire`. A load, and the `failure` ordering, cannot be `release` or `acq_rel`; a store cannot be `acquire` or `acq_rel`; a fence cannot be `relaxed`.
 
 ### 10.4 Foreign functions
 
@@ -2548,7 +2649,7 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 
 **Range** `Range[T]`: `contains(x)`, `is_empty()`, `len()`, `to_string()`, `iter()`.
 
-Sorting and searching are in `std/sort`, which adds methods such as `sort`, `sort_by`, `binary_search`, and `reverse` to lists and arrays.
+Sorting and searching are in `std/sort`, which adds methods such as `sort`, `sort_by`, `binary_search`, and `reverse` to lists and arrays. `MutView[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)) has the sorting methods too.
 
 ### 12.7 Result and Error
 
@@ -2560,7 +2661,7 @@ define Result[T] result [
 ]
 ```
 
-**Constructing.** Where a `Result[T]` is expected, write `value(x)` or `err(e)`. Elsewhere, qualify: `Result[int].value(1)`, `Result[int].err(e)`. `Result[T].fail_msg(msg)` is shorthand for `err(Error.new(msg))`, recording the caller's location.
+**Constructing.** Where a `Result[T]` is expected, write `!.value(x)` or `!.err(e)`. Elsewhere, qualify: `Result[int].value(1)`, `Result[int].err(e)`. `Result[T].fail_msg(msg)` is shorthand for `!.err(Error.new(msg))`, recording the caller's location.
 
 **Methods.** Result chains ([§6.6](#66-result-chains)), `??`, and `if(r! as v)` are the way to handle a result. The methods cover only what those can't do: look at a result without consuming it, pass it on with added context, and assert success in the middle of a longer expression.
 
@@ -2573,7 +2674,7 @@ define Result[T] result [
 | `expect(msg)` | the value, or panic with the error wrapped as `msg` (`@track_caller`) |
 | `unwrap_err()` | the error, or panic if it holds a value (`@track_caller`) |
 
-There are no combinators. Write `r! ?? fallback` for a fallback, `r!: default err(own e): f(e)` to compute one from the error, `if(r! as v)` to read the value as an optional would, and a chain with `func <- err(...)` and `value(...)` to transform or continue.
+There are no combinators. Write `r! ?? fallback` for a fallback, `r!: default err(own e): f(e)` to compute one from the error, `if(r! as v)` to read the value as an optional would, and a chain with `func <- !.err(...)` and `!.value(...)` to transform or continue.
 
 **Status.** The unit counterpart of `Result[T]`, for operations that produce nothing when they succeed (`fs.write_file`, `File.close`, `os.remove_all`):
 
@@ -2585,7 +2686,7 @@ define Status result [
 ]
 ```
 
-Write `value` or `err(e)` where a `Status` is expected; `Status.fail_msg(msg)` is shorthand for `err(Error.new(msg))`. It has the same methods as `Result[T]`; `unwrap` and `expect` return nothing.
+Write `!.value` or `!.err(e)` where a `Status` is expected; `Status.fail_msg(msg)` is shorthand for `!.err(Error.new(msg))`. It has the same methods as `Result[T]`; `unwrap` and `expect` return nothing.
 
 **Error.** An `Error` holds a message, an optional code, an optional cause (another `Error`), and a trace of source locations (`ErrorFrame`s). Its fields are private.
 
@@ -2629,9 +2730,10 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | `std/sort` | `sort`, `sort_by`, `stable_sort`, `is_sorted`, `binary_search`, `lower_bound`, `upper_bound`, `reverse` for lists and arrays (as methods and functions); `Set.to_sorted_list`, `Map.to_sorted_keys` |
 | `std/fs` | the `File` resource (`File.open`, `open_read`, `open_write`, `open_append`, `read_to_string`, `read_bytes`, `write_string`, `write_bytes`, `read`, `write`, `seek`, `tell`, `size`, `flush`, `close`; closes itself on drop, and is an `io.Reader`, `io.Writer`, `io.Seeker`, and `io.Closer`) and functions `read_file`, `write_file`, `append_file`, `read_bytes`, `write_bytes`, `exists`, `file_size`, `remove_file`, `rename_file`, `copy_file`. Opening and reading by path return `FileResult[T]` (separating `not_found`); `File.read_bytes` returns `ReadResult[T]` (separating `eof`); `File.write_string`, `File.write_bytes`, and `File.seek` return `Result[int]`; `write_file`, `append_file`, `write_bytes`, `flush`, and `close` return `Status`; `remove_file` and `rename_file` return `RemoveResult` and `RenameResult` (separating `not_found`). Every failure carries the OS's description, with the errno name as its code |
 | `std/os` | `exec`, `system_run`, and `system_run_status` (a `Result` of an `ExecResult` with `stdout`, `exit_code`, and the terminating `signal`; a failure only when the shell can't start), `mkdir` (a `MkdirResult` separating `exists`), `mkdir_p` and `remove_all` (`Status`), `errno_name` and `error_from_errno` for OS errors, `file_exists`, `num_cpus`, `os_name`, `arch` |
-| `std/process` | `Command` runs a program directly, without a shell: `Command.new(program)`, then `arg`, `args`, `cwd`, `env`, `env_remove`, `clear_env`; `status()` runs it with inherited standard streams and returns a `Result` of an `ExitStatus` (`exit_code`, `signal`, `ok()`); start failures such as a program missing from `PATH` are errors with the errno name as their code. `argv()`, `dir()`, and `child_env()` show what the child would get |
+| `std/process` | `Command` runs a program directly, without a shell: `Command.new(program)`, then `arg`, `args`, `cwd`, `env`, `env_remove`, `clear_env`; `status()` runs it with inherited standard streams and returns a `Result` of an `ExitStatus` (`exit_code`, `signal`, `ok()`); start failures such as a program missing from `PATH` are errors with the errno name as their code. `spawn()` starts it and returns a `Child` (`id`, `wait`, `wait_with_output` with `capture_output()`, `kill`); `pipe_stdin()` connects its standard input to a pipe whose writing end `Child.take_stdin()` returns as a `ChildStdin` (`write`, `write_string`, `close`; an `io.Writer` and `io.Closer`), and the first such spawn makes this process ignore `SIGPIPE` so writes to an exited program fail with `EPIPE`. `argv()`, `dir()`, and `child_env()` show what the child would get. `keep(v)` stores a value until exit and `interrupt_token()` is cancelled on SIGINT or SIGTERM ([§21](#21-concurrency)) |
+| `std/thread`, `std/sync`, `std/channel`, `std/select` | Threads, locks, atomics, cancellation, and channels ([§21](#21-concurrency)) |
 | `std/io` | the stream interfaces `Reader` (`read(&buf, max) Result[int]`, `0` at the end), `Writer` (`write(data) Result[int]`), `Seeker` (`seek(offset, whence) Result[int]` with `SEEK_START`, `SEEK_CURRENT`, `SEEK_END`), and `Closer` (`close() Status`), satisfied by `fs.File`; generic helpers `read_all`, `write_all`, and `copy(src, dst)` |
-| `std/flag` | `FlagSet` (`bool_flag`, `value_flag` with long and short names, `usage`) and `FlagSet.parse(args) Result[Flags]` accepting `--name`, `--name value`, `--name=value`, `-n`, `-n value`, `-nvalue`, single-dash long names, and `--`; `Flags` has `has`, `value`, `values`, `positionals`, and `rest`. Unknown flags and missing values are errors |
+| `std/flag` | `FlagSet` (`bool_flag`, `value_flag`, `int_flag`, `float_flag` with long and short names, `require`, `command` for nested subcommands, `describe`, `usage`, `help`) and `FlagSet.parse(args) Result[Flags]` accepting `--name`, `--name value`, `--name=value`, `-n`, `-n value`, `-nvalue`, single-dash long names, and `--`; `Flags` has `has`, `value`, `values`, `int`, `float`, `positionals`, `rest`, `command`, `sub`, and `help?` (generated help text when `-h`/`--help` is given and not declared by the program). Unknown flags and commands, missing values, malformed int/float values, and missing required flags are errors |
 | `std/env` | process environment and directory helpers: `get_env(key) ?string`, `set_env(key, val) bool`, `unset_env(key) bool`, `list_env() #[string: string]`, `current_dir() Result[string]`, `set_current_dir(path) bool`, and `executable_path() Result[string]` |
 | `std/path` | pure POSIX path manipulation (`const`): `path_is_abs`, `path_join`, `path_dirname`, `path_basename`, `path_ext`, `path_normalize`, `path_rel` |
 | `std/term` | ANSI color/styling helpers (`bold`, `dim`, `underline`, `red`..`gray`, `reset`, `style`, `ansi_style`, `ansi_strip`, `colors_enabled` respecting `NO_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and TTY detection) plus TTY and dimension queries (`is_tty`, `is_fd_tty`, `TermSize`, `term_size`, `term_size_fd`, `term_width`, `term_height`) |
@@ -2721,7 +2823,7 @@ c_libs = ["ssl", "crypto"]
 | `[dev-dependencies]` | the same, usable only from tests ([§11](#11-testing)); never part of normal builds or passed on to dependents |
 | `[overrides]` | root manifest only: force every reference to a dependency, direct or transitive, to a given `path` or `url` + `hash` |
 | `[workspace]` | `members` (paths, or trailing `*` globs) and optional `exclude`. Members share one lockfile, `[overrides]`, and `vendor/`. |
-| `[build]` | defaults for `backend` (`"llvm"` or `"c11"`), `release`, `target`, `cc`, `c_flags`, `c_libs`; command-line flags take precedence |
+| `[build]` | defaults for `backend` (`"llvm"` or `"c11"`), `release`, `debug_info`, `target`, `cc`, `c_flags`, `c_libs`; command-line flags take precedence |
 | `[format]` | formatter settings ([§2](#2-lexical-structure)); a `.lowlightfmt` file in a directory overrides them for that directory |
 | `[target.<selector>]` | settings applied when the target matches an OS (`linux`, `darwin`, `windows`), OS group (`unix`), architecture (`amd64`, `arm64`, `riscv64`), or full triple (`[target."aarch64-unknown-linux-gnu"]`): `dependencies`, `dev-dependencies`, `c_libs`, `c_flags` |
 
@@ -2924,7 +3026,7 @@ A `match` on enum, result, or `bool` subjects is checked by computing, for each 
 
 **Bare names in patterns.** In a pattern, a bare identifier (or a bare call form `name(...)`) that names a variant of the subject's enum or result type is that variant. It is an error, reported as ambiguous, when a bare unit name is also a variable in scope, or a bare payload pattern is also a method of the subject's type ([§6.5](#65-pattern-matching)). An identifier that names no variant is resolved as an ordinary expression (a constant to compare against).
 
-**Bare constructors.** In an expression whose expected type is an enum or result type `E`, a bare call or name that matches a variant of `E` (`value(x)`, `err(e)`, `missing(k)`) constructs that variant, unless a variable or function of the same name is in scope, in which case that name wins.
+**Constructor shorthands.** In an expression, `_.name` and `!.name` (each optionally followed by a payload in parentheses) are resolved against the expected type alone: an enum for `_.`, a result type for `!.`, looking through `?T`. Names in scope play no part. A bare name is never a constructor; where a result is expected and the name is otherwise undeclared, the compiler suggests `!.`.
 
 ### 17.4 Generics
 
@@ -3022,13 +3124,13 @@ These behaviors are observable and **Required**.
 
 1. **Program start.** Before `main` runs, top-level constants are initialized in dependency order. `args()` returns the arguments as given to the process.
 2. **Program end.** When `main` returns, the runtime checks its count of live detached threads ([§21.1](#211-layered-model)). A detached thread leaves the count as its very last action, after all Lowlight code in it has finished.
-   - If the count is zero, which it always is in programs that never detach a thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
+   - If the count is zero, which it always is in programs that never detach a thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, newest first (before the constants of packages initialized ahead of `std/process`), and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
    - Otherwise those destructors are skipped, because a detached thread may still be using the values, and the values are excluded from leak checking. Exit does not wait for detached threads; they end with the process.
 
    In both cases standard output is flushed and the process exits with `0` (or the `int` `main` returned). `exit(code)` flushes standard output and exits immediately with `code`, without destruction.
 3. **Panics and traps.** A panic, from `panic`, `assert`, a failed `unwrap`/`expect`, `default panic`, or a runtime trap ([Appendix D](#appendix-d-runtime-traps)):
    - flushes standard output, under its lock so that lines from other threads are not torn;
-   - writes `lowlight panic at FILE:LINE:COL: MESSAGE` to standard error, naming the panicking thread if the program has started any, followed by a newline (traps raised by generated code report only `FILE:LINE`);
+   - writes `lowlight panic at FILE:LINE:COL: MESSAGE` to standard error, followed by a newline. Once the program has started a thread, the message names the panicking one: `lowlight panic in thread 'NAME' at FILE:LINE:COL: MESSAGE`. The first thread is `main`, and unnamed threads are numbered `thread-1`, `thread-2`, and so on (traps raised by generated code report only `FILE:LINE`);
    - for a panic with an `Error`, writes the error's summary as the message, then `trace:` and one line per frame, `  at FILE:LINE:COL — note`;
    - ends the whole process with status `1`, whichever thread panicked, without running any destruction. If several threads panic at once, exactly one message is written: the first.
 
@@ -3158,39 +3260,50 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
   bind join[A: Sendable, B: Sendable] = fn(a: scoped cl() A + Sendable, b: scoped cl() B + Sendable) +[A, B]: ...
   ```
 
-- **Disjoint mutable access.** Collections provide `split_at_mut` and `chunks_mut` returning tethered mutable views (`§7.6`), allowing different tasks to mutably borrow disjoint parts of one collection without runtime range checks.
+- **Disjoint mutable access.** `MutView[T]` is exclusive access to some consecutive elements of a list or array. `xs.split_at_mut(mid)` returns two views, and `xs.chunks_mut(size)` returns an iterator whose `next()` gives one view of up to `size` elements at a time. Views from one call never overlap, so different tasks can change them without locks. Both methods work on lists, arrays, and views, and lend the source exclusively until the end of the block ([§7.6](#76-anchors-and-references)).
+
+  ```lowlight fragment
+  let xs = [4, 3, 2, 1]
+  {
+  	let left, right = unpack xs.split_at_mut(2)
+  	join(cl(): { &left[0] += 1 }, cl(): (&right).swap(0, 1))
+  }
+  ```
+
+  `v[i]` and `for(&x in v)` work in place, as on a list. A view is move-only and can't grow or shrink. Its element type can't be a borrowing type. To give each task one chunk, move it in: `scope.spawn(cl(): (own c).sort())`. A `mid` outside `0..=len` or a `size` below 1 panics.
 - **No user-visible `Arc[T]` / `Shared[T]`.** Lowlight does not expose shared-ownership handles. Cross-thread sharing uses moves (`Sendable`), scoped borrows (`Shareable`), `Mutex[T]`/`Atomic[T]` declared before a scope, channels, join results, or the actor pattern. Standard library concurrency types (such as channel endpoints and `Thread` handles) may use atomic reference counts internally without exposing user-visible shared ownership.
-- **Read-only references (`view[T]`).** `view[T]` is a built-in, non-owning, read-only reference: it allows field reads and `self` methods, but no assignment and no `&self` methods, and it never destroys the value. It is plain, and it is a borrowing type ([§7.6](#76-anchors-and-references)), so functions return it as a `scoped` result tied to its source.
-- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Shareable` value into storage that lives until the process exits and returns an untethered `view[T]`, usable from any thread, detached ones included. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
+- **Read-only references (`view[T]`).** `view[T]` is a built-in, non-owning, read-only reference: it allows field reads and `self` methods, but no assignment and no `&self` methods, and it never destroys the value. It is plain, and it is a borrowing type ([§7.6](#76-anchors-and-references)), so functions return it as a `scoped` result tied to its source. `v.copy()` copies the value it refers to; in generic code where `T` is itself a reference type, `.copy()` on a `T` copies the reference.
+- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns an untethered `view[T]`, usable from any thread, detached ones included. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
 
 ### 21.5 Interior mutability, RawCell, and lock blocks
 
 - **`RawCell[T]`.** `RawCell[T]` is a non-`Plain` (move-only resource) primitive and is the **only** legal way to mutate memory reached through a read-only borrow; safe code cannot do it at all, and `unsafe` code that mutates through a read-only borrow outside `RawCell[T]` has undefined behavior. Because `RawCell[T]` is not `Plain` and suppresses LLVM `readonly`/`noalias` parameter attributes on any read-only parameter transitively containing it, compiler optimizations remain sound.
-- **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. Their hook methods may only be called by `lock` expressions and inside the implementing type's own package.
+- **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. A type that `lock ... when` can wait on also implements `Waitable[T]` (`wait: fn(self, timeout_ns: int) bool`), which releases the exclusively held lock, sleeps until another thread releases it exclusively or the time runs out, and takes it again. These hook methods may only be called by `lock` expressions and inside the implementing type's own package.
 - **`lock` blocks.** `lock(&v in m): body` acquires an exclusive lock and binds `v` as `&T` for the block; `lock(v in rw): body` acquires a shared read lock when `rw` implements `SharedLockable[T]` (or an exclusive read-only lock otherwise). The compiler guarantees `release` runs exactly once on every exit path (including `<-` unwinds). `v` is a branch-scoped borrow that cannot be returned, stored, captured, or moved. Same-thread double locking is a compile error when visible within one function. Otherwise debug builds panic ([Appendix D](#appendix-d-runtime-traps)) and release builds do not check. The value of the `lock` expression is the value of its body.
-- **Condition waits.** `lock(&v in m) when(cond): body` waits until `cond` is true, then runs `body` with the lock held. There is no notify call: releasing an exclusive lock wakes the waiters, and each one re-acquires the lock and evaluates its own `cond` on its own thread, sleeping again if it is false. Releasing a shared lock wakes no one.
+- **Condition waits.** `lock(&v in m) when(cond): body` waits until `cond` is true, then runs `body` with the lock held. There is no notify call: releasing an exclusive lock wakes the waiters, and each one re-acquires the lock and evaluates its own `cond` on its own thread, sleeping again if it is false. Releasing a shared lock wakes no one. The lock is held exclusively even for `lock(v in rw) when(cond)`, and its type must implement `Waitable[T]`; interface values cannot be waited on.
+  - `cond` runs at least once and may run many times. It can read `v` but not change it, and it cannot move outer variables.
   - `cond` may depend only on the locked value and captured constants. Calling a clock, atomic, other lock, channel, or `CancelToken` directly in `cond` is a warning, since such state can change without a release. Breaking this rule can delay or miss a wake-up, but is never memory-unsafe.
-  - `lock(&v in m) when(cond) timeout(d): body` evaluates to `?T`, which is `none` if `d` passes first. A token-aware form also stops waiting on cancellation.
+  - `lock(&v in m) when(cond) timeout(d): body` evaluates to `?T`, which is `none` if `d` passes first; an optional body value is not wrapped again. `d` is a `time.Duration`, evaluated once before the lock is taken, and waking up does not restart it. It limits the wait for `cond`, not for the lock itself, and `cond` is checked once more after time runs out. A token-aware form also stops waiting on cancellation.
   - An `unsafe` `Condvar` (`wait`, `wait_timeout`, `notify_one`, `notify_all`) is available to library authors.
 
 ### 21.6 Atomics and memory orderings
 
 - **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `ptr[T]`. It is built on `RawCell[T]` and is both `Sendable` and `Shareable`.
-- **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `and`, `or`, `xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. `unsafe` atomic load/store operations are also provided for raw `ptr[T]`.
+- **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `bit_and`, `bit_or`, `bit_xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. The `unsafe` `atomic_*` intrinsics ([§10.3](#103-memory-intrinsics-and-rodata-invariant)) do the same operations through a raw `ptr[T]`.
 
 ### 21.7 Channels, select, synchronization, and thread-locals
 
-- **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none` and `for(x in rx)` ends. If every receiver is gone, `send` fails and hands the value back. `send` and `recv` also have `try_` and `_timeout` forms.
+- **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none`. (`for(x in rx)`, which will end there too, waits for user-defined iteration.) If every receiver is gone, `send` fails and hands the value back. A channel can't carry a value that holds a borrow, not even between tasks of one scope ([§7.6](#76-anchors-and-references)). `send` and `recv` also have `try_` and `_timeout` forms.
 - **`select`.** `select.recv2`, `recv3`, and `recv4` wait on that many channels and return an enum to `match` on, with `try_` and `_timeout` forms. When several channels are ready, one is picked at random. There is no `select` syntax.
-- **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` returns a `scoped view[T]` (optional for `OnceCell[T]`, which may be empty).
-- **Thread-locals.** Safe code has no ambient thread-local globals; `unsafe` `ThreadLocal[T]` is provided for library and runtime internals.
+- **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` returns a `scoped view[T]` (optional for `OnceCell[T]`, which may be empty). `OnceCell[T]` also has `get_or_init`, and `set`, which hands the value back if the cell already has one.
+- **Thread-locals.** Safe code has no ambient thread-local globals; `ThreadLocal[T]`, whose `get` returns a raw `ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
 
 ### 21.8 Parallelism, cancellation, networking, and panics
 
 - **Parallelism.** The `par` package provides `par.join`, `for_each`, `map`, `filter`, `reduce`, and `sort`, run on a process-wide pool that starts on first use; an explicit `ThreadPool` has the same operations as methods. `par.join` takes `+ Sendable` closures, which may change captures they mark with `&`. The others call one closure from several threads, so they take `+ Shareable` closures, which only read their captures. Results must be `Sendable`. `for_each` runs in an unspecified order; `map` and `filter` keep input order. `reduce` needs an associative operation, and its grouping never depends on timing. A worker waiting on a join runs other queued tasks, so nested joins cannot deadlock the pool. Blocking work belongs on real threads, not the pool.
 - **SIMD.** `Simd[T, N]` provides portable vectors of integers, floats, and `bool` masks.
 - **Panics.** A panic on any thread ends the whole process ([§19](#19-the-runtime-contract)); there is no unwinding or lock poisoning.
-- **Cancellation.** Cancellation is cooperative. Every scope owns a `CancelToken` and passes it to each task as an ordinary parameter; `CancelSource` makes standalone tokens. A nested scope's token is a child of its parent's, and cancelling a token cancels its descendants. Work checks `is_cancelled()`, or uses the token-aware forms of blocking operations, which wake up and report cancellation; code that does neither runs to completion. A fail-fast scope, which is opt-in, cancels its other tasks when one returns an error. `process.interrupt_token()` is cancelled on SIGINT and SIGTERM.
+- **Cancellation.** Cancellation is cooperative. Every scope owns a `CancelToken` and passes it to each task as an ordinary parameter; `CancelSource` makes standalone tokens. A nested scope's token is a child of its parent's, and cancelling a token cancels its descendants. Work checks `is_cancelled()`, or uses the token-aware forms of blocking operations, which wake up and report cancellation; code that does neither runs to completion. A fail-fast scope, which is opt-in, cancels its other tasks when one returns an error. `process.interrupt_token()` is cancelled on the first SIGINT or SIGTERM; the next one ends the process.
 - **Networking.** Blocking-style networking APIs run over nonblocking sockets backed by the shared reactor (`epoll`/`kqueue`, `poll` fallback) with connection limits, default timeouts, and `CancelToken` integration.
 
 ---
@@ -3214,9 +3327,9 @@ FloatLit    = DecDigits "." DecDigits [ Exponent ] ;
 Exponent    = ( "e" | "E" ) [ "+" | "-" ] DecDigits ;
 CharLit     = "'" ( Char | Escape ) "'" ;
 StringLit   = '"' { Char | Escape | Interp } '"'
-            | "`" { AnyChar | Interp } "`" ;
+            | "`" { AnyChar | "\`" | "\$" | Interp } "`" ;       (* no other escapes *)
 Interp      = "$" ( Ident | "self" ) | "${" Expr "}" ;
-Escape      = "\n" | "\t" | "\r" | "\0" | "\\" | "\'" | '\"' | "\$" | "\`" | "\x" Hex Hex | "\u{" Hex { Hex } "}" ;   (* "\`" in backtick strings only *)
+Escape      = "\n" | "\t" | "\r" | "\0" | "\\" | "\'" | '\"' | "\$" | "\x" Hex Hex | "\u{" Hex { Hex } "}" ;
 BoolLit     = "true" | "false" ;
 Literal     = IntLit | FloatLit | CharLit | StringLit | BoolLit | "none" ;
 ```
@@ -3323,6 +3436,7 @@ Args        = Arg { "," Arg } ;
 Arg         = [ "&" | "own" ] Expr ;
 
 Primary     = Literal | Name | "self" | "Self"
+            | ( "_" | "!" ) "." Ident                                           (* enum and result shorthand; no space after "!" *)
             | TypeName [ TypeArgs ] "[" [ FieldInit { "," FieldInit } ] "]"   (* struct literal *)
             | "[" [ Expr { "," Expr } ] "]"                                     (* list *)
             | "[" Expr ":" Expr { "," Expr } "]"                                (* array *)
@@ -3437,6 +3551,7 @@ A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract
 | Invalid character | `invalid char code point N` | `char(n)` with `n` outside the Unicode scalar values |
 | List index | `List.must_insert: index I out of bounds for length L` (also `List.must_get`, `List.must_set`, `List.must_remove`, `List.must_swap_remove`, `Array.must_get`, `string.must_get`) | `must_get`, `must_set`, `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller (`<interface call>` when reached through `Indexable`) |
 | Missing key | `Map.must_get: key not found` (also `Pool.must_get: handle N is out of bounds or stale`) | `Map.must_get`, `Pool.must_get`, attributed to the caller |
+| Closure copy | `` cannot copy a `+ Sendable` closure that changes the caller's variables `` | copying such a `scoped` closure ([§7.7](#77-closures-and-captures)) |
 | Out of memory | `out of memory (requested N bytes)` | any allocation; aborts the process ([§19](#19-the-runtime-contract)) |
 
 Locking a lock the same thread already holds also panics, but only debug builds check for it ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)).

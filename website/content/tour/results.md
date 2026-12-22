@@ -26,8 +26,8 @@ define Withdrawal result [
 
 bind withdraw = fn(balance: int, amount: int, frozen: bool) Withdrawal:
 	if(frozen): Withdrawal.frozen
-	else if(amount > balance): insufficient(amount - balance)
-	else: value(balance - amount)
+	else if(amount > balance): !.insufficient(amount - balance)
+	else: !.value(balance - amount)
 
 bind main = fn(): {
 	let r! = withdraw(100, 30, false)
@@ -41,7 +41,7 @@ bind main = fn(): {
 
 Two things to notice:
 
-- Where a result is expected, its members can be named **bare**: `value(...)`, `insufficient(...)`.
+- Where a result is expected, `!` stands for its type: `!.value(...)`, `!.insufficient(...)`. It works like `_` for enums.
 - A name that holds a result must end in `!`, just as optionals end in `?`. You can see at a glance which values might be failures.
 
 ## Result chains
@@ -57,8 +57,8 @@ define Withdrawal result [
 
 bind withdraw = fn(balance: int, amount: int, frozen: bool) Withdrawal:
 	if(frozen): Withdrawal.frozen
-	else if(amount > balance): insufficient(amount - balance)
-	else: value(balance - amount)
+	else if(amount > balance): !.insufficient(amount - balance)
+	else: !.value(balance - amount)
 
 bind report = fn(amount: int, frozen: bool) string: {
 	let left = withdraw(100, amount, frozen):
@@ -88,15 +88,15 @@ For everyday code you don't need to declare a result type. The prelude's `Result
 
 ```lowlight
 bind parse_port = fn(s: string) Result[int]: {
-	let n = parse_int(s) ?? func <- err(Error.new("'$s' is not a number"))
-	if(n < 1 or n > 65535): func <- err(Error.new("port $n out of range"))
-	value(n)
+	let n = parse_int(s) ?? func <- !.err(Error.new("'$s' is not a number"))
+	if(n < 1 or n > 65535): func <- !.err(Error.new("port $n out of range"))
+	!.value(n)
 }
 
 bind load = fn(text: string) Result[int]: {
 	let port = parse_port(text):
-		default err(own e): func <- err(e.wrap("loading config"))
-	value(port)
+		default err(own e): func <- !.err(e.wrap("loading config"))
+	!.value(port)
 }
 
 bind main = fn(): {

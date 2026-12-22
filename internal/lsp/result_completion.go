@@ -13,7 +13,7 @@ import (
 
 // Completion support for result declarations (SPECIFICATION.md §3.9, §6.6):
 //   - inside a result chain's arms, the subject's failure names (`when missing(why):`);
-//   - where a result is the expected value, the result's bare members (`value(...)`, `err(...)`);
+//   - where a result is the expected value, the result's members (`!.value(...)`, `!.err(...)`);
 //   - after `define Name`, the declaration kinds including `result`.
 
 // lineInfo splits src into lines and returns the 0-based line containing offset and its start.
@@ -430,8 +430,8 @@ func enumMatchPatternItems(en *types.Enum, samePkg bool, prefix string, replaceR
 }
 
 // resultMemberItems completes the members of result `en`. For chain patterns (`forPattern`), only
-// failures are offered, as `missing(${1:_})` / `forbidden`; as constructors, `value(...)` comes
-// first.
+// failures are offered, as `missing(${1:_})` / `forbidden`; as constructors, `!.value(...)`
+// comes first.
 func resultMemberItems(en *types.Enum, prefix string, replaceRange Range, forPattern bool) []CompletionItem {
 	var items []CompletionItem
 	for i, v := range en.Variants {
@@ -439,6 +439,10 @@ func resultMemberItems(en *types.Enum, prefix string, replaceRange Range, forPat
 			continue
 		}
 		if it, ok := variantCompletionItem(en, i, prefix, replaceRange, forPattern, forPattern); ok {
+			if !forPattern {
+				it.Label = "!." + it.Label
+				it.TextEdit.NewText = "!." + it.TextEdit.NewText
+			}
 			items = append(items, it)
 		}
 	}

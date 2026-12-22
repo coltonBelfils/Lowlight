@@ -61,6 +61,9 @@ func mismatchHint(expected, got types.Type, implements func(types.Type, *types.I
 	case expected.Equals(types.TypeString) && (gIsPrim || printable):
 		return "convert with `.to_string()` or interpolate it: `\"$value\"`", "to_string"
 	}
+	if types.DropsProps(expected, got) {
+		return fmt.Sprintf("properties must be part of a value's type; declare it as `%s`", expected.String()), ""
+	}
 	if gotOpt, ok := got.(*types.Optional); ok && gotOpt.Elem.Equals(expected) {
 		return "unwrap the optional first: `x ?? fallback`, `if (x as v)`, or `?.` chaining", "unwrap_optional"
 	}
@@ -71,11 +74,11 @@ func mismatchHint(expected, got types.Type, implements func(types.Type, *types.I
 	}
 	if en := types.AsResult(expected); en != nil {
 		if vv, _ := en.ResultValue(); vv != nil && vv.Payload != nil && vv.Payload.Equals(got) {
-			return "construct the success value: `value(...)`", "wrap_value"
+			return "construct the success value: `!.value(...)`", "wrap_value"
 		}
 		for _, f := range en.ResultFailures() {
 			if f.Payload != nil && f.Payload.Equals(got) {
-				return fmt.Sprintf("construct the failure: `%s(...)`", f.Name), "wrap_failure:" + f.Name
+				return fmt.Sprintf("construct the failure: `!.%s(...)`", f.Name), "wrap_failure:" + f.Name
 			}
 		}
 	}

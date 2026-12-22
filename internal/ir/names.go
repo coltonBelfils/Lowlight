@@ -51,27 +51,27 @@ func needsMovedFlagVisited(t types.Type, seen map[*types.Struct]bool) bool {
 }
 
 func DropFnName(t types.Type) string {
-	return "ll_drop__" + t.Mangled()
+	return "ll_drop__" + types.Rep(t).Mangled()
 }
 
 func CopyFnName(t types.Type) string {
-	return "ll_copy__" + t.Mangled()
+	return "ll_copy__" + types.Rep(t).Mangled()
 }
 
 func EqFnName(t types.Type) string {
-	return "ll_eq__" + t.Mangled()
+	return "ll_eq__" + types.Rep(t).Mangled()
 }
 
 func CmpFnName(t types.Type) string {
-	return "ll_cmp__" + t.Mangled()
+	return "ll_cmp__" + types.Rep(t).Mangled()
 }
 
 func ToStrFnName(t types.Type) string {
-	return "ll_tostr__" + t.Mangled()
+	return "ll_tostr__" + types.Rep(t).Mangled()
 }
 
 func HashFnName(t types.Type) string {
-	return "ll_hash__" + t.Mangled()
+	return "ll_hash__" + types.Rep(t).Mangled()
 }
 
 func BoxOptFnName(st *types.Struct) string {
@@ -83,9 +83,9 @@ func VTableTypeName(ifc *types.Interface) string {
 }
 
 func VTableInstanceName(concrete types.Type, ifc *types.Interface) string {
-	return fmt.Sprintf("ll_vtinst_%s__as__%s", concrete.Mangled(), ifc.Mangled())
+	return fmt.Sprintf("ll_vtinst_%s__as__%s", types.Rep(concrete).Mangled(), ifc.BaseIface().Mangled())
 }
 
 func StaticFuncThunkName(funcCName string, fnTy *types.Func) string {
-	return fmt.Sprintf("ll_thunk_%s__%s", funcCName, fnTy.Mangled())
+	return fmt.Sprintf("ll_thunk_%s__%s", funcCName, types.Rep(fnTy).Mangled())
 }

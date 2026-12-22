@@ -98,10 +98,13 @@ func (a *Analyzer) checkAttributes(attrs []ast.Attribute, target any, span diag.
 		switch t := target.(type) {
 		case *types.Struct:
 			t.Attributes = ta
+			t.Claims = propClaims(attrs, nil)
 		case *types.Enum:
 			t.Attributes = ta
+			t.Claims = propClaims(attrs, nil)
 		case *types.Distinct:
 			t.Attributes = ta
+			t.Claims = propClaims(attrs, nil)
 		case *types.Interface:
 			t.Attributes = ta
 		}
@@ -331,6 +334,11 @@ func (a *Analyzer) checkAttributes(attrs []ast.Attribute, target any, span diag.
 			if kind == "struct field" || kind == "enum variant" {
 				a.Rep.Errorf(attr.Span, "@lang attribute cannot be applied to a %s", kind)
 			}
+			if fi, ok := target.(*FuncInstance); ok && len(attr.Args) > 0 && strings.Trim(attr.Args[0], "\"") == "keep" {
+				for i := range fi.Sig.Params {
+					fi.Sig.Params[i].Kept = true
+				}
+			}
 			// handled specially on interfaces and top-level func/symbols
 		case "derive":
 			if kind != "struct" && kind != "enum" && kind != "distinct type" {
@@ -341,6 +349,11 @@ func (a *Analyzer) checkAttributes(attrs []ast.Attribute, target any, span diag.
 			if kind != "interface" {
 				a.Rep.Errorf(attr.Span, "@derivable can only be applied to an interface, not a %s", kind)
 			}
+		case "guarantee", "unsafe_guarantee":
+			if kind != "struct" && kind != "enum" && kind != "distinct type" {
+				a.Rep.Errorf(attr.Span, "@%s can only be applied to a struct, enum, result, or distinct type, not a %s", attr.Name, kind)
+			}
+			// checked by checkGuarantees
 		case "doc":
 			a.Rep.Errorf(attr.Span, "unknown attribute @doc (use `//` doc comments instead)")
 		default:
@@ -819,7 +832,7 @@ func exprContainsCall(e ast.Expr) bool {
 		if exprContainsCall(v.Cond) || exprContainsCall(v.Then) || exprContainsCall(v.Else) {
 			return true
 		}
-	case *ast.BlockExpr, *ast.MatchExpr, *ast.ForExpr, *ast.WhileExpr:
+	case *ast.BlockExpr, *ast.MatchExpr, *ast.ForExpr, *ast.WhileExpr, *ast.LockExpr:
 		return true
 	}
 	return found
@@ -1149,6 +1162,14 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 						if a.Prog.GenStructArray != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"array\")")
 						}
+					case "mut_view":
+						if a.Prog.GenStructMutView != nil {
+							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"mut_view\")")
+						}
+					case "raw_cell":
+						if a.Prog.GenStructRawCell != nil {
+							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"raw_cell\")")
+						}
 					case "set":
 						if a.Prog.GenStructSet != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"set\")")
@@ -1229,6 +1250,10 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 					a.Prog.GenStructList = tmpl
 				case "array":
 					a.Prog.GenStructArray = tmpl
+				case "mut_view":
+					a.Prog.GenStructMutView = tmpl
+				case "raw_cell":
+					a.Prog.GenStructRawCell = tmpl
 				case "set":
 					a.Prog.GenStructSet = tmpl
 				case "map":
@@ -1327,8 +1352,12 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 						if a.Prog.EnumTypeKind != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"comp_type_kind\")")
 						}
+					case "ordering":
+						if a.Prog.EnumOrdering != nil {
+							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"ordering\")")
+						}
 					default:
-						a.Rep.Errorf(langAttr.Span, "unknown enum lang item @lang(%q); supported: \"target_os\", \"target_arch\", \"target_endian\", \"comp_type_kind\"", enumLangItem)
+						a.Rep.Errorf(langAttr.Span, "unknown enum lang item @lang(%q); supported: \"target_os\", \"target_arch\", \"target_endian\", \"comp_type_kind\", \"ordering\"", enumLangItem)
 					}
 				}
 			}
@@ -1359,7 +1388,7 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 			if tag := a.typeTag(mod, td.Name); tag != "" {
 				cname = fmt.Sprintf("ll_e_%s_%s", tag, td.Name)
 			}
-			if enumLangItem != "" {
+			if isCompEnumLangItem(enumLangItem) {
 				cname = "ll_e_comp_" + td.Name
 			}
 			en := &types.Enum{
@@ -1390,6 +1419,8 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				en.CompNamespaceOnly = true
 				a.Prog.EnumTypeKind = en
 				a.Prog.CompTypes[td.Name] = en
+			case "ordering":
+				a.Prog.EnumOrdering = en
 			}
 			if mod.IsTestFile {
 				en.IsTestOnly = true
@@ -1429,8 +1460,14 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 					genSlot, genLang = &a.Prog.GenIfaceKeyIndexable, "key_indexable"
 				case langItem == "containable" || td.Name == "Containable":
 					genSlot, genLang = &a.Prog.GenIfaceContainable, "containable"
+				case langItem == "lockable":
+					genSlot, genLang = &a.Prog.GenIfaceLockable, "lockable"
+				case langItem == "shared_lockable":
+					genSlot, genLang = &a.Prog.GenIfaceSharedLock, "shared_lockable"
+				case langItem == "waitable":
+					genSlot, genLang = &a.Prog.GenIfaceWaitable, "waitable"
 				case langItem != "":
-					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\"", langItem)
+					a.Rep.Errorf(td.Span, "unknown generic interface lang item @lang(%q); supported: \"collectable\", \"iterable\", \"iterator\", \"indexable\", \"key_indexable\", \"containable\", \"lockable\", \"shared_lockable\"", langItem)
 				}
 				if genSlot != nil && *genSlot != nil && (*genSlot).Decl != td {
 					a.Rep.Errorf(td.Span, "duplicate lang item @lang(%q) (already defined at %s)", genLang, (*genSlot).Decl.Span.String())
@@ -1900,7 +1937,7 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 					ifc.UsesSelf = true
 				}
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pty, p.Span, "interface parameter")
-				fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type))
+				fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type, nil))
 			}
 			ret := types.Type(types.TypeVoid)
 			if m.Ret != nil {
@@ -1919,6 +1956,7 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 				Doc:       m.Doc,
 			})
 		}
+		ifc.SyncVariants()
 	}
 }
 
@@ -2324,6 +2362,9 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		a.Rep.Errorf(v.Span, "`scoped` is only valid on a function parameter or return type")
 		return types.TypeInvalid
 
+	case *ast.PropType:
+		return a.resolvePropType(mod, v, subst, allowSelf)
+
 	case *ast.OptionalType:
 		elem := a.resolveValueType(mod, v.Elem, subst, allowSelf)
 		if elem == types.TypeInvalid {
@@ -2430,7 +2471,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			if p.Name != "" {
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "function type parameter")
 			}
-			ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
+			ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type, nil))
 		}
 		ret := types.Type(types.TypeVoid)
 		if v.Ret != nil {
@@ -2466,16 +2507,16 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			}
 			return &types.Ptr{Elem: el}
 		}
-		if v.Module == "" && v.Name == "ref" {
+		if v.Module == "" && (v.Name == "ref" || v.Name == "view") {
 			if len(v.TypeArgs) != 1 {
-				a.Rep.Errorf(v.Span, "`ref[T]` requires exactly 1 type argument")
+				a.Rep.Errorf(v.Span, "`%s[T]` requires exactly 1 type argument", v.Name)
 				return types.TypeInvalid
 			}
 			el := a.resolveValueType(mod, v.TypeArgs[0], subst, allowSelf)
 			if el == types.TypeInvalid {
 				return types.TypeInvalid
 			}
-			return &types.Ref{Elem: el}
+			return &types.Ref{Elem: el, ReadOnly: v.Name == "view"}
 		}
 
 		// Check generic type parameter substitution first
@@ -3192,6 +3233,10 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		inst.Lang = "list"
 	case a.Prog.GenStructArray:
 		inst.Lang = "array"
+	case a.Prog.GenStructMutView:
+		inst.Lang = "mut_view"
+	case a.Prog.GenStructRawCell:
+		inst.Lang = "raw_cell"
 	case a.Prog.GenStructSet:
 		inst.Lang = "set"
 	case a.Prog.GenStructMap:
@@ -3200,6 +3245,7 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		inst.Lang = "range"
 	}
 	a.checkAttributes(tmpl.Decl.Attributes, inst, tmpl.Decl.Span, "struct")
+	inst.Claims = propClaims(tmpl.Decl.Attributes, tmpl.Decl.TypeParams)
 	if !hasTypeParam {
 		tmpl.mu.Lock()
 		if tmpl.Instances == nil {
@@ -3233,16 +3279,12 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 				continue
 			}
 			for _, bName := range tp.Bounds {
-				if bName == "Plain" {
+				if p := types.PropNamed(bName); p != 0 {
+					context := fmt.Sprintf("required by %s", tmpl.Decl.Name)
 					if !a.inBodyPass {
-						a.deferredIfaceChecks = append(a.deferredIfaceChecks, deferredIfaceCheck{
-							Concrete:     typeArgs[i],
-							RequirePlain: true,
-							Span:         span,
-							Context:      fmt.Sprintf("required by %s", tmpl.Decl.Name),
-						})
-					} else if typeArgs[i] != nil && typeArgs[i] != types.TypeInvalid && !typeArgs[i].IsPlain() {
-						a.Rep.Errorf(span, "type %s is not Plain (required by %s)", typeArgs[i].String(), tmpl.Decl.Name)
+						a.deferredIfaceChecks = append(a.deferredIfaceChecks, deferredIfaceCheck{Concrete: typeArgs[i], RequireProp: p, Span: span, Context: context})
+					} else {
+						a.requireProps(typeArgs[i], p, span, context)
 					}
 					continue
 				}
@@ -3353,7 +3395,7 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 			if typeUsesSelf(pty) {
 				inst.UsesSelf = true
 			}
-			fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type))
+			fparams = append(fparams, newFuncParam(p.Name, pmode, pty, p.Type, subst))
 		}
 		ret := types.Type(types.TypeVoid)
 		if m.Ret != nil {
@@ -3372,6 +3414,7 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 			Doc:       m.Doc,
 		})
 	}
+	inst.SyncVariants()
 	return inst
 }
 
@@ -3888,7 +3931,7 @@ func (a *Analyzer) instantiateEnum(tmpl *GenericEnumTemplate, typeArgs []types.T
 	parts := make([]string, len(typeArgs))
 	for i, ta := range typeArgs {
 		parts[i] = ta.Mangled()
-		if _, ok := ta.(*types.TypeParamVar); ok {
+		if containsTypeParam(ta) {
 			hasTypeParam = true
 		}
 	}
@@ -3930,6 +3973,7 @@ func (a *Analyzer) instantiateEnum(tmpl *GenericEnumTemplate, typeArgs []types.T
 		}
 	}
 	a.checkAttributes(tmpl.Decl.Attributes, inst, tmpl.Decl.Span, "enum")
+	inst.Claims = propClaims(tmpl.Decl.Attributes, tmpl.Decl.TypeParams)
 	if !hasTypeParam {
 		tmpl.Instances[key] = inst
 	}
@@ -4032,10 +4076,10 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 				} else {
 					kind := strings.Trim(langAttr.Args[0], "\"")
 					switch kind {
-					case "panic", "assert", "format_loc":
+					case "panic", "assert", "format_loc", "keep":
 						// valid function lang item
 					default:
-						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\"", kind)
+						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\", \"keep\"", kind)
 					}
 				}
 			}
@@ -4289,7 +4333,7 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
-		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
+		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type, subst))
 		pnames = append(pnames, p.Name)
 		pspans = append(pspans, p.Span)
 	}
@@ -4352,7 +4396,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		if !isDirectSubstTypeParam(p.Type, subst) || p.IsOptName || strings.HasSuffix(p.Name, "!") {
 			a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "parameter")
 		}
-		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type))
+		ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type, subst))
 		pnames = append(pnames, p.Name)
 		pspans = append(pspans, p.Span)
 	}
@@ -4954,10 +4998,8 @@ func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Ty
 		return
 	}
 	for _, bName := range tp.Bounds {
-		if bName == "Plain" {
-			if concrete != nil && concrete != types.TypeInvalid && !concrete.IsPlain() {
-				a.Rep.Errorf(span, "type %s is not Plain (required by %s)", concrete.String(), contextName)
-			}
+		if p := types.PropNamed(bName); p != 0 {
+			a.requireProps(concrete, p, span, "required by "+contextName)
 			continue
 		}
 		bTy := a.lookupTypeInModule(mod, "", bName)
@@ -4978,6 +5020,8 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 	if concrete == nil || concrete == types.TypeInvalid {
 		return true
 	}
+	// `+` properties add no methods; callers that need them check them separately.
+	concrete, ifc = types.Rep(concrete), ifc.BaseIface()
 	if concrete.Equals(ifc) {
 		return true
 	}
@@ -5097,6 +5141,9 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 			}
 		}
 	}
+	if a.isLockInterface(ifc) && !claimsLockable(concrete) {
+		return false
+	}
 
 	// Sealed interface check: if the interface has any unexported methods,
 	// only types defined in the same package directory can implement it.
@@ -5160,6 +5207,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 				Iface:    ifc,
 				Methods:  impls,
 			}
+			a.boxed = append(a.boxed, a.Prog.VTables[vtKey])
 		}
 	}
 	return true
@@ -5212,7 +5260,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 	case *types.Ref:
 		sub := a.substituteSelf(v.Elem, concrete)
 		if sub != v.Elem {
-			return &types.Ref{Elem: sub}
+			return &types.Ref{Elem: sub, ReadOnly: v.ReadOnly}
 		}
 		return t
 	case *types.Tuple:
@@ -5233,7 +5281,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 		params := make([]types.FuncParam, len(v.Params))
 		for i, p := range v.Params {
 			sub := a.substituteSelf(p.Type, concrete)
-			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped}
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped, Opaque: p.Opaque, Kept: p.Kept}
 			if sub != p.Type {
 				changed = true
 			}
@@ -5306,6 +5354,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 
 // RegisterVTable ensures a VTableImpl is recorded (including for `Printable`!).
 func (a *Analyzer) RegisterVTable(concrete types.Type, ifc *types.Interface) {
+	concrete, ifc = types.Rep(concrete), ifc.BaseIface()
 	if ifc.UsesSelf {
 		return
 	}
@@ -5341,6 +5390,7 @@ func (a *Analyzer) RegisterVTable(concrete types.Type, ifc *types.Interface) {
 		Iface:    ifc,
 		Methods:  impls,
 	}
+	a.boxed = append(a.boxed, a.Prog.VTables[vtKey])
 }
 
 func (a *Analyzer) supportsToString(t types.Type) bool {
@@ -5622,9 +5672,9 @@ func isScopedResult(te ast.TypeExpr) bool {
 }
 
 // newFuncParam builds a FuncParam carrying the `pin` / `scoped` words written on te.
-func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeExpr) types.FuncParam {
+func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeExpr, subst map[string]types.Type) types.FuncParam {
 	pin, scoped := paramModeWords(te)
-	return types.FuncParam{Name: name, Mode: mode, Type: ty, Pin: pin, Scoped: scoped}
+	return types.FuncParam{Name: name, Mode: mode, Type: ty, Pin: pin, Scoped: scoped, Opaque: isOpaqueParam(te, subst)}
 }
 
 // checkAnchorSignature applies the signature rules for `pin` and `scoped` (§7.6): a `pin` parameter

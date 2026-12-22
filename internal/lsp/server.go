@@ -42,6 +42,9 @@ type ServerConfig struct {
 	Format     FormatConfig
 	InlayHints InlayHintConfig
 	Target     string
+	// DebugLenses adds Debug beside Run, for clients that start `lowlight dap` for
+	// lowlight.debugFile and lowlight.debugTest.
+	DebugLenses bool
 }
 
 func defaultServerConfig() ServerConfig {
@@ -1612,6 +1615,18 @@ func (s *Server) applyConfigLocked(raw json.RawMessage) {
 			s.config.Target = strings.TrimSpace(t)
 		}
 	}
+	if v, ok := top["debugLenses"]; ok {
+		var b bool
+		if json.Unmarshal(v, &b) == nil {
+			s.config.DebugLenses = b
+		}
+	}
+}
+
+func (s *Server) debugLenses() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.config.DebugLenses
 }
 
 func (s *Server) getTargetConfig() string {

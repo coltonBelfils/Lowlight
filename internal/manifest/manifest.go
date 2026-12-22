@@ -74,10 +74,12 @@ type WorkspaceConfig struct {
 type BuildConfig struct {
 	Backend string // "", "llvm", or "c11"
 	Release *bool
-	Target  string
-	CC      string
-	CFlags  []string
-	CLibs   []string
+	// DebugInfo is nil unless the manifest sets `debug_info`.
+	DebugInfo *bool
+	Target    string
+	CC        string
+	CFlags    []string
+	CLibs     []string
 }
 
 // FormatConfig corresponds to `[format]` in `lowlight.toml`.
@@ -334,7 +336,7 @@ func ParseManifest(path, raw string) (*Manifest, error) {
 		if backend != "" && backend != "llvm" && backend != "c11" {
 			return nil, fmt.Errorf("%s: invalid [build].backend %q (expected \"llvm\" or \"c11\")", path, backend)
 		}
-		var relPtr *bool
+		var relPtr, debugPtr *bool
 		if rv, exists := bt["release"]; exists {
 			b, ok := rv.(bool)
 			if !ok {
@@ -342,13 +344,21 @@ func ParseManifest(path, raw string) (*Manifest, error) {
 			}
 			relPtr = &b
 		}
+		if dv, exists := bt["debug_info"]; exists {
+			b, ok := dv.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%s: [build].debug_info must be a boolean", path)
+			}
+			debugPtr = &b
+		}
 		m.Build = BuildConfig{
-			Backend: backend,
-			Release: relPtr,
-			Target:  getString(bt, "target"),
-			CC:      getString(bt, "cc"),
-			CFlags:  getStringSlice(bt, "c_flags"),
-			CLibs:   getStringSlice(bt, "c_libs"),
+			Backend:   backend,
+			Release:   relPtr,
+			DebugInfo: debugPtr,
+			Target:    getString(bt, "target"),
+			CC:        getString(bt, "cc"),
+			CFlags:    getStringSlice(bt, "c_flags"),
+			CLibs:     getStringSlice(bt, "c_libs"),
 		}
 	}
 

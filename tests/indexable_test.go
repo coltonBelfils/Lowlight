@@ -277,7 +277,7 @@ define Cell struct [
 ]
 bind Cell.set = fn(&self, idx: int, val: own int) Status: {
     self.value = val
-    value
+    !.value
 }
 bind put = fn(c: &IndexAssignable[int]): {
     let _ = c.set(0, 1)
@@ -383,8 +383,8 @@ bind Pair.set = fn(&self, idx: int, val: own int) Status: {
     match (idx):
         when 0: self.a = val
         when 1: self.b = val
-        default: func <- err(Error.new("Pair.set: bad index $idx"))
-    value
+        default: func <- !.err(Error.new("Pair.set: bad index $idx"))
+    !.value
 }
 
 bind Pair.must_set = fn(&self, idx: int, val: own int): {

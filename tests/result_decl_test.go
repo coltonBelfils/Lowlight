@@ -48,7 +48,7 @@ func runResultProgram(t *testing.T, name, src string, backend driver.BackendKind
 	return rc, stdout.String(), stderr.String()
 }
 
-// Result chains, `??`, `?? <unwind>`, `if (r! as v)`, and bare member constructors (`value(x)`,
+// Result chains, `??`, `?? <unwind>`, `if (r! as v)`, and `!.` constructors (`!.value(x)`,
 // `Err(e)`, `Forbidden`) on user-declared results, on both backends without leaks
 // (SPECIFICATION.md §3.9, §6.6).
 func TestResultDeclarationsAndChains(t *testing.T) {
@@ -71,19 +71,19 @@ bind first_found = fn(ks: [string]) string: {
 }
 
 bind parse = fn(s: string) Res:
-	if(s == "1"): value(1)
-	else: Err("bad: " + s)
+	if(s == "1"): !.value(1)
+	else: !.Err("bad: " + s)
 
 bind double = fn(s: string) Res: {
 	let n = parse(s):
-		default Err(e): func <- Err("while doubling: " + e)
-	value(n * 2)
+		default Err(e): func <- !.Err("while doubling: " + e)
+	!.value(n * 2)
 }
 
 bind classify = fn(n: int) Lookup:
-	if(n == 0): Forbidden
-	else if(n < 0): Missing("negative")
-	else: value("n=$n")
+	if(n == 0): !.Forbidden
+	else if(n < 0): !.Missing("negative")
+	else: !.value("n=$n")
 
 bind label = fn(r!: own Lookup) string: r!:
 	when Missing(m): "missing:" + m
@@ -92,8 +92,8 @@ bind label = fn(r!: own Lookup) string: r!:
 
 bind load = fn(ok: bool) Result[string]: {
 	let s = find(if(ok): "a" else: "q"):
-		default: func <- err(Error.new("lookup failed"))
-	value(s + "!")
+		default: func <- !.err(Error.new("lookup failed"))
+	!.value(s + "!")
 }
 
 bind main = fn(): {
@@ -126,9 +126,9 @@ bind main = fn(): {
 	println(classify(3) ?? "x")
 	println(label(classify(0)))
 	println(label(classify(-1)))
-	let annotated!: Lookup = Expired(1)
+	let annotated!: Lookup = !.Expired(1)
 	println(label(own annotated!))
-	println(label(Forbidden))
+	println(label(!.Forbidden))
 	println(load(true) ?? "f")
 	println(load(false).unwrap_err().message())
 }
@@ -173,7 +173,7 @@ bind main = fn(): {
 	}
 }
 
-// A unit result (`value` with no payload) is constructed with bare `value`, and its chains are
+// A unit result (`value` with no payload) is constructed with `!.value`, and its chains are
 // statements: arms handle the failures, `func <-` propagates them, and `default panic` asserts.
 func TestUnitResultChains(t *testing.T) {
 	t.Parallel()
@@ -184,19 +184,19 @@ func TestUnitResultChains(t *testing.T) {
 ]
 
 bind save = fn(n: int) Saved:
-	if(n == 0): value
-	else if(n == 1): full(Error.new("disk full"))
-	else: err(Error.new("boom $n"))
+	if(n == 0): !.value
+	else if(n == 1): !.full(Error.new("disk full"))
+	else: !.err(Error.new("boom $n"))
 
 bind save_twice = fn(n: int) Saved: {
 	save(0): default panic
 	save(n):
-		when full(own e): func <- full(e.wrap("second save"))
-		default err(own e): func <- err(e)
-	value
+		when full(own e): func <- !.full(e.wrap("second save"))
+		default err(own e): func <- !.err(e)
+	!.value
 }
 
-bind status = fn(ok: bool) Status: if(ok): value else: Status.fail_msg("no")
+bind status = fn(ok: bool) Status: if(ok): !.value else: Status.fail_msg("no")
 
 bind main = fn(): {
 	save(0): default panic
@@ -313,7 +313,7 @@ bind main = fn(): {
 // trace, attributed to the `default panic` line.
 func TestResultChainDefaultPanicShowsError(t *testing.T) {
 	t.Parallel()
-	src := `bind load = fn() Result[int]: err(Error.new("disk gone").wrap("loading config"))
+	src := `bind load = fn() Result[int]: !.err(Error.new("disk gone").wrap("loading config"))
 
 bind main = fn(): {
 	let n = load(): default panic
@@ -346,9 +346,9 @@ func TestResultDeclarationDiagnostics(t *testing.T) {
 	}{
 		{"no_value", "define Bad result [Oops: string]\nbind main = fn(): {}", "result Bad has no `value` member"},
 		{"no_failures", "define Bad result [value: int]\nbind main = fn(): {}", "result Bad has no failure variants"},
-		{"unit_result_no_fallback", "define Saved result [value, oops]\nbind f = fn() Saved: value\nbind main = fn(): {\n\tlet r! = f()\n\tlet x = r! ?? 1\n}", "`??` needs a value, but Saved is a unit result"},
-		{"unit_result_no_bind", "define Saved result [value, oops]\nbind f = fn() Saved: value\nbind main = fn(): {\n\tif(f() as v): println(\"x\")\n}", "Saved is a unit result: its `value` has nothing to bind"},
-		{"unit_result_chain_no_value", "define Saved result [value, oops]\nbind f = fn() Saved: value\nbind main = fn(): {\n\tlet x = f(): default panic\n}", "a chain on Saved has no value: it is a unit result"},
+		{"unit_result_no_fallback", "define Saved result [value, oops]\nbind f = fn() Saved: !.value\nbind main = fn(): {\n\tlet r! = f()\n\tlet x = r! ?? 1\n}", "`??` needs a value, but Saved is a unit result"},
+		{"unit_result_no_bind", "define Saved result [value, oops]\nbind f = fn() Saved: !.value\nbind main = fn(): {\n\tif(f() as v): println(\"x\")\n}", "Saved is a unit result: its `value` has nothing to bind"},
+		{"unit_result_chain_no_value", "define Saved result [value, oops]\nbind f = fn() Saved: !.value\nbind main = fn(): {\n\tlet x = f(): default panic\n}", "a chain on Saved has no value: it is a unit result"},
 		{"missing_bang", "bind main = fn(): {\n\tlet r = find(\"a\")\n}", "has result type Lookup and must end with `!`"},
 		{"stray_bang", "bind main = fn(): {\n\tlet n! = 3\n}", "ends with `!` but has non-result type int"},
 		{"bang_param", "bind show = fn(r: Lookup) int: 0\nbind main = fn(): {}", "has result type Lookup and must end with `!`"},
@@ -358,8 +358,9 @@ func TestResultDeclarationDiagnostics(t *testing.T) {
 		{"unknown_failure", "bind main = fn(): {\n\tlet v = find(\"a\"):\n\t\twhen Gone: \"g\"\n\t\tdefault: \"f\"\n\tprintln(v)\n}", "result Lookup has no failure variant \"Gone\""},
 		{"unreachable_panic", "bind main = fn(): {\n\tlet v = find(\"a\"):\n\t\twhen Missing(_), Forbidden, Expired(_): \"x\"\n\t\tdefault panic\n\tprintln(v)\n}", "`default panic` is unreachable"},
 		{"non_result_subject", "bind main = fn(): {\n\tlet x = 3\n\tlet v = x: default panic\n}", "result chain subject must be a result type, got int"},
-		{"bare_unit_called", "bind f = fn() Lookup: Forbidden()\nbind main = fn(): {}", "member `Forbidden` of Lookup has no payload"},
-		{"bare_ambiguous", "bind Missing = fn(s: string) Lookup: Lookup.Forbidden\nbind f = fn() Lookup: Missing(\"x\")\nbind main = fn(): {}", "`Missing(...)` is ambiguous"},
+		{"bare_unit_called", "bind f = fn() Lookup: !.Forbidden()\nbind main = fn(): {}", "variant `Lookup.Forbidden` has no payload; write `!.Forbidden`"},
+		{"bare_payload", "bind f = fn() Lookup: Missing(\"x\")\nbind main = fn(): {}", "write `!.Missing(...)`"},
+		{"bare_unit", "bind f = fn() Lookup: Forbidden\nbind main = fn(): {}", "write `!.Forbidden`"},
 		{"no_implicit_wrap", "bind f = fn() Res: {\n\tfunc <- \"oops\"\n}\nbind main = fn(): {}", "type mismatch"},
 		{"bare_needs_result_context", "bind main = fn(): {\n\tlet x = Forbidden\n}", "undeclared"},
 		{"payload_needs_binding", "bind main = fn(): {\n\tlet v = find(\"a\"):\n\t\twhen Missing: \"m\"\n\t\tdefault: \"f\"\n\tprintln(v)\n}", "failure `Missing` carries a string payload"},

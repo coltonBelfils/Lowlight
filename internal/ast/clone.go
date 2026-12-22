@@ -219,6 +219,14 @@ func cloneExprSubst(e Expr, subst map[string]Expr) Expr {
 		cp.Then = cloneExprSubst(v.Then, thenSubst)
 		cp.Else = cloneExprSubst(v.Else, subst)
 		return &cp
+	case *LockExpr:
+		cp := *v
+		cp.Subject = cloneExprSubst(v.Subject, subst)
+		bodySubst := cloneWithoutNames(subst, v.Var)
+		cp.When = cloneExprSubst(v.When, bodySubst)
+		cp.Timeout = cloneExprSubst(v.Timeout, subst)
+		cp.Body = cloneExprSubst(v.Body, bodySubst)
+		return &cp
 	case *ForExpr:
 		cp := *v
 		cp.CondOrIter = cloneExprSubst(v.CondOrIter, subst)
@@ -408,6 +416,10 @@ func CloneTypeExpr(te TypeExpr) TypeExpr {
 		cp.Elem = CloneTypeExpr(v.Elem)
 		return &cp
 	case *OptionalType:
+		cp := *v
+		cp.Elem = CloneTypeExpr(v.Elem)
+		return &cp
+	case *PropType:
 		cp := *v
 		cp.Elem = CloneTypeExpr(v.Elem)
 		return &cp

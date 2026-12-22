@@ -183,7 +183,7 @@ var builtinUniverseTargets = map[string]string{
 	"bool": "Boolean type", "char": "Unicode scalar value", "string": "UTF-8 owned string",
 	"void": "Unit void type", "never": "Bottom uninhabited type", "none": "Empty optional value",
 	"compile_error": "Compile-time fatal error intrinsic",
-	"ptr":           "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]",
+	"ptr":           "Raw unsafe pointer ptr[T]", "ref": "Borrowed reference ref[T]", "view": "Read-only reference view[T]",
 	"println": "Built-in print with newline", "print": "Built-in print",
 	"eprintln": "Built-in stderr print with newline", "eprint": "Built-in stderr print",
 	"panic": "Unrecoverable abort", "assert": "Runtime assertion",
@@ -847,6 +847,17 @@ func formatTypeParams(tps []ast.TypeParam) string {
 	return "[" + strings.Join(parts, ", ") + "]"
 }
 
+// formatTypeCore formats te where a `+` property suffix needs parentheses: after `?` and as a return type.
+func formatTypeCore(te ast.TypeExpr) string {
+	switch v := te.(type) {
+	case *ast.PropType:
+		return "(" + formatTypeStr(v) + ")"
+	case *ast.ScopedType:
+		return "scoped " + formatTypeCore(v.Elem)
+	}
+	return formatTypeStr(te)
+}
+
 func formatTypeStr(t ast.TypeExpr) string {
 	if t == nil {
 		return ""
@@ -866,7 +877,7 @@ func formatTypeStr(t ast.TypeExpr) string {
 		}
 		return out
 	case *ast.OptionalType:
-		return "?" + formatTypeStr(v.Elem)
+		return "?" + formatTypeCore(v.Elem)
 	case *ast.MutBorrowType:
 		return "&" + formatTypeStr(v.Elem)
 	case *ast.OwnType:
@@ -875,6 +886,12 @@ func formatTypeStr(t ast.TypeExpr) string {
 		return "pin " + formatTypeStr(v.Elem)
 	case *ast.ScopedType:
 		return "scoped " + formatTypeStr(v.Elem)
+	case *ast.PropType:
+		out := formatTypeCore(v.Elem)
+		for _, pr := range v.Props {
+			out += " + " + pr.Name
+		}
+		return out
 	case *ast.VectorType:
 		return "[" + formatTypeStr(v.Elem) + "]"
 	case *ast.StackArrayType:
@@ -908,7 +925,7 @@ func formatTypeStr(t ast.TypeExpr) string {
 		}
 		out := kw + "(" + strings.Join(parts, ", ") + ")"
 		if v.Ret != nil {
-			out += " " + formatTypeStr(v.Ret)
+			out += " " + formatTypeCore(v.Ret)
 		}
 		return out
 	}

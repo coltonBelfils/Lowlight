@@ -2433,9 +2433,9 @@ define Res result [
 ]
 
 bind make_res = fn(flag: int) Res: {
-	if(flag == 1): _secret_err("hidden")
-	else if(flag == 2): _secret_unit
-	else: value(flag)
+	if(flag == 1): !._secret_err("hidden")
+	else if(flag == 2): !._secret_unit
+	else: !.value(flag)
 }
 
 bind handle_same_pkg = fn(flag: int) int: {
@@ -2448,7 +2448,7 @@ bind handle_same_pkg = fn(flag: int) int: {
 		"main.ll": `
 import "app/sub"
 
-bind make_pub = fn() sub.Res: PublicErr("ok")
+bind make_pub = fn() sub.Res: !.PublicErr("ok")
 
 bind handle_pub = fn(r!: sub.Res) int: {
 	r!: when PublicErr(s): 1 default: 2
@@ -2465,18 +2465,18 @@ bind main = fn(): {
 		t.Fatalf("expected same-pkg unexported and cross-pkg exported result members to pass, got:\n%s", goodRep.Format())
 	}
 
-	// Cross-package bare construction of unexported payload & unit members must fail.
+	// Cross-package construction of unexported payload & unit members must fail.
 	badConstructCall := checkSrcInTempDir(t, map[string]string{
 		"lowlight.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
 		"sub/sub.ll":    subSrc,
 		"main.ll": `
 import "app/sub"
 
-bind f = fn() sub.Res: _secret_err("x")
+bind f = fn() sub.Res: !._secret_err("x")
 `,
 	}, "main.ll")
 	if !badConstructCall.HasErrors() || !strings.Contains(badConstructCall.Format(), "unexported") {
-		t.Fatalf("expected unexported error for cross-pkg bare `_secret_err(...)`, got:\n%s", badConstructCall.Format())
+		t.Fatalf("expected unexported error for cross-pkg `!._secret_err(...)`, got:\n%s", badConstructCall.Format())
 	}
 
 	badConstructUnit := checkSrcInTempDir(t, map[string]string{
@@ -2485,11 +2485,11 @@ bind f = fn() sub.Res: _secret_err("x")
 		"main.ll": `
 import "app/sub"
 
-bind f = fn() sub.Res: _secret_unit
+bind f = fn() sub.Res: !._secret_unit
 `,
 	}, "main.ll")
 	if !badConstructUnit.HasErrors() || !strings.Contains(badConstructUnit.Format(), "unexported") {
-		t.Fatalf("expected unexported error for cross-pkg bare `_secret_unit`, got:\n%s", badConstructUnit.Format())
+		t.Fatalf("expected unexported error for cross-pkg `!._secret_unit`, got:\n%s", badConstructUnit.Format())
 	}
 
 	// Cross-package contextual failure patterns for unexported members must fail.
@@ -2528,7 +2528,7 @@ define OptValRes result [
 	err: string,
 ]
 bind main = fn(): {
-	let r!: OptValRes = value(1)
+	let r!: OptValRes = !.value(1)
 	if(r! as v): println(v)
 }
 `); !rep.HasErrors() {
@@ -2542,7 +2542,7 @@ define OptValRes result [
 	err: string,
 ]
 bind main = fn(): {
-	let r!: OptValRes = value(1)
+	let r!: OptValRes = !.value(1)
 	if(r! as v?): {
 		if(v?): println(v)
 	}
@@ -2588,7 +2588,7 @@ define PlainRes result [
 	err: string,
 ]
 bind main = fn(): {
-	let r!: PlainRes = value(1)
+	let r!: PlainRes = !.value(1)
 	if(r! as v!): println(v!)
 }
 `); !rep.HasErrors() {
@@ -2602,7 +2602,7 @@ define PlainRes result [
 	err: string,
 ]
 bind main = fn(): {
-	let r!: PlainRes = value(1)
+	let r!: PlainRes = !.value(1)
 	if(r! as v): println(v)
 }
 `); rep.HasErrors() {

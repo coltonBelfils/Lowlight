@@ -198,6 +198,24 @@ func (r *Reporter) HasErrorSince(start int) bool {
 	return false
 }
 
+// DropRepeatsSince removes diagnostics at index >= start that repeat an earlier one's place and message.
+func (r *Reporter) DropRepeatsSince(start int) {
+	type key struct {
+		span Span
+		msg  string
+	}
+	seen := map[key]bool{}
+	kept := r.diags[:start:start]
+	for i, d := range r.diags {
+		k := key{d.Span, d.Message}
+		if i >= start && !seen[k] {
+			kept = append(kept, d)
+		}
+		seen[k] = true
+	}
+	r.diags = kept
+}
+
 // RewriteErrorsSince maps every Error diagnostic at index >= start through fn.
 func (r *Reporter) RewriteErrorsSince(start int, fn func(Diagnostic) Diagnostic) {
 	if start < 0 {

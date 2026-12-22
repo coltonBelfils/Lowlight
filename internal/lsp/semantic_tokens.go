@@ -587,6 +587,11 @@ func (c *semTokCollector) visitTypeExpr(te ast.TypeExpr) {
 		for _, ta := range v.TypeArgs {
 			c.visitTypeExpr(ta)
 		}
+	case *ast.PropType:
+		c.visitTypeExpr(v.Elem)
+		for _, pr := range v.Props {
+			c.emitFirstIdentInSpan(pr.Span, pr.Name, semTokInterface, semModDefaultLibrary)
+		}
 	case *ast.OptionalType:
 		c.visitTypeExpr(v.Elem)
 	case *ast.MutBorrowType:
@@ -908,6 +913,21 @@ func (c *semTokCollector) visitExpr(bm *sema.BodyMaps, e ast.Expr, isWrite bool)
 		c.visitTypeExpr(v.EvalType)
 		c.visitExpr(bm, v.Body, false)
 		c.visitExpr(bm, v.Else, false)
+
+	case *ast.LockExpr:
+		c.emitFirstIdentInSpan(v.Span, "lock", semTokKeyword, 0)
+		mod := uint32(semModDeclaration)
+		if !v.VarMut {
+			mod |= semModReadonly
+		}
+		c.emitFirstIdentInSpan(v.VarSpan, v.Var, semTokVariable, mod)
+		c.visitExpr(bm, v.Subject, false)
+		c.visitExpr(bm, v.When, false)
+		if v.Timeout != nil && v.When != nil {
+			c.emitFirstIdentInSpan(diag.Span{Start: v.When.GetSpan().End, End: v.Timeout.GetSpan().Start}, "timeout", semTokKeyword, 0)
+			c.visitExpr(bm, v.Timeout, false)
+		}
+		c.visitExpr(bm, v.Body, false)
 
 	case *ast.WhileExpr:
 		hdrSpan := v.Span

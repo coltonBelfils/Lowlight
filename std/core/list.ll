@@ -18,6 +18,7 @@
 // assert(xs.pop() == 20)
 // ```
 @lang("list")
+@unsafe_guarantee(Sendable, Shareable)
 define List[T] struct [
 	// Raw pointer to the heap-allocated element storage (null when capacity is 0).
 	data: ptr[T],
@@ -166,9 +167,9 @@ const List[T].must_get = fn(self, idx: int) T: {
 // Fails, dropping `val`, if `idx` is out of bounds.
 const List[T].set = fn(&self, idx: int, val: own T) Status: {
 	if(idx < 0 or idx >= self.len):
-		func <- err(Error.new("List.set: index $idx out of bounds for length ${self.len}"))
+		func <- !.err(Error.new("List.set: index $idx out of bounds for length ${self.len}"))
 	self._set_at(idx, own val)
-	value
+	!.value
 }
 
 // Replaces the element at `idx` with `val`, like [`List.set`], for an index known to be valid.
@@ -214,9 +215,9 @@ const List[T]._insert_at = fn(&self, idx: int, item: own T): {
 // Fails, dropping `item`, if `idx < 0` or `idx > len`.
 const List[T].insert = fn(&self, idx: int, item: own T) Status: {
 	if(idx < 0 or idx > self.len):
-		func <- err(Error.new("List.insert: index $idx out of bounds for length ${self.len}"))
+		func <- !.err(Error.new("List.insert: index $idx out of bounds for length ${self.len}"))
 	self._insert_at(idx, own item)
-	value
+	!.value
 }
 
 // Inserts `item` at position `idx`, like [`List.insert`], for an index known to be valid.

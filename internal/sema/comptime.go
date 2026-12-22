@@ -1951,6 +1951,16 @@ func arrayStructElems(v *ctVal) ([]*ctVal, bool) {
 }
 
 func mapStructEntries(v *ctVal) ([]ctMapEntry, bool) {
+	slots, ok := mapStructSlots(v)
+	var out []ctMapEntry
+	for _, st := range slots {
+		out = append(out, ctMapEntry{key: st.fields["key"], val: st.fields["val"]})
+	}
+	return out, ok
+}
+
+// mapStructSlots returns the live entry slots of a `Map` struct.
+func mapStructSlots(v *ctVal) ([]*ctStructBox, bool) {
 	if v == nil || v.kind != ctStruct || v.st == nil || v.st.ty == nil || v.st.ty.Lang != "map" {
 		return nil, false
 	}
@@ -1974,16 +1984,14 @@ func mapStructEntries(v *ctVal) ([]ctMapEntry, bool) {
 	if base < 0 || base+int(n) > len(al.cells) {
 		return nil, false
 	}
-	var out []ctMapEntry
+	var out []*ctStructBox
 	for _, slot := range al.cells[base : base+int(n)] {
 		if slot == nil || slot.kind != ctStruct || slot.st == nil {
 			continue
 		}
 		if alive := slot.st.fields["alive"]; alive != nil && alive.b {
-			k := slot.st.fields["key"]
-			val := slot.st.fields["val"]
-			if k != nil && val != nil {
-				out = append(out, ctMapEntry{key: k, val: val})
+			if slot.st.fields["key"] != nil && slot.st.fields["val"] != nil {
+				out = append(out, slot.st)
 			}
 		}
 	}
@@ -3302,7 +3310,7 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Ref:
-		return fmt.Sprintf("arena reference type %s cannot cross from compile time to runtime", ty.String())
+		return fmt.Sprintf("reference type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Map:
 		return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
 	case *types.Set:
@@ -3419,7 +3427,7 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Ref:
-		return fmt.Sprintf("arena reference type %s cannot cross from compile time to runtime", ty.String())
+		return fmt.Sprintf("reference type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Map:
 		return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
 	case *types.Set:
@@ -4487,7 +4495,7 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 	case *ast.ComptimeExpr:
 		return s.evalPlace(v.Expr)
 	case *ast.UnaryExpr:
-		if v.Op == token.Amp {
+		if v.Op == token.Amp || v.Op == token.KwOwn {
 			return s.evalPlace(v.Operand)
 		}
 		if v.Op == token.Star {
@@ -4602,12 +4610,60 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 				if s1.kind != sigNone {
 					return s1
 				}
-				if bv.kind == ctStruct && bv.st != nil {
-					bv.st.fields[mName] = nv
-					return basePlace.set(bv)
+				setOnVal := func(target *ctVal, val *ctVal) (bool, ctSignal) {
+					if target.kind == ctStruct && target.st != nil {
+						cur := target.st.fields[mName]
+						if (cur == nil || cur.kind != ctOpt) && val != nil && val.kind == ctOpt && val.hasOpt {
+							val = val.optElem
+						}
+						target.st.fields[mName] = val
+						return true, okSig()
+					}
+					if target.kind == ctTuple && target.tup != nil && inf != nil && inf.TupleFieldIdx < len(target.tup.elems) {
+						cur := target.tup.elems[inf.TupleFieldIdx]
+						if (cur == nil || cur.kind != ctOpt) && val != nil && val.kind == ctOpt && val.hasOpt {
+							val = val.optElem
+						}
+						target.tup.elems[inf.TupleFieldIdx] = val
+						return true, okSig()
+					}
+					return false, okSig()
 				}
-				if bv.kind == ctTuple && bv.tup != nil && inf != nil && inf.TupleFieldIdx < len(bv.tup.elems) {
-					bv.tup.elems[inf.TupleFieldIdx] = nv
+				if inf != nil && inf.IsOptChain && bv != nil && bv.kind == ctOpt {
+					if !bv.hasOpt {
+						return abortSig(v.Span, "cannot assign field %q on `none` at compile time", mName)
+					}
+					inner := bv.optElem
+					if inner != nil && inner.kind == ctPointer {
+						dp, sig := s.ptrDerefPlace(inner.ptrVal, v.Span)
+						if sig.kind != sigNone {
+							return sig
+						}
+						dv, sig := dp.get()
+						if sig.kind != sigNone {
+							return sig
+						}
+						if ok, sig := setOnVal(dv, nv); ok {
+							if sig.kind != sigNone {
+								return sig
+							}
+							return dp.set(dv)
+						}
+						return abortSig(v.Span, "cannot assign field %q at compile time", mName)
+					}
+					if inner != nil {
+						if ok, sig := setOnVal(inner, nv); ok {
+							if sig.kind != sigNone {
+								return sig
+							}
+							return basePlace.set(bv)
+						}
+					}
+				}
+				if ok, sig := setOnVal(bv, nv); ok {
+					if sig.kind != sigNone {
+						return sig
+					}
 					return basePlace.set(bv)
 				}
 				return abortSig(v.Span, "cannot assign field %q at compile time", mName)
@@ -5221,9 +5277,20 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		caps := make(map[*Symbol]*ctSlot)
 		if lam != nil {
 			for _, capInfo := range lam.Captures {
-				if sl, ok := s.lookupSlot(capInfo.OuterSym); ok {
-					caps[capInfo.OuterSym] = &ctSlot{val: sl.val.clone(), ty: capInfo.Type}
+				sl, ok := s.lookupSlot(capInfo.OuterSym)
+				if !ok {
+					continue
 				}
+				if capInfo.Borrowed {
+					// A scoped closure's borrowed capture is the caller's variable (§7.7).
+					caps[capInfo.OuterSym] = sl
+					continue
+				}
+				val, sig := sl.getVal(v.Span, capInfo.Name)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				caps[capInfo.OuterSym] = &ctSlot{val: val.clone(), ty: capInfo.Type}
 			}
 		}
 		var fnTy *types.Func
@@ -6991,6 +7058,94 @@ func (s *ctState) evalFixedCollectUnrolledFor(le loopEval, uf *UnrolledFor, targ
 	return newCtVoid(), okSig()
 }
 
+// ctIterItem is one step of a loop with an `&` variable: the element's place, and its index or key.
+type ctIterItem struct {
+	key  *ctVal
+	elem ctPlace
+}
+
+// mutIterItems returns the elements of collection e as places, so a `for(&x in e)` loop changes e
+// itself. A list that shares constant data gets its own copy first, as at run time.
+func (s *ctState) mutIterItems(e ast.Expr) ([]ctIterItem, ctSignal) {
+	span := e.GetSpan()
+	e = stripOwn(e)
+	var colV *ctVal
+	base, sig := s.evalPlace(e)
+	if sig.kind == sigNone {
+		colV, sig = base.get()
+	} else {
+		colV, sig = s.evalExpr(e) // a temporary
+	}
+	if sig.kind != sigNone {
+		return nil, sig
+	}
+	if colV, sig = s.derefCtVal(colV, span); sig.kind != sigNone {
+		return nil, sig
+	}
+	var items []ctIterItem
+	add := func(key *ctVal, get func() *ctVal, set func(*ctVal)) {
+		items = append(items, ctIterItem{key: key, elem: ctPlace{
+			get:        func() (*ctVal, ctSignal) { return get(), okSig() },
+			set:        func(nv *ctVal) ctSignal { set(nv); return okSig() },
+			addr:       s.subPlaceAddr(base.addr, fmt.Sprintf("it:%d", len(items)), 0),
+			frameAlive: base.frameAlive,
+		}})
+	}
+	index := func(i int) *ctVal { return newCtSignedInt(int64(i), types.TypeInt) }
+	switch colV.kind {
+	case ctList:
+		elems := colV.list.elems
+		for i := range elems {
+			add(index(i), func() *ctVal { return elems[i] }, func(nv *ctVal) { elems[i] = nv })
+		}
+		return items, okSig()
+	case ctArray:
+		arr := colV.arr
+		for i := range arr.elems {
+			add(index(i), func() *ctVal { return arr.elems[i] }, func(nv *ctVal) {
+				arr.elems[i] = nv
+				if arr.alloc != nil && i < len(arr.alloc.cells) {
+					arr.alloc.cells[i] = nv
+				}
+			})
+		}
+		return items, okSig()
+	case ctMap:
+		entries := colV.m.entries
+		for i := range entries {
+			add(entries[i].key, func() *ctVal { return entries[i].val }, func(nv *ctVal) { entries[i].val = nv })
+		}
+		return items, okSig()
+	case ctStruct:
+		if elems, ok := listStructElems(colV); ok {
+			if sig := s.ensureListStructCoW(colV, span); sig.kind != sigNone || len(elems) == 0 {
+				return nil, sig
+			}
+			data := colV.st.fields["data"].ptrVal
+			for i := range elems {
+				ep := *data
+				ep.byteOff += int64(i) * data.elemSize
+				if i > 0 {
+					ep.place = nil
+				}
+				pl, sig := s.ptrDerefPlace(&ep, span)
+				if sig.kind != sigNone {
+					return nil, sig
+				}
+				items = append(items, ctIterItem{key: index(i), elem: pl})
+			}
+			return items, okSig()
+		}
+		if slots, ok := mapStructSlots(colV); ok {
+			for _, st := range slots {
+				add(st.fields["key"], func() *ctVal { return st.fields["val"] }, func(nv *ctVal) { st.fields["val"] = nv })
+			}
+			return items, okSig()
+		}
+	}
+	return nil, abortSig(span, "unsupported collection kind in compile-time loop")
+}
+
 func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 	fr := s.frame()
 	var syms [2]*Symbol
@@ -7222,6 +7377,34 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 		}
 
 	case ast.ForIter:
+		if elemSym := syms[0]; (le.var1Mut || le.var2Mut) && elemSym != nil && fr != nil {
+			if syms[1] != nil {
+				elemSym = syms[1]
+			}
+			items, sig := s.mutIterItems(le.condOrIter)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			for i := range items {
+				if sig := s.step(le.span); sig.kind != sigNone {
+					return nil, sig
+				}
+				if syms[1] != nil {
+					fr.locals[syms[0]] = &ctSlot{val: items[i].key, ty: syms[0].Type, frameAlive: fr.alive}
+				}
+				fr.locals[elemSym] = &ctSlot{ty: elemSym.Type, refPlace: &items[i].elem, frameAlive: fr.alive}
+				br, bv, bsig := runBody()
+				if bsig.kind != sigNone {
+					return nil, bsig
+				}
+				if br {
+					broken = true
+					breakVal = bv
+					break
+				}
+			}
+			return finishLoop()
+		}
 		colV, sig := s.evalExpr(le.condOrIter)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -7843,6 +8026,9 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 					}
 					if rv.kind == ctOpt {
 						if !rv.hasOpt {
+							if inf.Type != nil && inf.Type.Equals(types.TypeVoid) {
+								return newCtVoid(), okSig()
+							}
 							return newCtNone(inf.Type), okSig()
 						}
 						optPlace := ctPlace{
@@ -7930,7 +8116,7 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		if inf.IsOptChain && inf.Type != nil && res != nil && res.kind != ctOpt {
+		if inf.IsOptChain && inf.Type != nil && !inf.Type.Equals(types.TypeVoid) && res != nil && res.kind != ctOpt {
 			return newCtSome(inf.Type, res), okSig()
 		}
 		return res, okSig()
@@ -9658,6 +9844,9 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 	var res *ctVal
 	switch inf.BuiltinName {
 	case "any.copy":
+		if closureCopyPanics(rv) {
+			return nil, abortSig(call.Span, "%s", CopyChangingClosureMsg)
+		}
 		res = rv.clone()
 	case "any.to_string":
 		str, sig := s.valToString(rv, call.Span)

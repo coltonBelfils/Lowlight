@@ -9,6 +9,7 @@
 // Usually written using array type syntax `[N: T]` and literal syntax `[4: 1, 2, 3, 4]`.
 // Implements [`Printable`], [`Containable`], and [`Iterable`].
 @lang("array")
+@unsafe_guarantee(Sendable, Shareable)
 define Array[T] struct [
 	// Raw pointer to the contiguous element buffer.
 	data: ptr[T],

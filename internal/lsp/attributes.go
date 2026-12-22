@@ -43,6 +43,10 @@ var BuiltinAttributes = []AttributeDoc{
 		Summary: "Requests inlining; no semantic effect."},
 	{Name: "noinline", Snippet: "noinline", AppliesTo: "function, method",
 		Summary: "Forbids inlining; no semantic effect."},
+	{Name: "guarantee", Snippet: "guarantee(${1:Sendable})", AppliesTo: "type",
+		Summary: "Makes it an error if the type doesn't have the listed properties (`Plain`, `Sendable`, `Shareable`)."},
+	{Name: "unsafe_guarantee", Snippet: "unsafe_guarantee(${1:Sendable})", AppliesTo: "type",
+		Summary: "Promises, unchecked, that the type is `Sendable`, `Shareable`, or `Lockable`, for types that hold a `ptr[T]` or `RawCell[T]`. On a generic type it holds when every type argument has the property, or when a `when T: ...` condition does."},
 	{Name: "packed", Snippet: "packed", AppliesTo: "struct",
 		Summary: "Lays fields out without padding (same as `define packed Name struct [...]`), following the C ABI."},
 }

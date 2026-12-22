@@ -318,3 +318,120 @@ bind bump_matrix = fn(mat: &[[int]], r: &int, c: &int) int: {
 		}
 	}
 }
+
+func TestOptionalChainMutMethodLowering(t *testing.T) {
+	src := `
+define Box struct [
+	items?: ?[int],
+]
+
+bind mutate_opt = fn(x?: &?[int]): {
+	let opt?: ?[int] = [1]
+	opt?.push(2)
+	x?.push(3)
+}
+
+bind mutate_field = fn(b: &Box): {
+	b.items?.push(4)
+}
+`
+	rep := diag.NewReporter()
+	prog := sema.Check("opt_mut_lower.ll", src, "", rep)
+	if rep.HasErrors() {
+		t.Fatalf("unexpected sema errors:\n%s", rep.Format())
+	}
+	irp := Lower(prog, false, false)
+
+	var hasOptValPtr func(Expr) bool
+	hasOptValPtr = func(e Expr) bool {
+		if e == nil {
+			return false
+		}
+		switch v := e.(type) {
+		case *ExprOptionalValuePtr:
+			return true
+		case *ExprDeref:
+			return hasOptValPtr(v.Ptr)
+		case *ExprAddrOf:
+			return hasOptValPtr(v.Place)
+		case *ExprCast:
+			return hasOptValPtr(v.Val)
+		case *ExprField:
+			return hasOptValPtr(v.Base)
+		}
+		return false
+	}
+
+	var checkExpr func(Expr, *bool, *bool)
+	checkExpr = func(e Expr, sawPtrCall, sawReadUnwrap *bool) {
+		if e == nil {
+			return
+		}
+		switch v := e.(type) {
+		case *ExprOptionalValue:
+			*sawReadUnwrap = true
+		case *ExprOptionalValuePtr:
+			_ = v
+		case *ExprCall:
+			if ref, ok := v.Callee.(*ExprFuncRef); ok && strings.Contains(ref.Name, "push") && len(v.Args) > 0 {
+				if hasOptValPtr(v.Args[0]) {
+					*sawPtrCall = true
+				}
+			}
+			checkExpr(v.Callee, sawPtrCall, sawReadUnwrap)
+			for _, a := range v.Args {
+				checkExpr(a, sawPtrCall, sawReadUnwrap)
+			}
+		case *ExprField:
+			checkExpr(v.Base, sawPtrCall, sawReadUnwrap)
+		case *ExprDeref:
+			checkExpr(v.Ptr, sawPtrCall, sawReadUnwrap)
+		case *ExprAddrOf:
+			checkExpr(v.Place, sawPtrCall, sawReadUnwrap)
+		case *ExprCast:
+			checkExpr(v.Val, sawPtrCall, sawReadUnwrap)
+		}
+	}
+
+	var walk func([]Instr, bool, *bool, *bool)
+	walk = func(ins []Instr, inIf bool, sawPtrCall, sawReadUnwrap *bool) {
+		for _, in := range ins {
+			switch v := in.(type) {
+			case *InstrIf:
+				walk(v.Then, true, sawPtrCall, sawReadUnwrap)
+				walk(v.Else, true, sawPtrCall, sawReadUnwrap)
+			case *InstrAssign:
+				if inIf {
+					checkExpr(v.Expr, sawPtrCall, sawReadUnwrap)
+				}
+			case *InstrExpr:
+				if inIf {
+					checkExpr(v.Expr, sawPtrCall, sawReadUnwrap)
+				}
+			case *InstrBlock:
+				walk(v.Body, inIf, sawPtrCall, sawReadUnwrap)
+			}
+		}
+	}
+
+	for _, name := range []string{"mutate_opt", "mutate_field"} {
+		var fn *Function
+		for _, f := range irp.Funcs {
+			if strings.Contains(f.Name, name) {
+				fn = f
+				break
+			}
+		}
+		if fn == nil {
+			t.Fatalf("missing lowered function %q", name)
+		}
+		var sawPtrCall, sawReadUnwrap bool
+		walk(fn.Body, false, &sawPtrCall, &sawReadUnwrap)
+		if !sawPtrCall {
+			t.Fatalf("%s: expected conditional push call using ExprOptionalValuePtr", name)
+		}
+		if sawReadUnwrap {
+			t.Fatalf("%s: unexpected read-copy ExprOptionalValue in mutating optional chain", name)
+		}
+	}
+}

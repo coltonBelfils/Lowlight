@@ -262,10 +262,10 @@ func (a *Analyzer) validateDerivableHandlerSig(ifc *types.Interface, im types.In
 
 	tp := decl.TypeParams[0]
 	var bounds []*types.Interface
-	propPlain := false
+	var props types.Prop
 	for _, bName := range tp.Bounds {
-		if bName == "Plain" {
-			propPlain = true
+		if p := types.PropNamed(bName); p != 0 {
+			props |= p
 			continue
 		}
 		if bTy := a.lookupTypeInModule(tmpl.Mod, "", bName); bTy != nil {
@@ -274,7 +274,7 @@ func (a *Analyzer) validateDerivableHandlerSig(ifc *types.Interface, im types.In
 			}
 		}
 	}
-	tpVar := &types.TypeParamVar{Name: tp.Name, Bounds: bounds, PropPlain: propPlain}
+	tpVar := &types.TypeParamVar{Name: tp.Name, Bounds: bounds, PropPlain: props&types.PropPlain != 0, Props: props &^ types.PropPlain}
 	subst := map[string]types.Type{tp.Name: tpVar}
 
 	p0Mode, p0Ty := a.resolveParamType(tmpl.Mod, fl.Params[0].Type, subst, false)
@@ -346,7 +346,7 @@ func (a *Analyzer) substSelfInType(t types.Type, repl types.Type, span diag.Span
 		if el == v.Elem {
 			return t
 		}
-		return &types.Ref{Elem: el}
+		return &types.Ref{Elem: el, ReadOnly: v.ReadOnly}
 	case *types.Tuple:
 		elems := make([]types.Type, len(v.Elems))
 		changed := false
@@ -732,7 +732,7 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 		}
 	case *types.Ref:
 		return &ast.NamedType{
-			Name:     "ref",
+			Name:     v.Name(),
 			TypeArgs: []ast.TypeExpr{a.typeExprFromInterfaceType(v.Elem, selfTE, span)},
 			Span:     span,
 		}
@@ -769,7 +769,7 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 		if v.Ret != nil && v.Ret != types.TypeVoid {
 			ret = a.typeExprFromInterfaceType(v.Ret, selfTE, span)
 		}
-		return &ast.FuncType{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern, Span: span}
+		return withPropSuffix(&ast.FuncType{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern, Span: span}, v.Props, span)
 	case *types.Struct:
 		if len(v.TypeArgs) > 0 && typeContainsSelf(v) {
 			args := make([]ast.TypeExpr, len(v.TypeArgs))

@@ -98,6 +98,42 @@ define Collectable[T] interface [
 	push: fn(&self, item: own T),
 ]
 
+// Locks that `lock(&v in m): body` can hold, guarding a value of type [`T`].
+//
+// The implementing type must be marked `@unsafe_guarantee(Lockable)`: the compiler pairs the calls
+// but can't check that they lock. Only `lock` and the type's own package may call these methods.
+@lang("lockable")
+define Lockable[T] interface [
+	// Waits until no other thread holds the lock, takes it, and returns the guarded value, which
+	// must stay at that address until [`release`].
+	acquire: fn(self) ptr[T],
+	// Releases the lock. Everything written while holding it is visible to the next holder.
+	release: fn(self),
+]
+
+// Locks that several readers may hold at once, through `lock(v in m): body`.
+//
+// Needs `@unsafe_guarantee(Lockable)`, like [`Lockable`].
+@lang("shared_lockable")
+define SharedLockable[T] interface [
+	// Waits until no thread holds the lock exclusively, takes it shared, and returns the guarded value.
+	acquire_shared: fn(self) ptr[T],
+	// Releases the shared lock.
+	release_shared: fn(self),
+]
+
+// Locks that `lock(&v in m) when(cond): body` can wait on, besides being [`Lockable`].
+//
+// Nothing notifies the waiters, so [`Lockable.release`] must wake every thread in [`wait`].
+// Needs `@unsafe_guarantee(Lockable)`, like [`Lockable`].
+@lang("waitable")
+define Waitable[T] interface [
+	// Called with the lock held exclusively. Releases it, sleeps until another thread releases it
+	// exclusively or `timeout_ns` nanoseconds pass, and takes it again. The guarded value must not
+	// move. Returns false if time ran out. Waking early is allowed. A negative timeout waits forever.
+	wait: fn(self, timeout_ns: int) bool,
+]
+
 // Sequence containers indexable by non-negative integer positions.
 @lang("indexable")
 define Indexable[T] interface [

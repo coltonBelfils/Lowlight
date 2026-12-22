@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"lowlight/internal/debugger"
 	"lowlight/internal/driver"
 	"lowlight/internal/manifest"
 	"lowlight/internal/sema"
@@ -26,11 +27,14 @@ type envInfo struct {
 	// embedded std (false while editing std, or with a toolchain/std version mismatch).
 	StdMatchesEmbedded *bool             `json:"std_matches_embedded,omitempty"`
 	CacheDir           string            `json:"cache_dir"`
+	LLDB               string            `json:"lldb,omitempty"`     // for `lowlight debug`
+	LLDBDAP            string            `json:"lldb_dap,omitempty"` // for debugging in an editor
 	Env                map[string]string `json:"env"`
 	Warnings           []string          `json:"warnings,omitempty"`
+	lldbErr, dapErr    error
 }
 
-var envVarNames = []string{"LOWLIGHT_STD", "LOWLIGHT_ROOT", "LOWLIGHT_CACHE"}
+var envVarNames = []string{"LOWLIGHT_STD", "LOWLIGHT_ROOT", "LOWLIGHT_CACHE", "LOWLIGHT_LLDB", "LOWLIGHT_LLDB_DAP"}
 
 func collectEnvInfo(path string) envInfo {
 	info := envInfo{
@@ -39,6 +43,8 @@ func collectEnvInfo(path string) envInfo {
 		CacheDir: manifest.DefaultCacheRoot(),
 		Env:      map[string]string{},
 	}
+	info.LLDB, info.lldbErr = debugger.FindLLDB()
+	info.LLDBDAP, info.dapErr = debugger.FindDAP()
 	dir, src := sema.ResolveStd(path)
 	info.StdDir, info.StdSource = dir, string(src)
 	if src == manifest.StdNotFound {
@@ -68,7 +74,7 @@ func collectEnvInfo(path string) envInfo {
 }
 
 func writeEnvInfo(w io.Writer, info envInfo) {
-	line := func(label, value string) { fmt.Fprintf(w, "%-16s%s\n", label+":", value) }
+	line := func(label, value string) { fmt.Fprintf(w, "%-19s%s\n", label+":", value) }
 	line("version", info.Version)
 	line("backend", info.Backend)
 	line("std", info.StdDir)
@@ -84,6 +90,8 @@ func writeEnvInfo(w io.Writer, info envInfo) {
 		line("embedded std", fmt.Sprintf("sha256:%s (%d files)", info.EmbeddedHash, info.EmbeddedFiles))
 	}
 	line("cache", info.CacheDir)
+	line("lldb", foundOr(info.LLDB, info.lldbErr))
+	line("lldb-dap", foundOr(info.LLDBDAP, info.dapErr))
 	for _, name := range envVarNames {
 		v := info.Env[name]
 		if v == "" {
@@ -94,6 +102,14 @@ func writeEnvInfo(w io.Writer, info envInfo) {
 	for _, warn := range info.Warnings {
 		fmt.Fprintf(w, "warning: %s\n", warn)
 	}
+}
+
+// foundOr returns path, or why there is none.
+func foundOr(path string, err error) string {
+	if err != nil {
+		return "(" + err.Error() + ")"
+	}
+	return path
 }
 
 // runEnv implements `lowlight env [--json] [<path>]`.

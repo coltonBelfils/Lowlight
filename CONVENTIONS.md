@@ -2,7 +2,7 @@
 
 This document defines the canonical coding style, naming conventions, and design idioms for writing clear, idiomatic **Lowlight**. For formal language rules and semantics, see [`SPECIFICATION.md`](./SPECIFICATION.md).
 
-Lowlight's design centers on **call-site explicitness without syntactic clutter**: mutations (`&`), ownership transfers (`own`), nullability (`name?`), recoverable failure bindings (`name!`), early exits (`<-`), and manual memory (`unsafe`) are always visible where you read code, while type inference, bare variant patterns, bare result constructors, and braceless single expressions keep everyday code light.
+Lowlight's design centers on **call-site explicitness without syntactic clutter**: mutations (`&`), ownership transfers (`own`), nullability (`name?`), recoverable failure bindings (`name!`), early exits (`<-`), and manual memory (`unsafe`) are always visible where you read code, while type inference, bare variant patterns, the `_.` and `!.` constructor shorthands, and braceless single expressions keep everyday code light.
 
 ---
 
@@ -182,35 +182,39 @@ fs.remove_file(tmp):
 - Don't give a custom result inspection or assertion methods (`is_ok`, `unwrap`, ...): handle it with a chain, as callers of `fs.read_file` or `http.get` do. Only `Result[T]` and `Status` have those methods.
 - A result that has no value to return and needs no split is `Status`; one that needs a split declares its own unit result (`value` with no payload), named for the operation (`RemoveResult`, `MkdirResult`).
 
-### Constructing Results (`value(...)` and `err(...)`)
+### Naming Enum Variants (`_.variant`)
 
-Wherever a result type is expected (function return body, `func <-`, typed `if`/`match` branches, annotated `bind`/`let`, typed call argument), **prefer bare `value(...)` and failure variant names** (`err(...)`, `missing(...)`, `forbidden`):
+Where the enum type is already clear to a reader, `_.variant` avoids repeating it: `paint(_.green)`, `c == _.green`, `func <- _.empty`. Write the full name (`Color.green`) when the type isn't obvious from the line, such as an argument to a function whose parameter could be several things.
+
+### Constructing Results (`!.value(...)` and `!.err(...)`)
+
+Wherever a result type is expected (function return body, `func <-`, typed `if`/`match` branches, annotated `bind`/`let`, typed call argument), **prefer the `!.` shorthand** (`!.value(...)`, `!.err(...)`, `!.missing(...)`, `!.forbidden`):
 
 ```lowlight
 bind parse_port = fn(raw: string) Result[int]: {
-	bind port = parse_int(raw) ?? func <- err(Error.coded("invalid_port", "expected integer port"))
+	bind port = parse_int(raw) ?? func <- !.err(Error.coded("invalid_port", "expected integer port"))
 	if(port < 1 or port > 65535):
-		func <- err(Error.coded("invalid_port", "port $port out of range 1..=65535"))
-	value(port)
+		func <- !.err(Error.coded("invalid_port", "port $port out of range 1..=65535"))
+	!.value(port)
 }
 ```
 
 - When type context is **absent** (such as an unannotated `let r! = ...`, an untyped collection literal `[Result[int].value(1)]`, or a chained call), qualify with `Result[T].value(...)` or `Result[T].err(...)`.
-- A unit result's success is the bare name `value`, with no parentheses: `if(ok): value else: err(e)`.
-- `Result[T].fail_msg("...")` is available as a convenient shorthand for `err(Error.new("..."))` when an expected `Result[T]` type is absent or when returning an uncoded site-tracked message. (`Result.ok` and `Result.fail` do not exist — `value` and `err` are the single canonical names.)
+- A unit result's success is `!.value`, with no parentheses: `if(ok): !.value else: !.err(e)`.
+- `Result[T].fail_msg("...")` is available as a convenient shorthand for `!.err(Error.new("..."))` when an expected `Result[T]` type is absent or when returning an uncoded site-tracked message. (`Result.ok` and `Result.fail` do not exist — `value` and `err` are the single canonical names.)
 
 ### Propagating and Asserting Results
 
-1. **Propagate with context via a result chain** (name the bound error `e` rather than `err` so it never shadows the bare constructor `err(...)`):
+1. **Propagate with context via a result chain** (name the bound error `e`):
    ```lowlight
    bind cfg = load_config(path):
-   	default err(own e): func <- err(e.wrap("loading server config"))
+   	default err(own e): func <- !.err(e.wrap("loading server config"))
    ```
 2. **Domain-specific recovery with a result chain:**
    ```lowlight
    bind item = cache.lookup(key):
-   	when missing(why): func <- missing(why)
-   	when forbidden: func <- forbidden
+   	when missing(why): func <- !.missing(why)
+   	when forbidden: func <- !.forbidden
    	default expired(_): cache.refresh(key)
    ```
 3. **Asserting / panicking on a result:** **Prefer `expr: default panic`** uniformly for both `Result[T]` and custom `result` types when a failure indicates a violated invariant or setup error in a test/script. It prints the failure's error, causes, and trace. Use `.unwrap()` only where a chain can't go, in the middle of a longer expression:
@@ -231,7 +235,7 @@ bind parse_port = fn(raw: string) Result[int]: {
 5. **A unit result's chain is a statement.** It has no value to bind, so write it on its own line; its arms handle the failures:
    ```lowlight
    fs.write_file(path, report):
-   	default err(own e): func <- err(e.wrap("saving the report"))
+   	default err(own e): func <- !.err(e.wrap("saving the report"))
    ```
    `??` and `if(r! as v)` need a value, so they don't apply to unit results.
 6. **Simple fallbacks and optional-style discarding:**
@@ -250,7 +254,7 @@ When an asserting/panicking convenience twin is genuinely useful (such as constr
 ```lowlight
 bind dt! = time.DateTime.new(y, m, d, 0, 0, 0, false)   // fallible: returns Result[DateTime]
 bind epoch = time.DateTime.must_new(1970, 1, 1, 0, 0, 0, false) // panics if out of range
-let picked = xs.remove(i) ?? func <- err(Error.new("no item $i"))  // fallible: ?T
+let picked = xs.remove(i) ?? func <- !.err(Error.new("no item $i"))  // fallible: ?T
 let first = xs.must_remove(0)                            // panics if xs is empty
 ```
 
@@ -293,13 +297,13 @@ Lowlight distinguishes loops cleanly by both **purpose** and **value semantics**
 ```lowlight
 const eval_bin = fn(op: TokKind, lhs: int, rhs: int) Result[int]:
 	match(op):
-		when plus: value(lhs + rhs)
-		when minus: value(lhs - rhs)
-		when star: value(lhs * rhs)
+		when plus: !.value(lhs + rhs)
+		when minus: !.value(lhs - rhs)
+		when star: !.value(lhs * rhs)
 		when slash:
-			if(rhs == 0): err(Error.new("division by zero"))
-			else: value(lhs / rhs)
-		default: err(Error.new("expected binary operator"))
+			if(rhs == 0): !.err(Error.new("division by zero"))
+			else: !.value(lhs / rhs)
+		default: !.err(Error.new("expected binary operator"))
 ```
 
 ### Braceless Bodies vs `{ ... }`

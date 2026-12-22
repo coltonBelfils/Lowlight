@@ -50,6 +50,14 @@ func (a *Analyzer) focusSpan(e ast.Expr) diag.Span {
 		return a.headerSpan(v.Span, v.CondOrIter)
 	case *ast.WhileExpr:
 		return a.headerSpan(v.Span, v.CondOrIter)
+	case *ast.LockExpr:
+		last := v.Subject
+		if v.Timeout != nil {
+			last = v.Timeout
+		} else if v.When != nil {
+			last = v.When
+		}
+		return a.headerSpan(v.Span, last)
 	case *ast.MatchExpr:
 		return a.matchHeaderSpan(v)
 	}

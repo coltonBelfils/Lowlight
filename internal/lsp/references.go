@@ -592,6 +592,8 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			return inTypeExpr(v.Elem)
 		case *ast.ScopedType:
 			return inTypeExpr(v.Elem)
+		case *ast.PropType:
+			return inTypeExpr(v.Elem)
 		case *ast.VectorType:
 			return inTypeExpr(v.Elem)
 		case *ast.StackArrayType:
@@ -791,6 +793,20 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				return r
 			}
 			return inExpr(bm, v.Else, bodySpan)
+		case *ast.LockExpr:
+			if spanContainsOffset(v.VarSpan, offset) && bm != nil && bm.Locks[v] != nil {
+				return resolveFromSym(bm.Locks[v].Var, bodySpan, bm)
+			}
+			if r := inExpr(bm, v.Subject, bodySpan); r != nil {
+				return r
+			}
+			if r := inExpr(bm, v.When, bodySpan); r != nil {
+				return r
+			}
+			if r := inExpr(bm, v.Timeout, bodySpan); r != nil {
+				return r
+			}
+			return inExpr(bm, v.Body, bodySpan)
 		case *ast.WhileExpr:
 			if r := resolveLoopHeaderSym(v.Var1, v.Var2, v.Body, bodySpan, bm, func() [2]*sema.Symbol { return bm.WhileSymbols[v] }); r != nil {
 				return r
@@ -1638,6 +1654,8 @@ func collectOccsInModule(
 			scanTypeExpr(v.Elem)
 		case *ast.ScopedType:
 			scanTypeExpr(v.Elem)
+		case *ast.PropType:
+			scanTypeExpr(v.Elem)
 		case *ast.VectorType:
 			scanTypeExpr(v.Elem)
 		case *ast.StackArrayType:
@@ -1813,6 +1831,16 @@ func collectOccsInModule(
 			scanExpr(bm, v.RangeEnd)
 			scanExpr(bm, v.Body)
 			scanExpr(bm, v.Else)
+		case *ast.LockExpr:
+			if bm != nil && bm.Locks[v] != nil {
+				if ok, unwrap := matchSym(bm.Locks[v].Var); ok {
+					addOcc(refOccurrence{filePath: absPath, startOff: v.VarSpan.Start.Offset, endOff: v.VarSpan.End.Offset, isDecl: true, isUnwrap: unwrap})
+				}
+			}
+			scanExpr(bm, v.Subject)
+			scanExpr(bm, v.When)
+			scanExpr(bm, v.Timeout)
+			scanExpr(bm, v.Body)
 		case *ast.WhileExpr:
 			if bm != nil {
 				collectLoopHeaderOccs(v.Span, v.Body, bm.WhileSymbols[v])

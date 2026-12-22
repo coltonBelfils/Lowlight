@@ -96,7 +96,7 @@ func TestLLVMBoundsCheckShape(t *testing.T) {
 			t.Fatalf("ll_check_bounds fast path still contains %q:\n%s", forbidden, fast)
 		}
 	}
-	if !strings.Contains(ll, "define internal void @ll_bounds_fail(i64 %idx, i64 %len, ptr %file, i64 %line) cold noinline noreturn nounwind {") {
+	if !strings.Contains(ll, "define internal void @ll_bounds_fail(i64 %idx, i64 %len, ptr %file, i64 %line) cold noinline noreturn nounwind uwtable {") {
 		t.Fatal("expected a cold noinline noreturn ll_bounds_fail")
 	}
 	if strings.Count(ll, "declare i1 @llvm.expect.i1(i1, i1)") != 1 {

@@ -308,6 +308,9 @@ func (p *Parser) parseAttributes() []ast.Attribute {
 				} else {
 					argVal = parseAttrVal()
 				}
+				if p.cur().Kind == token.KwWhen {
+					argVal += p.parseAttrCondition(nameTok.Text)
+				}
 				args = append(args, argVal)
 				p.skipSemis()
 				if p.cur().Kind == token.Comma {
@@ -328,6 +331,23 @@ func (p *Parser) parseAttributes() []ast.Attribute {
 		p.skipSemis()
 	}
 	return attrs
+}
+
+// parseAttrCondition parses the ` when T: A + B` after an `@unsafe_guarantee` property and returns
+// it in that canonical spelling.
+func (p *Parser) parseAttrCondition(attr string) string {
+	when := p.advance()
+	if attr != "unsafe_guarantee" {
+		p.rep.Errorf(when.Span, "`when` is only allowed in `@unsafe_guarantee`, not `@%s`", attr)
+	}
+	out := " when " + p.expect(token.Ident, "type parameter name after `when`").Text
+	p.expect(token.Colon, "after the type parameter name")
+	out += ": " + p.expect(token.Ident, "type property").Text
+	for p.cur().Kind == token.Plus {
+		p.advance()
+		out += " + " + p.expect(token.Ident, "type property").Text
+	}
+	return out
 }
 
 func (p *Parser) parseTopDecl() ast.Decl {
@@ -512,7 +532,7 @@ func (p *Parser) parseExternDecl() ast.Decl {
 	params, endPos := p.parseParamList(true)
 	var ret ast.TypeExpr
 	if p.canStartSigReturnType(false) {
-		ret = p.parseTypeExpr()
+		ret = p.parseRetType()
 		endPos = ret.GetSpan().End
 	}
 	return &ast.ExternFnDecl{
@@ -631,7 +651,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			recvMode, recvPin, _, params, mEnd := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.canStartSigReturnType(true) {
-				ret = p.parseTypeExpr()
+				ret = p.parseRetType()
 				mEnd = ret.GetSpan().End
 			}
 			methods = append(methods, ast.InterfaceMethod{
@@ -955,7 +975,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 			recvMode, recvPin, recvExplicitTy, params, _ := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.cur().Kind != token.Colon && p.canStartHeaderType() {
-				ret = p.parseTypeExpr()
+				ret = p.parseRetType()
 			}
 			p.expect(token.Colon, "before method body")
 			body := p.parseExpr()
@@ -983,7 +1003,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		params, _ := p.parseParamList(true)
 		var ret ast.TypeExpr
 		if p.cur().Kind != token.Colon && p.canStartHeaderType() {
-			ret = p.parseTypeExpr()
+			ret = p.parseRetType()
 		}
 		p.expect(token.Colon, "before method body")
 		body := p.parseExpr()
@@ -1277,7 +1297,90 @@ func (p *Parser) typeModifierAt(off int, word string) bool {
 	return false
 }
 
-func (p *Parser) parseTypeExpr() ast.TypeExpr {
+// parseTypeExpr parses a Type: a type core with an optional `+ Sendable` / `+ Shareable` suffix.
+func (p *Parser) parseTypeExpr() ast.TypeExpr { return p.parseType(true) }
+
+// parseRetType parses the return type of a function with a body or a signature. It is a type core:
+// a `+` suffix here needs parentheses.
+func (p *Parser) parseRetType() ast.TypeExpr {
+	ret := p.parseType(false)
+	if p.atPropSuffix() {
+		plus := p.cur().Span
+		ret = p.parsePropSuffix(ret)
+		p.rep.ErrorWithHint(diag.Span{Start: plus.Start, End: ret.GetSpan().End},
+			"a type property on a return type needs parentheses",
+			"write the return type as `(T + Sendable)`")
+	}
+	return ret
+}
+
+// atPropSuffix reports whether a `+ Sendable` / `+ Shareable` type suffix comes next.
+func (p *Parser) atPropSuffix() bool { return p.propSuffixAt(0) }
+
+func (p *Parser) propSuffixAt(off int) bool {
+	n := p.peekAt(off + 1)
+	return p.peekAt(off).Kind == token.Plus && n.Kind == token.Ident && (n.Text == "Sendable" || n.Text == "Shareable")
+}
+
+func (p *Parser) parsePropSuffix(elem ast.TypeExpr) ast.TypeExpr {
+	if !p.atPropSuffix() {
+		return elem
+	}
+	pt := &ast.PropType{Elem: elem, Span: elem.GetSpan()}
+	for p.atPropSuffix() {
+		p.advance()
+		name := p.advance()
+		pt.Props = append(pt.Props, ast.PropName{Name: name.Text, Span: name.Span})
+		pt.Span.End = name.Span.End
+	}
+	return pt
+}
+
+// atParenType reports whether the `(` at the cursor opens a parenthesized type rather than the
+// parameters of a function type written without `fn` / `cl`.
+func (p *Parser) atParenType() bool {
+	depth := 0
+	for off := 0; ; off++ {
+		switch p.peekAt(off).Kind {
+		case token.LParen, token.LBracket, token.HashBrack, token.PlusBrack:
+			depth++
+		case token.RParen, token.RBracket:
+			depth--
+			if depth == 0 {
+				if off == 1 {
+					return false
+				}
+				switch p.peekAt(off + 1).Kind {
+				case token.Ident, token.KwSelfType, token.Question, token.LBracket, token.HashBrack, token.PlusBrack, token.LParen, token.KwFn, token.KwCl:
+					return false // `(int) int`
+				}
+				return true
+			}
+		case token.Comma, token.Colon:
+			if depth == 1 {
+				return false
+			}
+		case token.EOF, token.Semi, token.LBrace:
+			return false
+		case token.Plus:
+			if depth == 1 && p.propSuffixAt(off) {
+				return true
+			}
+		}
+	}
+}
+
+// parseType parses a type. With suffix it takes a `+` property suffix; without, it leaves the
+// suffix for the type around it (`cl() Shape + Sendable` is a Sendable closure).
+func (p *Parser) parseType(suffix bool) ast.TypeExpr {
+	t := p.parseTypeCore(suffix)
+	if suffix {
+		t = p.parsePropSuffix(t)
+	}
+	return t
+}
+
+func (p *Parser) parseTypeCore(suffix bool) ast.TypeExpr {
 	start := p.cur().Span.Start
 	defer p.leaveNest()
 	if p.enterNest() {
@@ -1285,32 +1388,32 @@ func (p *Parser) parseTypeExpr() ast.TypeExpr {
 	}
 	if p.typeModifierAt(0, "pin") {
 		p.advance()
-		elem := p.parseTypeExpr()
+		elem := p.parseType(suffix)
 		return &ast.PinType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
 	}
 	if p.typeModifierAt(0, "scoped") {
 		p.advance()
-		elem := p.parseTypeExpr()
+		elem := p.parseType(suffix)
 		return &ast.ScopedType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
 	}
 	switch p.cur().Kind {
 	case token.Question:
 		p.advance()
-		elem := p.parseTypeExpr()
+		elem := p.parseType(false)
 		return &ast.OptionalType{
 			Elem: elem,
 			Span: diag.Span{Start: start, End: elem.GetSpan().End},
 		}
 	case token.Amp:
 		p.advance()
-		elem := p.parseTypeExpr()
+		elem := p.parseType(suffix)
 		return &ast.MutBorrowType{
 			Elem: elem,
 			Span: diag.Span{Start: start, End: elem.GetSpan().End},
 		}
 	case token.KwOwn:
 		p.advance()
-		elem := p.parseTypeExpr()
+		elem := p.parseType(suffix)
 		return &ast.OwnType{
 			Elem: elem,
 			Span: diag.Span{Start: start, End: elem.GetSpan().End},
@@ -1392,7 +1495,7 @@ func (p *Parser) parseTypeExpr() ast.TypeExpr {
 		if p.cur().Kind != token.KwFn {
 			p.rep.Errorf(p.cur().Span, "expected `fn` after `extern` in a type (`extern fn(params) Ret`)")
 		}
-		ft, _ := p.parseTypeExpr().(*ast.FuncType)
+		ft, _ := p.parseType(false).(*ast.FuncType)
 		if ft == nil {
 			return &ast.NamedType{Name: "<invalid>", Span: diag.Span{Start: start, End: p.cur().Span.Start}}
 		}
@@ -1400,11 +1503,17 @@ func (p *Parser) parseTypeExpr() ast.TypeExpr {
 		ft.Span.Start = start
 		return ft
 	case token.LParen, token.KwFn, token.KwCl:
+		if p.cur().Kind == token.LParen && p.atParenType() {
+			p.advance()
+			inner := p.parseTypeExpr()
+			p.expect(token.RParen, "closing parenthesized type")
+			return inner
+		}
 		closure := p.funcKeyword("function type")
 		params, endPos := p.parseParamList(false)
 		var ret ast.TypeExpr
 		if p.canStartSigReturnType(false) {
-			ret = p.parseTypeExpr()
+			ret = p.parseType(false)
 			endPos = ret.GetSpan().End
 		}
 		return &ast.FuncType{
@@ -2517,6 +2626,9 @@ func (p *Parser) parsePrimaryExpr() ast.Expr {
 			}
 			return p.parseBlockExpr(lblTok.Text, false, lblTok.Span.Start)
 		}
+		if p.looksLikeLockExpr() {
+			return p.parseLockExpr()
+		}
 		p.advance()
 		return &ast.IdentExpr{Name: tk.Text, Span: tk.Span}
 
@@ -2678,7 +2790,7 @@ func (p *Parser) parseFuncLit() *ast.FuncLit {
 	params, _ := p.parseParamList(true)
 	var ret ast.TypeExpr
 	if p.cur().Kind != token.Colon && p.canStartHeaderType() {
-		ret = p.parseTypeExpr()
+		ret = p.parseRetType()
 	}
 	p.expect(token.Colon, "before function body")
 	body := p.parseExpr()
@@ -2975,6 +3087,28 @@ func (p *Parser) currentMatchScrutCount() int {
 	return 1
 }
 
+// skipShorthandMark returns the index after a `_.` or `!.` at i, or i. Patterns don't take one, but
+// recognising the arm lets parsePattern say so.
+func (p *Parser) skipShorthandMark(i int) int {
+	if i+1 < len(p.toks) && p.toks[i].Kind == token.Ident && (p.toks[i].Text == "_" || p.toks[i].Text == "!") && p.toks[i+1].Kind == token.Dot {
+		return i + 2
+	}
+	return i
+}
+
+// rejectShorthandMark reports and skips a `_.` or `!.` before a pattern's variant name.
+func (p *Parser) rejectShorthandMark() {
+	next := p.skipShorthandMark(p.pos)
+	if next == p.pos {
+		return
+	}
+	tk := p.cur()
+	p.advance()
+	p.advance()
+	p.rep.ErrorWithHint(tk.Span, fmt.Sprintf("a pattern names its variant without `%s.`", tk.Text),
+		fmt.Sprintf("write `%s`", p.cur().Text))
+}
+
 // isMatchDefaultAt reports whether toks[idx] starts a `match` closing arm:
 // `default:` or `default <MatchClauses>:`. Keeping `default` contextual lets it
 // remain a normal identifier outside `match` closing arms.
@@ -3000,7 +3134,7 @@ func (p *Parser) isMatchDefaultAt(idx int, scrutCount int) bool {
 		p.pos = savePos
 		p.rep = realRep
 	}()
-	p.pos = idx + 1
+	p.pos = p.skipShorthandMark(idx + 1)
 	_ = p.parseMatchArmCases(scrutCount)
 	if tempRep.HasErrors() {
 		return false
@@ -3130,6 +3264,52 @@ func (p *Parser) parseLoopVarName() (string, bool) {
 	return p.expect(token.Ident, "loop variable name").Text, false
 }
 
+// looksLikeLockExpr reports whether the current token starts `lock([&]name in ...)`. `lock` is an
+// ordinary name anywhere else.
+func (p *Parser) looksLikeLockExpr() bool {
+	if p.cur().Kind != token.Ident || p.cur().Text != "lock" || p.peekAt(1).Kind != token.LParen {
+		return false
+	}
+	i := 2
+	if p.peekAt(i).Kind == token.Amp {
+		i++
+	}
+	k := p.peekAt(i).Kind
+	return (k == token.Ident || k == token.OptIdent) && p.peekAt(i+1).Kind == token.KwIn
+}
+
+func (p *Parser) parseLockExpr() *ast.LockExpr {
+	kw := p.advance() // `lock`
+	p.advance()       // `(`
+	le := &ast.LockExpr{}
+	if _, ok := p.match(token.Amp); ok {
+		le.VarMut = true
+	}
+	name := p.advance()
+	le.Var, le.VarIsOpt, le.VarSpan = name.Text, name.Kind == token.OptIdent, name.Span
+	p.expect(token.KwIn, "in `lock(name in value)`")
+	le.Subject = p.parseExpr()
+	p.expect(token.RParen, "closing `lock(...)`")
+	isTimeout := func() bool { return p.cur().Kind == token.Ident && p.cur().Text == "timeout" }
+	if _, ok := p.match(token.KwWhen); ok {
+		p.expect(token.LParen, "after `when`")
+		le.When = p.parseExpr()
+		p.expect(token.RParen, "closing `when(...)`")
+	} else if isTimeout() {
+		p.rep.ErrorWithHint(p.cur().Span, "`timeout` needs a `when(...)` before it", "write `lock(&v in m) when(cond) timeout(d): ...`")
+	}
+	if isTimeout() {
+		p.advance()
+		p.expect(token.LParen, "after `timeout`")
+		le.Timeout = p.parseExpr()
+		p.expect(token.RParen, "closing `timeout(...)`")
+	}
+	p.expect(token.Colon, "before `lock` body")
+	le.Body = p.parseActionBody()
+	le.Span = diag.Span{Start: kw.Span.Start, End: le.Body.GetSpan().End}
+	return le
+}
+
 func (p *Parser) looksLikeForInHeader() bool {
 	i := p.pos
 	if p.toks[i].Kind == token.Amp {
@@ -3214,6 +3394,7 @@ func (p *Parser) isChainDefaultAt(idx int) bool {
 		return i+1 >= len(p.toks) || p.toks[i+1].Kind != token.LParen
 	}
 	for {
+		i = p.skipShorthandMark(i)
 		if i >= len(p.toks) || p.toks[i].Kind != token.Ident {
 			return false
 		}
@@ -3312,6 +3493,7 @@ func (p *Parser) parseResultChain(subject ast.Expr) ast.Expr {
 func (p *Parser) parseChainCases() []ast.MatchCase {
 	var cases []ast.MatchCase
 	for {
+		p.rejectShorthandMark()
 		nameTok := p.expect(token.Ident, "failure variant name in result chain")
 		placeholder := &ast.IdentExpr{Span: diag.Span{Start: nameTok.Span.Start, End: nameTok.Span.Start}}
 		vp := &ast.VariantPattern{
@@ -3554,6 +3736,7 @@ func (p *Parser) parseSinglePattern() ast.Pattern {
 			Span:      diag.Span{Start: inTok.Span.Start, End: container.GetSpan().End},
 		}
 	}
+	p.rejectShorthandMark()
 	if p.cur().Kind == token.Ident && p.cur().Text == "_" {
 		tk := p.advance()
 		return &ast.WildcardPattern{Span: tk.Span}

@@ -14,10 +14,10 @@ bind _seek_target = fn(pos: int, len: int, offset: int, whence: i32) Result[int]
 	let base = if(whence == SEEK_START): 0
 	else if(whence == SEEK_CURRENT): pos
 	else if(whence == SEEK_END): len
-	else: func <- err(Error.new("invalid seek whence ${int(whence)}"))
+	else: func <- !.err(Error.new("invalid seek whence ${int(whence)}"))
 	let target = base + offset
-	if(target < 0): func <- err(Error.new("seek to negative position $target"))
-	value(target)
+	if(target < 0): func <- !.err(Error.new("seek to negative position $target"))
+	!.value(target)
 }
 
 // -----------------------------------------------------------------------------
@@ -49,10 +49,10 @@ const StringReader.len = fn(self) int: self._data.len()
 bind StringReader.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 	let n = self.remaining()
 	if(n > max): n = max
-	if(n <= 0): func <- value(0)
+	if(n <= 0): func <- !.value(0)
 	for(i in 0..n): buf.push(self._data.byte_at(self._pos + i))
 	self._pos += n
-	value(n)
+	!.value(n)
 }
 
 // Moves the read position (satisfies [`Seeker`]). Seeking past the end is allowed; reads there
@@ -62,9 +62,9 @@ bind StringReader.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 // Fails for an unknown `whence` or a negative target position.
 bind StringReader.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 	let target = _seek_target(self._pos, self._data.len(), offset, whence):
-		default err(own e): func <- err(e)
+		default err(own e): func <- !.err(e)
 	self._pos = target
-	value(target)
+	!.value(target)
 }
 
 // -----------------------------------------------------------------------------
@@ -126,10 +126,10 @@ bind BytesBuffer.clear = fn(&self): {
 bind BytesBuffer.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 	let n = self._data.len() - self._pos
 	if(n > max): n = max
-	if(n <= 0): func <- value(0)
+	if(n <= 0): func <- !.value(0)
 	for(i in 0..n): buf.push(self._data[self._pos + i])
 	self._pos += n
-	value(n)
+	!.value(n)
 }
 
 // Writes all of `data` at the position, overwriting and then growing the buffer, and returns
@@ -140,7 +140,7 @@ bind BytesBuffer.write = fn(&self, data: [u8]) Result[int]: {
 		if(self._pos < self._data.len()): self._data[self._pos] = b else: self._data.push(b)
 		self._pos += 1
 	}
-	value(data.len())
+	!.value(data.len())
 }
 
 // Writes the bytes of `s` like [`BytesBuffer.write`].
@@ -157,9 +157,9 @@ bind BytesBuffer.write_string = fn(&self, s: string) Result[int]: {
 // Fails for an unknown `whence` or a negative target position.
 bind BytesBuffer.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 	let target = _seek_target(self._pos, self._data.len(), offset, whence):
-		default err(own e): func <- err(e)
+		default err(own e): func <- !.err(e)
 	self._pos = target
-	value(target)
+	!.value(target)
 }
 
 // -----------------------------------------------------------------------------
@@ -188,21 +188,21 @@ const BufReader[R].buffered = fn(self) int: self._buf.len() - self._pos
 
 // Refills an empty buffer from the inner reader; returns how many bytes it now holds.
 bind BufReader[R]._fill = fn(&self) Result[int]: {
-	if(self._pos < self._buf.len()): func <- value(self._buf.len() - self._pos)
+	if(self._pos < self._buf.len()): func <- !.value(self._buf.len() - self._pos)
 	self._pos = 0
 	if(self._eof): {
 		self._buf.clear()
-		func <- value(0)
+		func <- !.value(0)
 	}
 	let chunk: [u8] = []
 	let n = self._inner.read(&chunk, self._cap):
 		default err(own e): {
 			self._buf.clear()
-			func <- err(e)
+			func <- !.err(e)
 		}
 	self._buf = own chunk
 	if(n == 0): self._eof = true
-	value(n)
+	!.value(n)
 }
 
 // Reads up to `max` bytes into `buf` (satisfies [`Reader`]). Returns fewer than `max` when only
@@ -211,19 +211,19 @@ bind BufReader[R]._fill = fn(&self) Result[int]: {
 // # Errors
 // Fails with the inner reader's error.
 bind BufReader[R].read = fn(&self, buf: &[u8], max: int) Result[int]: {
-	if(max <= 0): func <- value(0)
+	if(max <= 0): func <- !.value(0)
 	if(self._pos >= self._buf.len() and max >= self._cap and not self._eof): {
 		let n = self._inner.read(&buf, max):
-			default err(own e): func <- err(e)
+			default err(own e): func <- !.err(e)
 		if(n == 0): self._eof = true
-		func <- value(n)
+		func <- !.value(n)
 	}
 	let avail = self._fill():
-		default err(own e): func <- err(e)
+		default err(own e): func <- !.err(e)
 	let n = if(avail < max): avail else: max
 	for(i in 0..n): buf.push(self._buf[self._pos + i])
 	self._pos += n
-	value(n)
+	!.value(n)
 }
 
 // Reads up to and including the next `\n`, appending the bytes to `line`, and returns how many
@@ -235,17 +235,17 @@ bind BufReader[R].read_until_newline = fn(&self, line: &[u8]) Result[int]: {
 	let total = 0
 	for(true): {
 		let avail = self._fill():
-			default err(own e): func <- err(e)
-		if(avail == 0): func <- value(total)
+			default err(own e): func <- !.err(e)
+		if(avail == 0): func <- !.value(total)
 		for(self._pos < self._buf.len()): {
 			let b = self._buf[self._pos]
 			line.push(b)
 			self._pos += 1
 			total += 1
-			if(b == u8(10)): func <- value(total)
+			if(b == u8(10)): func <- !.value(total)
 		}
 	}
-	value(total)
+	!.value(total)
 }
 
 // -----------------------------------------------------------------------------
@@ -277,13 +277,13 @@ bind LineReader[R].read_line = fn(&self, line: &string) Result[bool]: {
 	line.clear()
 	let raw: [u8] = []
 	let n = self._reader.read_until_newline(&raw):
-		default err(own e): func <- err(e)
-	if(n == 0): func <- value(false)
+		default err(own e): func <- !.err(e)
+	if(n == 0): func <- !.value(false)
 	let end = raw.len()
 	if(end > 0 and raw[end - 1] == u8(10)): end -= 1
 	if(end > 0 and raw[end - 1] == u8(13)): end -= 1
 	for(i in 0..end): line.push_byte(raw[i])
-	value(true)
+	!.value(true)
 }
 
 // -----------------------------------------------------------------------------
@@ -317,23 +317,23 @@ const BufWriter[W].buffered = fn(self) int: self._buf.len()
 // Fails with the inner writer's error, or a short-write error if it stops accepting bytes. The
 // bytes it did not accept stay buffered.
 bind BufWriter[W].flush = fn(&self) Status: {
-	if(self._buf.len() == 0): func <- value
+	if(self._buf.len() == 0): func <- !.value
 	let pending: [u8] = self._buf.copy()
 	let off = 0
 	while(off < pending.len()): {
 		let n = self._inner.write(pending[off..pending.len()]):
 			default err(own e): {
 				self._drop_front(off)
-				func <- err(e)
+				func <- !.err(e)
 			}
 		if(n <= 0): {
 			self._drop_front(off)
-			func <- err(Error.new("short write: flushed $off of ${pending.len()} buffered bytes"))
+			func <- !.err(Error.new("short write: flushed $off of ${pending.len()} buffered bytes"))
 		}
 		off += n
 	}
 	self._buf.clear()
-	value
+	!.value
 }
 
 // Removes the first `k` buffered bytes, keeping the rest in order.
@@ -352,14 +352,14 @@ bind BufWriter[W]._drop_front = fn(&self, k: int): {
 bind BufWriter[W].write = fn(&self, data: [u8]) Result[int]: {
 	if(self._buf.len() + data.len() > self._cap):
 		self.flush():
-			default err(own e): func <- err(e)
+			default err(own e): func <- !.err(e)
 	if(data.len() >= self._cap): {
 		write_all(&self._inner, data):
-			default err(own e): func <- err(e)
-		func <- value(data.len())
+			default err(own e): func <- !.err(e)
+		func <- !.value(data.len())
 	}
 	for(b in data): self._buf.push(b)
-	value(data.len())
+	!.value(data.len())
 }
 
 // Flushes buffered bytes when the writer goes out of scope, ignoring errors.
@@ -516,7 +516,7 @@ define _CountingSink struct [
 
 bind _CountingSink.write = fn(&self, data: [u8]) Result[int]: {
 	unsafe ptr_write(self.count, ptr_read(self.count) + data.len())
-	value(data.len())
+	!.value(data.len())
 }
 
 @test_only

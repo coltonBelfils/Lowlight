@@ -37,9 +37,9 @@ func TestLSPNewQuickFixes(t *testing.T) {
 		},
 		{
 			name:  "remove_parens_unit_result",
-			src:   "define Done result [value, err: string]\nbind f = fn(ok: bool) Done: if(ok): value() else: err(\"no\")\nbind main = fn(): f(true): default panic\n",
+			src:   "define Done result [value, err: string]\nbind f = fn(ok: bool) Done: if(ok): !.value() else: !.err(\"no\")\nbind main = fn(): f(true): default panic\n",
 			title: "Remove `()`",
-			want:  "if(ok): value else:",
+			want:  "if(ok): !.value else:",
 		},
 		{
 			name:  "append_copy_borrowed",
@@ -198,7 +198,7 @@ bind run = fn() Result[int]: {
 	xs.push(3)
 	bind imm = 5
 	let v = load(): default panic
-	value(fixed + mut_val + xs.len() + imm + v)
+	!.value(fixed + mut_val + xs.len() + imm + v)
 }
 
 bind main = fn(): println(run() ?? 0)
@@ -252,7 +252,7 @@ bind main = fn(): println(run() ?? 0)
 		t.Fatalf("expected propagate failure action, got %v", propActs)
 	}
 	out := applyTextEdits(src, a.Edit.Changes[rh.uri])
-	if !strings.Contains(out, "default err(own e): func <- err(e.wrap(\"todo\"))") {
+	if !strings.Contains(out, "default err(own e): func <- !.err(e.wrap(\"todo\"))") {
 		t.Errorf("unexpected propagated result chain:\n%s", out)
 	}
 	rh.h.notify("textDocument/didChange", lsp.DidChangeTextDocumentParams{

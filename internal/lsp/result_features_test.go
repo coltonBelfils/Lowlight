@@ -20,13 +20,13 @@ define Lookup result [
 ]
 
 bind find = fn(k: string) Lookup:
-	if(k == "a"): value("found") else: Missing(k.copy())
+	if(k == "a"): !.value("found") else: !.Missing(k.copy())
 
 bind load = fn(k: string) Result[string]: {
 	let item = find(k):
-		when Missing(why): func <- err(Error.new(why))
+		when Missing(why): func <- !.err(Error.new(why))
 		default Forbidden: "denied"
-	value(item)
+	!.value(item)
 }
 
 bind main = fn(): {
@@ -94,7 +94,7 @@ func (rh *resultHarness) definitionLine(pos lsp.Position) int {
 }
 
 // Hover and go-to-definition resolve result declarations, bare chain patterns (`when Missing`),
-// and bare member constructors (`value(...)`, `err(...)`).
+// and `!.` constructors (`!.value(...)`, `!.err(...)`).
 func TestLSPResultHoverAndDefinition(t *testing.T) {
 	rh := newResultHarness(t, resultFeaturesSrc)
 	if diags := rh.h.waitDiagnostics(rh.uri); len(diags) != 0 {
@@ -158,7 +158,7 @@ func containsAll(have []string, want ...string) []string {
 	return missing
 }
 
-// Completion offers a chain subject's failure names after `when`, a result's bare members where
+// Completion offers a chain subject's failure names after `when`, a result's `!.` members where
 // a result is expected, and the `result` declaration kind after `define Name`.
 func TestLSPResultCompletion(t *testing.T) {
 	src := `define Lookup result [
@@ -191,7 +191,7 @@ define Other /*KIND*/
 	if miss := containsAll(rh.complete(lsp.OffsetToLSP(clean, marks["/*ARM*/"])), "Missing", "Forbidden"); len(miss) > 0 {
 		t.Errorf("chain arm completion missing %v", miss)
 	}
-	if miss := containsAll(rh.complete(lsp.OffsetToLSP(clean, marks["/*RET*/"])), "value", "Missing", "Forbidden"); len(miss) > 0 {
+	if miss := containsAll(rh.complete(lsp.OffsetToLSP(clean, marks["/*RET*/"])), "!.value", "!.Missing", "!.Forbidden"); len(miss) > 0 {
 		t.Errorf("result-expected completion missing %v", miss)
 	}
 	if miss := containsAll(rh.complete(lsp.OffsetToLSP(clean, marks["/*KIND*/"])), "result"); len(miss) > 0 {
@@ -234,7 +234,7 @@ bind main = fn(): {
 	}
 }
 
-// Chain patterns and bare members are highlighted as enum members.
+// Chain patterns and `!.` members are highlighted as enum members.
 func TestLSPResultSemanticTokens(t *testing.T) {
 	rh := newResultHarness(t, resultFeaturesSrc)
 	_ = rh.h.waitDiagnostics(rh.uri)

@@ -322,9 +322,9 @@ func TestResultInPrelude(t *testing.T) {
 	src := `
 bind divide = fn(a: int, b: int) Result[int]: {
     if (b == 0): {
-        err(Error.coded("div_zero", "division by zero"))
+        !.err(Error.coded("div_zero", "division by zero"))
     } else: {
-        value(a / b)
+        !.value(a / b)
     }
 }
 
@@ -487,18 +487,18 @@ bind ERR_NOT_FOUND = Error.coded("not_found", "resource not found")
 
 bind step1 = fn(path: string) Result[string]: {
     let text = fs.read_file(path):
-        when not_found(own e): func <- err(e.with_code("not_found").wrap("step1 failed"))
-        default err(own e): func <- err(e.wrap("step1 failed"))
-    value(own text)
+        when not_found(own e): func <- !.err(e.with_code("not_found").wrap("step1 failed"))
+        default err(own e): func <- !.err(e.wrap("step1 failed"))
+    !.value(own text)
 }
 
 bind step2 = fn(path: string) Result[int]: {
     let r! = step1(path)
     if (r!.is_err()): {
         let e = r!.unwrap_err().trace()
-        func <- err(e.wrap("step2 failed"))
+        func <- !.err(e.wrap("step2 failed"))
     }
-    value(r!.unwrap().len())
+    !.value(r!.unwrap().len())
 }
 
 bind main = fn(): {
@@ -532,7 +532,7 @@ bind main = fn(): {
 	// Verify @must_use compile error when discarding a Result[T]
 	mustUseErrSrc := `
 bind make_ok = fn() Result[int]: {
-    value(1)
+    !.value(1)
 }
 bind main = fn(): {
     make_ok();

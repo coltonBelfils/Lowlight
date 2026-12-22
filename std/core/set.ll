@@ -26,6 +26,7 @@ define _SetEntry[T: Hashable] struct [
 // assert(seen.contains("alpha"))
 // ```
 @lang("set")
+@unsafe_guarantee(Sendable, Shareable)
 define Set[T: Hashable] struct [
 	// Bucket index table mapping hashes to entry indices (`-1` empty, `-2` tombstone).
 	buckets: ptr[int],

@@ -133,7 +133,7 @@ func (s *Server) computeCompletions(filePath string, src string, pos Position) *
 	// 5. General expression / statement / top-level completion
 	atTop := (len(toks) == 0 || isTopLevelDeclPosition(rawToks)) && !isInsideFuncBody(mod, offset)
 	items := s.completeScopedSymbols(prog, mod, src, offset, prefix, replaceRange, atTop)
-	// Inside a function returning a result, offer its bare members (`value(...)`, `err(...)`).
+	// Inside a function returning a result, offer its members (`!.value(...)`, `!.err(...)`).
 	if !atTop {
 		if en := enclosingResultReturn(prog, mod, offset); en != nil {
 			items = append(resultMemberItems(en, prefix, replaceRange, false), items...)
@@ -349,6 +349,17 @@ func (s *Server) completeDotMember(
 
 	hasVisualQuestionBeforeDot := dotOffset >= 1 && src[dotOffset-1] == '?'
 	inConstDotCtx := s.isConstEvalAtOffset(prog, mod, src, dotOffset)
+
+	// `_.` and `!.`: the variants of the enum, or members of the result, expected here
+	if sema.IsVariantShorthand(targetMem) {
+		var items []CompletionItem
+		if inf := lookupExprInfo(prog, targetMem.Base); inf != nil {
+			if en, ok := inf.Type.(*types.Enum); ok {
+				items = s.completeEnumVariants(prog, mod, en, prefix, replaceRange)
+			}
+		}
+		return &CompletionList{Items: items}
+	}
 
 	// Case 2A: Check if `targetMem.Base` is a module alias (`fs.`), `Arena.`, `Enum.`, `Struct.`, or `GenStruct.`!
 	if baseId, isId := targetMem.Base.(*ast.IdentExpr); isId && !baseId.IsOpt && !targetMem.QuestDot {
@@ -2194,6 +2205,18 @@ func walkExprScopes(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.BodyMa
 			walkExprScopes(prog, mod, bm, e.Else, offset, out)
 		}
 
+	case *ast.LockExpr:
+		walkExprScopes(prog, mod, bm, e.Subject, offset, out)
+		walkExprScopes(prog, mod, bm, e.Timeout, offset, out)
+		inWhen := e.When != nil && spanContainsOffset(e.When.GetSpan(), offset)
+		if inWhen || e.Body != nil && spanContainsOffset(e.Body.GetSpan(), offset) {
+			if bm != nil && bm.Locks[e] != nil {
+				*out = append(*out, scopedSymEntry{sym: bm.Locks[e].Var, badge: "locked"})
+			}
+			walkExprScopes(prog, mod, bm, e.When, offset, out)
+			walkExprScopes(prog, mod, bm, e.Body, offset, out)
+		}
+
 	case *ast.WhileExpr:
 		walkExprScopes(prog, mod, bm, e.CondOrIter, offset, out)
 		walkExprScopes(prog, mod, bm, e.RangeEnd, offset, out)
@@ -2506,6 +2529,17 @@ func findSentinelInExpr(e ast.Expr) *ast.MemberExpr {
 			return m
 		}
 		return findSentinelInExpr(v.Else)
+	case *ast.LockExpr:
+		if m := findSentinelInExpr(v.Subject); m != nil {
+			return m
+		}
+		if m := findSentinelInExpr(v.When); m != nil {
+			return m
+		}
+		if m := findSentinelInExpr(v.Timeout); m != nil {
+			return m
+		}
+		return findSentinelInExpr(v.Body)
 	case *ast.WhileExpr:
 		if m := findSentinelInExpr(v.CondOrIter); m != nil {
 			return m
@@ -2778,6 +2812,8 @@ func resolveFallbackTypeExpr(mod *sema.Module, te ast.TypeExpr) types.Type {
 			elems[i] = resolveFallbackTypeExpr(mod, el)
 		}
 		return types.NewTuple(elems)
+	case *ast.PropType:
+		return resolveFallbackTypeExpr(mod, v.Elem)
 	case *ast.MutBorrowType:
 		return resolveFallbackTypeExpr(mod, v.Elem)
 	case *ast.OwnType:
@@ -2955,6 +2991,17 @@ func formatTypeExpr(te ast.TypeExpr) string {
 	return formatTypeExprSubst(te, nil)
 }
 
+// formatTypeCore formats te where a `+` property suffix needs parentheses: after `?` and as a return type.
+func formatTypeCore(te ast.TypeExpr, subst map[string]string) string {
+	switch v := te.(type) {
+	case *ast.PropType:
+		return "(" + formatTypeExprSubst(v, subst) + ")"
+	case *ast.ScopedType:
+		return "scoped " + formatTypeCore(v.Elem, subst)
+	}
+	return formatTypeExprSubst(te, subst)
+}
+
 func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 	if te == nil {
 		return "void"
@@ -2992,6 +3039,12 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 		return "pin " + formatTypeExprSubst(v.Elem, subst)
 	case *ast.ScopedType:
 		return "scoped " + formatTypeExprSubst(v.Elem, subst)
+	case *ast.PropType:
+		out := formatTypeCore(v.Elem, subst)
+		for _, pr := range v.Props {
+			out += " + " + pr.Name
+		}
+		return out
 	case *ast.VectorType:
 		return "[" + formatTypeExprSubst(v.Elem, subst) + "]"
 	case *ast.StackArrayType:
@@ -3022,7 +3075,7 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 		if v.Ret == nil {
 			return kw + "(" + strings.Join(ps, ", ") + ")"
 		}
-		return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), formatTypeExprSubst(v.Ret, subst))
+		return fmt.Sprintf("%s(%s) %s", kw, strings.Join(ps, ", "), formatTypeCore(v.Ret, subst))
 	default:
 		return "any"
 	}
@@ -3198,6 +3251,9 @@ func exprContainsComptimeAt(e ast.Expr, offset int) bool {
 			exprContainsComptimeAt(v.RangeEnd, offset) ||
 			exprContainsComptimeAt(v.Body, offset) ||
 			exprContainsComptimeAt(v.Else, offset)
+	case *ast.LockExpr:
+		return exprContainsComptimeAt(v.Subject, offset) || exprContainsComptimeAt(v.When, offset) ||
+			exprContainsComptimeAt(v.Timeout, offset) || exprContainsComptimeAt(v.Body, offset)
 	case *ast.WhileExpr:
 		return exprContainsComptimeAt(v.CondOrIter, offset) ||
 			exprContainsComptimeAt(v.RangeEnd, offset) ||

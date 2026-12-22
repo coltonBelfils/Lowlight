@@ -501,14 +501,14 @@ bind DateTime.new = fn(
 	is_local: bool,
 ) Result[DateTime]: {
 	let err? = _civil_error(year, month, day, hour, minute, second)
-	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
+	if(err? as msg): func <- !.err(Error.coded("invalid_datetime", msg))
 	let utc_sec = _days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
 	let off = if(is_local): {
 		let off1 = _query_local_tz(utc_sec).offset
 		_query_local_tz(utc_sec - off1).offset
 	} else: 0
 	let sec = utc_sec - off
-	value(_build_datetime_from_epoch(sec, 0, is_local))
+	!.value(_build_datetime_from_epoch(sec, 0, is_local))
 }
 
 // Constructs a [`DateTime`] from civil date/time components in UTC (`is_local == false`) or local time.
@@ -1464,8 +1464,8 @@ const _two_digit_year = fn(yy: int) int:
 
 // Validates the collected fields and builds the [`DateTime`].
 const _DtParse.finish = fn(self) Result[DateTime]: {
-	if(not self.err.is_empty()): func <- err(Error.coded("parse_datetime", self.err.copy()))
-	if(self.pos != self.text.len()): func <- err(
+	if(not self.err.is_empty()): func <- !.err(Error.coded("parse_datetime", self.err.copy()))
+	if(self.pos != self.text.len()): func <- !.err(
 		Error.coded(
 			"parse_datetime",
 			"unexpected trailing text at byte ${self.pos} of \"${self.text}\"",
@@ -1473,17 +1473,17 @@ const _DtParse.finish = fn(self) Result[DateTime]: {
 	)
 	let hour = self.hour
 	if(self.hour12): {
-		if(hour < 1 or hour > 12): func <- err(
+		if(hour < 1 or hour > 12): func <- !.err(
 			Error.coded("parse_datetime", "12-hour clock hour $hour out of range 1..=12")
 		)
 		if(self.pm == 1 and hour < 12): hour += 12
 		if(self.pm == 0 and hour == 12): hour = 0
 	} else if(self.pm == 1 and hour < 12): hour += 12
 	let err? = _civil_error(self.year, self.month, self.day, hour, self.minute, self.second)
-	if(err? as msg): func <- err(Error.coded("invalid_datetime", msg))
+	if(err? as msg): func <- !.err(Error.coded("invalid_datetime", msg))
 	let local_sec = _days_from_civil(self.year, self.month, self.day) * 86400 + hour * 3600 + self.minute * 60 + self.second
 	let zone = if(self.off == 0): "UTC" else: format_tz_offset(self.off, false)
-	value(_build_datetime(local_sec - self.off, self.nano, self.off, own zone, false))
+	!.value(_build_datetime(local_sec - self.off, self.nano, self.off, own zone, false))
 }
 
 // Parses `text` with C/POSIX `strftime` specifiers, the inverse of [`DateTime.format`].

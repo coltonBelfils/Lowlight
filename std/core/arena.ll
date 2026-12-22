@@ -29,6 +29,7 @@ define _ArenaDrop struct [
 // println(node.value)
 // ```
 @lang("arena")
+@unsafe_guarantee(Sendable)
 define Arena struct [
 	// Chunks, oldest first. Allocations come from the last one.
 	_chunks: [_ArenaChunk],

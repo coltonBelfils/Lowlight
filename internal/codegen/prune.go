@@ -7,8 +7,9 @@ import "strings"
 // which a given program never calls, and clang compiles all of them in unoptimized builds.
 //
 // It works on the emitted text, whose shape it relies on: a function starts with `define` in
-// column 0 and ends with a line holding only `}`, and a global is one line starting with `@`.
-// An `@name` inside a string literal or comment counts as a use, which only keeps more.
+// column 0 and ends with a line holding only `}` (or is one line), and a global is one line starting with `@`.
+// Numbered metadata is one line starting with `!`, and goes when nothing refers to it: debug info
+// describes the removed functions too. An `@name` inside a string literal or comment counts as a use, which only keeps more.
 func PruneLLVM(src string) string {
 	type chunk struct {
 		text string
@@ -24,7 +25,9 @@ func PruneLLVM(src string) string {
 		line := rest[:end]
 		switch {
 		case strings.HasPrefix(line, "define "):
-			if i := strings.Index(rest, "\n}\n"); i >= 0 {
+			if strings.HasSuffix(line, "}\n") {
+				// A one-line function, such as a stub.
+			} else if i := strings.Index(rest, "\n}\n"); i >= 0 {
 				end = i + len("\n}\n")
 			} else {
 				end = len(rest)
@@ -44,6 +47,12 @@ func PruneLLVM(src string) string {
 				break
 			}
 			chunks = append(chunks, chunk{text: line, name: name, root: !isPrivateLinkage(decl)})
+		case line[0] == '!':
+			name, after := llvmMetadataAt(line, 0)
+			if !strings.HasPrefix(line[after:], " = ") {
+				name = ""
+			}
+			chunks = append(chunks, chunk{text: line, name: name})
 		default:
 			chunks = append(chunks, chunk{text: line})
 		}
@@ -69,12 +78,17 @@ func PruneLLVM(src string) string {
 		text := chunks[work[len(work)-1]].text
 		work = work[:len(work)-1]
 		for pos := 0; ; {
-			at := strings.IndexByte(text[pos:], '@')
+			at := strings.IndexAny(text[pos:], "@!")
 			if at < 0 {
 				break
 			}
-			name, next := llvmSymbolAt(text, pos+at)
-			pos = next
+			at += pos
+			var name string
+			if text[at] == '!' {
+				name, pos = llvmMetadataAt(text, at)
+			} else {
+				name, pos = llvmSymbolAt(text, at)
+			}
 			if i, ok := byName[name]; ok && !keep[i] {
 				keep[i] = true
 				work = append(work, i)
@@ -93,6 +107,18 @@ func PruneLLVM(src string) string {
 
 func isPrivateLinkage(decl string) bool {
 	return strings.HasPrefix(decl, "internal ") || strings.HasPrefix(decl, "private ")
+}
+
+// llvmMetadataAt returns the `!12` at text[at], or "" for any other use of `!`, and the offset after it.
+func llvmMetadataAt(text string, at int) (string, int) {
+	end := at + 1
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	if end == at+1 {
+		return "", end
+	}
+	return text[at:end], end
 }
 
 // llvmSymbolAt returns the symbol whose `@` is at text[at], quotes included, and the offset after it.

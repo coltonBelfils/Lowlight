@@ -201,6 +201,12 @@ func (s *Server) computeInlayHints(filePath string, src string, visRange Range) 
 				}
 			}
 
+			for le, li := range bm.Locks {
+				if le != nil && li != nil && le.Var != "_" && inTargetFile(le.Span) {
+					addTypeHint(SpanToLSP(src, le.VarSpan).End, li.Var.Type)
+				}
+			}
+
 			// `if (expr as v)` binding type hints
 			for ie, sym := range bm.IfUnwrapSyms {
 				if ie == nil || sym == nil || ie.CondKind != ast.IfCondOptBind || ie.Cond == nil || sym.Name == "_" || !inTargetFile(ie.Span) {
@@ -225,6 +231,21 @@ func (s *Server) computeInlayHints(filePath string, src string, visRange Range) 
 					}
 					addTypeHint(SpanToLSP(src, b.Span).End, syms[i].Type)
 				}
+			}
+		}
+
+		if cfg.Types {
+			// The type that `_` or `!` stands for: `paint(_.green)` -> `paint(_Color.green)`
+			for expr, inf := range bm.ExprInfos {
+				m, ok := expr.(*ast.MemberExpr)
+				if !ok || inf == nil || inf.EnumType == nil || !sema.IsVariantShorthand(m) || !inTargetFile(m.Span) || m.Span.Start.Line <= 0 {
+					continue
+				}
+				addHint(InlayHint{
+					Position: SpanToLSP(src, m.Base.GetSpan()).End,
+					Label:    inf.EnumType.String(),
+					Kind:     InlayHintType,
+				})
 			}
 		}
 

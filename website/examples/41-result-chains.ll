@@ -10,10 +10,10 @@ define Login result [
 ]
 
 bind login = fn(user: string, pass: string) Login: {
-	if(user != "ada"): func <- unknown_user(user.copy())
-	if(pass == "frozen"): func <- locked(30)
-	if(pass != "secret"): func <- wrong_password
-	value("token-123")
+	if(user != "ada"): func <- !.unknown_user(user.copy())
+	if(pass == "frozen"): func <- !.locked(30)
+	if(pass != "secret"): func <- !.wrong_password
+	!.value("token-123")
 }
 
 // A result chain handles each failure by name and evaluates to

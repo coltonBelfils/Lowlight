@@ -259,19 +259,19 @@ define UdpSocket struct [
 // Fails if `host` can't be resolved or the socket can't be created or bound (for example the
 // port is already in use), with the OS's description.
 bind UdpSocket.open = fn(host: string, port: int) Result[UdpSocket]: {
-	let sa = _udp_sockaddr(host, port, 0, true) ?? func <- err(
+	let sa = _udp_sockaddr(host, port, 0, true) ?? func <- !.err(
 		Error.coded("invalid_address", "cannot resolve UDP address $host:$port")
 	)
 	let family = unsafe _sockaddr_family(sa.data)
 	let fd = _udp_open(family)
-	if(fd < 0): func <- err(os.error_from_errno(os.last_errno(), "failed to create a UDP socket"))
+	if(fd < 0): func <- !.err(os.error_from_errno(os.last_errno(), "failed to create a UDP socket"))
 	if(_udp_bind_or_connect(fd, sa, false) != 0): {
 		let code = os.last_errno()
 		raw_close(fd)
-		func <- err(os.error_from_errno(code, "failed to bind UDP socket to $host:$port"))
+		func <- !.err(os.error_from_errno(code, "failed to bind UDP socket to $host:$port"))
 	}
 	let bound = raw_tcp_port(fd)
-	value(UdpSocket[
+	!.value(UdpSocket[
 		_fd: fd,
 		_family: family,
 		_port: if(bound > 0): bound else: port,
@@ -323,14 +323,14 @@ bind UdpSocket.drop = fn(&self):
 // Fails if the socket is closed, `host` can't be resolved to the socket's family, or the
 // connect fails, with the OS's description.
 bind UdpSocket.connect = fn(&self, host: string, port: int) Result[bool]: {
-	if(self._fd < 0): func <- err(Error.new("connect on closed UdpSocket"))
-	let sa = _udp_sockaddr(host, port, self._family, false) ?? func <- err(
+	if(self._fd < 0): func <- !.err(Error.new("connect on closed UdpSocket"))
+	let sa = _udp_sockaddr(host, port, self._family, false) ?? func <- !.err(
 		Error.coded("invalid_address", "cannot resolve UDP address $host:$port")
 	)
-	if(_udp_bind_or_connect(self._fd, sa, true) != 0): func <- err(
+	if(_udp_bind_or_connect(self._fd, sa, true) != 0): func <- !.err(
 		os.error_from_errno(os.last_errno(), "failed to connect UDP socket to $host:$port")
 	)
-	value(true)
+	!.value(true)
 }
 
 // Sends `data` as one datagram to `host:port` and returns the number of bytes sent.
@@ -339,16 +339,16 @@ bind UdpSocket.connect = fn(&self, host: string, port: int) Result[bool]: {
 // Fails if the socket is closed, `data` is longer than [`MAX_DATAGRAM`], `host` can't be
 // resolved to the socket's family, or the send fails, with the OS's description.
 bind UdpSocket.send_to = fn(&self, data: [u8], host: string, port: int) Result[int]: {
-	if(self._fd < 0): func <- err(Error.new("send on closed UdpSocket"))
-	if(data.len() > MAX_DATAGRAM): func <- err(
+	if(self._fd < 0): func <- !.err(Error.new("send on closed UdpSocket"))
+	if(data.len() > MAX_DATAGRAM): func <- !.err(
 		Error.coded("too_large", "datagram of ${data.len()} bytes exceeds $MAX_DATAGRAM")
 	)
-	let sa = _udp_sockaddr(host, port, self._family, false) ?? func <- err(
+	let sa = _udp_sockaddr(host, port, self._family, false) ?? func <- !.err(
 		Error.coded("invalid_address", "cannot resolve UDP address $host:$port")
 	)
 	let n = _udp_sendto(self._fd, data.data, data.len(), sa)
-	if(n < 0): err(os.error_from_errno(os.last_errno(), "failed to send datagram to $host:$port"))
-	else: value(n)
+	if(n < 0): !.err(os.error_from_errno(os.last_errno(), "failed to send datagram to $host:$port"))
+	else: !.value(n)
 }
 
 // Sends `data` as one datagram to the peer set by [`UdpSocket.connect`].
@@ -358,13 +358,13 @@ bind UdpSocket.send_to = fn(&self, data: [u8], host: string, port: int) Result[i
 // the send fails (a previous datagram may surface as "connection refused" when nothing listens
 // on the peer's port), with the OS's description.
 bind UdpSocket.send = fn(&self, data: [u8]) Result[int]: {
-	if(self._fd < 0): func <- err(Error.new("send on closed UdpSocket"))
-	if(data.len() > MAX_DATAGRAM): func <- err(
+	if(self._fd < 0): func <- !.err(Error.new("send on closed UdpSocket"))
+	if(data.len() > MAX_DATAGRAM): func <- !.err(
 		Error.coded("too_large", "datagram of ${data.len()} bytes exceeds $MAX_DATAGRAM")
 	)
 	let none_addr: [u8] = []
 	let n = _udp_sendto(self._fd, data.data, data.len(), none_addr)
-	if(n < 0): err(os.error_from_errno(os.last_errno(), "failed to send datagram")) else: value(n)
+	if(n < 0): !.err(os.error_from_errno(os.last_errno(), "failed to send datagram")) else: !.value(n)
 }
 
 // Receives one datagram of at most `max_len` bytes (`MAX_DATAGRAM` when `max_len <= 0`; longer
@@ -374,7 +374,7 @@ bind UdpSocket.send = fn(&self, data: [u8]) Result[int]: {
 // [`UdpRecvResult.timeout`] when no datagram arrives in time, [`UdpRecvResult.err`] on a closed
 // socket or a failed read.
 bind UdpSocket.recv_from = fn(&self, max_len: int) UdpRecvResult: {
-	if(self._fd < 0): func <- err(Error.new("recv on closed UdpSocket"))
+	if(self._fd < 0): func <- !.err(Error.new("recv on closed UdpSocket"))
 	let limit = if(max_len <= 0 or max_len > MAX_DATAGRAM): MAX_DATAGRAM else: max_len
 	unsafe {
 		let buf = List[u8].with_capacity(limit)
@@ -384,8 +384,8 @@ bind UdpSocket.recv_from = fn(&self, max_len: int) UdpRecvResult: {
 		if(n < 0): {
 			let code = os.last_errno()
 			free_raw(sa)
-			if(n == -2): func <- timeout(Error.new("no datagram within ${self._timeout_ms} ms"))
-			func <- err(os.error_from_errno(code, "failed to receive datagram"))
+			if(n == -2): func <- !.timeout(Error.new("no datagram within ${self._timeout_ms} ms"))
+			func <- !.err(os.error_from_errno(code, "failed to receive datagram"))
 		}
 		buf.len = n
 		let port = int(ptr_read(ptr_add(sa, 2))) << 8 | int(ptr_read(ptr_add(sa, 3)))
@@ -394,7 +394,7 @@ bind UdpSocket.recv_from = fn(&self, max_len: int) UdpRecvResult: {
 		let text = ip? ?? "?"
 		let from = if(text.contains_byte(u8(58))): "[$text]:$port" else: "$text:$port"
 		let data = if(limit > 4096 and n * 4 < limit): buf.copy() else: own buf
-		value(Datagram[data: own data, from: own from])
+		!.value(Datagram[data: own data, from: own from])
 	}
 }
 

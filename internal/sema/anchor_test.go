@@ -981,7 +981,7 @@ bind main = fn(): {
 bind main = fn(): {
 	let msg = "x"
 	run(cl(): take(own msg))
-}`, "a scoped closure can't give away captured \"msg\""},
+}`, "a closure can't give away captured \"msg\""},
 		{"own_and_mut_mark", `
 bind main = fn(): {
 	let n = 1

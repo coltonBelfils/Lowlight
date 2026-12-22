@@ -49,7 +49,7 @@ func isSimplePostfix(code string) bool {
 		c := code[i]
 		switch {
 		case inStr != 0:
-			if c == '\\' {
+			if c == '\\' && (inStr != '`' || i+1 < len(code) && (code[i+1] == '`' || code[i+1] == '$')) {
 				i++
 			} else if c == inStr {
 				inStr = 0
@@ -133,13 +133,17 @@ func (s *Server) collectDataQuickFixes(filePath, uri, src string, d Diagnostic, 
 				replace(fmt.Sprintf("Use a fallback: `?? %s`", z), full, fullText+" ?? "+z, false)
 			}
 		case fix == "wrap_value":
-			replace("Wrap in `value(...)`", full, "value("+fullText+")", true)
+			replace("Wrap in `!.value(...)`", full, "!.value("+fullText+")", true)
 		case fix == "nonzero":
 			replace("Compare with `!= 0`", full, fullText+" != 0", true)
 		case strings.HasPrefix(fix, "wrap_failure:"):
 			name := strings.TrimPrefix(fix, "wrap_failure:")
-			replace(fmt.Sprintf("Wrap in `%s(...)`", name), full, name+"("+fullText+")", true)
+			replace(fmt.Sprintf("Wrap in `!.%s(...)`", name), full, "!."+name+"("+fullText+")", true)
 		}
+
+	case "result_shorthand":
+		member := diagString(d, "member")
+		replace(fmt.Sprintf("Write `!.%s`", member), d.Range, "!."+member, true)
 
 	case "tuple_index":
 		if !hasFull {

@@ -1,0 +1,165 @@
+package sema
+
+import (
+	"fmt"
+
+	"lowlight/internal/ast"
+	"lowlight/internal/types"
+)
+
+// Storing borrowing values (§7.6).
+//
+// A value tied to an anchor may be stored only where it is destroyed no later than the anchor. The
+// place it is stored in then carries the tether, so moving the container out is caught too.
+
+// storeRoot returns the variable that really holds the place e: a `&` binding (`for(&x in xs)`,
+// `if(&x?)`, `when a(&p)`, `lock(&v in m)`) stands for the variable it points into.
+func (fc *funcChecker) storeRoot(e ast.Expr) *Symbol { return fc.rootSymbolOfExpr(e).origin() }
+
+func (s *Symbol) origin() *Symbol {
+	for s != nil && s.Origin != nil {
+		s = s.Origin
+	}
+	return s
+}
+
+// noteStored records that a value with tether depth ad now lives somewhere under sym.
+func (fc *funcChecker) noteStored(sym *Symbol, ad int, vals ...ast.Expr) {
+	outer := 0
+	for lf := fc.frameAt(ad); lf != nil; lf = fc.frameAt(ad) {
+		outer = 0
+		for _, v := range vals {
+			outer = max(outer, fc.depthBelow(v, lf.paramDepth))
+		}
+		if sym == nil || sym.DeclFuncDepth >= lf.funcDepth {
+			break
+		}
+		ad, outer = outer, 0 // a closure's parameters mean nothing outside it; see escape
+	}
+	for ; sym != nil; sym = sym.Origin {
+		if sym.ScopeDepth == 0 || sym.IsTopLevel || !typeMayHoldArenaRef(sym.Type) {
+			continue
+		}
+		next := max(ad, sym.ArenaDepth)
+		below := 0
+		if fc.frameAt(next) != nil {
+			below = max(outer, sym.OuterDepth, min(ad, sym.ArenaDepth))
+			if below == next {
+				below = max(outer, sym.OuterDepth)
+			}
+		}
+		if next > sym.ArenaDepth || below > sym.OuterDepth {
+			sym.ArenaDepth, sym.OuterDepth = next, below
+			fc.raised = append(fc.raised, sym)
+		}
+	}
+}
+
+// setOrigins makes the innermost block's `&` bindings stand for root.
+func (fc *funcChecker) setOrigins(root *Symbol) {
+	for _, sym := range fc.scopes[len(fc.scopes)-1].vars {
+		if sym.BindKind == BindMutBorrow && sym.Origin == nil && sym != root {
+			sym.Origin = root
+		}
+	}
+}
+
+// storesInOwnMemory reports whether the place e lies inside its variable's own value, rather than
+// behind a `ref[T]`, whose target belongs to some other anchor.
+func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
+	for {
+		switch v := e.(type) {
+		case *ast.UnaryExpr:
+			e = v.Operand
+			continue
+		case *ast.UnsafeExpr:
+			e = v.Expr
+			continue
+		case *ast.MemberExpr:
+			e = fc.a.resolvedMemberBase(v)
+		case *ast.IndexExpr:
+			e = v.Base
+		case *ast.IdentExpr:
+			sym := fc.lookupVar(v.Name)
+			return sym != nil && sym.Origin == nil
+		default:
+			return false
+		}
+		if _, isRef := fc.a.infoFor(e).Type.(*types.Ref); isRef {
+			return false
+		}
+	}
+}
+
+// keepsArgsOutOfElems reports whether a method of recv can store its arguments only in recv itself.
+// A built-in collection's code knows nothing about its elements, so it can't store anything behind
+// them, and most types hold nothing that something could be stored behind.
+func (fc *funcChecker) keepsArgsOutOfElems(recv ast.Expr) bool {
+	ty := fc.a.infoFor(recv).Type
+	if ty == nil {
+		return false
+	}
+	switch types.CollView(ty).(type) {
+	case *types.Vector, *types.Set, *types.Map:
+		return fc.storesInOwnMemory(recv)
+	}
+	return !storesBehind(ty) && fc.storesInOwnMemory(recv)
+}
+
+// storesBehind reports whether a value of type t may lead to memory of another anchor that a borrow
+// can be stored in. Closures don't count: what they keep is checked where they are called.
+func storesBehind(t types.Type) bool {
+	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		switch v := t.(type) {
+		case *types.Interface:
+			return true
+		case *types.Ref:
+			return typeMayHoldArenaRef(v.Elem)
+		case *types.Struct:
+			return v.Borrowing && holdsCellOfBorrowing(v)
+		case *types.Enum:
+			return v.Borrowing && holdsCellOfBorrowing(v)
+		}
+		return false
+	})
+}
+
+// holdsCellOfBorrowing reports whether a borrowing value can be stored behind a read-only t: t
+// contains a `RawCell` whose value may borrow, directly or behind a raw pointer.
+func holdsCellOfBorrowing(t types.Type) bool {
+	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		st, ok := t.(*types.Struct)
+		return ok && st.Lang == "raw_cell" && len(st.TypeArgs) == 1 && typeMayHoldArenaRef(st.TypeArgs[0])
+	})
+}
+
+// returnsBorrowing reports whether t is a closure type whose result may borrow: the function that
+// takes one can store the result after the closure is gone.
+func returnsBorrowing(t types.Type) bool {
+	f, ok := t.(*types.Func)
+	return ok && f.Ret != nil && typeMayHoldArenaRef(f.Ret)
+}
+
+// sharesCellOfBorrowing reports whether t is or holds a handle, such as a channel's `Sender`, to a
+// cell that other handles share: a raw pointer to something that holds a `RawCell` whose value may
+// borrow. Another handle may outlive any block, so no borrow can be stored there.
+func sharesCellOfBorrowing(t types.Type) bool {
+	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		st, ok := types.CollView(t).(*types.Struct)
+		if !ok || st.Lang == "raw_cell" {
+			return false
+		}
+		for _, f := range st.Fields {
+			if p, isPtr := f.Type.(*types.Ptr); isPtr && holdsCellOfBorrowing(p.Elem) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (fc *funcChecker) reportSharedStore(arg ast.Expr, handle types.Type) {
+	fc.a.Rep.ErrorWithHint(arg.GetSpan(),
+		fmt.Sprintf("%s can't carry a value that holds a borrow: another thread or handle may keep the value after the borrow ends", handle.String()),
+		"send owned data (such as a `.copy()`), or capture the borrowed value in a scoped task's closure instead")
+}

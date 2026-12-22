@@ -72,7 +72,7 @@ const SEEK_END: i32 = 2
 // ```lowlight
 // let text = fs.read_file("settings.toml"):
 // 	when not_found(_): ""
-// 	default err(own e): func <- err(e)
+// 	default err(own e): func <- !.err(e)
 // ```
 @must_use
 define FileResult[T] result [
@@ -131,6 +131,7 @@ define RenameResult result [
 // let f = File.open_write("/tmp/hello.txt"): default panic
 // f.write_string("hello"): default panic
 // ```
+@unsafe_guarantee(Sendable, Shareable)
 define File struct [
 	_handle: ptr[u8],
 	_fd: int,
@@ -247,11 +248,11 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 	let mode_z = mode._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "failed to open \"$path\" ${_mode_purpose(mode)}"))
+		func <- !.err(os.error_from_errno(22, "failed to open \"$path\" ${_mode_purpose(mode)}"))
 	}
 	if(mode.len() == 0 or mode.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "invalid mode \"$mode\" for \"$path\""))
+		func <- !.err(os.error_from_errno(22, "invalid mode \"$mode\" for \"$path\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = 0
@@ -303,7 +304,7 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 				if(cfd >= i32(0)): {
 					let _ = unsafe _fs_fcntl(cfd, i32(2), i32(1))
 				}
-				func <- value(
+				func <- !.value(
 					File[
 						_handle: fp,
 						_fd: -1,
@@ -318,7 +319,7 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 			code = os.last_errno()
 		}
 		let e = os.error_from_errno(code, "failed to open \"$path\" ${_mode_purpose(mode)}")
-		if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+		if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 	} else: {
 		let _ = path.len()
 		let _ = mode.len()
@@ -354,7 +355,7 @@ bind File.is_valid = fn(self) bool: {
 // Fails if the stream is already closed, or if the final flush or `fclose` fails (for example,
 // the disk is full), with the OS's description.
 bind File.close = fn(&self) Status: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	let rc = 0
 	let code = 0
 	let flush_ok = true
@@ -377,9 +378,9 @@ bind File.close = fn(&self) Status: {
 	self._is_open = false
 	self._fd = -1
 	self._handle = unsafe null_ptr[u8]()
-	if(not flush_ok): err(os.error_from_errno(flush_code, "failed to flush file"))
-	else if(rc != 0): err(os.error_from_errno(code, "failed to close file"))
-	else: value
+	if(not flush_ok): !.err(os.error_from_errno(flush_code, "failed to flush file"))
+	else if(rc != 0): !.err(os.error_from_errno(code, "failed to close file"))
+	else: !.value
 }
 
 // Flushes buffered output bytes to the underlying file.
@@ -387,15 +388,15 @@ bind File.close = fn(&self) Status: {
 // # Errors
 // Fails if the stream is closed or the write fails, with the OS's description.
 bind File.flush = fn(&self) Status: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		if(not self._flush_write_buf()): err(os.error_from_errno(os.last_errno(), "failed to flush file"))
 		else: value
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		if(unsafe _fs_fflush(self._handle) != i32(0)): err(
+		if(unsafe _fs_fflush(self._handle) != i32(0)): !.err(
 			os.error_from_errno(os.last_errno(), "failed to flush file")
 		)
-		else: value
+		else: !.value
 	} else: err(Error.new("file I/O is unsupported on this target"))
 }
 
@@ -406,7 +407,7 @@ bind File.flush = fn(&self) Status: {
 // Fails if the stream is closed or the seek fails (for example, on a pipe), with the OS's
 // description.
 bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		if(not self._flush_write_buf()): func <- err(
 			os.error_from_errno(os.last_errno(), "failed to flush before seek")
@@ -421,7 +422,7 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 		value(pos)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		if(unsafe _fs_fseek(self._handle, offset, whence) != i32(0)):
-			func <- err(os.error_from_errno(os.last_errno(), "failed to seek"))
+			func <- !.err(os.error_from_errno(os.last_errno(), "failed to seek"))
 		self.tell()
 	} else: {
 		let _ = offset
@@ -435,7 +436,7 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 // # Errors
 // Fails if the stream is closed or the position can't be read, with the OS's description.
 bind File.tell = fn(&self) Result[int]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		if(not self._flush_write_buf()): func <- err(
 			os.error_from_errno(os.last_errno(), "failed to flush before tell")
@@ -450,8 +451,8 @@ bind File.tell = fn(&self) Result[int]: {
 		value(pos)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let pos = unsafe _fs_ftell(self._handle)
-		if(pos < 0): err(os.error_from_errno(os.last_errno(), "failed to read the file position"))
-		else: value(pos)
+		if(pos < 0): !.err(os.error_from_errno(os.last_errno(), "failed to read the file position"))
+		else: !.value(pos)
 	} else: err(Error.new("file I/O is unsupported on this target"))
 }
 
@@ -461,12 +462,12 @@ bind File.tell = fn(&self) Result[int]: {
 // Fails on non-seekable streams (pipes, FIFOs, terminals) or if the cursor cannot be restored.
 bind File.size = fn(&self) Result[int]: {
 	let saved = self.tell():
-		default err(own e): func <- err(e)
+		default err(own e): func <- !.err(e)
 	let total = self.seek(0, SEEK_END):
-		default err(own e): func <- err(e.wrap("failed to find the file size"))
+		default err(own e): func <- !.err(e.wrap("failed to find the file size"))
 	self.seek(saved, SEEK_SET):
-		default err(own e): func <- err(e.wrap("failed to restore the file position"))
-	value(total)
+		default err(own e): func <- !.err(e.wrap("failed to restore the file position"))
+	!.value(total)
 }
 
 bind File._write_raw = fn(&self, buf: ptr[u8], count: int) int: {
@@ -539,12 +540,12 @@ bind File._read_raw = fn(&self, buf: ptr[u8], count: int) int: {
 // # Errors
 // Fails if the stream is closed or not every byte was written, with the OS's description.
 bind File.write_string = fn(&self, s: string) Result[int]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
-	if(s.len() == 0): func <- value(0)
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
+	if(s.len() == 0): func <- !.value(0)
 	let written = unsafe self._write_raw(s.c_str(), s.len())
 	if(written < s.len()):
-		err(os.error_from_errno(os.last_errno(), "short write: wrote $written of ${s.len()} bytes"))
-	else: value(written)
+		!.err(os.error_from_errno(os.last_errno(), "short write: wrote $written of ${s.len()} bytes"))
+	else: !.value(written)
 }
 
 // Writes all bytes of `data` to the stream and returns the byte count written.
@@ -552,16 +553,16 @@ bind File.write_string = fn(&self, s: string) Result[int]: {
 // # Errors
 // Fails if the stream is closed or not every byte was written, with the OS's description.
 bind File.write_bytes = fn(&self, data: [u8]) Result[int]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
-	if(data.len() == 0): func <- value(0)
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
+	if(data.len() == 0): func <- !.value(0)
 	let written = unsafe self._write_raw(data.data, data.len())
-	if(written < data.len()): err(
+	if(written < data.len()): !.err(
 		os.error_from_errno(
 			os.last_errno(),
 			"short write: wrote $written of ${data.len()} bytes",
 		)
 	)
-	else: value(written)
+	else: !.value(written)
 }
 
 // The most bytes one [`File.read_bytes`] call reads (16 MiB).
@@ -574,7 +575,7 @@ const _MAX_READ_CHUNK = 16777216
 // for(true): {
 // 	let chunk = f.read_bytes(4096):
 // 		when eof(_): for <-
-// 		default err(own e): func <- err(e)
+// 		default err(own e): func <- !.err(e)
 // 	consume(chunk)
 // }
 // ```
@@ -583,9 +584,9 @@ const _MAX_READ_CHUNK = 16777216
 // [`ReadResult.eof`] once the whole file has been read; [`ReadResult.err`] if the stream is
 // closed, `max_bytes` isn't positive, or the read fails, with the OS's description.
 bind File.read_bytes = fn(&self, max_bytes: int) ReadResult[[u8]]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	if(max_bytes <= 0):
-		func <- err(Error.new("read_bytes needs a positive byte count, got $max_bytes"))
+		func <- !.err(Error.new("read_bytes needs a positive byte count, got $max_bytes"))
 	// The buffer is allocated up front, so bound it: a huge `max_bytes` taken from input would
 	// otherwise abort the program. A short read is already part of this function's contract.
 	let want = if(max_bytes > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max_bytes
@@ -593,15 +594,15 @@ bind File.read_bytes = fn(&self, max_bytes: int) ReadResult[[u8]]: {
 		let out = List[u8].with_capacity(want)
 		let n = self._read_raw(out.data, want)
 		if(n <= 0): {
-			if(self._has_err): func <- err(os.error_from_errno(os.last_errno(), "read error"))
-			func <- eof(Error.new("end of file"))
+			if(self._has_err): func <- !.err(os.error_from_errno(os.last_errno(), "read error"))
+			func <- !.eof(Error.new("end of file"))
 		}
 		out.len = n
 		if(want > 65536 and n * 4 < want): {
 			let shrunk = out.copy()
-			func <- value(own shrunk)
+			func <- !.value(own shrunk)
 		}
-		value(own out)
+		!.value(own out)
 	}
 }
 
@@ -613,18 +614,18 @@ bind File.read_bytes = fn(&self, max_bytes: int) ReadResult[[u8]]: {
 // # Errors
 // Fails if the stream is closed or the read fails, with the OS's description.
 bind File.read = fn(&self, buf: &[u8], max: int) Result[int]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
-	if(max <= 0): func <- value(0)
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
+	if(max <= 0): func <- !.value(0)
 	let want = if(max > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max
 	unsafe {
 		buf.reserve(buf.len + want)
 		let n = self._read_raw(ptr_add(buf.data, buf.len), want)
 		if(n <= 0): {
-			if(self._has_err): func <- err(os.error_from_errno(os.last_errno(), "read error"))
-			func <- value(0)
+			if(self._has_err): func <- !.err(os.error_from_errno(os.last_errno(), "read error"))
+			func <- !.value(0)
 		}
 		buf.len += n
-		value(n)
+		!.value(n)
 	}
 }
 
@@ -643,7 +644,7 @@ bind File.write = fn(&self, data: [u8]) Result[int]: self.write_bytes(data)
 // # Errors
 // Fails if the stream is closed or a read fails, with the OS's description.
 bind File.read_all_bytes = fn(&self) Result[[u8]]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	unsafe {
 		let out: [u8] = []
 		for(true): {
@@ -654,8 +655,8 @@ bind File.read_all_bytes = fn(&self) Result[[u8]]: {
 			out.len += n
 		}
 		if(self._has_err):
-			err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
-		else: value(own out)
+			!.err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
+		else: !.value(own out)
 	}
 }
 
@@ -666,7 +667,7 @@ bind File.read_all_bytes = fn(&self) Result[[u8]]: {
 // # Errors
 // Fails if the stream is closed or a read fails, with the OS's description.
 bind File.read_to_string = fn(&self) Result[string]: {
-	if(not self.is_valid()): func <- err(Error.new("file is not open"))
+	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	unsafe {
 		let chunk_size = 8192
 		let raw = alloc_raw[u8](chunk_size)
@@ -678,8 +679,8 @@ bind File.read_to_string = fn(&self) Result[string]: {
 		}
 		free_raw(raw)
 		if(self._has_err):
-			err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
-		else: value(own out)
+			!.err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
+		else: !.value(own out)
 	}
 }
 
@@ -694,11 +695,11 @@ bind File.read_to_string = fn(&self) Result[string]: {
 // or read, with the OS's description.
 bind read_file = fn(path: string) FileResult[string]: {
 	let f = File.open_read(path):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
 	let text = f.read_to_string():
-		default err(own e): func <- err(e.wrap("failed to read \"$path\""))
-	value(own text)
+		default err(own e): func <- !.err(e.wrap("failed to read \"$path\""))
+	!.value(own text)
 }
 
 // Deprecated: use [`read_file`].
@@ -716,10 +717,10 @@ bind read_text = fn(path: string) FileResult[string]: read_file(path)
 // reached the disk), with the OS's description.
 bind write_file = fn(path: string, content: string) Status: {
 	let f = File.open_write(path):
-		when not_found(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 	f.write_string(content):
-		default err(own e): func <- err(e.wrap("failed to write to \"$path\""))
+		default err(own e): func <- !.err(e.wrap("failed to write to \"$path\""))
 	f.close().wrap_err("failed to write to \"$path\"")
 }
 
@@ -737,10 +738,10 @@ bind write_text = fn(path: string, content: string) Status: write_file(path, con
 // Fails if the file can't be opened, written, or closed, with the OS's description.
 bind append_file = fn(path: string, content: string) Status: {
 	let f = File.open_append(path):
-		when not_found(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 	f.write_string(content):
-		default err(own e): func <- err(e.wrap("failed to append to \"$path\""))
+		default err(own e): func <- !.err(e.wrap("failed to append to \"$path\""))
 	f.close().wrap_err("failed to append to \"$path\"")
 }
 
@@ -754,11 +755,11 @@ bind append_file = fn(path: string, content: string) Status: {
 // or read, with the OS's description.
 bind read_bytes = fn(path: string) FileResult[[u8]]: {
 	let f = File.open_read(path):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
 	let data = f.read_all_bytes():
-		default err(own e): func <- err(e.wrap("failed to read \"$path\""))
-	value(own data)
+		default err(own e): func <- !.err(e.wrap("failed to read \"$path\""))
+	!.value(own data)
 }
 
 // Writes byte sequence `data` to `path`, creating or overwriting the target file.
@@ -767,10 +768,10 @@ bind read_bytes = fn(path: string) FileResult[[u8]]: {
 // Fails if the file can't be opened, written, or closed, with the OS's description.
 bind write_bytes = fn(path: string, data: [u8]) Status: {
 	let f = File.open_write(path):
-		when not_found(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 	f.write_bytes(data):
-		default err(own e): func <- err(e.wrap("failed to write bytes to \"$path\""))
+		default err(own e): func <- !.err(e.wrap("failed to write bytes to \"$path\""))
 	f.close().wrap_err("failed to write bytes to \"$path\"")
 }
 
@@ -793,11 +794,11 @@ bind exists = fn(path: string) bool: {
 // or isn't seekable, with the OS's description.
 bind file_size = fn(path: string) FileResult[int]: {
 	let f = File.open_read(path):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
 	let n = f.size():
-		default err(own e): func <- err(e.wrap("failed to query size of \"$path\""))
-	value(n)
+		default err(own e): func <- !.err(e.wrap("failed to query size of \"$path\""))
+	!.value(n)
 }
 
 // Deletes the file (or empty directory) at `path`.
@@ -815,7 +816,7 @@ bind remove_file = fn(path: string) RemoveResult: {
 	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "failed to remove \"$path\""))
+		func <- !.err(os.error_from_errno(22, "failed to remove \"$path\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -830,11 +831,11 @@ bind remove_file = fn(path: string) RemoveResult: {
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_remove(path_z.c_str()) == i32(0)): func <- value
+			if(unsafe _fs_remove(path_z.c_str()) == i32(0)): func <- !.value
 			os.last_errno()
 		}
 		let e = os.error_from_errno(code, "failed to remove \"$path\"")
-		if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+		if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 	} else: {
 		let _ = path.len()
 		err(Error.new("remove_file is unsupported on this target"))
@@ -851,7 +852,7 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 	let new_path_z = new_path._nul_terminated()
 	if(old_path.len() == 0 or old_path.contains_byte(u8(0)) or new_path.len() == 0 or new_path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "failed to rename \"$old_path\" to \"$new_path\""))
+		func <- !.err(os.error_from_errno(22, "failed to rename \"$old_path\" to \"$new_path\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -870,13 +871,13 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_rename(old_path_z.c_str(), new_path_z.c_str()) == i32(0)): func <- value
+			if(unsafe _fs_rename(old_path_z.c_str(), new_path_z.c_str()) == i32(0)): func <- !.value
 			os.last_errno()
 		}
 		let e = os.error_from_errno(code, "failed to rename \"$old_path\" to \"$new_path\"")
 
 		// ENOENT also covers a missing destination directory; only a missing source is `not_found`.
-		if(os.errno_name(code) == "ENOENT" and not exists(old_path)): not_found(e) else: err(e)
+		if(os.errno_name(code) == "ENOENT" and not exists(old_path)): !.not_found(e) else: !.err(e)
 	} else: {
 		let _ = old_path.len()
 		let _ = new_path.len()
@@ -937,15 +938,15 @@ bind File._is_same_target = fn(self, dst_path: string) bool: {
 // created or written (including a missing destination directory), with the OS's description.
 bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 	let src = File.open_read(src_path):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
 	if(dst_path.len() == 0 or dst_path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "invalid destination path \"$dst_path\""))
+		func <- !.err(os.error_from_errno(22, "invalid destination path \"$dst_path\""))
 	}
 	if(src._is_same_target(dst_path)): {
 		os.set_last_errno(22)
-		func <- err(
+		func <- !.err(
 			Error.coded(
 				"EINVAL",
 				"cannot copy \"$src_path\" to \"$dst_path\": source and destination are the same file",
@@ -953,8 +954,8 @@ bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 		)
 	}
 	let dst = File.open_write(dst_path):
-		when not_found(own e): func <- err(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.err(e)
+		default err(own e): func <- !.err(e)
 
 	let total_copied = 0
 	unsafe {
@@ -967,17 +968,17 @@ bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 			if(written < n): {
 				let code = os.last_errno()
 				free_raw(raw)
-				func <- err(os.error_from_errno(code, "failed to write to \"$dst_path\""))
+				func <- !.err(os.error_from_errno(code, "failed to write to \"$dst_path\""))
 			}
 			total_copied += written
 		}
 		free_raw(raw)
 		if(src._has_err):
-			func <- err(os.error_from_errno(os.last_errno(), "failed to read \"$src_path\""))
+			func <- !.err(os.error_from_errno(os.last_errno(), "failed to read \"$src_path\""))
 	}
 	dst.close():
-		default err(own e): func <- err(e.wrap("failed to finish \"$dst_path\""))
-	value(total_copied)
+		default err(own e): func <- !.err(e.wrap("failed to finish \"$dst_path\""))
+	!.value(total_copied)
 }
 
 // -----------------------------------------------------------------------------
@@ -1087,10 +1088,10 @@ bind is_symlink = fn(path: string) bool: {
 // failure, with the OS's description.
 bind modified_time_ms = fn(path: string) FileResult[int]: {
 	let info = _stat_path(path, true)
-	if(info.code == 0): func <- value(info.mtime_ms)
+	if(info.code == 0): func <- !.value(info.mtime_ms)
 	os.set_last_errno(info.code)
 	let e = os.error_from_errno(info.code, "failed to read the modification time of \"$path\"")
-	if(os.errno_name(info.code) == "ENOENT"): not_found(e) else: err(e)
+	if(os.errno_name(info.code) == "ENOENT"): !.not_found(e) else: !.err(e)
 }
 
 // The kind of an entry whose dirent type was unknown: lstat it.
@@ -1124,7 +1125,7 @@ bind read_dir = fn(path: string) FileResult[[DirEntry]]: {
 	let what = "failed to read directory \"$path\""
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, what))
+		func <- !.err(os.error_from_errno(22, what))
 	}
 	let entries: [DirEntry] = []
 	let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -1192,10 +1193,10 @@ bind read_dir = fn(path: string) FileResult[[DirEntry]]: {
 	if(code != 0): {
 		os.set_last_errno(code)
 		let e = os.error_from_errno(code, what)
-		func <- if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+		func <- if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 	}
 	entries.sort_by(cl(a: DirEntry, b: DirEntry) int: a.name.cmp(b.name))
-	value(own entries)
+	!.value(own entries)
 }
 
 // One entry found by [`walk_dir`].
@@ -1211,8 +1212,8 @@ define WalkEntry struct [
 
 bind _walk_into = fn(dir: string, rel: string, depth: int, out: &[WalkEntry]) FileResult[int]: {
 	let entries = read_dir(dir):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
 	for(e in entries): {
 		let child_rel = if(rel.len() == 0): e.name.copy() else: "$rel/${e.name}"
 		out.push(WalkEntry[path: child_rel.copy(), kind: e.kind, depth: depth])
@@ -1221,10 +1222,10 @@ bind _walk_into = fn(dir: string, rel: string, depth: int, out: &[WalkEntry]) Fi
 			_walk_into(child_dir, child_rel, depth + 1, &out):
 				// Removed while walking: nothing left to list.
 				when not_found(_): {}
-				default err(own err_v): func <- err(err_v)
+				default err(own err_v): func <- !.err(err_v)
 		}
 	}
-	value(entries.len())
+	!.value(entries.len())
 }
 
 // Lists everything under the directory `root`, depth first: each directory's entries in name
@@ -1246,9 +1247,9 @@ bind _walk_into = fn(dir: string, rel: string, depth: int, out: &[WalkEntry]) Fi
 bind walk_dir = fn(root: string) FileResult[[WalkEntry]]: {
 	let out: [WalkEntry] = []
 	_walk_into(root, "", 1, &out):
-		when not_found(own e): func <- not_found(e)
-		default err(own e): func <- err(e)
-	value(own out)
+		when not_found(own e): func <- !.not_found(e)
+		default err(own e): func <- !.err(e)
+	!.value(own out)
 }
 
 // A newly created temporary file from [`create_temp_file`]: the open file and where it is.
@@ -1283,7 +1284,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 	if(base.len() > 1 and base.ends_with("/")): base = base[0..base.len() - 1]
 	if(prefix.contains_byte(u8(47)) or prefix.contains_byte(u8(0)) or base.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "invalid temporary file prefix \"$prefix\" in \"$base\""))
+		func <- !.err(os.error_from_errno(22, "invalid temporary file prefix \"$prefix\" in \"$base\""))
 	}
 	let what = "failed to create a temporary file in \"$base\""
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -1344,7 +1345,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 				let code = os.last_errno()
 				free_raw(buf)
 				let e = os.error_from_errno(code, what)
-				func <- if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+				func <- if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 			}
 			let path = str_from_cstr(buf)
 			free_raw(buf)
@@ -1356,9 +1357,9 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 				let _ = _fs_close(fd)
 				let _ = _fs_remove(path.c_str())
 				os.set_last_errno(code)
-				func <- err(os.error_from_errno(code, what))
+				func <- !.err(os.error_from_errno(code, what))
 			}
-			value(
+			!.value(
 				TempFile[
 					file: File[
 						_handle: fp,
@@ -1807,7 +1808,7 @@ bind symlink = fn(target: string, link_path: string) Status: {
 	let link_path_z = link_path._nul_terminated()
 	if(target.len() == 0 or target.contains_byte(u8(0)) or link_path.len() == 0 or link_path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "failed to create symlink \"$link_path\" -> \"$target\""))
+		func <- !.err(os.error_from_errno(22, "failed to create symlink \"$link_path\" -> \"$target\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -1826,10 +1827,10 @@ bind symlink = fn(target: string, link_path: string) Status: {
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_symlink(target_z.c_str(), link_path_z.c_str()) == i32(0)): func <- value
+			if(unsafe _fs_symlink(target_z.c_str(), link_path_z.c_str()) == i32(0)): func <- !.value
 			os.last_errno()
 		}
-		err(os.error_from_errno(code, "failed to create symlink \"$link_path\" -> \"$target\""))
+		!.err(os.error_from_errno(code, "failed to create symlink \"$link_path\" -> \"$target\""))
 	} else: {
 		let _ = target.len() + link_path.len()
 		err(Error.new("symlink is unsupported on this target"))
@@ -1844,7 +1845,7 @@ bind read_link = fn(path: string) Result[string]: {
 	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): {
 		os.set_last_errno(22)
-		func <- err(os.error_from_errno(22, "failed to read symlink \"$path\""))
+		func <- !.err(os.error_from_errno(22, "failed to read symlink \"$path\""))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let cap = 4096
@@ -1871,18 +1872,18 @@ bind read_link = fn(path: string) Result[string]: {
 					c
 				} else: os.last_errno()
 				unsafe free_raw(buf)
-				func <- err(os.error_from_errno(code, "failed to read symlink \"$path\""))
+				func <- !.err(os.error_from_errno(code, "failed to read symlink \"$path\""))
 			}
 			if(n < cap or cap >= 65536): {
 				let out = string.with_capacity(n)
 				for(i in 0..n): out.push_byte(unsafe ptr_read(ptr_add(buf, i)))
 				unsafe free_raw(buf)
-				func <- value(own out)
+				func <- !.value(own out)
 			}
 			unsafe free_raw(buf)
 			cap *= 2
 		}
-		err(Error.new("failed to read symlink \"$path\""))
+		!.err(Error.new("failed to read symlink \"$path\""))
 	} else: {
 		let _ = path.len()
 		err(Error.new("read_link is unsupported on this target"))
