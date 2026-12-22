@@ -488,11 +488,11 @@ func (s *Server) completeDotMember(
 		}
 	}
 
-	// Case 2D: Value receiver expression (`pt.`, `v.`, `user?.`, `find(1)?.`, `arena_ref.`)
+	// Case 2D: Value receiver expression (`pt.`, `v.`, `user?.`, `find(1)?.`, `ref.`)
 	baseInfo := lookupExprInfo(prog, targetMem.Base)
 	var recvTy types.Type
 	if baseInfo != nil {
-		recvTy = baseInfo.Type
+		recvTy = baseInfo.OwnType()
 	}
 	if recvTy == nil || recvTy == types.TypeInvalid {
 		return &CompletionList{Items: nil}
@@ -511,15 +511,56 @@ func (s *Server) completeDotMember(
 			}}
 		}
 	}
-	// Unwrap `ref[T]` so arena references expose all fields & methods of `T`
-	isArenaRef := false
-	if refTy, isRef := recvTy.(*types.Ref); isRef {
-		isArenaRef = true
-		recvTy = refTy.Elem
+	// A pointer such as `Ref[T]` has the members of T, after the few methods of its own.
+	pointee := prog.Behind(recvTy)
+	var own []CompletionItem
+	for p := prog.PointerTo(recvTy); p != nil; p = prog.PointerTo(p.Elem) {
+		own = append(own, s.completePointerMethods(prog, mod, p, isOptChain, prefix, replaceRange, autoInsertQuestEdit, inConstDotCtx)...)
 	}
+	items := s.completeValueMembers(prog, mod, pointee, isOptChain, pointee != recvTy, prefix, replaceRange, autoInsertQuestEdit, inConstDotCtx)
+	return &CompletionList{IsIncomplete: false, Items: mergeCompletionItems(own, items)}
+}
 
-	items := s.completeValueMembers(prog, mod, recvTy, isOptChain, isArenaRef, prefix, replaceRange, autoInsertQuestEdit, inConstDotCtx)
-	return &CompletionList{IsIncomplete: false, Items: items}
+// completePointerMethods completes the methods that a pointer type such as `Ref[T]` declares itself.
+// `target` is only for the compiler and the type's own package.
+func (s *Server) completePointerMethods(
+	prog *sema.CheckedProgram,
+	curMod *sema.Module,
+	p *sema.PointerType,
+	isOptChain bool,
+	prefix string,
+	replaceRange Range,
+	extraEdits []TextEdit,
+	inConstDotCtx bool,
+) []CompletionItem {
+	inside := curMod == nil || prog.SamePackageDir(curMod, types.TypePkgDir(p.Type), "")
+	var items []CompletionItem
+	for _, it := range s.completeValueMembers(prog, curMod, p.Type, isOptChain, false, prefix, replaceRange, extraEdits, inConstDotCtx) {
+		if it.Label == "copy" || it.Label == "target" && !inside {
+			continue
+		}
+		it.SortText = "3_" + it.SortText
+		items = append(items, it)
+	}
+	return items
+}
+
+// mergeCompletionItems joins two lists, leaving out what is in first already from the second.
+func mergeCompletionItems(first, second []CompletionItem) []CompletionItem {
+	if len(first) == 0 {
+		return second
+	}
+	have := map[string]bool{}
+	for _, it := range first {
+		have[it.Label] = true
+	}
+	for _, it := range second {
+		if !have[it.Label] {
+			first = append(first, it)
+		}
+	}
+	sortCompletionItems(first)
+	return first
 }
 
 func (s *Server) completeValueMembers(
@@ -527,7 +568,7 @@ func (s *Server) completeValueMembers(
 	curMod *sema.Module,
 	recvTy types.Type,
 	isOptChain bool,
-	isArenaRef bool,
+	viaPointer bool, // recvTy is what a pointer points at, so nothing can be moved out of it
 	prefix string,
 	replaceRange Range,
 	extraEdits []TextEdit,
@@ -682,7 +723,7 @@ func (s *Server) completeValueMembers(
 					if isOptChain && rmode != types.ModeRead {
 						continue
 					}
-					if isArenaRef && rmode == types.ModeOwn {
+					if viaPointer && rmode == types.ModeOwn {
 						continue
 					}
 				}
@@ -735,7 +776,7 @@ func (s *Server) completeValueMembers(
 					if isOptChain && decl.RecvMode != ast.RecvRead {
 						continue
 					}
-					if isArenaRef && decl.RecvMode == ast.RecvOwn {
+					if viaPointer && decl.RecvMode == ast.RecvOwn {
 						continue
 					}
 					seen[mName] = true

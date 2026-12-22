@@ -381,7 +381,7 @@ func (tc *typeCollector) visitValue(t types.Type) {
 		return
 	case *types.Ptr:
 		tc.deferVisit(v.Elem)
-	case *types.Ref:
+	case *types.View:
 		tc.deferVisit(v.Elem)
 	case *types.Enum:
 		if v.IsComptimeOnly {

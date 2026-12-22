@@ -279,7 +279,7 @@ func TypeContainsTestOnly(t types.Type) bool {
 		return TypeContainsTestOnly(v.Key) || TypeContainsTestOnly(v.Value)
 	case *types.Ptr:
 		return TypeContainsTestOnly(v.Elem)
-	case *types.Ref:
+	case *types.View:
 		return TypeContainsTestOnly(v.Elem)
 	case *types.Tuple:
 		for _, el := range v.Elems {
@@ -886,23 +886,14 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 	fc.tetherFuncParams(fi)
 	fc.scopedReturnOK = sigAllowsScopedReturn(fi.Sig, fi.IsMethod && !fi.IsStaticAssoc && !hasPinParam(fi.Sig.Params))
 
-	// A `scoped` result must be able to carry a tether (§7.6): `ref[T]`, a type declared `scoped`, or a
+	// A `scoped` result must be able to carry a tether (§7.6): `Ref[T]`, a type declared `scoped`, or a
 	// type containing one. Anything else (`scoped int`) would lose the tether at the first call.
 	if fi.Sig.ScopedRet && !fi.RetInferred && fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeInvalid &&
 		!fi.Sig.Loan && !typeIsTypeParam(fi.Sig.Ret) && !typeMayHoldArenaRef(fi.Sig.Ret) {
 		a.Rep.ErrorWithHint(
 			fi.DeclSpan,
 			fmt.Sprintf("function %q has a `scoped` result of type %s, which cannot borrow from an anchor", fi.Name, fi.Sig.Ret.String()),
-			"a `scoped` result must be `ref[T]`, `view[T]`, a type declared `scoped` (`define Name scoped struct [...]`), or contain one; otherwise drop `scoped`",
-		)
-	}
-
-	// Tethered results (§7.6): a `ref[T]` may only leave a function as a `scoped` result tied to a `pin` parameter.
-	if types.ContainsArenaRef(fi.Sig.Ret) && !fc.scopedReturnOK {
-		a.Rep.ErrorWithHint(
-			fi.Body.GetSpan(),
-			fmt.Sprintf("function %q cannot return %s containing `ref[T]` unless its result is `scoped` and it takes a `pin` parameter", fi.Name, fi.Sig.Ret.String()),
-			fmt.Sprintf("take the caller's arena and mark the result: `fn(arena: pin &Arena, ...) scoped %s`", fi.Sig.Ret.String()),
+			"a `scoped` result must be `Ref[T]`, `view[T]`, a type declared `scoped` (`define Name scoped struct [...]`), or contain one; otherwise drop `scoped`",
 		)
 	}
 
@@ -928,13 +919,6 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 			fi.Sig.Ret = retTy
 		}
 		if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeInvalid {
-			if types.ContainsArenaRef(fi.Sig.Ret) && !fc.scopedReturnOK {
-				a.Rep.ErrorWithHint(
-					fi.Body.GetSpan(),
-					fmt.Sprintf("function %q cannot return %s containing `ref[T]` unless its result is `scoped` and it takes a `pin` parameter", fi.Name, fi.Sig.Ret.String()),
-					fmt.Sprintf("take the caller's arena and mark the result: `fn(arena: pin &Arena, ...) scoped %s`", fi.Sig.Ret.String()),
-				)
-			}
 			if fi.IsMain {
 				a.validateMainSig(fi, fi.DeclSpan)
 			}
@@ -1008,7 +992,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 			if ad := fc.arenaDepthOfExpr(body); ad > tgt.outerScopeDepth {
 				fc.a.Rep.ErrorWithHint(
 					body.GetSpan(),
-					fmt.Sprintf("value tied to a local anchor (a `ref[T]` or `scoped` result) cannot escape function %q", name),
+					fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
 					"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
 				)
 			}
@@ -1062,7 +1046,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 		if ad := fc.arenaDepthOfExpr(body); ad > tgt.outerScopeDepth {
 			fc.a.Rep.ErrorWithHint(
 				body.GetSpan(),
-				fmt.Sprintf("value tied to a local anchor (a `ref[T]` or `scoped` result) cannot escape function %q", name),
+				fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
 				"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
 			)
 		}
@@ -1350,9 +1334,9 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 	}
 	switch v := types.CollView(t).(type) {
 	case *types.Func:
-		// An `fn` captures nothing; a closure may capture a `ref[T]`.
+		// An `fn` captures nothing; a closure may capture a `Ref[T]`.
 		return v.Closure
-	case *types.Ref, *types.Interface:
+	case *types.View, *types.Interface:
 		return true
 	case *types.Optional:
 		return typeMayHoldArenaRefVisited(v.Elem, seen)
@@ -1687,7 +1671,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		if fc.isArenaPinned(sym) {
 			fc.a.Rep.ErrorWithHint(
 				expr.GetSpan(),
-				fmt.Sprintf("cannot move %q while it is pinned: values from its `pin` methods (such as `ref[T]` from `alloc`) may still be live", sym.Name),
+				fmt.Sprintf("cannot move %q while it is pinned: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", sym.Name),
 				"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before the move",
 			)
 			return
@@ -1750,7 +1734,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				if baseSym != nil && baseSym.BindKind == BindOwned && (id.Name == "self" || hasOwnMarker) {
 					uBase := types.UnwrapDistinct(baseSym.Type)
 					_, isPtr := uBase.(*types.Ptr)
-					_, isRef := uBase.(*types.Ref)
+					_, isRef := uBase.(*types.View)
 					isRef = isRef || fc.a.infoFor(baseExpr).through()
 					if !isPtr && !isRef && !typeHasCustomDrop(baseSym.Type) {
 						if fc.checkPartialMoveFrom(baseSym, inner, expr) {
@@ -1770,7 +1754,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				if baseTy != nil {
 					uBase := types.UnwrapDistinct(baseTy)
 					_, isPtr := uBase.(*types.Ptr)
-					_, isRef := uBase.(*types.Ref)
+					_, isRef := uBase.(*types.View)
 					isRef = isRef || fc.a.infoFor(baseExpr).through()
 					_, isLval, _, _ := fc.analyzePlace(baseExpr)
 					if !isPtr && !isRef && !typeHasCustomDrop(baseTy) && !isLval {
@@ -1816,7 +1800,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 				}
 				uBase := types.UnwrapDistinct(baseTy)
 				_, isPtr := uBase.(*types.Ptr)
-				_, isRef := uBase.(*types.Ref)
+				_, isRef := uBase.(*types.View)
 				isRef = isRef || fc.a.infoFor(baseExpr).through()
 				if !isPtr && !isRef && baseTy != nil && !typeHasCustomDrop(baseTy) {
 					_ = isEnumPayload
@@ -1959,7 +1943,7 @@ func (fc *funcChecker) checkAssignIntoPinned(root *Symbol, place ast.Expr) {
 		return
 	}
 	fc.a.Rep.ErrorWithHint(place.GetSpan(),
-		fmt.Sprintf("cannot assign into %q while %s: values from its `pin` methods (such as `ref[T]` from `alloc`) may still be live", placeName(root, path), fc.pinnedDesc(root, path)),
+		fmt.Sprintf("cannot assign into %q while %s: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", placeName(root, path), fc.pinnedDesc(root, path)),
 		"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before changing it")
 }
 
@@ -2046,7 +2030,7 @@ func (fc *funcChecker) ensureDataMutForMutablePlace(e ast.Expr) {
 		case *ast.IndexExpr:
 			if fc.a.infoFor(v).IndexCall == nil {
 				baseTy := fc.a.infoFor(v.Base).Type
-				if rf, isRef := baseTy.(*types.Ref); isRef {
+				if rf, isRef := baseTy.(*types.View); isRef {
 					baseTy = rf.Elem
 				}
 				if _, isVec := baseTy.(*types.Vector); isVec {
@@ -2171,7 +2155,7 @@ func (fc *funcChecker) throughView(e ast.Expr) string {
 	if opt, ok := t.(*types.Optional); ok {
 		t = opt.Elem
 	}
-	if r, ok := types.UnwrapDistinct(t).(*types.Ref); ok && r.ReadOnly {
+	if r, ok := types.UnwrapDistinct(t).(*types.View); ok {
 		return fmt.Sprintf("a value through the read-only %s", r)
 	}
 	return ""
@@ -2271,7 +2255,7 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 }
 
 // arenaDepthOfExpr returns the scope depth of the anchor a value is tethered to (0 when untethered).
-// Only tether-bearing types (§7.6: `ref[T]`, types declared `scoped`, closures, interfaces, and types
+// Only tether-bearing types (§7.6: `Ref[T]`, types declared `scoped`, closures, interfaces, and types
 // containing them) carry a tether, so reading `v.len()` or `v.first` out of a borrowed value is free.
 func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
 	d := fc.cut(fc.arenaDepthOfExprRaw(e))
@@ -2363,7 +2347,7 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		}
 		calleeExpr := fc.a.resolvedCallee(v)
 		// A `scoped` result is tethered to the call's `pin` anchors (§7.6), and a result that may hold a
-		// `ref[T]` carries the tether depth of its callee (a closure value's captures) and of every
+		// `Ref[T]` carries the tether depth of its callee (a closure value's captures) and of every
 		// argument: the deepest one wins.
 		pins := fc.callPinShape(v, inf)
 		if pins.scopedRet || typeMayHoldArenaRef(inf.Type) {
@@ -2739,7 +2723,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 			fc.verifyAssignable(tailTy, blkExp, b.Tail, b.Tail.GetSpan(), "block expression")
 			tailAd := fc.arenaDepthOfExpr(b.Tail)
 			if tailAd >= blockScopeDepth {
-				fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
+				fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
 			}
 			if tailAd > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = tailAd
@@ -2777,7 +2761,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 		}
 		tailAd := fc.arenaDepthOfExpr(b.Tail)
 		if tailAd >= blockScopeDepth {
-			fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
+			fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
 		}
 		if tailAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = tailAd
@@ -3339,7 +3323,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 	// Special shorthand: `map[key] = value` (Spec §5.7: shorthand for `map.insert(own k, own v)`)!
 	if idx, isIdx := s.Target.(*ast.IndexExpr); isIdx && s.Op == token.Assign && s.FallbackUnwind == nil {
 		baseTy := fc.checkExpr(idx.Base, true)
-		if _, builtin := baseTy.(*types.Ref); !builtin {
+		if _, builtin := baseTy.(*types.View); !builtin {
 			baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
 		}
 		if mapTy, isMap := types.CollView(baseTy).(*types.Map); isMap {
@@ -3374,15 +3358,15 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				entry := &ast.TupleLit{Elems: []ast.Expr{idx.Index, s.Value}, Span: s.Span}
 				if mapArenaDepth > 0 && mapArenaDepth < maxAd && !fc.storesInOwnMemory(idx.Base) {
 					fc.escape(entry, maxAd, mapArenaDepth, mapRoot.origin(), func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map")
+						fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer map")
 					})
 				} else if mapRoot != nil && mapRoot.origin().ScopeDepth < maxAd {
 					fc.escape(entry, maxAd, mapRoot.origin().ScopeDepth, mapRoot.origin(), func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into map %q declared in an outer scope", mapRoot.Name)
+						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into map %q declared in an outer scope", mapRoot.Name)
 					})
 				} else if mapRoot == nil && mapArenaDepth == 0 && fc.unsafeDepth == 0 {
 					fc.escape(entry, maxAd, 0, nil, func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer map target")
+						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer map target")
 					})
 				}
 			}
@@ -3456,13 +3440,13 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
 			} else if targetArenaDepth > 0 && targetArenaDepth < exprArenaDepth && !fc.storesInOwnMemory(s.Target) {
 				fc.escape(valExpr, exprArenaDepth, targetArenaDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
 				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < exprArenaDepth {
 				fc.escape(valExpr, exprArenaDepth, placeRoot.ScopeDepth, placeRoot, func() { fc.reportAnchorEscape(valExpr, s.Span, placeRoot.Name) })
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
 				fc.escape(valExpr, exprArenaDepth, 0, nil, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 				})
 			}
 		}
@@ -3626,7 +3610,7 @@ func (fc *funcChecker) packedMemberInfo(e ast.Expr) (string, types.Type, bool) {
 			if p, ok := uBase.(*types.Ptr); ok {
 				uBase = types.UnwrapDistinct(p.Elem)
 				baseIsPtrOrRef = true
-			} else if r, ok := uBase.(*types.Ref); ok {
+			} else if r, ok := uBase.(*types.View); ok {
 				uBase = types.UnwrapDistinct(r.Elem)
 				baseIsPtrOrRef = true
 			}
@@ -3658,7 +3642,7 @@ func (fc *funcChecker) packedMemberInfo(e ast.Expr) (string, types.Type, bool) {
 			if p, ok := uBase.(*types.Ptr); ok {
 				uBase = types.UnwrapDistinct(p.Elem)
 				baseIsPtrOrRef = true
-			} else if r, ok := uBase.(*types.Ref); ok {
+			} else if r, ok := uBase.(*types.View); ok {
 				uBase = types.UnwrapDistinct(r.Elem)
 				baseIsPtrOrRef = true
 			}
@@ -3821,15 +3805,15 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
 			} else if targetArenaDepth > 0 && targetArenaDepth < elemDepth && !fc.storesInOwnMemory(tgt) {
 				fc.escape(elem, elemDepth, targetArenaDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
 				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < elemDepth {
 				fc.escape(elem, elemDepth, placeRoot.ScopeDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", placeRoot.Name)
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", placeRoot.Name)
 				})
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
 				fc.escape(elem, elemDepth, 0, nil, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 				})
 			}
 		}
@@ -4002,19 +3986,16 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 
 		ad := fc.arenaDepthOfExpr(u.Value)
 		if tgt.kind == cfFunc {
-			if (types.ContainsArenaRef(valTy) || ad > tgt.outerScopeDepth) && !fc.scopedReturnOK && ad <= tgt.outerScopeDepth {
-				fc.a.Rep.Errorf(u.Span, "cannot return `ref[T]` via `func <-` unless the function's result is `scoped` and it takes a `pin` parameter")
-			}
 			if ad > tgt.outerScopeDepth {
 				fc.a.Rep.ErrorWithHint(
 					u.Span,
-					"value tied to a local anchor (a `ref[T]` or `scoped` result) cannot escape the function via `func <-`",
+					"value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape the function via `func <-`",
 					"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
 				)
 			}
 		} else if !isCont || tgt.isCollecting {
 			if ad > tgt.outerScopeDepth {
-				fc.a.Rep.Errorf(u.Span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in via `%s`", u.TargetName())
+				fc.a.Rep.Errorf(u.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in via `%s`", u.TargetName())
 			} else if ad > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = ad
 			}
@@ -4585,17 +4566,17 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 			inf.Type = p.Elem
 			return p.Elem
 		}
-		if fc.unsafeDepth == 0 {
+		pt, ok := sub.(*types.Ptr)
+		if ok && fc.unsafeDepth == 0 {
 			fc.a.Rep.Errorf(u.Span, "raw pointer dereference `*p` requires `unsafe`")
 		}
-		pt, ok := sub.(*types.Ptr)
 		if !ok {
 			if sub != types.TypeInvalid {
-				if _, isRef := sub.(*types.Ref); isRef {
+				if _, isRef := sub.(*types.View); isRef {
 					fc.a.Rep.ErrorWithHint(
 						u.Span,
 						fmt.Sprintf("cannot dereference non-pointer type %s", sub.String()),
-						fmt.Sprintf("`%s[T]` dereferences automatically on `.field` and method calls; `*p` is only for raw `raw.Ptr[T]`", sub.(*types.Ref).Name()),
+						"a `view[T]` is used like the value it points at",
 					)
 				} else {
 					fc.a.Rep.Errorf(u.Span, "cannot dereference non-pointer type %s", sub.String())
@@ -5146,7 +5127,7 @@ func (fc *funcChecker) checkModuleOptChain(base ast.Expr, member string, questDo
 	return false
 }
 
-// checkMemberExpr resolves `Enum.Variant`, `Result[T, E].Empty`, `mod.Symbol`, `struct.field`, `ref[Struct].field`,
+// checkMemberExpr resolves `Enum.Variant`, `Result[T, E].Empty`, `mod.Symbol`, `struct.field`, `Ref[Struct].field`,
 // and optional dot-chaining (`user?.name`, `self.profile?.score`, `acc?.nick.len()`, `find_user(id)?.name`).
 func (fc *funcChecker) tryFoldComptimeProjection(expr, base ast.Expr, resTy types.Type, indexExpr ast.Expr) {
 	if resTy == types.TypeInvalid || fc.probing > 0 || fc.inComptimeOnlyContext() {
@@ -5429,8 +5410,8 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		})
 	}
 
-	// Unwrap `ref[Struct]` transparently for field access (`node_ref.val`)!
-	if refTy, isRef := innerTy.(*types.Ref); isRef {
+	// Unwrap `Ref[Struct]` transparently for field access (`node_ref.val`)!
+	if refTy, isRef := innerTy.(*types.View); isRef {
 		innerTy = refTy.Elem
 		inf.DerefStructPtr = true
 	}
@@ -5571,7 +5552,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 		return types.TypeInvalid
 	}
 
-	// Deref `ref[Vec]` if indexing through arena ref
+	// Deref `Ref[Vec]` if indexing through arena ref
 	baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
 
 	switch v := types.CollView(baseTy).(type) {
@@ -5676,7 +5657,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 // strings, tuples, raw pointers) or the built-in map shorthand, rather than a call to the
 // `Indexable` / `IndexAssignable` / `KeyIndexable` / `KeyIndexAssignable` methods.
 func isBuiltinIndexBase(t types.Type) bool {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		t = r.Elem
 	}
 	switch v := types.CollView(t).(type) {
@@ -5731,7 +5712,7 @@ func (fc *funcChecker) checkIndexAssign(s *ast.AssignStmt, idx *ast.IndexExpr, b
 // hasIndexMethod reports whether `name` can be called on a value of type `t`: a method of an
 // interface (or of a type parameter's interface bounds), or a method of a concrete type.
 func (fc *funcChecker) hasIndexMethod(t types.Type, name string) bool {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		t = r.Elem
 	}
 	switch v := t.(type) {
@@ -6387,8 +6368,8 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 				matchTypeExprForInference(p.TypeArgs[0], pt.Elem, tpNames, out)
 			}
 		}
-		if (p.Name == "ref" || p.Name == "view") && len(p.TypeArgs) == 1 {
-			if rf, ok := concrete.(*types.Ref); ok && rf.Name() == p.Name {
+		if p.Name == "view" && len(p.TypeArgs) == 1 {
+			if rf, ok := concrete.(*types.View); ok {
 				matchTypeExprForInference(p.TypeArgs[0], rf.Elem, tpNames, out)
 			}
 		}
@@ -6602,11 +6583,6 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 	sig.Ret = ret
 	if fl.Extern {
 		fc.a.checkCSignature(sig, fl.Span)
-	}
-	if ret != nil && ret != types.TypeInvalid && types.ContainsArenaRef(ret) && !fc.scopedReturnOK && (!fl.Closure || !prevHasArena) {
-		if fc.a.infoFor(fl.Body).Type != types.TypeNever && fc.ownDepth(fl.Body) == 0 {
-			fc.a.Rep.Errorf(fl.Body.GetSpan(), "lambda cannot return %s containing `ref[T]` unless its result is `scoped` and it takes a `pin` parameter", ret.String())
-		}
 	}
 
 	fc.cfStack = fc.cfStack[:len(fc.cfStack)-1]
@@ -7169,7 +7145,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	thenAd := fc.arenaDepthOfExpr(ie.Then)
 	if wantValue && thenTy != types.TypeVoid && thenTy != types.TypeNever && thenAd > outerDepth {
-		fc.a.Rep.Errorf(ie.Then.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `if` branch scope")
+		fc.a.Rep.Errorf(ie.Then.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `if` branch scope")
 	}
 	if wantValue && thenTy != types.TypeVoid && thenTy != types.TypeNever && thenAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = thenAd
@@ -7256,7 +7232,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	elseAd := fc.arenaDepthOfExpr(ie.Else)
 	if wantValue && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseAd > outerDepth {
-		fc.a.Rep.Errorf(ie.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `else` branch scope")
+		fc.a.Rep.Errorf(ie.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `else` branch scope")
 	}
 	if wantValue && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = elseAd
@@ -7528,7 +7504,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 	if chosenTy != types.TypeNever && chosenTy != types.TypeInvalid {
 		if chosenAd > outerDepth {
-			fc.a.Rep.Errorf(chosenExpr.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime if` branch scope")
+			fc.a.Rep.Errorf(chosenExpr.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime if` branch scope")
 		} else if chosenAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = chosenAd
 		}
@@ -7623,7 +7599,7 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 			// Lowering promotes a copy-on-write (.rodata / view) list before handing out
 			// element pointers, which calls the list's `_data_mut`.
 			iterTy := colTy
-			if rf, isRef := iterTy.(*types.Ref); isRef {
+			if rf, isRef := iterTy.(*types.View); isRef {
 				iterTy = rf.Elem
 			}
 			if _, isVec := iterTy.(*types.Vector); isVec {
@@ -7650,7 +7626,7 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 }
 
 func (fc *funcChecker) resolveIterVars(h loopHeaderInfo, colTy types.Type, id int) (*Symbol, *Symbol) {
-	if r, ok := colTy.(*types.Ref); ok {
+	if r, ok := colTy.(*types.View); ok {
 		colTy = r.Elem
 	}
 	mkSym := func(name string, isOptName bool, ty types.Type, mut bool) *Symbol {
@@ -7957,7 +7933,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		fc.storeValue(fe.Body, consumeTy, false)
 		bodyAd := fc.arenaDepthOfExpr(fe.Body)
 		if bodyAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `for` loop scope")
+			fc.a.Rep.Errorf(fe.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `for` loop scope")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = bodyAd
 		}
@@ -8094,7 +8070,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		fc.popScope()
 		elseMoves := fc.cloneMoves()
 		if elseAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `for ... else` scope")
+			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `for ... else` scope")
 		} else if elseAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = elseAd
 		}
@@ -8631,7 +8607,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 				fc.storeValue(iterBody, expectedItemTy, false)
 				bodyAd := fc.arenaDepthOfExpr(iterBody)
 				if bodyAd > outerDepth {
-					fc.a.Rep.Errorf(iterBody.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime for` loop scope")
+					fc.a.Rep.Errorf(iterBody.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for` loop scope")
 				} else if bodyAd > tgt.maxYieldArenaDepth {
 					tgt.maxYieldArenaDepth = bodyAd
 				}
@@ -8726,7 +8702,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 			if elseTy != types.TypeInvalid && elseTy != types.TypeNever && fc.a.isCollectableType(elseTy) {
 				targetColTy = elseTy
 				if elseAd > outerDepth {
-					fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
+					fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
 				} else if elseAd > tgt.maxYieldArenaDepth {
 					tgt.maxYieldArenaDepth = elseAd
 				}
@@ -8757,7 +8733,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 		fc.verifyAssignable(elseTy, targetColTy, fe.Else, fe.Else.GetSpan(), "`comptime for ... else` fallback")
 		fc.consumeValue(fe.Else, targetColTy, false)
 		if elseAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
+			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
 		} else if elseAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = elseAd
 		}
@@ -8923,7 +8899,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 		fc.storeValue(we.Body, consumeTy, false)
 		bodyAd := fc.arenaDepthOfExpr(we.Body)
 		if bodyAd > outerDepth {
-			fc.a.Rep.Errorf(we.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `while` loop scope")
+			fc.a.Rep.Errorf(we.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while` loop scope")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = bodyAd
 		}
@@ -8969,7 +8945,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 			}
 			elseAd := fc.arenaDepthOfExpr(we.Else)
 			if wantValue && elseAd > outerDepth {
-				fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `while ... else` scope")
+				fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
 			} else if elseAd > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = elseAd
 			}
@@ -9045,7 +9021,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	}
 	elseAd := fc.arenaDepthOfExpr(we.Else)
 	if elseAd > outerDepth {
-		fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `while ... else` scope")
+		fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
 	} else if elseAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = elseAd
 	}
@@ -9160,7 +9136,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 			fc.activeBorrows[r]++
 			scrutLocked = append(scrutLocked, r)
 		}
-		if rf, ok := st.(*types.Ref); ok {
+		if rf, ok := st.(*types.View); ok {
 			st = rf.Elem
 			isRefScrut[i] = true
 		}
@@ -9289,7 +9265,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 					}
 					if pHasOwnRes {
 						if isRefScrut[i] {
-							fc.a.Rep.Errorf(arm.Span, "cannot move `own` resource payload out of %s", fc.a.infoFor(me.Scrutinees[i]).Type)
+							fc.a.Rep.Errorf(arm.Span, "cannot move `own` resource payload out of %s", fc.a.infoFor(me.Scrutinees[i]).OwnType())
 						} else if enumScrut[i] != nil && enumScrut[i].HasCustomDrop {
 							fc.a.Rep.Errorf(arm.Span, "cannot move `own` payload out of enum %s because it implements custom `Drop`", enumScrut[i].String())
 						} else if !isExplicitOwnScrut[i] {
@@ -9407,7 +9383,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 
 		armAd := fc.arenaDepthOfExpr(arm.Body)
 		if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > outerDepth {
-			fc.a.Rep.Errorf(arm.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `match` arm scope")
+			fc.a.Rep.Errorf(arm.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `match` arm scope")
 		} else if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = armAd
 		}
@@ -9617,7 +9593,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	for i, s := range me.Scrutinees {
 		st := fc.checkExpr(s, true)
 		scrutArenaDepths[i] = fc.arenaDepthOfExpr(s)
-		if rf, ok := st.(*types.Ref); ok {
+		if rf, ok := st.(*types.View); ok {
 			if _, isEn := rf.Elem.(*types.Enum); isEn {
 				st = rf.Elem
 			}
@@ -9805,7 +9781,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	}
 	if aty != types.TypeNever && aty != types.TypeInvalid {
 		if armAd > outerDepth {
-			fc.a.Rep.Errorf(chosenArm.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape `comptime match` arm scope")
+			fc.a.Rep.Errorf(chosenArm.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime match` arm scope")
 		} else if armAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = armAd
 		}
@@ -11211,7 +11187,7 @@ func (fc *funcChecker) checkReassignPinned(sym *Symbol, span diag.Span) {
 	}
 	fc.a.Rep.ErrorWithHint(
 		span,
-		fmt.Sprintf("cannot reassign %q while it is pinned: values from its `pin` methods (such as `ref[T]` from `alloc`) may still be live", sym.Name),
+		fmt.Sprintf("cannot reassign %q while it is pinned: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", sym.Name),
 		"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before replacing it",
 	)
 }

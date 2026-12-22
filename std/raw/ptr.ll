@@ -70,8 +70,7 @@ const addr_of[T] = fn(place: T) Ptr[T]: unsafe addr_of(place)
 
 // Returns a reference to the value at `p`. The caller promises that the value stays there for as long
 // as the reference can be used.
-@lang("raw.ref_at")
-bind ref_at[T] = fn(p: Ptr[T]) ref[T]: unsafe ref_at(p)
+bind ref_at[T] = fn(p: Ptr[T]) Ref[T]: Ref[T][_at: p]
 
 // Returns a read-only reference to the value at `p`. The caller promises that the value stays there,
 // unchanged, for as long as the reference can be used.

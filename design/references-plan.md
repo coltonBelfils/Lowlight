@@ -64,31 +64,31 @@ What the design implies but doesn't spell out, most likely to hurt first. Each h
 
 Throwaway code, on branches named `proto/...` that are deleted afterwards. Each ends with an answer in ptm, and the design's fallback applies if the answer is no.
 
-- [ ] **0a, arena in a cell.** Add `benchmarks/lowlight/arena.ll`: a binary tree of depth 20 built with one `alloc` per node, walked ten times, printing a checksum. Move `Arena`'s fields behind a `RawCell`, with `alloc` taking a read-only `self`. Compare `--release` builds, best of ten runs each, alternating. Pass: at most 5% slower.
-- [ ] **0b, by-field rule.** Implement section 7 on today's `ref[T]` as a report-only pass. Run it on std, `examples/` and the test programs, and on the five programs in LOW-715. Pass: the five are reported and nothing else is. Anything else that is reported goes to the author.
-- [ ] **0c, loans that end early.** `scoped User` results on both backends, with the example from section 6 under AddressSanitizer. Pass: it behaves as its comments say, without a leak or a double free.
-- [ ] **0d, the hook.** `Ref[T]` as a std struct with a `target` method. Compare the optimised LLVM code of a tree walk with today's. Pass: the same instructions in the walk's loop.
+- [x] **0a, arena in a cell.** Add `benchmarks/lowlight/arena.ll`: a binary tree of depth 20 built with one `alloc` per node, walked ten times, printing a checksum. Move `Arena`'s fields behind a `RawCell`, with `alloc` taking a read-only `self`. Compare `--release` builds, best of ten runs each, alternating. Pass: at most 5% slower.
+- [x] **0b, by-field rule.** Implement section 7 on today's `ref[T]` as a report-only pass. Run it on std, `examples/` and the test programs, and on the five programs in LOW-715. Pass: the five are reported and nothing else is. Anything else that is reported goes to the author.
+- [x] **0c, loans that end early.** `scoped User` results on both backends, with the example from section 6 under AddressSanitizer. Pass: it behaves as its comments say, without a leak or a double free.
+- [x] **0d, the hook.** `Ref[T]` as a std struct with a `target` method. Compare the optimised LLVM code of a tree walk with today's. Pass: the same instructions in the walk's loop.
 
 ## Task 1: `std/raw`
 
 **Produces:** the names in section 10's table, visible after `import "std/raw"`. `raw.Ptr[T]` is `*types.Ptr`, printed as `raw.Ptr[T]`.
 
-- [ ] **1a.** The loader compiles `std/raw` and `std/core` as one unit. `core` and `raw` files see each other's names unqualified. Everyone else sees the raw names only through the import. Tests: using `raw.alloc` without the import is an error that suggests it; a user type called `Ptr` or `Lock` doesn't clash.
-- [ ] **1b.** `Ptr[T]` methods `add`, `cast[U]`, `addr`, `is_null`, `read`, `write`, and the functions of `ptr.ll`, `memory.ll`, `atomic.ll` and `c.ll`. The compiler's old built-in names go away.
-- [ ] **1c.** `*p = v` and `p[i] = v` both destroy the old value (LOW-746). Test: a type whose `drop` prints, for all three spellings, on both backends. Check every `*p = v` in std, and use `p.write(v)` where the slot is empty.
-- [ ] **1d.** `Cell`, `Buffer`, `Lock`, `Condvar`, `ThreadLocal`, `Parker`, `WaitList` in `std/raw`. Move std, examples and tests over.
-- [ ] **1e.** The nine public functions of section 10 that change. Test: a scan of std's public signatures finds a raw pointer only in `std/raw` and in the hooks `acquire`, `acquire_shared` and `target`.
-- [ ] **1f.** Specification section 10, language server lists, editor grammars.
+- [x] **1a.** The loader compiles `std/raw` and `std/core` as one unit. `core` and `raw` files see each other's names unqualified. Everyone else sees the raw names only through the import. Tests: using `raw.alloc` without the import is an error that suggests it; a user type called `Ptr` or `Lock` doesn't clash.
+- [x] **1b.** `Ptr[T]` methods `add`, `cast[U]`, `addr`, `is_null`, `read`, `write`, and the functions of `ptr.ll`, `memory.ll`, `atomic.ll` and `c.ll`. The compiler's old built-in names go away.
+- [x] **1c.** `*p = v` and `p[i] = v` both destroy the old value (LOW-746). Test: a type whose `drop` prints, for all three spellings, on both backends. Check every `*p = v` in std, and use `p.write(v)` where the slot is empty.
+- [x] **1d.** `Cell`, `Buffer`, `Lock`, `Condvar`, `ThreadLocal`, `Parker`, `WaitList` in `std/raw`. Move std, examples and tests over.
+- [x] **1e.** The nine public functions of section 10 that change. Test: a scan of std's public signatures finds a raw pointer only in `std/raw` and in the hooks `acquire`, `acquire_shared` and `target`.
+- [x] **1f.** Specification section 10, language server lists, editor grammars.
 
 ## Task 2: `Ref[T]` in std
 
 **Consumes:** `raw.Ptr[T]`. **Produces:** `types.PointerElem`, `@unsafe_guarantee(Pointer)`, `Ref[T]`, `raw.ref_at(p) Ref[T]`.
 
-- [ ] **2a.** The hook, with section 3.1's table: one accepted test per row, one rejected test per error, for `Ref` and for a user-written pointer type with an extra method. A call to `target` from another package is an error.
-- [ ] **2b.** `ref[T]` becomes `Ref[T]` in std, examples and tests. References are hashable. `types.Ref` can no longer be written in source.
-- [ ] **2c.** Passing references through functions without a word (section 5, last row): `leaf` and `Node.up` compile, `up` doesn't lock the node, and returning a borrow of `self` without `scoped` is an error. `types.ContainsArenaRef` goes away.
-- [ ] **2d.** LOW-749: list, map, `Cell` and `Mutex` of values that hold a `Ref` can be changed in place, and a reference still can't escape through any of them.
-- [ ] **2e.** Specification section 7.6, language server, editor grammars.
+- [x] **2a.** The hook, with section 3.1's table: one accepted test per row, one rejected test per error, for `Ref` and for a user-written pointer type with an extra method. A call to `target` from another package is an error.
+- [x] **2b.** `ref[T]` becomes `Ref[T]` in std, examples and tests. References are hashable. `types.Ref` can no longer be written in source.
+- [x] **2c.** Passing references through functions without a word (section 5, last row): `leaf` and `Node.up` compile, `up` doesn't lock the node, and returning a borrow of `self` without `scoped` is an error. `types.ContainsArenaRef` goes away.
+- [x] **2d.** LOW-749: list, map, `Cell` and `Mutex` of values that hold a `Ref` can be changed in place, and a reference still can't escape through any of them.
+- [x] **2e.** Specification section 7.6, language server, editor grammars.
 
 ## Task 3: the by-field rule
 

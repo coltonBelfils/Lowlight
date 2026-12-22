@@ -802,7 +802,7 @@ func (s *Server) hoverInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *se
 				return s.formatSymbolHover(prog, mod, inf.Sym)
 			}
 			if baseInf := exprInfoFromBM(prog, bm, v.Base); baseInf != nil && baseInf.Type != nil {
-				recv := unwrapOptAndRef(baseInf.Type)
+				recv := prog.Behind(baseInf.Type)
 				if st, isSt := recv.(*types.Struct); isSt {
 					if sf, _ := st.FieldByName(v.Member); sf != nil {
 						return s.formatStructFieldHover(prog, mod, st, sf, inf.Type)
@@ -1197,7 +1197,7 @@ func (s *Server) formatCallHover(prog *sema.CheckedProgram, mod *sema.Module, bm
 			var sp diag.Span
 			if mem, ok := call.Callee.(*ast.MemberExpr); ok {
 				if bInf := exprInfoFromBM(prog, bm, mem.Base); bInf != nil && bInf.Type != nil {
-					if ifc, ok2 := unwrapOptAndRef(bInf.Type).(*types.Interface); ok2 {
+					if ifc, ok2 := prog.Behind(bInf.Type).(*types.Interface); ok2 {
 						sp = s.typeSpan(prog, ifc)
 					}
 				}
@@ -1226,7 +1226,7 @@ func (s *Server) formatCallHover(prog *sema.CheckedProgram, mod *sema.Module, bm
 	case sema.CallBuiltinMethod:
 		if mem, ok := call.Callee.(*ast.MemberExpr); ok {
 			if bInf := exprInfoFromBM(prog, bm, mem.Base); bInf != nil && bInf.Type != nil {
-				recvTy := unwrapOptAndRef(bInf.Type)
+				recvTy := prog.Behind(bInf.Type)
 				for _, mDoc := range BuiltinMethodsForType(recvTy, inf.IsOptChain) {
 					if mDoc.Name == mem.Member {
 						return fmt.Sprintf("```lowlight\n%s.%s%s\n```\n%s", recvTy.String(), mDoc.Name, mDoc.Signature, mDoc.Summary)
@@ -2235,7 +2235,7 @@ func definitionSpanInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.
 				return findEnumVariantSpan(prog, inf.EnumType, inf.EnumVariant.Name)
 			}
 			if baseInf := exprInfoFromBM(prog, bm, v.Base); baseInf != nil && baseInf.Type != nil {
-				recv := unwrapOptAndRef(baseInf.Type)
+				recv := prog.Behind(baseInf.Type)
 				if st, isSt := recv.(*types.Struct); isSt {
 					if decl := prog.StructDecls[st]; decl != nil {
 						for _, df := range decl.Fields {
@@ -2763,7 +2763,7 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 			if mem := findSentinelMemberExpr(sMod.File); mem != nil {
 				if bInf := lookupExprInfo(sProg, mem.Base); bInf != nil && bInf.Type != nil {
 					_, isOpt := bInf.Type.(*types.Optional)
-					recvTy := unwrapOptAndRef(bInf.Type)
+					recvTy := prog.Behind(bInf.Type)
 					if mset, ok := sProg.MethodTable[sema.TypeMethodKey(recvTy)]; ok {
 						if fi := mset[calleeName]; fi != nil && !fi.IsStaticAssoc {
 							return s.makeSigHelpFromFuncInst(sProg, sMod, fi, true, activeParam)
@@ -3083,20 +3083,6 @@ func exprInfoFromBM(prog *sema.CheckedProgram, bm *sema.BodyMaps, e ast.Expr) *s
 		}
 	}
 	return lookupExprInfo(prog, e)
-}
-
-func unwrapOptAndRef(t types.Type) types.Type {
-	for t != nil {
-		switch v := t.(type) {
-		case *types.Optional:
-			t = v.Elem
-		case *types.Ref:
-			t = v.Elem
-		default:
-			return t
-		}
-	}
-	return nil
 }
 
 func lookupTopSym(mod *sema.Module, name string) *sema.Symbol {

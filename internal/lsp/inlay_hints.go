@@ -288,7 +288,7 @@ func (s *Server) computeInlayHints(filePath string, src string, visRange Range) 
 				case sema.CallBuiltinMethod:
 					if mem, isMem := call.Callee.(*ast.MemberExpr); isMem {
 						if bInf := exprInfoFromBM(prog, bm, mem.Base); bInf != nil && bInf.Type != nil {
-							recvTy := unwrapOptAndRef(bInf.Type)
+							recvTy := prog.Behind(bInf.Type)
 							for _, mDoc := range BuiltinMethodsForType(recvTy, inf.IsOptChain) {
 								if mDoc.Name == mem.Member {
 									for _, p := range mDoc.Params {

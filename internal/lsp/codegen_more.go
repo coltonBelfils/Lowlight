@@ -115,7 +115,7 @@ func (s *Server) expandCaseActions(uri, src, ind string, prog *sema.CheckedProgr
 			if m, isMem := e.(*ast.MemberExpr); isMem && isPlaceholderIdent(m.Base) {
 				continue
 			}
-			if t, ok := unwrapOptAndRef(inf.Type).(*types.Enum); ok && len(t.Variants) > 0 {
+			if t, ok := prog.Behind(inf.Type).(*types.Enum); ok && len(t.Variants) > 0 {
 				en = t
 			}
 		}

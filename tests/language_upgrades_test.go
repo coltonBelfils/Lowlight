@@ -37,21 +37,21 @@ bind Outcome[T, E].is_ok = fn(self) bool: {
 }
 
 define ExprAdd struct [
-    left: ref[Expr],
-    right: ref[Expr],
+    left: Ref[Expr],
+    right: Ref[Expr],
 ]
 
-// Recursive AST enum using ref[Expr] (Arena) and [Expr] (Vector)
+// Recursive AST enum using Ref[Expr] (Arena) and [Expr] (Vector)
 define Expr enum [
     Null,
     Num: int,
-    Neg: ref[Expr],
+    Neg: Ref[Expr],
     Add: ExprAdd,
     Seq: [Expr],
 ]
 
-// Match directly on ref[Expr] scrutinee!
-bind eval = fn(e: ref[Expr]) int: {
+// Match directly on Ref[Expr] scrutinee!
+bind eval = fn(e: Ref[Expr]) int: {
     match (e):
         when Expr.Null: 0
         when Expr.Num(n): n
@@ -69,8 +69,8 @@ bind eval = fn(e: ref[Expr]) int: {
         }
 }
 
-// Mutate payload in place directly through ref[Expr] using & binding!
-bind scale_leaf = fn(e: ref[Expr], factor: int) void: {
+// Mutate payload in place directly through Ref[Expr] using & binding!
+bind scale_leaf = fn(e: Ref[Expr], factor: int) void: {
     match (e):
         when Expr.Num(&n): {
             n = n * factor
@@ -332,7 +332,7 @@ bind main = fn(): {}
 			name: "own_move_from_arena_ref_enum_rejected",
 			src: `
 define BoxedStr enum [Empty, Val: string]
-bind inspect = fn(b: ref[BoxedStr]) string: {
+bind inspect = fn(b: Ref[BoxedStr]) string: {
     match (b):
         when BoxedStr.Empty: ""
         default BoxedStr.Val(own text): text
@@ -379,10 +379,10 @@ func TestArenaScopedPinningPositive(t *testing.T) {
 define Node struct [
     id: int,
     name: string,
-    edges: [ref[Node]],
+    edges: [Ref[Node]],
 ]
 
-bind alloc_helper = fn(a: pin &Arena, id: int, name: string) scoped ref[Node]: {
+bind alloc_helper = fn(a: pin &Arena, id: int, name: string) scoped Ref[Node]: {
     a.alloc(Node[id: id, name: name.copy(), edges: []])
 }
 
@@ -488,7 +488,7 @@ bind main = fn(): {
 define Node struct [val: int]
 bind main = fn(): {
     let arena = Arena.new()
-    let keep: [ref[Node]] = []
+    let keep: [Ref[Node]] = []
     {
         let r = arena.alloc(Node[val: 99])
         keep.push(r)
@@ -555,7 +555,7 @@ bind main = fn(): {
 			name: "return_local_arena_ref_even_when_unrelated_arena_param_exists",
 			src: `
 define Node struct [val: int]
-bind sneaky = fn(caller_arena: pin &Arena) scoped ref[Node]: {
+bind sneaky = fn(caller_arena: pin &Arena) scoped Ref[Node]: {
     let local_arena = Arena.new()
     local_arena.alloc(Node[val: 42])
 }
@@ -596,7 +596,7 @@ bind main = fn(): {
 		{
 			name: "mutating_method_on_outer_ref_field_inner_arena_escape",
 			src: `
-define Node struct [val: int, edges: [ref[Node]]]
+define Node struct [val: int, edges: [Ref[Node]]]
 bind main = fn(): {
     let a1 = Arena.new()
     let root = a1.alloc(Node[val: 1, edges: []])
@@ -612,8 +612,8 @@ bind main = fn(): {
 		{
 			name: "helper_call_mixing_outer_and_inner_arena_refs",
 			src: `
-define Node struct [val: int, edges: [ref[Node]]]
-bind connect = fn(parent: ref[Node], child: ref[Node]): {
+define Node struct [val: int, edges: [Ref[Node]]]
+bind connect = fn(parent: Ref[Node], child: Ref[Node]): {
     parent.edges.push(child)
 }
 bind main = fn(): {
@@ -684,7 +684,7 @@ bind find_account = fn(id: int) ?Account: {
 // Contextual next as field name, variable name, optional next?, and method .next()!
 define LinkNode struct [
     val: int,
-    next?: ?ref[LinkNode],
+    next?: ?Ref[LinkNode],
 ]
 
 define Counter struct [

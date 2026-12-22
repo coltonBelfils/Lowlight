@@ -3,10 +3,10 @@
 // Order: 53
 
 // An Arena owns many values and frees them together. `alloc`
-// returns a `ref[T]`, a plain reference that may form cycles.
+// returns a `Ref[T]`, a plain reference that may form cycles.
 define Node struct [
 	name: string,
-	next: [ref[Node]],
+	next: [Ref[Node]],
 ]
 
 bind main = fn(): {
@@ -25,5 +25,5 @@ bind main = fn(): {
 		cur = cur.next[0]
 	}
 	println()
-	// The compiler guarantees no `ref` outlives its arena.
+	// The compiler guarantees no `Ref` outlives its arena.
 }

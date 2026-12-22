@@ -422,9 +422,28 @@ def frame_summary(value):
     return "%s:%d" % (error or text, unsigned(value, "_line"))
 
 
+# `Ref[T]`: a struct with the address of a T, shown as that T.
+
+
+def ref_target(value):
+    """What a Ref refers to, or None if value isn't one."""
+    value = raw(value)
+    if not (value.GetTypeName() or "").startswith("Ref[") or value.GetNumChildren() != 1:
+        return None
+    pointer = value.GetChildMemberWithName("_at")
+    return pointer.Dereference() if pointer.IsValid() and pointer.GetValueAsUnsigned(0) else None
+
+
 @summary
 def ref_summary(value):
-    return describe(raw(value).Dereference())
+    target = ref_target(value)
+    return "" if target is None else describe(target)
+
+
+class RefChildren(ForwardChildren):
+    def target(self):
+        target = ref_target(self.value)
+        return raw(self.value) if target is None else shown(target)
 
 
 # Structs and tuples that may have been moved: an alias of a struct with the same name.
@@ -878,6 +897,11 @@ class Evaluator:
             if value.kind == "float":
                 return Val("float", -value.data)
             return arithmetic("-", Val("int", 0, value.bits, value.signed), value)
+        if self.accept("*"):
+            value = self.prefix()
+            if value.kind != "none" and followed(value) is value:
+                raise EvalError("`*` needs a reference, not %s" % kind_name(value))
+            return followed(value)
         if self.accept("not"):
             value = self.prefix()
             if value.kind != "bool":
@@ -1040,6 +1064,10 @@ def values_equal(a, b):
         return a.data == b.data
     if a.kind == "none" or b.kind == "none":
         return a.kind == b.kind
+    if a.kind == b.kind == "value" and a.type_name == b.type_name:
+        targets = ref_target(a.data), ref_target(b.data)
+        if None not in targets:  # references are equal if they refer to the same value
+            return targets[0].GetLoadAddress() == targets[1].GetLoadAddress()
     if a.kind == "int" and b.kind == "int":
         integer_type(a, b)
     elif a.kind != b.kind or a.kind == "value":
@@ -1110,7 +1138,18 @@ def is_table(value):
     return re.match(r"^(#|Map|Set)\[", value.type_name) is not None
 
 
+def followed(value):
+    """The value that a reference refers to; any other value as it is."""
+    while value.kind == "value":
+        target = ref_target(value.data)
+        if target is None:
+            break
+        value = from_lldb(target, value.type_name, value.path)
+    return value
+
+
 def field(value, name, frame):
+    value = followed(value)
     if value.kind == "none":
         return value  # `a?.b` on none
     if value.kind != "value":
@@ -1142,6 +1181,7 @@ def sequence_length(value):
 
 
 def index(value, key, frame):
+    value = followed(value)
     if value.kind == "string":
         raise unsupported("indexing strings")
     if value.kind != "value":
@@ -1175,6 +1215,7 @@ def index(value, key, frame):
 
 
 def method(value, name):
+    value = followed(value)
     if name not in ("len", "is_empty"):
         raise unsupported("calling .%s()" % name)
     if value.kind == "string":
@@ -1439,7 +1480,7 @@ def __lldb_init_module(debugger, _dict):
     formatter("-x '^MutView\\['", "sequence_summary", "SequenceChildren", "-e")
     formatter("-x '^(#|Map|Set)\\['", "table_summary", "TableChildren", "-e")
     formatter("-x '^\\?'", "optional_summary", "OptionalChildren")
-    formatter("-x '^ref\\['", "ref_summary")
+    formatter("-x '^Ref\\['", "ref_summary", "RefChildren")
     formatter("-x '^(scoped )?(cl|fn|extern fn)\\('", "closure_summary")
     formatter("Error", "error_summary", None, "-e")
     formatter("ErrorFrame", "frame_summary")

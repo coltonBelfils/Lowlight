@@ -7,7 +7,7 @@ Official **Lowlight v1.0** language extension powered by the native Go `lowlight
 - **Real-Time Diagnostics** (as you type, no save required):
   - Lexer & parser syntax errors (including multiline trailing-comma checks and string interpolation)
   - Full type checking, generics monomorphization, and interface structural/method satisfaction
-  - **Model 2A Ownership & Borrow Safety**: use-after-move, `&` mutable borrow exclusivity, `bind` deep immutability, and `Arena` `ref[T]` lexical escape detection
+  - **Model 2A Ownership & Borrow Safety**: use-after-move, `&` mutable borrow exclusivity, `bind` deep immutability, and `Arena` `Ref[T]` lexical escape detection
   - **Visual Optional Safety**: `?T` / `name?` identifier rules, `if(x?)` flow narrowing, and `?.` optional chaining
 - **Context-Aware Autocomplete & Rendered Docs**:
   - `.` and `?.` member fields, methods (UFCS & generic templates), enum variants (`Color.red`), imported module exports (`math.lerp`), `Arena.alloc` / `reset`, and built-in slice/map/string methods (with automatic `?` insertion on optional chains!)

@@ -63,7 +63,7 @@ bind scalars = fn(): {
 	println("${name}${escaped}${long}${blank}${ch}${quote}${small}${neg}") // scalars
 }
 
-bind lists = fn(part: [int], r: ref[Dog], grown: &[int]): {
+bind lists = fn(part: [int], r: Ref[Dog], grown: &[int]): {
 	let dogs = [Dog[age: 1, label: "a"], Dog[age: 2, label: "b"]]
 	let nested = [[1], [2, 3]]
 	let fixed: [2: string] = ["p", "q"]
@@ -173,7 +173,7 @@ func TestDebuggerFormatters(t *testing.T) {
   [1] = 2
   [2] = 3
 }
-(ref[Dog]) r = [age: 8, label: "kept"]
+(Ref[Dog]) r = [age: 8, label: "kept"]
 ([int]) grown = len 3 {
   [0] = 1
   [1] = 2

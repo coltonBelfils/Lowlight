@@ -616,7 +616,7 @@ bind main = fn(): {
 	}
 }
 
-// Regression tests for the concurrency review (LOW-327): tethering must follow non-`ref[T]` scoped values.
+// Regression tests for the concurrency review (LOW-327): tethering must follow non-`Ref[T]` scoped values.
 const reviewPrelude = userAnchorPrelude + `
 define View scoped struct [
 	first: int,

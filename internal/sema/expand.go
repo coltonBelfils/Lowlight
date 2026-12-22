@@ -1111,7 +1111,7 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 				if rinf := bm.ExprInfos[inf.MethodRecv]; rinf != nil {
 					recvTy = rinf.Type
 				}
-				if rf, isRef := recvTy.(*types.Ref); isRef {
+				if rf, isRef := recvTy.(*types.View); isRef {
 					recvTy = rf.Elem
 				}
 				if _, isArr := recvTy.(*types.StackArray); isArr && !inf.IsOptChain {
@@ -1836,12 +1836,12 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			return nil
 		}
 		return &ast.NamedType{Module: ex.rawAlias(), Name: "Ptr", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
-	case *types.Ref:
+	case *types.View:
 		elem := ex.typeToASTTypeExpr(v.Elem)
 		if elem == nil {
 			return nil
 		}
-		return &ast.NamedType{Name: v.Name(), TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
+		return &ast.NamedType{Name: "view", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
 	case *types.ConstValue:
 		ce := constValueToASTExpr(v)
 		if ce == nil {

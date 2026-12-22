@@ -320,7 +320,6 @@ var BuiltinTypes = []BuiltinTypeDoc{
 	{Name: "bool", Kind: KindStruct, Detail: "boolean (`true` or `false`)", Summary: "Boolean value (`true` or `false`). Plain value type."},
 	{Name: "char", Kind: KindStruct, Detail: "Unicode scalar value (32-bit rune)", Summary: "32-bit Unicode scalar value (`'a'`, `'\\n'`, `'\\u{1F680}'`). Plain value type."},
 	{Name: "string", Kind: KindStruct, Detail: "UTF-8 string (Resource / zero-copy view)", Summary: "Owned heap UTF-8 string (or zero-allocation borrowed view when passed read-only). Automatically freed at scope exit."},
-	{Name: "ref", Kind: KindStruct, Detail: "ref[T] — safe arena reference", Snippet: "ref[${1:Node}]", Summary: "Non-null, plain-copyable reference `ref[T]` allocated inside an `Arena`. Statically verified never to outlive its `Arena`."},
 	{Name: "view", Kind: KindStruct, Detail: "view[T] — read-only reference", Snippet: "view[${1:T}]", Summary: "Non-null, plain-copyable, read-only reference `view[T]`: allows field reads and `self` methods, and never destroys the value. Sendable and Shareable when `T` is Shareable."},
 	{Name: "Printable", Kind: KindInterface, Detail: "interface `[to_string: fn(self) string]`", Summary: "Interpolation and `println`. Primitives, strings, tuples, and collections of `Printable` implement it; structs and enums do with a `to_string` method or `@derive(Printable)`."},
 	{Name: "Copyable", Kind: KindInterface, Detail: "generic bound `[copy: fn(self) Self]`", Summary: "`.copy()`. Plain types, strings, and tuples and collections of `Copyable` implement it; a non-plain struct or enum does with a `copy` method or `@derive(Copyable)`."},
@@ -736,7 +735,7 @@ func BuiltinMethodsForType(recvTy types.Type, isOptChain bool) []BuiltinMethodDo
 		if _, isSt := recvTy.(*types.Struct); !isSt {
 			if _, isFn := recvTy.(*types.Func); !isFn {
 				if _, isPtr := recvTy.(*types.Ptr); !isPtr {
-					if _, isRef := recvTy.(*types.Ref); !isRef {
+					if _, isRef := recvTy.(*types.View); !isRef {
 						add(BuiltinMethodDoc{
 							Name:       "to_string",
 							RecvMode:   "self",

@@ -133,7 +133,7 @@ func (s *Server) computeTypeDefinition(filePath, src string, pos Position) *Loca
 	if ty == nil {
 		return nil
 	}
-	baseTy := unwrapTypeForTypeDef(ty)
+	baseTy := unwrapTypeForTypeDef(prog, ty)
 	if baseTy == nil {
 		return nil
 	}
@@ -161,13 +161,10 @@ func (s *Server) computeDeclaration(filePath, src string, pos Position) *Locatio
 	return s.computeDefinition(filePath, src, pos)
 }
 
-func unwrapTypeForTypeDef(t types.Type) types.Type {
+func unwrapTypeForTypeDef(prog *sema.CheckedProgram, t types.Type) types.Type {
 	for t != nil {
+		t = prog.Behind(t)
 		switch v := t.(type) {
-		case *types.Optional:
-			t = v.Elem
-		case *types.Ref:
-			t = v.Elem
 		case *types.Ptr:
 			t = v.Elem
 		case *types.Vector:
@@ -958,7 +955,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				if inf.CallKind == sema.CallInterfaceMethod && inf.InterfaceMeth != nil {
 					if mem, ok := v.Callee.(*ast.MemberExpr); ok {
 						if bInf := exprInfoFromBM(prog, bm, mem.Base); bInf != nil && bInf.Type != nil {
-							if ifc, ok2 := unwrapOptAndRef(bInf.Type).(*types.Interface); ok2 {
+							if ifc, ok2 := prog.Behind(bInf.Type).(*types.Interface); ok2 {
 								tKey, tName := typeKeyForNominal(ifc)
 								return &refTarget{
 									kind:          refInterfaceMethod,
@@ -1029,7 +1026,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 					return resolveFromSym(inf.Sym, bodySpan, bm)
 				}
 				if bInf := exprInfoFromBM(prog, bm, v.Base); bInf != nil && bInf.Type != nil {
-					recv := unwrapOptAndRef(bInf.Type)
+					recv := prog.Behind(bInf.Type)
 					if st, ok := recv.(*types.Struct); ok {
 						tKey, tName := typeKeyForNominal(st)
 						return &refTarget{
@@ -1956,7 +1953,7 @@ func collectOccsInModule(
 				if tgt.kind == refInterfaceMethod && inf.CallKind == sema.CallInterfaceMethod && inf.InterfaceMeth != nil && inf.InterfaceMeth.Name == tgt.name {
 					if mem, ok := v.Callee.(*ast.MemberExpr); ok {
 						if bInf := exprInfoFromBM(prog, bm, mem.Base); bInf != nil && bInf.Type != nil {
-							if typeKeyMatch(unwrapOptAndRef(bInf.Type), tgt.ownerTypeKey, tgt.ownerTypeName) {
+							if typeKeyMatch(prog.Behind(bInf.Type), tgt.ownerTypeKey, tgt.ownerTypeName) {
 								scanExpr(bm, mem.Base)
 								if tk, okTk := findLastTokenNamed(toks, mem.Span, mem.Member); okTk {
 									addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset})
@@ -2012,7 +2009,7 @@ func collectOccsInModule(
 				}
 				if tgt.kind == refField && v.Member == tgt.name {
 					if bInf := exprInfoFromBM(prog, bm, v.Base); bInf != nil && bInf.Type != nil {
-						if typeKeyMatch(unwrapOptAndRef(bInf.Type), tgt.ownerTypeKey, tgt.ownerTypeName) {
+						if typeKeyMatch(prog.Behind(bInf.Type), tgt.ownerTypeKey, tgt.ownerTypeName) {
 							if tk, okTk := findLastTokenNamed(toks, v.Span, v.Member); okTk {
 								addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset})
 							}

@@ -13,12 +13,11 @@ bind Point.eq = fn(self, other: Point) bool: self.x == other.x and self.y == oth
 bind Point.is_origin = fn(self) bool: self.x == 0 and self.y == 0
 
 bind check_all = fn(
-	ri: ref[int],
-	rs: ref[string],
-	rc: ref[char],
-	rb: ref[bool],
-	rp: ref[Point],
-	ro: ref[?int],
+	ri: Ref[int],
+	rs: Ref[string],
+	rc: Ref[char],
+	rb: Ref[bool],
+	rp: Ref[Point],
 ) int: {
 	let a = match(ri):
 		when 0: 10
@@ -45,15 +44,10 @@ bind check_all = fn(
 		when is_origin(): 20
 		default: 30
 
-	let f = match(ro):
-		when none: 0
-		when 7: 7
-		default: 99
-
-	a + b + c + d + e + f
+	a + b + c + d + e
 }
 `)
 	if rep.HasErrors() {
-		t.Fatalf("unexpected sema errors matching ref[T] subjects:\n%s", rep.Format())
+		t.Fatalf("unexpected sema errors matching Ref[T] subjects:\n%s", rep.Format())
 	}
 }

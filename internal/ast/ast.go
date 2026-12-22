@@ -307,7 +307,7 @@ type TypeExpr interface {
 	GetSpan() diag.Span
 }
 
-// NamedType: `int`, `Point`, `mod.Point`, `Pair[int, string]`, `raw.Ptr[u8]`, `ref[Node]`, `Self`
+// NamedType: `int`, `Point`, `mod.Point`, `Pair[int, string]`, `raw.Ptr[u8]`, `Ref[Node]`, `Self`
 type NamedType struct {
 	Module   string // optional module qualifier
 	Name     string

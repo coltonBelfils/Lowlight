@@ -176,7 +176,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 						rawBaseType = bInf.Type
 						uBase := types.UnwrapDistinct(bInf.Type)
 						_, isPtr := uBase.(*types.Ptr)
-						_, isRef := uBase.(*types.Ref)
+						_, isRef := uBase.(*types.View)
 						if !isPtr && !isRef {
 							if fl.involvesPackedStruct(mBase) {
 								if packedPlace, ok := fl.buildPackedDirectPlace(mBase); ok {
@@ -198,7 +198,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 				if baseLoc != nil || baseAddrExpr != nil {
 					baseTy := types.UnwrapDistinct(rawBaseType)
 					_, isPtr := baseTy.(*types.Ptr)
-					_, isRef := baseTy.(*types.Ref)
+					_, isRef := baseTy.(*types.View)
 					if !isPtr && !isRef {
 						var basePlaceExpr Expr
 						isPtrPlace := false
@@ -570,7 +570,7 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		}
 		// `map[k]` clones `?V`, whereas `vec[i]` / `arr[i]` reads in-place!
 		baseTy := fl.info(v.Base).Type
-		if rf, ok := baseTy.(*types.Ref); ok {
+		if rf, ok := baseTy.(*types.View); ok {
 			baseTy = rf.Elem
 		}
 		_, _, isMap := types.MapKV(baseTy)
@@ -624,7 +624,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		mBase := fl.resolvedMemberBase(v)
 		baseTy := fl.info(mBase).Type
-		if _, ok := baseTy.(*types.Ref); ok {
+		if _, ok := baseTy.(*types.View); ok {
 			return true
 		}
 		if _, ok := baseTy.(*types.Ptr); ok {
@@ -637,7 +637,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		baseTy := fl.info(v.Base).Type
 		isRef := false
-		if rf, ok := baseTy.(*types.Ref); ok {
+		if rf, ok := baseTy.(*types.View); ok {
 			baseTy = rf.Elem
 			isRef = true
 		}
@@ -665,7 +665,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				mBase := fl.resolvedMemberBase(mem)
 				baseTy := fl.info(mBase).Type
-				if _, isRef := baseTy.(*types.Ref); isRef {
+				if _, isRef := baseTy.(*types.View); isRef {
 					return true
 				}
 				return fl.isAddressable(mBase)
@@ -750,7 +750,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		mBase := fl.resolvedMemberBase(v)
 		mName := fl.resolvedMemberName(v)
 		baseTy := fl.info(mBase).Type
-		if rf, isRef := baseTy.(*types.Ref); isRef {
+		if rf, isRef := baseTy.(*types.View); isRef {
 			rfElem := rf.Elem
 			if d, isDist := rfElem.(*types.Distinct); isDist {
 				if dtTup, isTup := d.Base.(*types.Tuple); isTup {
@@ -852,7 +852,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 
 	case *ast.IndexExpr:
 		baseTy := fl.info(v.Base).Type
-		if rf, isRef := baseTy.(*types.Ref); isRef {
+		if rf, isRef := baseTy.(*types.View); isRef {
 			if tup, isTup := types.UnwrapDistinct(rf.Elem).(*types.Tuple); isTup {
 				fIdx := inf.TupleFieldIdx
 				fName := fmt.Sprintf("_%d", fIdx)
@@ -874,7 +874,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		}
 		idxExpr := fl.lowerExprRead(v.Index)
 		file, line := formatSpanLoc(v)
-		if rf, isRef := baseTy.(*types.Ref); isRef {
+		if rf, isRef := baseTy.(*types.View); isRef {
 			ptr := fl.lowerExprRead(v.Base)
 			if mutable {
 				ptr = fl.ensureVecCoWPtr(rf.Elem, ptr)
@@ -898,7 +898,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 				rawBaseTy := fl.info(mBase).Type
 				baseTy := rawBaseTy
 				isRef := false
-				if rf, ok := rawBaseTy.(*types.Ref); ok {
+				if rf, ok := rawBaseTy.(*types.View); ok {
 					baseTy = rf.Elem
 					isRef = true
 				}
@@ -1579,7 +1579,7 @@ func (fl *funcLowerer) lowerEnumVariantCondBind(ie *ast.IfExpr, en *types.Enum, 
 		fl.bindLocal(unwrapSym, uLoc)
 		return uLoc
 	}
-	_, isArenaRef := fl.info(recvExpr).Type.(*types.Ref)
+	_, isArenaRef := fl.info(recvExpr).Type.(*types.View)
 	if ie.MutUnwrap || isArenaRef || (fl.isAddressable(recvExpr) && !fl.involvesPackedStruct(recvExpr)) {
 		ptrTmp := fl.allocSlot("_ll_ifvarp", &types.Ptr{Elem: en})
 		var addrExpr Expr

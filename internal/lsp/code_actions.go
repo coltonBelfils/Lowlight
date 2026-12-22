@@ -1967,7 +1967,7 @@ func exprTypeAtSpan(prog *sema.CheckedProgram, mod *sema.Module, sOff, eOff int)
 			if sp.Start.Offset <= sOff && sp.End.Offset >= eOff {
 				if l := sp.End.Offset - sp.Start.Offset; l < bestSpanLen {
 					bestSpanLen = l
-					best = inf.Type
+					best = inf.OwnType()
 				}
 			}
 		}
@@ -2993,7 +2993,7 @@ func (s *Server) tryExtractFunctionAction(
 
 	if matchingExpr != nil {
 		if inf := bm.ExprInfos[matchingExpr]; inf != nil && inf.Type != nil && !inf.Type.Equals(types.TypeVoid) && inf.Type != types.TypeInvalid {
-			retTypeStr = inf.Type.String()
+			retTypeStr = inf.OwnType().String()
 		}
 	} else {
 		// Check if extracting statements that don't overlap cleanly at all -> require clean AST expression or statement boundary match

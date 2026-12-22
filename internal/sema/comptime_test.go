@@ -1995,7 +1995,7 @@ const check_all_kinds = fn() bool: {
 	assert(comp.kind_of[cl(int) int]() == comp.TypeKind.cl_kind)
 	assert(comp.kind_of[extern fn(int) int]() == comp.TypeKind.extern_fn_kind)
 	assert(comp.kind_of[raw.Ptr[u8]]() == comp.TypeKind.ptr_kind)
-	assert(comp.kind_of[ref[Record]]() == comp.TypeKind.ref_kind)
+	assert(comp.kind_of[Ref[Record]]() == comp.TypeKind.struct_kind)
 	assert(comp.kind_of[Arena]() == comp.TypeKind.arena_kind)
 	assert(comp.kind_of[Range[int]]() == comp.TypeKind.range_kind)
 	true

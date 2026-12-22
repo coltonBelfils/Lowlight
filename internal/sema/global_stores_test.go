@@ -33,7 +33,7 @@ func TestGloballyKeptParams(t *testing.T) {
 		{"pin parameter", `println(keep_pin(s).len())`, bad},
 
 		{"behind the caller's reference", `println(1) }
-bind link_local = fn(n: ref[L]): { let a = Arena.new(); let h = H[n: n]; h.link(a.alloc(L[next?: none]))`, "cannot"},
+bind link_local = fn(n: Ref[L]): { let a = Arena.new(); let h = H[n: n]; h.link(a.alloc(L[next?: none]))`, "cannot"},
 
 		{"cell that held a parameter", `recell(s.view())`, ""},
 		{"operator", `let w = W[v: s.view()]; println((w + w).v.len())`, bad},
@@ -98,9 +98,9 @@ bind log = fn(v: V): log_to(LOG, v)
 define Cell struct [c: raw.Cell[V]]
 bind Cell.put = fn(self, v: V): unsafe { *self.c.get() = v }
 bind recell = fn(v: V): { let s = C[c: raw.Cell[[int]].new([1])]; let o = Cell[c: raw.Cell[V].new(v)]; o.put(s.view()) }
-define L struct [next?: ?ref[L]]
-define H struct [n: ref[L]]
-bind H.link = fn(&self, m: ref[L]): { self.n.next? = m }
+define L struct [next?: ?Ref[L]]
+define H struct [n: Ref[L]]
+bind H.link = fn(&self, m: Ref[L]): { self.n.next? = m }
 bind W.add = fn(self, o: W) W: { keep(o.v); W[v: self.v] }
 define App struct [mw: [cl(own cl())]]
 bind App.run = fn(self, next: cl()): for(m in self.mw): m(next.copy())

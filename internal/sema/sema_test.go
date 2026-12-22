@@ -152,7 +152,7 @@ bind main = fn(): {
 			src: `
 define BoxedInt struct [ v: int ]
 bind main = fn(): {
-    let escaped: [ref[BoxedInt]] = []
+    let escaped: [Ref[BoxedInt]] = []
     {
         let arena = Arena.new()
         let r = arena.alloc(BoxedInt[v: 1])
@@ -166,13 +166,13 @@ bind main = fn(): {
 			name: "arena ref returned without pin param and scoped result",
 			src: `
 define BoxedInt struct [ v: int ]
-bind leak = fn() ref[BoxedInt]: {
+bind leak = fn() Ref[BoxedInt]: {
     let arena = Arena.new()
     arena.alloc(BoxedInt[v: 1])
 }
 bind main = fn(): {}
 `,
-			want: "unless its result is `scoped` and it takes a `pin` parameter",
+			want: "cannot escape",
 		},
 		{
 			name: "unwind across lambda boundary",

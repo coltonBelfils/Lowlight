@@ -83,8 +83,8 @@ define ExprNode struct [
 	op: TokKind,
 	num: float,
 	name: string,
-	left?: ?ref[ExprNode],
-	right?: ?ref[ExprNode],
+	left?: ?Ref[ExprNode],
+	right?: ?Ref[ExprNode],
 ]
 
 define ParserState struct [
@@ -94,7 +94,7 @@ define ParserState struct [
 
 bind ParserState.peek = fn(self) TokKind: self.tokens[self.pos].kind
 
-bind parse_expr = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: {
+bind parse_expr = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
 	let lhs = parse_term(&arena, &st)
 	for(st.peek() == TokKind.plus or st.peek() == TokKind.minus): {
 		let op = st.peek()
@@ -112,7 +112,7 @@ bind parse_expr = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: 
 	lhs
 }
 
-bind parse_term = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: {
+bind parse_term = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
 	let lhs = parse_unary(&arena, &st)
 	for(st.peek() == TokKind.star or st.peek() == TokKind.slash): {
 		let op = st.peek()
@@ -130,7 +130,7 @@ bind parse_term = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: 
 	lhs
 }
 
-bind parse_unary = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: {
+bind parse_unary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
 	if(st.peek() == TokKind.minus): {
 		st.pos += 1
 		let sub = parse_unary(&arena, &st)
@@ -146,7 +146,7 @@ bind parse_unary = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]:
 	parse_primary(&arena, &st)
 }
 
-bind parse_primary = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode]: {
+bind parse_primary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
 	let k = st.peek()
 	if(k == TokKind.num): {
 		let v = st.tokens[st.pos].num
@@ -182,7 +182,7 @@ bind parse_primary = fn(arena: pin &Arena, st: &ParserState) scoped ref[ExprNode
 	panic("unexpected token in primary expression")
 }
 
-bind eval_node = fn(node: ref[ExprNode], env: #[string: float]) float:
+bind eval_node = fn(node: Ref[ExprNode], env: #[string: float]) float:
 	match(node.kind):
 		when lit: node.num
 		when var: env.get(node.name) ?? panic("unbound variable: ${node.name}")

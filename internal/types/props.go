@@ -170,12 +170,9 @@ func missingProp(t Type, p Prop, seen *propSeen) *Missing {
 		return &Missing{Type: t}
 	}
 	switch v := t.(type) {
-	case *Ref:
+	case *View:
 		// Threads holding copies of a `view[T]` read the same T.
-		if v.ReadOnly {
-			return missingProp(v.Elem, PropShareable, seen)
-		}
-		return &Missing{Type: t}
+		return missingProp(v.Elem, PropShareable, seen)
 	case *Ptr:
 		return &Missing{Type: t}
 	case *Func:

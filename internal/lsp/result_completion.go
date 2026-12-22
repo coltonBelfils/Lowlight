@@ -220,11 +220,7 @@ func matchScrutineeEnumInProg(prog *sema.CheckedProgram, abs string, line, slotI
 	if inf == nil || inf.Type == nil {
 		return nil, 0
 	}
-	ty := inf.Type
-	if rf, ok := ty.(*types.Ref); ok {
-		ty = rf.Elem
-	}
-	en, _ := ty.(*types.Enum)
+	en, _ := prog.Behind(inf.Type).(*types.Enum)
 	return en, numScrut
 }
 
@@ -303,7 +299,7 @@ func chainSubjectInProg(prog *sema.CheckedProgram, abs string, line int) *types.
 				continue
 			}
 			if inf := bm.ExprInfos[me.Scrutinees[0]]; inf != nil {
-				if en := types.AsResult(unwrapOptAndRef(inf.Type)); en != nil {
+				if en := types.AsResult(prog.Behind(inf.Type)); en != nil {
 					return en
 				}
 			}

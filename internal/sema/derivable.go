@@ -341,12 +341,12 @@ func (a *Analyzer) substSelfInType(t types.Type, repl types.Type, span diag.Span
 			return t
 		}
 		return &types.Ptr{Elem: el}
-	case *types.Ref:
+	case *types.View:
 		el := a.substSelfInType(v.Elem, repl, span)
 		if el == v.Elem {
 			return t
 		}
-		return &types.Ref{Elem: el, ReadOnly: v.ReadOnly}
+		return &types.View{Elem: el}
 	case *types.Tuple:
 		elems := make([]types.Type, len(v.Elems))
 		changed := false
@@ -732,9 +732,9 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 		}
 		a.synthGenericStructs[te] = a.Prog.GenStructPtr
 		return te
-	case *types.Ref:
+	case *types.View:
 		return &ast.NamedType{
-			Name:     v.Name(),
+			Name:     "view",
 			TypeArgs: []ast.TypeExpr{a.typeExprFromInterfaceType(v.Elem, selfTE, span)},
 			Span:     span,
 		}
@@ -833,7 +833,7 @@ func typeContainsSelf(ty types.Type) bool {
 		return typeContainsSelf(v.Elem)
 	case *types.Ptr:
 		return typeContainsSelf(v.Elem)
-	case *types.Ref:
+	case *types.View:
 		return typeContainsSelf(v.Elem)
 	case *types.Set:
 		return typeContainsSelf(v.Elem)

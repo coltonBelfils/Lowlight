@@ -295,7 +295,7 @@ func TestPhase8SemaRejections(t *testing.T) {
 		{
 			name: "C4_arena_escape_list_of_ref",
 			src: `
-bind leak_list = fn() [ref[int]]: {
+bind leak_list = fn() [Ref[int]]: {
 	let a = Arena.new()
 	let r = a.alloc(42)
 	[r]
@@ -307,7 +307,7 @@ bind main = fn(): { let _ = leak_list() }
 		{
 			name: "C4_arena_escape_map_of_ref",
 			src: `
-bind leak_map = fn() #[int: ref[int]]: {
+bind leak_map = fn() #[int: Ref[int]]: {
 	let a = Arena.new()
 	let r = a.alloc(42)
 	#[1: r]

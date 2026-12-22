@@ -154,9 +154,9 @@ func TestCompilerHintsAndTypoSuggestions(t *testing.T) {
 			wantMsgs: []string{"cannot compare non-optional", "result chain"},
 		},
 		{
-			name:     "deref_arena_ref",
-			src:      "define Node struct [v: int]\nbind main = fn(): { let a = Arena.new(); let r = a.alloc(Node[v: 1]); unsafe { println(*r) } }\n",
-			wantMsgs: []string{"cannot dereference non-pointer type", "dereferences automatically"},
+			name:     "deref_value",
+			src:      "define Node struct [v: int]\nbind main = fn(): { let n = Node[v: 1]; println((*n).v) }\n",
+			wantMsgs: []string{"cannot dereference non-pointer type Node"},
 		},
 		{
 			name:     "module_call_typo",

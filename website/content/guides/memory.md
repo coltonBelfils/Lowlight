@@ -10,7 +10,7 @@ group: Core ideas
 
 Ownership gives every value exactly one owner. That fits most data: a list owns its elements, a struct owns its fields. Some structures don't fit that shape: a graph where nodes point at each other, a tree whose children point to their parents, a cache shared by many parts of a program. For these, Lowlight has two tools.
 
-| | `Arena` and `ref[T]` | `Pool[T]` and `Handle[T]` |
+| | `Arena` and `Ref[T]` | `Pool[T]` and `Handle[T]` |
 |---|---|---|
 | Lifetime | everything is freed together | each value is freed individually |
 | Access | direct, like a pointer | a lookup through a handle |
@@ -19,22 +19,22 @@ Ownership gives every value exactly one owner. That fits most data: a list owns 
 
 ## Arenas
 
-An `Arena` owns many values. `arena.alloc(v)` moves `v` into the arena and returns a `ref[T]`, a plain, copyable reference used like the value itself:
+An `Arena` owns many values. `arena.alloc(v)` moves `v` into the arena and returns a `Ref[T]`, a plain, copyable reference used like the value itself:
 
 ```lowlight
 define Node struct [
 	name: string,
-	edges: [ref[Node]],
+	edges: [Ref[Node]],
 ]
 
-bind link = fn(from: &ref[Node], to: ref[Node]): from.edges.push(to)
+bind link = fn(from: Ref[Node], to: Ref[Node]): from.edges.push(to)
 
 bind main = fn(): {
 	let arena = Arena.new()
 	let a = arena.alloc(Node[name: "a", edges: []])
 	let b = arena.alloc(Node[name: "b", edges: []])
-	link(&a, b)
-	link(&b, a)              // a cycle: fine in an arena
+	link(a, b)
+	link(b, a)               // a cycle: fine in an arena
 	for(n in a.edges): println("${a.name} -> ${n.name}")
 	for(n in b.edges): println("${b.name} -> ${n.name}")
 }
@@ -45,18 +45,20 @@ a -> b
 b -> a
 ```
 
+`link` changes the node that `from` refers to, although `from` is a read-only parameter: read-only means that `from` can't be made to refer to another node. Where you need the value itself rather than the reference, write `*r`: `let n = *count`, `*count += 1`. Two references are equal (`a == b`) if they refer to the same value.
+
 When the arena is destroyed (or `reset()`), every value in it is destroyed, in reverse order of allocation. Allocation is a pointer bump, so arenas are also the fastest way to create many small values.
 
 ### How references stay valid
 
-A `ref[T]` must never outlive its arena. `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, and the compiler enforces three rules for every such **anchor**:
+A `Ref[T]` must never outlive its arena. `alloc` is declared `fn(pin &self, value: own T) scoped Ref[T]`, and the compiler enforces three rules for every such **anchor**:
 
 1. Allocating from an arena **pins** it until the end of that block: it can't be reset, reassigned, or moved while references from that block might exist.
-2. A `ref[T]` can't leave the block its arena is pinned in: it can't be returned or stored in a longer-lived value.
-3. A function that takes the arena as a `pin &Arena` parameter may return references allocated from it as a `scoped` result, because the caller owns the arena and keeps it pinned:
+2. A `Ref[T]` can't leave the block its arena is pinned in: it can't be returned or stored in a longer-lived value.
+3. A function can take references, store them in its result, and return them: `fn(up: Ref[Node]) Node`. A function that takes the arena as a `pin &Arena` parameter may return references allocated from it as a `scoped` result, because the caller owns the arena and keeps it pinned:
 
 ```lowlight fragment
-bind Node.make = fn(arena: pin &Arena, name: string) scoped ref[Node]:
+bind Node.make = fn(arena: pin &Arena, name: string) scoped Ref[Node]:
 	arena.alloc(Node[name: name.copy(), edges: []])
 ```
 

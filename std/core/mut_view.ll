@@ -8,7 +8,7 @@
 // can't be copied, and can't outlive the block it was made in. Until that block ends, the collection
 // it came from can't be used.
 //
-// The elements can't be borrowing types: closures, interface values, `ref[T]`, `scoped` types, or
+// The elements can't be borrowing types: closures, interface values, `Ref[T]`, `scoped` types, or
 // anything containing one.
 //
 // # Example

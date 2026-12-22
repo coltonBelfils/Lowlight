@@ -1,7 +1,7 @@
-// std/core/arena — [`Arena`], the region allocator behind `ref[T]`.
+// std/core/arena — [`Arena`], the region allocator behind `Ref[T]`.
 //
 // `Arena` is an anchor (§7.6): `alloc` is a `pin` method with a `scoped` result, so the checker's
-// general anchor rules keep every `ref[T]` from outliving its arena. Nothing here is special-cased.
+// general anchor rules keep every `Ref[T]` from outliving its arena. Nothing here is special-cased.
 
 // One block of an arena's memory.
 define _ArenaChunk struct [
@@ -15,9 +15,9 @@ define _ArenaDrop struct [
 	run: fn(Ptr[u8]),
 ]
 
-// A region allocator: [`Arena.alloc`] moves a value into the arena and returns a `ref[T]` to it,
+// A region allocator: [`Arena.alloc`] moves a value into the arena and returns a `Ref[T]` to it,
 // and the arena frees everything at once when it is dropped or [`Arena.reset`]. The checker
-// guarantees no `ref[T]` outlives its arena.
+// guarantees no `Ref[T]` outlives its arena.
 //
 // Values with a destructor are dropped newest first. Memory comes in chunks, each twice the size
 // of the last; the first isn't allocated until the first `alloc`.
@@ -89,7 +89,7 @@ bind Arena._new_chunk = fn(&self, need: int): {
 
 // Moves `value` into the arena and returns a reference to it, valid as long as the arena (and
 // until [`Arena.reset`]).
-bind Arena.alloc[T] = fn(pin &self, value: own T) scoped ref[T]: {
+bind Arena.alloc[T] = fn(pin &self, value: own T) scoped Ref[T]: {
 	let at = self._bump(max(type.size_of[T](), 1), max(type.align_of[T](), 1))
 	unsafe at.cast[T]().write(own value)
 	if(not type.is_plain[T]()):
@@ -99,7 +99,7 @@ bind Arena.alloc[T] = fn(pin &self, value: own T) scoped ref[T]: {
 				let _ = unsafe p.cast[T]().read()
 			},
 		])
-	unsafe ref_at(at.cast[T]())
+	Ref[T][_at: unsafe at.cast[T]()]
 }
 
 // Drops the values that have destructors, newest first.

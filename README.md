@@ -4,7 +4,7 @@
 
 It is designed around a deliberate balance:
 * **Lightweight to read and write**: No lifetime annotations (`'a`), clean delimiter separation (`{ ... }` for code blocks, `[ ... ]` for data literals and type definitions), optional semicolons, expression-oriented `if` / `for` / `match` / `{}` blocks, and uniform method call syntax (UFCS).
-* **Genuinely low-level systems power**: Zero garbage collection, zero reference counting, single ownership with deterministic LIFO `Drop` destructors, monomorphized generics, stack arrays (`[N: T]` / `Array[N, T]`), dynamic vectors (`[T]` / `List[T]`), lexical region bump allocators (`Arena` + `ref[T]`) for safe pointer-speed graphs without GC, packed structs, raw pointers (`raw.Ptr[T]`, from `std/raw`) inside `unsafe { ... }`, and zero-overhead C ABI FFI (`extern`).
+* **Genuinely low-level systems power**: Zero garbage collection, zero reference counting, single ownership with deterministic LIFO `Drop` destructors, monomorphized generics, stack arrays (`[N: T]` / `Array[N, T]`), dynamic vectors (`[T]` / `List[T]`), lexical region bump allocators (`Arena` + `Ref[T]`) for safe pointer-speed graphs without GC, packed structs, raw pointers (`raw.Ptr[T]`, from `std/raw`) inside `unsafe { ... }`, and zero-overhead C ABI FFI (`extern`).
 
 > [!NOTE]
 > **Branch Organization**:
@@ -188,8 +188,8 @@ const FIB_12 = fib(12)
 * `label <- val` / `next label <-` (labeled loops & blocks)
 * `func <- val` (early function/lambda return)
 
-### 5. Cyclic Graphs Without GC: `Arena` & `ref[T]` + Generational `Pool[T]`
-* **`Arena` & `ref[T]`**: Bump-allocates graph/AST nodes (`let n = arena.alloc(Node[...])`), runs destructors on any heap fields inside arena objects when `arena` resets or drops, and statically prevents `ref[T]` from escaping the arena's lexical scope.
+### 5. Cyclic Graphs Without GC: `Arena` & `Ref[T]` + Generational `Pool[T]`
+* **`Arena` & `Ref[T]`**: Bump-allocates graph/AST nodes (`let n = arena.alloc(Node[...])`), runs destructors on any heap fields inside arena objects when `arena` resets or drops, and statically prevents `Ref[T]` from escaping the arena's lexical scope.
 * **`std/pool/pool.ll`**: Provides generic `Pool[T]` and `Handle[T]` (`index` + `generation`) for dynamic entity graphs with $O(1)$ slot reuse and safe stale-handle detection.
 
 ### 6. Low-Level `unsafe`, Raw Pointers & C ABI FFI

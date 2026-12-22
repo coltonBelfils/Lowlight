@@ -119,7 +119,7 @@ func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) 
 
 func (fl *funcLowerer) lowerMethodReceiverArg(recv ast.Expr, mode types.ParamMode, targetRecvTy types.Type) Expr {
 	rawRecvTy := fl.info(recv).Type
-	if rf, isRef := rawRecvTy.(*types.Ref); isRef {
+	if rf, isRef := rawRecvTy.(*types.View); isRef {
 		_ = rf
 		ptr := fl.lowerExprRead(recv)
 		if mode == types.ModeMut {
@@ -462,7 +462,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 	if inf.IsOptChain {
 		optRecv := rawRecvTy.(*types.Optional)
 		elemTy := optRecv.Elem
-		if rf, isRef := elemTy.(*types.Ref); isRef {
+		if rf, isRef := elemTy.(*types.View); isRef {
 			elemTy = rf.Elem
 		} else if p := fl.info(inf.MethodRecv).Pointer; p != nil {
 			elemTy = p.Elem()
@@ -533,7 +533,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 
 	var ifcExpr Expr
 	var ifc *types.Interface
-	if rf, isRef := rawRecvTy.(*types.Ref); isRef {
+	if rf, isRef := rawRecvTy.(*types.View); isRef {
 		ifc = rf.Elem.(*types.Interface)
 		ptr := fl.lowerExprRead(inf.MethodRecv)
 		ifcExpr = &ExprDeref{Ptr: ptr, Typ: ifc}
@@ -791,7 +791,7 @@ func (fl *funcLowerer) lowerBuiltinFuncCall(call *ast.CallExpr, inf *sema.ExprIn
 		en := inf.EnumType
 		fl.tc.visit(en)
 		argVal := fl.lowerExprRead(call.Args[0])
-		if _, isRef := fl.info(call.Args[0]).Type.(*types.Ref); isRef {
+		if _, isRef := fl.info(call.Args[0]).Type.(*types.View); isRef {
 			argVal = &ExprDeref{Ptr: argVal, Typ: en}
 		}
 		return fl.emitEnumVariantIdxExpr(en, argVal)
@@ -956,7 +956,7 @@ func (fl *funcLowerer) lowerBuiltinMethodCall(call *ast.CallExpr, inf *sema.Expr
 	rawRecvTy := fl.info(inf.MethodRecv).Type
 	recvTy := rawRecvTy
 	isArenaRef := false
-	if rf, isRef := rawRecvTy.(*types.Ref); isRef {
+	if rf, isRef := rawRecvTy.(*types.View); isRef {
 		recvTy = rf.Elem
 		isArenaRef = true
 	}
@@ -1253,7 +1253,7 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 		return &ExprLitZero{Typ: inf.Type}
 	case "raw.addr_of":
 		return fl.lowerLValueAddr(call.Args[0])
-	case "raw.from_addr", "raw.fn_at", "raw.fn_addr", "raw.ref_at", "raw.view_at":
+	case "raw.from_addr", "raw.fn_at", "raw.fn_addr", "raw.view_at":
 		src := fl.lowerExprRead(call.Args[0])
 		srcTy := fl.info(call.Args[0]).Type
 		return &ExprCast{Val: EnsureExpr(src, srcTy), From: srcTy, To: inf.Type}

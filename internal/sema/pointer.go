@@ -75,7 +75,7 @@ func (a *Analyzer) pointerType(t types.Type) *PointerType {
 	default:
 		return nil
 	}
-	if p, ok := a.pointers[t]; ok {
+	if p, ok := a.Prog.pointers[t]; ok {
 		return p
 	}
 	if !claims(t, "Pointer") {
@@ -88,10 +88,10 @@ func (a *Analyzer) pointerType(t types.Type) *PointerType {
 			p = &PointerType{Type: t, Elem: at.Elem, Target: fi, Field: returnedField(fi.Body)}
 		}
 	}
-	if a.pointers == nil {
-		a.pointers = map[types.Type]*PointerType{}
+	if a.Prog.pointers == nil {
+		a.Prog.pointers = map[types.Type]*PointerType{}
 	}
-	a.pointers[t] = p
+	a.Prog.pointers[t] = p
 	return p
 }
 
@@ -108,9 +108,38 @@ func returnedField(body ast.Expr) string {
 	return ""
 }
 
+// Behind returns the type that t leads to without its `?` and the pointers around it: Node for
+// `?Ref[Node]`. It is for editors.
+func (prog *CheckedProgram) Behind(t types.Type) types.Type {
+	for {
+		switch v := t.(type) {
+		case *types.Optional:
+			t = v.Elem
+			continue
+		case *types.View:
+			t = v.Elem
+			continue
+		}
+		p := prog.PointerTo(t)
+		if p == nil {
+			return t
+		}
+		t = p.Elem
+	}
+}
+
+// PointerTo returns what the checker knows about the pointer type t, or nil if t isn't one, or isn't
+// used in the program.
+func (prog *CheckedProgram) PointerTo(t types.Type) *PointerType {
+	if prog == nil || t == nil {
+		return nil
+	}
+	return prog.pointers[t]
+}
+
 // pointee returns what a pointer type points at.
 func (a *Analyzer) pointee(t types.Type) (types.Type, bool) {
-	if r, ok := types.UnwrapDistinct(t).(*types.Ref); ok {
+	if r, ok := types.UnwrapDistinct(t).(*types.View); ok {
 		return r.Elem, true
 	}
 	if p := a.pointerType(t); p != nil {
@@ -135,7 +164,7 @@ func (a *Analyzer) followed(t types.Type) types.Type {
 // a pointer type, through marks e as used for what it points at, unless stop says that the
 // pointer type itself provides what is asked for.
 func (fc *funcChecker) through(e ast.Expr, t types.Type, stop func(types.Type) bool) types.Type {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		return r.Elem
 	}
 	var steps []*PointerType
@@ -261,7 +290,7 @@ func (fc *funcChecker) checkTargetUse(fi *FuncInstance, span diag.Span) {
 
 // throughMark is through for something that a pointer type can't provide itself.
 func (fc *funcChecker) throughMark(e ast.Expr, t types.Type) types.Type {
-	if _, ok := t.(*types.Ref); ok {
+	if _, ok := t.(*types.View); ok {
 		return t
 	}
 	return fc.through(e, t, nil)

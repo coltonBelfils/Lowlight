@@ -27,7 +27,7 @@ class LowlightLexer : LexerBase() {
         private val PRIMITIVES = setOf(
             "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
             "float", "f32", "f64", "bool", "char", "string", "void", "never",
-            "Arena", "ref"
+            "Arena", "Ref"
         )
 
         private val INTERFACES = setOf(

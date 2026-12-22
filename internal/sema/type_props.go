@@ -63,7 +63,7 @@ func withPropSuffix(te ast.TypeExpr, props types.Prop, span diag.Span) ast.TypeE
 func whyMissing(t types.Type, p types.Prop, m *types.Missing) string {
 	what := ""
 	switch v := m.Type.(type) {
-	case *types.Ptr, *types.Ref:
+	case *types.Ptr, *types.View:
 		what = fmt.Sprintf("%s is never %s", m.Type, p)
 	case *types.TypeParamVar:
 		what = fmt.Sprintf("type parameter %s has no `%s` bound", v.Name, p)

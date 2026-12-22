@@ -3,18 +3,18 @@
 
 define Node struct [
 	value: int,
-	left?: ?ref[Node],
-	right?: ?ref[Node],
+	left?: ?Ref[Node],
+	right?: ?Ref[Node],
 ]
 
-bind build = fn(arena: pin &Arena, depth: int, value: int) scoped ref[Node]: {
+bind build = fn(arena: pin &Arena, depth: int, value: int) scoped Ref[Node]: {
 	if(depth == 0): func <- arena.alloc(Node[value: value, left?: none, right?: none])
 	let left = build(&arena, depth - 1, value * 2)
 	let right = build(&arena, depth - 1, value * 2 + 1)
 	arena.alloc(Node[value: value, left?: left, right?: right])
 }
 
-bind sum = fn(n: ref[Node]) int: {
+bind sum = fn(n: Ref[Node]) int: {
 	let total = n.value
 	if(n.left? as l): total += sum(l)
 	if(n.right? as r): total += sum(r)

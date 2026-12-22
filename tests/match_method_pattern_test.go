@@ -142,7 +142,7 @@ bind main = fn(): {
     assert(classify_set_map(s2, m2) == "pair_hit", "set/map contains")
     assert(classify_set_map(s1, m2) == "miss", "set/map miss")
 
-    // 4. Interface dynamic dispatch and arena ref[T]
+    // 4. Interface dynamic dispatch and arena Ref[T]
     let ok_box: Checker = Box[val: 5]
     let bad_box: Checker = Box[val: -1]
     assert(check_iface(ok_box), "interface method pattern true")
@@ -153,7 +153,7 @@ bind main = fn(): {
     let ref_hit = match (bref):
         when is_even(): true
         default: false
-    assert(ref_hit, "ref[Box] method pattern")
+    assert(ref_hit, "Ref[Box] method pattern")
 
     // 5. Enum with both VariantPattern and MethodPattern
     let t1 = Token.Num(7)

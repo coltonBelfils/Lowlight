@@ -15,7 +15,7 @@ Predictability. A garbage collector decides when memory is freed and when the pr
 
 ### Why no lifetime annotations, when Rust needs them?
 
-Lowlight restricts borrows instead. A borrow lasts at most one call, loop, or branch, and can't be stored or returned. With that restriction, the compiler can check every borrow locally, with no annotations. Structures that need long-lived references use arenas (`ref[T]`, checked at compile time) or pools (generational handles, checked at run time).
+Lowlight restricts borrows instead. A borrow lasts at most one call, loop, or branch, and can't be stored or returned. With that restriction, the compiler can check every borrow locally, with no annotations. Structures that need long-lived references use arenas (`Ref[T]`, checked at compile time) or pools (generational handles, checked at run time).
 
 ### Why do names end in `?` and `!`?
 

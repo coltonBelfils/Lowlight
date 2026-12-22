@@ -9,7 +9,7 @@ group: Working with code
 
 Lowlight's safety rules are checked by the compiler. A few operations can't be checked: following a raw pointer, managing memory by hand, and calling C. Those are marked `unsafe`, and they are the only places where memory errors are possible.
 
-Pointers and everything that works on them are in the package `std/raw`. Most programs never import it: a [`ref`](/guides/memory.html) refers to a value that lives elsewhere, a `MutView` changes part of a list, and `sync.Mutex` and `sync.Atomic` share values between threads, all without `unsafe`.
+Pointers and everything that works on them are in the package `std/raw`. Most programs never import it: a [`Ref`](/guides/memory.html) refers to a value that lives elsewhere, a `MutView` changes part of a list, and `sync.Mutex` and `sync.Atomic` share values between threads, all without `unsafe`.
 
 ## `unsafe` is an expression prefix
 

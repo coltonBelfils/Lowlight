@@ -58,17 +58,17 @@ func TestLoopCarriedBorrows(t *testing.T) {
 		{"continue path", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); if(i == 0): { s.spawn(cl(): { &m += i }); next <- }; for <- }`, task},
 		{"inner loop, outer anchor", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); for(j in 0..1): { s.spawn(cl(): println(i)) }; s.spawn(cl(): { &m += 1 }) }`, task},
 		{"comprehension", `let m = 0; let s = Scope.new(); bind ys = for(i in 0..3): { s.spawn(cl(): { &m += i }); <- i }; println(ys.len())`, task},
-		{"arena reset", `let a = Arena.new(); let last?: ?ref[Node] = none; for(i in 0..3): { a.reset(); if(last? as l): println(l.v); last? = a.alloc(Node[v: i]) }`, task},
-		{"arena reassign", `let a = Arena.new(); let last?: ?ref[Node] = none; for(i in 0..3): { a = Arena.new(); last? = a.alloc(Node[v: i]) }`, task},
-		{"arena move then break", `let a = Arena.new(); let last?: ?ref[Node] = none; for(i in 0..3): { if(i == 2): { eat(own a); for <- }; last? = a.alloc(Node[v: i]) }`, task},
+		{"arena reset", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a.reset(); if(last? as l): println(l.v); last? = a.alloc(Node[v: i]) }`, task},
+		{"arena reassign", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a = Arena.new(); last? = a.alloc(Node[v: i]) }`, task},
+		{"arena move then break", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { if(i == 2): { eat(own a); for <- }; last? = a.alloc(Node[v: i]) }`, task},
 		{"closure run twice", `let m = 0; let s = Scope.new(); twice(cl(): { (&s).spawn(cl(): { &m += 1 }) })`, "cannot capture with `&` \"m\""},
-		{"closure resets arena", `let a = Arena.new(); let last?: ?ref[Node] = none; twice(cl(): { (&a).reset(); &last? = (&a).alloc(Node[v: 1]) })`, "cannot capture \"a\" with `&`"},
+		{"closure resets arena", `let a = Arena.new(); let last?: ?Ref[Node] = none; twice(cl(): { (&a).reset(); &last? = (&a).alloc(Node[v: 1]) })`, "cannot capture \"a\" with `&`"},
 
 		{"readers per iteration", `let xs = [1]; let s = Scope.new(); for(i in 0..3): s.spawn(cl(): println(xs.len() + i))`, ""},
 		{"anchor per iteration", `let m = 0; for(i in 0..3): { let s = Scope.new(); s.spawn(cl(): { &m += i }) }; println(m)`, ""},
 		{"reads alongside readers", `let xs = [1]; let s = Scope.new(); for(i in 0..3): { println(xs.len()); s.spawn(cl(): println(xs.len())) }`, ""},
 		{"arena reset per phase", `let a = Arena.new(); for(i in 0..3): { a.reset(); let n = a.alloc(Node[v: i]); println(n.v) }`, ""},
-		{"arena grows", `let a = Arena.new(); let last?: ?ref[Node] = none; for(i in 0..3): { last? = a.alloc(Node[v: i]) }`, ""},
+		{"arena grows", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { last? = a.alloc(Node[v: i]) }`, ""},
 		{"never repeats", `let m = 0; let s = Scope.new(); while(true): { println(m); s.spawn(cl(): { &m += 1 }); while <- }`, ""},
 	})
 }

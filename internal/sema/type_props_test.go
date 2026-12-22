@@ -36,7 +36,7 @@ func TestConcurrencyTypeProperties(t *testing.T) {
 		{"recursive with ptr", "", "share(RawTree[kids: [], raw: nil()])", "type RawTree is not Shareable"},
 		{"arena sendable", "", "send(Arena.new())", ""},
 		{"arena not shareable", "", "share(Arena.new())", "type Arena is not Shareable"},
-		{"ref", "", "let a = Arena.new()\n\tsend(a.alloc(1))", "ref[int] is never Sendable"},
+		{"ref", "", "let a = Arena.new()\n\tsend(a.alloc(1))", "type Ref[int] is not Sendable"},
 		{"plain closure type", "", "let n = 1\n\tlet f = cl(): println(n)\n\tsend(f)", "cl() has no `+ Sendable`"},
 
 		// Promises.

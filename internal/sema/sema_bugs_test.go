@@ -642,10 +642,10 @@ func TestArenaDepthAddable(t *testing.T) {
 	badReturn := checkSrc(`
 define Node struct [v: int]
 define AnyBox interface []
-define RefBox struct [r: ref[Node]]
+define RefBox struct [r: Ref[Node]]
 define Bag struct [items: [AnyBox]]
 bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
-bind leak_via_add = fn(outer_r: ref[Node]) Bag: {
+bind leak_via_add = fn(outer_r: Ref[Node]) Bag: {
 	let b1 = Bag[items: [AnyBox(RefBox[r: outer_r])]]
 	let inner = Arena.new()
 	let b2 = Bag[items: [AnyBox(RefBox[r: inner.alloc(Node[v: 1])])]]
@@ -660,7 +660,7 @@ bind main = fn(): {}
 	badBlock := checkSrc(`
 define Node struct [v: int]
 define AnyBox interface []
-define RefBox struct [r: ref[Node]]
+define RefBox struct [r: Ref[Node]]
 define Bag struct [items: [AnyBox]]
 bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
 bind main = fn(): {
@@ -681,7 +681,7 @@ bind main = fn(): {
 	badPlusEq := checkSrc(`
 define Node struct [v: int]
 define AnyBox interface []
-define RefBox struct [r: ref[Node]]
+define RefBox struct [r: Ref[Node]]
 define Bag struct [items: [AnyBox]]
 bind Bag.add_assign = fn(&self, other: Bag): {}
 bind main = fn(): {
@@ -702,7 +702,7 @@ bind main = fn(): {
 	okRep := checkSrc(`
 define Node struct [v: int]
 define AnyBox interface []
-define RefBox struct [r: ref[Node]]
+define RefBox struct [r: Ref[Node]]
 define Bag struct [items: [AnyBox]]
 bind Bag.add = fn(self, other: Bag) Bag: Bag[items: []]
 bind main = fn(): {
@@ -961,103 +961,50 @@ bind main = fn(): {
 	}
 }
 
-// LOW-112
+// LOW-112: what a Ref points at can be changed through any copy of it, so also through a read-only
+// variable or parameter, but not while it is borrowed.
 func TestRefPlaceMutability(t *testing.T) {
-	badCases := []struct {
-		name string
-		src  string
-	}{
-		{
-			name: "bind_ref_field_assign",
-			src: `
-define Node struct [v: int]
-bind main = fn(): {
-	let a = Arena.new()
-	bind r = a.alloc(Node[v: 1])
-	r.v = 2
-}
-`,
-		},
-		{
-			name: "readonly_param_ref_field_assign",
-			src: `
-define Node struct [v: int]
-bind mutate = fn(r: ref[Node]): { r.v = 2 }
-bind main = fn(): {}
-`,
-		},
-		{
-			name: "readonly_param_ref_subfield_mut_method",
-			src: `
-define Node struct [edges: [int]]
-bind push_edge = fn(r: ref[Node]): { r.edges.push(1) }
-bind main = fn(): {}
-`,
-		},
-		{
-			name: "readonly_param_ref_direct_mut_method",
-			src: `
-define Counter struct [n: int]
-bind Counter.inc = fn(&self): { self.n += 1 }
-bind bump = fn(c: ref[Counter]): { c.inc() }
-bind main = fn(): {}
-`,
-		},
-		{
-			name: "closure_captured_ref_field_assign",
-			src: `
-define Node struct [v: int]
-bind main = fn(): {
-	let a = Arena.new()
-	let r = a.alloc(Node[v: 1])
-	let c = cl(): { r.v = 2 }
-	c()
-}
-`,
-		},
-		{
-			name: "mutate_actively_borrowed_ref",
-			src: `
-define Node struct [edges: [int]]
-bind main = fn(): {
-	let a = Arena.new()
-	let r = a.alloc(Node[edges: [1, 2]])
-	for(_ in r.edges): {
-		r.edges.push(3)
-	}
-}
-`,
-		},
-	}
-
-	for _, tc := range badCases {
-		t.Run(tc.name, func(t *testing.T) {
-			rep := checkSrc(tc.src)
-			if !rep.HasErrors() {
-				t.Fatalf("%s: expected error mutating through immutable/borrowed ref[T], got none", tc.name)
-			}
-		})
-	}
-
-	okRep := checkSrc(`
+	const decls = `
 define Node struct [v: int, edges: [int]]
+define Pair struct [first: Ref[Node]]
 bind Node.inc = fn(&self): { self.v += 1 }
-bind mutate_ref = fn(r: &ref[Node]): {
+bind node = fn() Node: Node[v: 1, edges: [1, 2]]
+`
+	rep := checkSrc(decls + `
+bind change = fn(r: Ref[Node]): {
 	r.v = 2
 	r.edges.push(3)
 	r.inc()
 }
+bind change_borrowed = fn(r: &Ref[Node]): change(r)
+bind change_field = fn(p: Pair): p.first.inc()
 bind main = fn(): {
 	let a = Arena.new()
-	let r = a.alloc(Node[v: 1, edges: []])
+	bind r = a.alloc(node())
 	r.v = 5
 	r.edges.push(7)
-	r.inc()
-	mutate_ref(&r)
+	let q = r
+	change_borrowed(&q)
+	change_field(Pair[first: q])
+	let later = cl(): { r.v = 2 }
+	later()
 }
 `)
-	if okRep.HasErrors() {
-		t.Fatalf("expected mutable `let r = a.alloc(...)` and `r: &ref[T]` to pass, got:\n%s", okRep.Format())
+	if rep.HasErrors() {
+		t.Fatalf("unexpected errors:\n%s", rep.Format())
+	}
+
+	rep = checkSrc(decls + `
+bind main = fn(): {
+	let a = Arena.new()
+	let r = a.alloc(node())
+	for(_ in r.edges): {
+		r.edges.push(3)
+	}
+}
+`)
+	if !strings.Contains(rep.Format(), "while it is borrowed") {
+		t.Fatalf("expected an error for changing a list that a loop reads, got:\n%s", rep.Format())
 	}
 }
 
@@ -1072,7 +1019,7 @@ func TestArenaRecvEscape(t *testing.T) {
 			name: "alloc_inner_ref_into_outer_arena",
 			src: `
 define Node struct [v: int]
-define Holder struct [r: ref[Node]]
+define Holder struct [r: Ref[Node]]
 bind main = fn(): {
 	let outer = Arena.new()
 	{
@@ -1088,7 +1035,7 @@ bind main = fn(): {
 			name: "alloc_local_ref_into_borrowed_arena_param",
 			src: `
 define Node struct [v: int]
-define Holder struct [r: ref[Node]]
+define Holder struct [r: Ref[Node]]
 bind leak = fn(outer_a: &Arena): {
 	let local = Arena.new()
 	let r = local.alloc(Node[v: 1])
@@ -1102,7 +1049,7 @@ bind main = fn(): {}
 			name: "helper_mut_arena_arg_with_inner_ref",
 			src: `
 define Node struct [v: int]
-bind store_node = fn(a: &Arena, r: ref[Node]): {}
+bind store_node = fn(a: &Arena, r: Ref[Node]): {}
 bind main = fn(): {
 	let outer = Arena.new()
 	{
@@ -1118,7 +1065,7 @@ bind main = fn(): {
 			name: "same_depth_arena_reset_after_storing_ref_in_sibling_arena",
 			src: `
 define Node struct [v: int]
-define Holder struct [r: ref[Node]]
+define Holder struct [r: Ref[Node]]
 bind main = fn(): {
 	let a1 = Arena.new()
 	let a2 = Arena.new()
@@ -1144,7 +1091,7 @@ bind main = fn(): {
 
 	okRep := checkSrc(`
 define Node struct [v: int]
-define Holder struct [r: ref[Node]]
+define Holder struct [r: Ref[Node]]
 bind main = fn(): {
 	let outer = Arena.new()
 	{
@@ -1176,7 +1123,7 @@ func TestBuiltinMethodArenaEscape(t *testing.T) {
 			src: `
 define Node struct [v: int]
 bind main = fn(): {
-	let outer: [ref[Node]] = []
+	let outer: [Ref[Node]] = []
 	{
 		let inner = Arena.new()
 		let r = inner.alloc(Node[v: 1])
@@ -1191,7 +1138,7 @@ bind main = fn(): {
 define Node struct [v: int]
 bind main = fn(): {
 	let a_out = Arena.new()
-	let seed: [ref[Node]] = []
+	let seed: [Ref[Node]] = []
 	let outer_ref = a_out.alloc(own seed)
 	{
 		let a_in = Arena.new()
@@ -1205,7 +1152,7 @@ bind main = fn(): {
 			name: "alias_to_outer_ref_in_inner_scope_push_method",
 			src: `
 define Node struct [v: int]
-define Box struct [items: [ref[Node]]]
+define Box struct [items: [Ref[Node]]]
 bind main = fn(): {
 	let a_out = Arena.new()
 	let outer_box = a_out.alloc(Box[items: []])
@@ -1222,8 +1169,8 @@ bind main = fn(): {
 			name: "alias_to_outer_ref_in_inner_scope_mut_helper",
 			src: `
 define Node struct [v: int]
-define Box struct [items: [ref[Node]]]
-bind add_item = fn(xs: &[ref[Node]], r: ref[Node]): { xs.push(r) }
+define Box struct [items: [Ref[Node]]]
+bind add_item = fn(xs: &[Ref[Node]], r: Ref[Node]): { xs.push(r) }
 bind main = fn(): {
 	let a_out = Arena.new()
 	let outer_box = a_out.alloc(Box[items: []])
@@ -1241,10 +1188,10 @@ bind main = fn(): {
 			src: `
 define Node struct [v: int]
 define Sink interface [
-	add: fn(&self, r: ref[Node]),
+	add: fn(&self, r: Ref[Node]),
 ]
-define ListSink struct [items: [ref[Node]]]
-bind ListSink.add = fn(&self, r: ref[Node]): { self.items.push(r) }
+define ListSink struct [items: [Ref[Node]]]
+bind ListSink.add = fn(&self, r: Ref[Node]): { self.items.push(r) }
 bind main = fn(): {
 	let outer_ifc: Sink = ListSink[items: []]
 	{
@@ -1260,7 +1207,7 @@ bind main = fn(): {
 			src: `
 define Node struct [v: int]
 bind main = fn(): {
-	let outer: [ref[Node]] = []
+	let outer: [Ref[Node]] = []
 	{
 		let inner = Arena.new()
 		let r = inner.alloc(Node[v: 1])
@@ -1475,8 +1422,8 @@ bind main = fn(): {
 			name: "non_capturing_fn_inside_mut_arena_fn_returning_ref",
 			src: `
 define Node struct [v: int]
-bind bad = fn(a: &Arena, n: ref[Node]) fn() ref[Node]:
-	fn() ref[Node]: {
+bind bad = fn(a: &Arena, n: Ref[Node]) fn() Ref[Node]:
+	fn() Ref[Node]: {
 		let local = Arena.new()
 		local.alloc(Node[v: 1])
 	}
@@ -1635,22 +1582,6 @@ bind main = fn(): {}
 `,
 		},
 		{
-			name: "mut_unwrap_as_variant_on_readonly_ref",
-			src: `
-define E enum [A: int, B]
-bind bad = fn(r: ref[E]): {
-	comptime for(vr in comp.variants_of[E]()): {
-		comptime if(vr.name == "A"): {
-			if(&r.as_variant(vr) as v): {
-				v += 1
-			}
-		}
-	}
-}
-bind main = fn(): {}
-`,
-		},
-		{
 			name: "mut_unwrap_already_borrowed_opt",
 			src: `
 bind use_two = fn(a: string, b: &int): {}
@@ -1679,6 +1610,22 @@ bind main = fn(): {
 		name string
 		src  string
 	}{
+		{
+			name: "mut_unwrap_as_variant_on_ref",
+			src: `
+define E enum [A: int, B]
+bind add_one = fn(r: Ref[E]): {
+	comptime for(vr in comp.variants_of[E]()): {
+		comptime if(vr.name == "A"): {
+			if(&r.as_variant(vr) as v): {
+				v += 1
+			}
+		}
+	}
+}
+bind main = fn(): {}
+`,
+		},
 		{
 			name: "diverging_cond",
 			src: `
@@ -3070,7 +3017,7 @@ define Node struct [v: int]
 bind main = fn(): {
 	let a1 = Arena.new()
 	let outer = a1.alloc(Node[v: 1])
-	let pick = cl(x: pin ref[Node]) scoped ref[Node]: { let _ = outer; x }
+	let pick = cl(x: pin Ref[Node]) scoped Ref[Node]: { let _ = outer; x }
 	let escaped = {
 		let a2 = Arena.new()
 		let inner = a2.alloc(Node[v: 2])

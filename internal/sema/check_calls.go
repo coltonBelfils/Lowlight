@@ -3,6 +3,7 @@ package sema
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -808,8 +809,8 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		})
 	}
 
-	// Unwrap `ref[T]` when calling methods on an arena-allocated value (`node_ref.sum()`)!
-	viaRef, isArenaRef := actualRecvTy.(*types.Ref)
+	// Unwrap `Ref[T]` when calling methods on an arena-allocated value (`node_ref.sum()`)!
+	viaRef, isArenaRef := actualRecvTy.(*types.View)
 	if isArenaRef && !isOptChain && mem.Member == "copy" && len(call.Args) == 0 {
 		// In generic code, `v.copy()` on a T is a T, also when T is a reference.
 		for _, arg := range fc.subst {
@@ -1103,6 +1104,8 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		}
 		if !inMatchPattern && (recvMode == types.ModeMut || recvMode == types.ModeRead && holdsCellOfBorrowing(actualRecvTy)) {
 			fc.checkMutatingMethodRecvEscape(mBase, fi.Sig.Params[0].Pin, fi.Sig.Params[1:], call.Args, call.Span)
+		} else if !inMatchPattern && recvMode == types.ModeRead && fc.a.storesBehind(actualRecvTy) {
+			fc.checkStoresBehindRecv(mBase, actualRecvTy, fi.Sig.Params[1:], call.Args)
 		}
 		inf.CallKind = CallDirectFunc
 		fc.recordTargetFunc(inf, fi, call.Span)
@@ -1194,7 +1197,7 @@ func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.Memb
 	}
 	fc.a.Rep.ErrorWithHint(
 		call.Span,
-		fmt.Sprintf("cannot call `.%s()` on %q while %s: values from its `pin` methods (such as `ref[T]` from `alloc`) may still be live", mem.Member, placeName(sym, path), fc.pinnedDesc(sym, path)),
+		fmt.Sprintf("cannot call `.%s()` on %q while %s: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", mem.Member, placeName(sym, path), fc.pinnedDesc(sym, path)),
 		fmt.Sprintf("wrap the phase that uses those values in a `{ ... }` block so they go out of scope before calling `.%s()`", mem.Member),
 	)
 }
@@ -1556,6 +1559,9 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 	if fi == nil {
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
+	}
+	if fc.a.takesRawPtr(fi) {
+		fc.requireUnsafe(call, "raw."+decl.Name)
 	}
 	fc.checkSignatureArgs(fi.Sig.Params, call.Args, nil, call.Span)
 	inf.CallKind = CallDirectFunc
@@ -1941,7 +1947,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		if mr.isRecv {
 			continue
 		}
-		// Arena escape check: prevent storing a `ref[T]` from an inner Arena into an outer mutable container (`escaped.push(r)`)!
+		// Arena escape check: prevent storing a `Ref[T]` from an inner Arena into an outer mutable container (`escaped.push(r)`)!
 		hasRefBearingArg := false
 		anyTethered := false
 		for i, arg := range args {
@@ -1968,13 +1974,13 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 					// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
 				} else if recvAd > 0 && recvAd < ad && !fc.keepsArgsOutOfElems(mr.expr) {
 					fc.escape(arg, ad, recvAd, mr.sym.origin(), func() {
-						fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+						fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
 					})
 				} else if mr.sym != nil && mr.sym.origin().ScopeDepth < ad {
 					fc.escape(arg, ad, mr.sym.origin().ScopeDepth, mr.sym.origin(), func() { fc.reportAnchorEscape(arg, arg.GetSpan(), mr.sym.Name) })
 				} else if mr.sym == nil && recvAd == 0 && fc.unsafeDepth == 0 {
 					fc.escape(arg, ad, 0, nil, func() {
-						fc.a.Rep.Errorf(callSpan, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+						fc.a.Rep.Errorf(callSpan, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 					})
 				}
 			}
@@ -2001,8 +2007,8 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		}
 	}
 
-	// Pin owned `&Arena` arguments whenever any sibling parameter (or mutable receiver) may store `ref[T]`,
-	// and forbid passing an inner-arena `ref[T]` (or `&Arena`) alongside an outer interior-mutable `ref[Node]`!
+	// Pin owned `&Arena` arguments whenever any sibling parameter (or mutable receiver) may store `Ref[T]`,
+	// and forbid passing an inner-arena `Ref[T]` (or `&Arena`) alongside an outer interior-mutable `Ref[Node]`!
 	otherMayHoldRef := receiverMutRoot != nil && typeMayHoldArenaRef(receiverMutRoot.Type)
 	for _, p := range params {
 		if !p.Pin && typeMayHoldArenaRef(p.Type) {
@@ -2024,17 +2030,20 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		for i, p := range params {
 			// A `scoped` parameter can't be kept past the call (or, on a `pin` call, the anchor's
 			// block) in safe code, so nothing passed alongside it can be stored through it.
-			if p.Scoped || !(paramHasInteriorRefSlot(p.Type) || holdsCellOfBorrowing(p.Type)) {
+			if p.Scoped || !(fc.a.leadsToBorrowSlot(p.Type, map[types.Type]bool{}) || holdsCellOfBorrowing(p.Type)) {
 				continue
 			}
 			if _, isNone := args[i].(*ast.NoneLit); isNone {
 				continue
 			}
 			targetAd := fc.arenaDepthOfExpr(args[i])
-			shared := sharesCellOfBorrowing(p.Type)
+			shared := fc.a.sharesBorrowSlot(p.Type)
 			for j, argJ := range args {
 				if i == j || j < len(params) && params[j].Scoped && !returnsBorrowing(params[j].Type) {
 					continue // a scoped closure can't be stored in safe code
+				}
+				if !fitsBehind(fc.a.infoFor(argJ).OwnType(), p.Type) {
+					continue
 				}
 				adJ := fc.arenaDepthOfExpr(argJ)
 				if shared && adJ > 0 {
@@ -2060,7 +2069,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 						k.only = func() bool { return fc.a.mayStoreBorrow(p.Type) }
 					}
 					fc.escapeKept(argJ, adJ, k, func() {
-						fc.a.Rep.Errorf(argJ.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot be passed alongside outer %s that may store it", p.Type.String())
+						fc.a.Rep.Errorf(argJ.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot be passed alongside outer %s that may store it", p.Type.String())
 					})
 				}
 			}
@@ -2068,59 +2077,62 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	}
 }
 
-func paramHasInteriorRefSlot(t types.Type) bool {
-	return paramHasInteriorRefSlotVisited(t, make(map[types.Type]bool))
-}
-
-func paramHasInteriorRefSlotVisited(t types.Type, seen map[types.Type]bool) bool {
+// leadsToBorrowSlot reports whether a read-only t leads to a place that can hold a borrow: behind a
+// pointer in it, or in something that a closure or interface value hides.
+func (a *Analyzer) leadsToBorrowSlot(t types.Type, seen map[types.Type]bool) bool {
 	if t == nil || seen[t] {
 		return false
 	}
+	leads := func(ts ...types.Type) bool {
+		return slices.ContainsFunc(ts, func(t types.Type) bool { return a.leadsToBorrowSlot(t, seen) })
+	}
 	switch v := types.CollView(t).(type) {
-	case *types.Ref:
-		return typeMayHoldArenaRef(v.Elem)
 	case *types.Interface, *types.Func:
 		return true
 	case *types.Optional:
-		return paramHasInteriorRefSlotVisited(v.Elem, seen)
+		return leads(v.Elem)
 	case *types.Vector:
-		return paramHasInteriorRefSlotVisited(v.Elem, seen)
+		return leads(v.Elem)
 	case *types.StackArray:
-		return paramHasInteriorRefSlotVisited(v.Elem, seen)
+		return leads(v.Elem)
 	case *types.Tuple:
-		for _, el := range v.Elems {
-			if paramHasInteriorRefSlotVisited(el, seen) {
-				return true
-			}
-		}
-		return false
+		return leads(v.Elems...)
 	case *types.Set:
-		return paramHasInteriorRefSlotVisited(v.Elem, seen)
+		return leads(v.Elem)
 	case *types.Map:
-		return paramHasInteriorRefSlotVisited(v.Key, seen) || paramHasInteriorRefSlotVisited(v.Value, seen)
+		return leads(v.Key, v.Value)
+	}
+	seen[t] = true
+	if p := a.pointerType(t); p != nil && typeMayHoldArenaRef(p.Elem) {
+		return true
+	}
+	switch v := types.CollView(t).(type) {
 	case *types.Distinct:
-		return paramHasInteriorRefSlotVisited(v.Base, seen)
+		return leads(v.Base)
 	case *types.Enum:
-		if !v.IsTagged {
-			return false
-		}
-		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && paramHasInteriorRefSlotVisited(vr.Payload, seen) {
-				return true
-			}
-		}
-		return false
+		return v.IsTagged && slices.ContainsFunc(v.Variants, func(vr types.EnumVariant) bool { return vr.Kind == types.VariantTuple && leads(vr.Payload) })
 	case *types.Struct:
-		seen[v] = true
-		for _, f := range v.Fields {
-			if paramHasInteriorRefSlotVisited(f.Type, seen) {
-				return true
-			}
+		return slices.ContainsFunc(v.Fields, func(f types.StructField) bool { return leads(f.Type) })
+	}
+	return false
+}
+
+// checkStoresBehindRecv checks the arguments of a read-only method of recv, which can store them behind
+// the pointers in recv.
+func (fc *funcChecker) checkStoresBehindRecv(recv ast.Expr, recvTy types.Type, params []types.FuncParam, args []ast.Expr) {
+	if fc.unsafeDepth > 0 {
+		return
+	}
+	recvAd := fc.arenaDepthOfExpr(recv)
+	for i, arg := range args {
+		if i < len(params) && params[i].Scoped && !returnsBorrowing(params[i].Type) || !fitsBehind(fc.a.infoFor(arg).OwnType(), recvTy) {
+			continue
 		}
-		return false
-	default:
-		return false
+		if ad := fc.anchoredDepth(arg, i < len(params) && params[i].Pin); ad > recvAd {
+			fc.escape(arg, ad, recvAd, fc.storeRoot(recv), func() {
+				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+			})
+		}
 	}
 }
 
@@ -2130,7 +2142,7 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool
 	}
 	recvAd := fc.arenaDepthOfExpr(recv)
 	placeRoot := fc.storeRoot(recv)
-	shared := sharesCellOfBorrowing(fc.a.infoFor(recv).Type)
+	shared := fc.a.sharesBorrowSlot(fc.a.infoFor(recv).OwnType())
 	anyTethered := false
 	for i, arg := range args {
 		if i < len(params) && params[i].Scoped && !returnsBorrowing(params[i].Type) {
@@ -2155,13 +2167,13 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool
 			// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
 		} else if recvAd > 0 && recvAd < ad && !fc.keepsArgsOutOfElems(recv) {
 			fc.escape(arg, ad, recvAd, placeRoot, func() {
-				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `ref[T]` or `scoped` result) cannot escape into an outer anchor")
+				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
 			})
 		} else if placeRoot != nil && placeRoot.ScopeDepth < ad {
 			fc.escape(arg, ad, placeRoot.ScopeDepth, placeRoot, func() { fc.reportAnchorEscape(arg, arg.GetSpan(), placeRoot.Name) })
 		} else if placeRoot == nil && recvAd == 0 {
 			fc.escape(arg, ad, 0, nil, func() {
-				fc.a.Rep.Errorf(span, "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				fc.a.Rep.Errorf(span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 			})
 		}
 	}
@@ -3162,7 +3174,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 		}
 		aty := fc.throughMark(call.Args[0], fc.checkExpr(call.Args[0], true))
 		effTy := aty
-		if rf, isRef := effTy.(*types.Ref); isRef {
+		if rf, isRef := effTy.(*types.View); isRef {
 			effTy = rf.Elem
 		}
 		en, ok := effTy.(*types.Enum)
@@ -3669,7 +3681,7 @@ func (a *Analyzer) isCoreErrorType(t types.Type) bool {
 // reportAnchorEscape reports storing value, which is tied to an anchor, into variable dest declared
 // in an outer scope. A scoped closure parameter gets a hint: only `unsafe` code may keep one (§7.7).
 func (fc *funcChecker) reportAnchorEscape(value ast.Expr, span diag.Span, dest string) {
-	msg := fmt.Sprintf("value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", dest)
+	msg := fmt.Sprintf("value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", dest)
 	if r := fc.rootSymbolOfExpr(value); r != nil && r.IsScopedParam {
 		fc.a.Rep.ErrorWithHint(span, msg,
 			"a `scoped` closure may borrow the caller's variables; only `unsafe` code may keep it, and must not let it outlive the anchor (as std's Scope does)")

@@ -23,7 +23,7 @@ import (
 //     program check if it is passed to a function, since that function may lend it its own locals
 //     (Analyzer.lends) or pass it on.
 //   - Closures stored elsewhere (fields, lists, results) can't be followed. They may not keep
-//     parameters that are borrows by nature (`ref[T]`, `view[T]`, `scoped` types); closures and
+//     parameters that are borrows by nature (`Ref[T]`, `view[T]`, `scoped` types); closures and
 //     interface values they may keep. If one in the program does (Analyzer.storedKeeper), calling a
 //     stored closure with such an argument that borrows is an error.
 
@@ -75,7 +75,7 @@ type pendingClosure struct {
 func isBorrowType(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
 		switch v := t.(type) {
-		case *types.Ref:
+		case *types.View:
 			return true
 		case *types.Struct:
 			return v.Borrowing
@@ -565,7 +565,7 @@ func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args 
 }
 
 // checkInterfaceKeeps checks the arguments of a read-only interface method: a value behind the
-// interface may keep them in a cell.
+// interface may keep them in a cell, or behind a reference it holds.
 func (fc *funcChecker) checkInterfaceKeeps(ifc *types.Interface, recv ast.Expr, params []types.FuncParam, args []ast.Expr) {
 	if fc.unsafeDepth > 0 || len(params) != len(args) {
 		return
@@ -594,7 +594,10 @@ func (fc *funcChecker) checkInterfaceKeeps(ifc *types.Interface, recv ast.Expr, 
 			})
 		}
 		check(depth, root, outlives)
-		check(0, root, func() bool { return fc.a.anyBehind(ifc, sharesCellOfBorrowing) })
+		check(0, root, func() bool { return fc.a.anyBehind(ifc, fc.a.sharesBorrowSlot) })
+		if recvAd > 0 && recvAd < ad {
+			check(recvAd, root, func() bool { return fc.a.anyBehind(ifc, fc.a.storesBehind) })
+		}
 	}
 }
 

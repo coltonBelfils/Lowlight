@@ -79,7 +79,7 @@ type Symbol struct {
 	Origin        *Symbol // the variable a `&` binding points into (stored_tethers.go)
 	From          []lender // what a read-only binding borrows from (loans.go)
 	IsLoan        bool     // declared with `let scoped`
-	ArenaDepth    int // > 0 if this value is tethered (a `ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
+	ArenaDepth    int // > 0 if this value is tethered (a `Ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
 	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
 	Lit           *LambdaInfo // the closure literal a local variable was declared with
 	IsCallerClosure bool // a closure parameter of a closure, or a variable declared with one
@@ -382,7 +382,7 @@ type ExprInfo struct {
 	ResolvedField      string // non-empty for resolved `.field(...)` access
 	ComptimeProjection bool   // true when expression crossed from `@comptime_only` into `ComptimeVals`
 	IsOptChain         bool   // true when `.` / `?.` short-circuits on an optional base (`?Base -> ?Result`)
-	DerefStructPtr bool   // true when accessing field on boxed `?RecursiveStruct` or `ref[Struct]`
+	DerefStructPtr bool   // true when accessing field on boxed `?RecursiveStruct` or `Ref[Struct]`
 	TupleFieldIdx  int    // 0-based field/elem index for tuple `.0`, `.field(...)`, or `.elem(...)`
 
 	// Struct literal resolution (for *ast.StructLit)
@@ -551,6 +551,8 @@ type EmbeddedFileInfo struct {
 
 // CheckedProgram holds the completely validated, monomorphized semantic program ready for MIR lowering.
 type CheckedProgram struct {
+	pointers map[types.Type]*PointerType // by type; nil for a type with a wrong `target`
+
 	EntryMod      *Module
 	EntryPkg      *Package
 	Modules       []*Module
@@ -752,7 +754,6 @@ type Analyzer struct {
 	atEnd         []func()
 
 	// The by-field rule (field_rule.go).
-	pointers       map[types.Type]*PointerType // by type; nil for a type with a wrong `target`
 	fieldFacts     map[*FuncInstance]*fieldFacts
 	litFacts       map[litKey]*fieldFacts
 	closureFacts   []*fieldFacts
@@ -2550,7 +2551,7 @@ func (a *Analyzer) typeModule(t types.Type) *Module {
 		return a.Prog.DistinctMods[v]
 	case *types.Ptr:
 		return a.typeModule(v.Elem)
-	case *types.Ref:
+	case *types.View:
 		return a.typeModule(v.Elem)
 	case *types.Optional:
 		return a.typeModule(v.Elem)

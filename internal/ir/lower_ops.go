@@ -837,7 +837,7 @@ func (fl *funcLowerer) lowerLoopDriver(
 		rawColTy := fl.info(condOrIter).Type
 		colTy := rawColTy
 		isArenaRef := false
-		if rf, ok := rawColTy.(*types.Ref); ok {
+		if rf, ok := rawColTy.(*types.View); ok {
 			colTy = rf.Elem
 			isArenaRef = true
 		}
@@ -1200,7 +1200,7 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 		rawScrutTy := fl.info(s).Type
 		sTy := rawScrutTy
 		isRef := false
-		if rf, ok := rawScrutTy.(*types.Ref); ok {
+		if rf, ok := rawScrutTy.(*types.View); ok {
 			sTy = rf.Elem
 			isRef = true
 		}
@@ -2014,7 +2014,7 @@ func (fl *funcLowerer) buildEqualityExpr(ty types.Type, lhs, rhs any, isNeq bool
 			Right: rhsExpr,
 			Typ:   types.TypeBool,
 		}
-	case *types.Ptr, *types.Ref:
+	case *types.Ptr, *types.View:
 		return &ExprBinary{
 			Op:    op,
 			Left:  lhsExpr,
@@ -2063,11 +2063,11 @@ func (fl *funcLowerer) lowerMemberExpr(m *ast.MemberExpr, inf *sema.ExprInfo, fo
 		return fl.lowerOptChainMember(m, inf)
 	}
 
-	// 4. Direct struct / `ref[Struct]` field access
+	// 4. Direct struct / `Ref[Struct]` field access
 	mBase := fl.resolvedMemberBase(m)
 	mName := fl.resolvedMemberName(m)
 	baseTy := fl.info(mBase).Type
-	if rf, isRef := baseTy.(*types.Ref); isRef {
+	if rf, isRef := baseTy.(*types.View); isRef {
 		rfElem := rf.Elem
 		if d, isDist := rfElem.(*types.Distinct); isDist {
 			if dtTup, isTup := d.Base.(*types.Tuple); isTup {
@@ -2352,7 +2352,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 	rawBaseTy := fl.info(idx.Base).Type
 	baseTy := rawBaseTy
 	isArenaRef := false
-	if rf, ok := rawBaseTy.(*types.Ref); ok {
+	if rf, ok := rawBaseTy.(*types.View); ok {
 		baseTy = rf.Elem
 		isArenaRef = true
 	}
@@ -2542,7 +2542,7 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 	rawBaseTy := fl.info(sl.Base).Type
 	baseTy := rawBaseTy
 	isArenaRef := false
-	if rf, ok := rawBaseTy.(*types.Ref); ok {
+	if rf, ok := rawBaseTy.(*types.View); ok {
 		baseTy = rf.Elem
 		isArenaRef = true
 	}
@@ -2680,7 +2680,7 @@ func (fl *funcLowerer) toStringCallExpr(ty types.Type, valExpr Expr) Expr {
 		if v.Kind == types.PrimVoid || v.Kind == types.PrimNever {
 			panic(fmt.Sprintf("ICE: void/never type %s cannot convert to string", ty.String()))
 		}
-	case *types.Ptr, *types.Ref, *types.Vector, *types.StackArray:
+	case *types.Ptr, *types.View, *types.Vector, *types.StackArray:
 	case *types.Enum:
 		if v.IsTagged {
 			panic(fmt.Sprintf("ICE: tagged enum %s has no to_string method", ty.String()))

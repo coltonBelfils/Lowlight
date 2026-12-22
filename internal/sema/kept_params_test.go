@@ -27,7 +27,7 @@ func TestKeptParams(t *testing.T) {
 		{"local closure", `let o = Cell[V].new(k); let f = cl(x: V): o.put(x); { let s = C.new(); f(s.view()) }`, bad},
 		{"local closure given", `let o = Cell[V].new(k); let f = cl(x: V): o.put(x); give(f)`, bad},
 		{"stored closure", `let o = Cell[V].new(k); let h = H[f: cl(x: V): o.put(x)]; { let s = C.new(); let f = h.f.copy(); f(s.view()) }`, bad},
-		{"pinned arena", `let o: [ref[N]] = []; with_arena(cl(a: pin &Arena): (&o).push(a.alloc(N[x: 1]))); println(o.len())`, bad},
+		{"pinned arena", `let o: [Ref[N]] = []; with_arena(cl(a: pin &Arena): (&o).push(a.alloc(N[x: 1]))); println(o.len())`, bad},
 		{"closure parameter", `let o = Cell[[cl()]].new([]); give_cl(cl(g: own cl()): o.put([own g]))`, bad},
 		{"inner block's value", `let o: [V] = []; { let s = C.new(); pass(s.view(), cl(y: V): (&o).push(y)) }; println(o.len())`, bad},
 		{"captured borrow with a parameter", `let o: [[V]] = []; { let s = C.new(); let v = s.view(); pass(k, cl(y: V): (&o).push([v, y])) }; println(o.len())`, "tied to an"},
@@ -36,15 +36,15 @@ func TestKeptParams(t *testing.T) {
 		{"interface parameter", `let p: Put = Keep.new(); give(cl(x: V): p.put(x))`, bad},
 		{"scoped closure parameter", `let o = Cell[[cl()]].new([]); give_scoped(cl(g: scoped cl()): o.put([g.copy()]))`, bad},
 		{"reassigned", `let o = Cell[V].new(k); let f = cl(x: V): println(x.len()); f = cl(x: V): o.put(x); { let s = C.new(); f(s.view()) }`, bad},
-		{"walk inner arena", `let o: [ref[L]] = []; { let a = Arena.new(); walk(a.alloc(L[next?: none]), cl(m: ref[L]): (&o).push(m)) }; println(o.len())`, bad},
+		{"walk inner arena", `let o: [Ref[L]] = []; { let a = Arena.new(); walk(a.alloc(L[next?: none]), cl(m: Ref[L]): (&o).push(m)) }; println(o.len())`, bad},
 		{"subscribe", `let o = Cell[V].new(k); let b = Bus[subs: []]; b.on(cl(v: V): o.put(v)); b.emit()`, bad},
 		{"optional", `let o = Cell[V].new(k); maybe(cl(v: V): o.put(v))`, bad},
 		{"interface", `let p: Put = Keep.new(); { let s = C.new(); p.put(s.view()) }`, "a type used as Put can keep it"},
 
 		{"visit", `let o: [V] = []; each([k, k], cl(x: V): (&o).push(x)); println(o.len())`, ""},
-		{"visit refs", `let a = Arena.new(); let n = a.alloc(N[x: 1]); let o: [ref[N]] = []; each([n], cl(x: ref[N]): (&o).push(x)); println(o.len())`, ""},
-		{"walk", `let a = Arena.new(); let o: [ref[L]] = []; walk(a.alloc(L[next?: none]), cl(m: ref[L]): (&o).push(m)); println(o.len())`, ""},
-		{"link", `let a = Arena.new(); let h = a.alloc(L[next?: none]); each([a.alloc(L[next?: none])], cl(m: ref[L]): { &h.next? = m }); println(h.next? == none)`, ""},
+		{"visit refs", `let a = Arena.new(); let n = a.alloc(N[x: 1]); let o: [Ref[N]] = []; each([n], cl(x: Ref[N]): (&o).push(x)); println(o.len())`, ""},
+		{"walk", `let a = Arena.new(); let o: [Ref[L]] = []; walk(a.alloc(L[next?: none]), cl(m: Ref[L]): (&o).push(m)); println(o.len())`, ""},
+		{"link", `let a = Arena.new(); let h = a.alloc(L[next?: none]); each([a.alloc(L[next?: none])], cl(m: Ref[L]): { &h.next? = m }); println(h.next? == none)`, ""},
 		{"subscribe", `let b = Bus[subs: []]; b.on(cl(v: V): println(v.len())); b.emit()`, ""},
 		{"passed along", `let o: [V] = []; pass(k, cl(x: V): (&o).push(x)); println(o.len())`, ""},
 		{"same block", `let s = C.new(); let o: [V] = []; pass(s.view(), cl(x: V): (&o).push(x)); println(o.len())`, ""},
@@ -86,8 +86,8 @@ bind give_cl = fn(f: scoped cl(own cl())): { let s = C.new(); let v = s.view(); 
 bind give_scoped = fn(f: scoped cl(scoped cl())): { let s = C.new(); let v = s.view(); f(cl(): println(v.len())) }
 bind give_owned = fn(f: scoped cl(own cl())): { let s = [1]; f(cl(): println(s.len())) }
 bind visit = fn(i: int, f: scoped cl(int, scoped cl(int))) void: f(i, cl(k: int): visit(k, f))
-define L struct [next?: ?ref[L]]
-bind walk = fn(n: ref[L], f: scoped cl(ref[L])) void: { f(n); if(n.next? as m): walk(m, f) }
+define L struct [next?: ?Ref[L]]
+bind walk = fn(n: Ref[L], f: scoped cl(Ref[L])) void: { f(n); if(n.next? as m): walk(m, f) }
 define Bus struct [subs: [cl(V)]]
 bind Bus.on = fn(&self, f: own cl(V)): self.subs.push(own f)
 bind Bus.emit = fn(self): { let c = C.new(); for(s in self.subs): s(c.view()) }

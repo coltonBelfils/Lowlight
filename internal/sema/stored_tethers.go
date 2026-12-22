@@ -65,7 +65,7 @@ func (fc *funcChecker) setOrigins(root *Symbol) {
 }
 
 // storesInOwnMemory reports whether the place e lies inside its variable's own value, rather than
-// behind a `ref[T]`, whose target belongs to some other anchor.
+// behind a `Ref[T]`, whose target belongs to some other anchor.
 func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 	for {
 		switch v := e.(type) {
@@ -85,7 +85,7 @@ func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 		default:
 			return false
 		}
-		if _, isRef := fc.a.infoFor(e).Type.(*types.Ref); isRef || fc.a.infoFor(e).through() {
+		if _, isRef := fc.a.infoFor(e).Type.(*types.View); isRef || fc.a.infoFor(e).through() {
 			return false
 		}
 	}
@@ -103,17 +103,20 @@ func (fc *funcChecker) keepsArgsOutOfElems(recv ast.Expr) bool {
 	case *types.Vector, *types.Set, *types.Map:
 		return fc.storesInOwnMemory(recv)
 	}
-	return !storesBehind(ty) && fc.storesInOwnMemory(recv)
+	return !fc.a.storesBehind(ty) && fc.storesInOwnMemory(recv)
 }
 
 // storesBehind reports whether a value of type t may lead to memory of another anchor that a borrow
 // can be stored in. Closures don't count: what they keep is checked where they are called.
-func storesBehind(t types.Type) bool {
+func (a *Analyzer) storesBehind(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		if p := a.pointerType(t); p != nil && typeMayHoldArenaRef(p.Elem) {
+			return true
+		}
 		switch v := t.(type) {
 		case *types.Interface:
 			return true
-		case *types.Ref:
+		case *types.View:
 			return typeMayHoldArenaRef(v.Elem)
 		case *types.Struct:
 			return v.Borrowing && holdsCellOfBorrowing(v)
@@ -140,11 +143,56 @@ func returnsBorrowing(t types.Type) bool {
 	return ok && f.Ret != nil && typeMayHoldArenaRef(f.Ret)
 }
 
-// sharesCellOfBorrowing reports whether t is or holds a handle, such as a channel's `Sender`, to a
-// cell that other handles share: a raw pointer to something that holds a `raw.Cell` whose value may
-// borrow. Another handle may outlive any block, so no borrow can be stored there.
-func sharesCellOfBorrowing(t types.Type) bool {
+// fitsBehind reports whether a value of type val can be, or lead to, a borrow that a place behind a
+// dest can hold: both have to do with the same borrowing type, unless dest leads to a closure or an
+// interface value, which can hold anything.
+func fitsBehind(val, dest types.Type) bool {
+	kinds := func(t types.Type) map[string]bool {
+		out := map[string]bool{}
+		anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+			switch v := t.(type) {
+			case *types.Interface, *types.TypeParamVar:
+				out["any"] = true
+			case *types.Func:
+				if v.Closure {
+					out["any"] = true
+				}
+			case *types.View:
+				out[typeKey(t)] = true
+			case *types.Struct:
+				if v.Borrowing {
+					out[typeKey(t)] = true
+				}
+			case *types.Enum:
+				if v.Borrowing {
+					out[typeKey(t)] = true
+				}
+			}
+			return false
+		})
+		return out
+	}
+	into := kinds(dest)
+	if into["any"] || val == nil {
+		return true
+	}
+	for k := range kinds(val) {
+		if into[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// sharesBorrowSlot reports whether t is or holds a handle, such as a channel's `Sender`, to a place
+// that other handles share and that can hold a borrow: a raw pointer to something that holds a
+// `raw.Cell`, or a pointer type that isn't `scoped`. Another handle may outlive any block, so no
+// borrow can be stored there.
+func (a *Analyzer) sharesBorrowSlot(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		if p := a.pointerType(t); p != nil && !typeMayHoldArenaRef(t) && typeMayHoldArenaRef(p.Elem) {
+			return true
+		}
 		st, ok := types.CollView(t).(*types.Struct)
 		if !ok || st.Lang == "raw_cell" {
 			return false

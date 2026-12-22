@@ -558,7 +558,7 @@ func settable(v varInfo) bool {
 	case "string", "Error", "ErrorFrame":
 		return false
 	}
-	return !strings.ContainsAny(v.typ[:1], "?[#+(") && !strings.HasPrefix(v.typ, "ref[") &&
+	return !strings.ContainsAny(v.typ[:1], "?[#+(") && !strings.HasPrefix(v.typ, "Ref[") &&
 		!strings.HasPrefix(v.typ, "fn(") && !strings.HasPrefix(v.typ, "cl(") && !strings.HasPrefix(v.typ, "scoped ")
 }
 

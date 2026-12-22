@@ -1,25 +1,25 @@
 // examples/arena_graph.ll
-// Showcases Lowlight's lexical region bump allocator (`Arena` and `ref[T]`):
+// Showcases Lowlight's lexical region bump allocator (`Arena` and `Ref[T]`):
 // - True pointer-speed cyclic graphs without `unsafe` or GC
 // - Compile-time region escape protection
-// - Automatic cleanup of Resource fields (e.g. `string`, `[ref[GraphNode]]`) inside arena objects
+// - Automatic cleanup of Resource fields (e.g. `string`, `[Ref[GraphNode]]`) inside arena objects
 // - O(1) bulk reuse via `arena.reset()` across phases
 
 define GraphNode struct [
 	id: int,
 	label: string,
-	edges: [ref[GraphNode]],
+	edges: [Ref[GraphNode]],
 ]
 
-bind GraphNode.alloc = fn(arena: pin &Arena, id: int, label: string) scoped ref[GraphNode]:
+bind GraphNode.alloc = fn(arena: pin &Arena, id: int, label: string) scoped Ref[GraphNode]:
 	arena.alloc(GraphNode[id: id, label: label.copy(), edges: []])
 
-bind connect = fn(from: &ref[GraphNode], to: ref[GraphNode]): from.edges.push(to)
+bind connect = fn(from: Ref[GraphNode], to: Ref[GraphNode]): from.edges.push(to)
 
-// Breadth-first reachability over a cyclic `ref[GraphNode]` graph!
-bind bfs_order = fn(start: ref[GraphNode]) [string]: {
+// Breadth-first reachability over a cyclic `Ref[GraphNode]` graph!
+bind bfs_order = fn(start: Ref[GraphNode]) [string]: {
 	let visited = #[start.id]
-	let queue: [ref[GraphNode]] = [start]
+	let queue: [Ref[GraphNode]] = [start]
 	let order: [string] = []
 	let head = 0
 
@@ -41,7 +41,7 @@ bind main = fn(): {
 	let arena = Arena.with_capacity(2048)
 
 	// Phase 1: Build a directed cyclic graph A <-> B -> C -> A inside a scoped phase block
-	// so all Phase 1 `ref[GraphNode]` handles go out of scope before `arena.reset()`.
+	// so all Phase 1 `Ref[GraphNode]` handles go out of scope before `arena.reset()`.
 	let phase1_bytes = 0
 	let path_str = {
 		let a = GraphNode.alloc(&arena, 1, "Alpha")
@@ -49,11 +49,11 @@ bind main = fn(): {
 		let c = GraphNode.alloc(&arena, 3, "Gamma")
 		let d = GraphNode.alloc(&arena, 4, "Delta")
 
-		connect(&a, b)
-		connect(&b, a) // Direct cycle!
-		connect(&b, c)
-		connect(&c, a) // Back-edge cycle!
-		connect(&c, d)
+		connect(a, b)
+		connect(b, a) // Direct cycle!
+		connect(b, c)
+		connect(c, a) // Back-edge cycle!
+		connect(c, d)
 
 		let visited_names = bfs_order(a)
 		phase1_bytes = arena.bytes_used()
@@ -69,8 +69,8 @@ bind main = fn(): {
 
 	let n1 = GraphNode.alloc(&arena, 10, "Start")
 	let n2 = GraphNode.alloc(&arena, 20, "Finish")
-	connect(&n1, n2)
-	connect(&n2, n1)
+	connect(n1, n2)
+	connect(n2, n1)
 
 	let phase2_str = bfs_order(n1).join(" -> ")
 	assert(phase2_str == "Start -> Finish")

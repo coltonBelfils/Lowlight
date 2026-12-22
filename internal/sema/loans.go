@@ -79,7 +79,7 @@ func namedHoldsBorrow(te *ast.NamedType, t types.Type) bool {
 			return true
 		}
 		args = v.TypeArgs
-	case *types.Interface, *types.Func, *types.Ref:
+	case *types.Interface, *types.Func, *types.View:
 	default:
 		return borrows(t, false, map[types.Type]bool{})
 	}
@@ -117,7 +117,7 @@ func borrows(t types.Type, inNominal bool, seen map[types.Type]bool) bool {
 		return v.Closure && !inNominal
 	case *types.Interface:
 		return !inNominal
-	case *types.Ref:
+	case *types.View:
 		return true
 	case *types.Optional:
 		return borrows(v.Elem, inNominal, seen)

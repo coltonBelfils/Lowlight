@@ -11,17 +11,17 @@ define Pos struct [ x: int, label: string, ]
 define E enum [ s: string, i: int, ]
 define Node struct [
 	name: string, depth: int, pos: Pos, e: E,
-	kids: [ref[Node]], items: [string], things: [Item],
-	note?: ?string, parent?: ?ref[Node],
+	kids: [Ref[Node]], items: [string], things: [Item],
+	note?: ?string, parent?: ?Ref[Node],
 ]
 define Box[T] struct [ items: [T], ]
 define Hooks struct [ on: [cl()], ]
-define Cleaner struct [ n: ref[Node], ]
+define Cleaner struct [ n: Ref[Node], ]
 define Visitor interface [ visit: fn(&self), ]
-define Wiper struct [ n: ref[Node], ]
+define Wiper struct [ n: Ref[Node], ]
 define Counter struct [ n: int, ]
 
-bind node = fn(a: pin &Arena) scoped ref[Node]: a.alloc(Node[
+bind node = fn(a: pin &Arena) scoped Ref[Node]: a.alloc(Node[
 	name: "n", depth: 0, pos: Pos[x: 1, label: "l"], e: E.s("x"),
 	kids: [], items: ["a", "b"], things: [], note?: "n", parent?: none,
 ])
@@ -29,22 +29,22 @@ bind Cleaner.drop = fn(&self): self.n.items.clear()
 bind Wiper.visit = fn(&self): self.n.items.clear()
 bind Counter.visit = fn(&self): { self.n += 1 }
 
-bind wipe = fn(n: ref[Node]): { let q = n; q.items.clear() }
-bind wipe_deep = fn(n: ref[Node]): wipe(n)
+bind wipe = fn(n: Ref[Node]): { let q = n; q.items.clear() }
+bind wipe_deep = fn(n: Ref[Node]): wipe(n)
 bind Node.clear_items = fn(&self) int: { self.items.clear(); 1 }
 bind Node.set_depths = fn(self) void: for(k in self.kids): { let c = k; c.depth = self.depth + 1; c.set_depths() }
 bind Node.deepen = fn(&self, d: int) void: { self.depth = d; for(k in self.kids): { let c = k; c.deepen(d + 1) } }
-bind Node.visit = fn(self, f: cl(ref[Node])) void: for(k in self.kids): { f(k); k.visit(f) }
+bind Node.visit = fn(self, f: cl(Ref[Node])) void: for(k in self.kids): { f(k); k.visit(f) }
 bind Node.each_item = fn(self, f: cl(string)): for(x in self.items): f(x)
 bind Node.rename_parent = fn(&self, to: string): { if(self.parent? as p): { let q = p; q.name = to.copy() }; println(to) }
 bind Node.merge = fn(&self, from: Node): for(k in from.kids): self.kids.push(k)
 bind Node.touch = fn(&self, s: string): { self.depth = s.len() }
 bind first = fn(xs: [string], n: int): println(xs[0] + n.to_string())
-bind show_and_wipe = fn(xs: [string], n: ref[Node]): { let q = n; q.items.clear(); println(xs[0]) }
+bind show_and_wipe = fn(xs: [string], n: Ref[Node]): { let q = n; q.items.clear(); println(xs[0]) }
 bind two = fn(a: &string, b: &string): { a += b; b += a }
-bind join = fn(n: ref[Node], out: &string): for(s in n.items): out += s
-bind set_name = fn(n: ref[Node], to: string): { let q = n; q.name = to.copy(); println(to) }
-bind visit_items = fn(v: &Visitor, n: ref[Node]): for(x in n.items): { v.visit(); println(x) }
+bind join = fn(n: Ref[Node], out: &string): for(s in n.items): out += s
+bind set_name = fn(n: Ref[Node], to: string): { let q = n; q.name = to.copy(); println(to) }
+bind visit_items = fn(v: &Visitor, n: Ref[Node]): for(x in n.items): { v.visit(); println(x) }
 bind twice = fn(f: cl()): { f(); f() }
 `
 	const pre = `let a = Arena.new(); let l = node(&a); let m = l; `
@@ -88,7 +88,7 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"known closure", `let f = cl(): { let q = m; q.items.clear() }; for(x in l.items): { f(); println(x) }`, same},
 		{"harmless closure", `let f = cl(): { let q = m; q.depth = 1 }; for(x in l.items): { f(); println(x) }`, ""},
 		{"closure during a method", `l.each_item(cl(x: string): { let q = m; q.items.clear(); println(x) })`, same},
-		{"harmless closure during a method", `l.visit(cl(k: ref[Node]): { let q = k; q.depth = 3; q.name = "z" })`, ""},
+		{"harmless closure during a method", `l.visit(cl(k: Ref[Node]): { let q = k; q.depth = 3; q.name = "z" })`, ""},
 		{"passed on", `for(x in l.items): { twice(cl(): { let q = m; q.items.clear() }); println(x) }`, same},
 		{"stored closures", `let h = a.alloc(Hooks[on: []]); let g = h; h.on.push(cl(): { let q = g; q.on.clear() }); for(f in h.on): f()`, same},
 		{"interface", `let v = Wiper[n: m]; visit_items(&v, l)`, same},
@@ -108,14 +108,14 @@ bind twice = fn(f: cl()): { f(); f() }
 
 	// A parameter may be what a reference points at.
 	for _, c := range []struct{ name, fn, want string }{
-		{"self", `bind Node.add_all = fn(&self, other: ref[Node]): for(k in other.kids): self.kids.push(k)`, same},
-		{"self is read", `bind Node.f = fn(self, o: ref[Node]): for(x in self.items): { wipe(o); println(x) }`, same},
-		{"used after the change", `bind Node.f = fn(self, o: ref[Node]): { let q = o; q.name = "z"; println(self.name) }`, "is used afterwards"},
-		{"used in a loop", `bind Node.f = fn(self, o: ref[Node]): for(i in 0..2): { println(self.name); set_name(o, "z") }`, "is used afterwards"},
-		{"used before the change", `bind Node.f = fn(self, o: ref[Node]): { println(self.name); set_name(o, "z") }`, ""},
+		{"self", `bind Node.add_all = fn(&self, other: Ref[Node]): for(k in other.kids): self.kids.push(k)`, same},
+		{"self is read", `bind Node.f = fn(self, o: Ref[Node]): for(x in self.items): { wipe(o); println(x) }`, same},
+		{"used after the change", `bind Node.f = fn(self, o: Ref[Node]): { let q = o; q.name = "z"; println(self.name) }`, "is used afterwards"},
+		{"used in a loop", `bind Node.f = fn(self, o: Ref[Node]): for(i in 0..2): { println(self.name); set_name(o, "z") }`, "is used afterwards"},
+		{"used before the change", `bind Node.f = fn(self, o: Ref[Node]): { println(self.name); set_name(o, "z") }`, ""},
 		{"two parameters", `bind f = fn(a: &[string], b: [string]): for(x in b): a.push(x.copy())`, ""},
-		{"recursive", `bind f = fn(n: ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.items.clear() }`, ""},
-		{"recursive change", `bind f = fn(n: ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.kids.clear() }`, same},
+		{"recursive", `bind f = fn(n: Ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.items.clear() }`, ""},
+		{"recursive change", `bind f = fn(n: Ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.kids.clear() }`, same},
 	} {
 		runPropCase(t, "param: "+c.name, decls+c.fn+"\n", pre+`println(l.name)`, c.want)
 	}

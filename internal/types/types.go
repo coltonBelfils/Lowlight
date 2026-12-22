@@ -172,7 +172,7 @@ func (p *Primitive) IsPlain() bool {
 }
 
 // IsArena reports whether `t` is std/core's `Arena` (the `@lang("arena")` struct), whose
-// `ref[T]` allocations the checker ties to the arena's scope.
+// `Ref[T]` allocations the checker ties to the arena's scope.
 func IsArena(t Type) bool {
 	st, ok := t.(*Struct)
 	return ok && st.Lang == "arena"
@@ -458,27 +458,16 @@ func (p *Ptr) Equals(other Type) bool {
 }
 func (p *Ptr) IsPlain() bool { return true }
 
-// Ref represents a tether-checked reference: an arena's `ref[Elem]`, or the read-only `view[Elem]`.
-type Ref struct {
-	Elem     Type
-	ReadOnly bool // `view[Elem]`
-}
+// View is `view[Elem]`, a read-only reference.
+type View struct{ Elem Type }
 
-// Name returns the type's name without its argument: `ref` or `view`.
-func (r *Ref) Name() string {
-	if r.ReadOnly {
-		return "view"
-	}
-	return "ref"
+func (v *View) String() string  { return "view[" + v.Elem.String() + "]" }
+func (v *View) Mangled() string { return "view_" + v.Elem.Mangled() }
+func (v *View) Equals(other Type) bool {
+	o, ok := other.(*View)
+	return ok && v.Elem.Equals(o.Elem)
 }
-
-func (r *Ref) String() string  { return r.Name() + "[" + r.Elem.String() + "]" }
-func (r *Ref) Mangled() string { return r.Name() + "_" + r.Elem.Mangled() }
-func (r *Ref) Equals(other Type) bool {
-	o, ok := other.(*Ref)
-	return ok && r.ReadOnly == o.ReadOnly && r.Elem.Equals(o.Elem)
-}
-func (r *Ref) IsPlain() bool { return true }
+func (v *View) IsPlain() bool { return true }
 
 // StructField describes a resolved field on a Struct.
 // Attribute holds a resolved source attribute attached to a type, field, or variant.
@@ -822,7 +811,7 @@ func findComptimeOnlyRec(t Type, seen map[Type]bool) Type {
 		}
 	case *Ptr:
 		return findComptimeOnlyRec(v.Elem, seen)
-	case *Ref:
+	case *View:
 		return findComptimeOnlyRec(v.Elem, seen)
 	case *Optional:
 		return findComptimeOnlyRec(v.Elem, seen)
@@ -895,7 +884,7 @@ func TypePkgDir(t Type) string {
 		return v.PkgDir
 	case *Ptr:
 		return TypePkgDir(v.Elem)
-	case *Ref:
+	case *View:
 		return TypePkgDir(v.Elem)
 	case *Optional:
 		return TypePkgDir(v.Elem)
@@ -1347,7 +1336,7 @@ func SupportsEq(t Type) bool {
 	switch v := t.(type) {
 	case *Primitive:
 		return v.Kind != PrimVoid
-	case *Ptr, *Ref:
+	case *Ptr, *View:
 		return true
 	case *Distinct:
 		return SupportsEq(v.Base)
@@ -1362,77 +1351,6 @@ func SupportsEq(t Type) bool {
 		return true
 	default:
 		// Structs and enums have `==` only through an `eq` or `cmp` method (`@derive`).
-		return false
-	}
-}
-
-// ContainsArenaRef reports whether `t` is `ref[U]` or transitively contains a `ref[U]`. A `view[U]`
-// isn't one: it may be untethered (`process.keep`), so only its tether says where it can go.
-func ContainsArenaRef(t Type) bool {
-	return containsRefVisited(t, make(map[Type]bool))
-}
-
-func containsRefVisited(t Type, seen map[Type]bool) bool {
-	switch v := t.(type) {
-	case *Ref:
-		return !v.ReadOnly || containsRefVisited(v.Elem, seen)
-	case *Ptr:
-		return containsRefVisited(v.Elem, seen)
-	case *Optional:
-		return containsRefVisited(v.Elem, seen)
-	case *Vector:
-		return containsRefVisited(v.Elem, seen)
-	case *StackArray:
-		return containsRefVisited(v.Elem, seen)
-	case *Set:
-		return containsRefVisited(v.Elem, seen)
-	case *Map:
-		return containsRefVisited(v.Key, seen) || containsRefVisited(v.Value, seen)
-	case *Tuple:
-		for _, el := range v.Elems {
-			if containsRefVisited(el, seen) {
-				return true
-			}
-		}
-		return false
-	case *Distinct:
-		return containsRefVisited(v.Base, seen)
-	case *Enum:
-		if seen[v] {
-			return false
-		}
-		seen[v] = true
-		for _, ta := range v.TypeArgs {
-			if containsRefVisited(ta, seen) {
-				return true
-			}
-		}
-		if !v.IsTagged {
-			return false
-		}
-		for _, vr := range v.Variants {
-			if vr.Kind == VariantTuple && vr.Payload != nil && containsRefVisited(vr.Payload, seen) {
-				return true
-			}
-		}
-		return false
-	case *Struct:
-		if seen[v] {
-			return false
-		}
-		seen[v] = true
-		for _, ta := range v.TypeArgs {
-			if containsRefVisited(ta, seen) {
-				return true
-			}
-		}
-		for _, f := range v.Fields {
-			if containsRefVisited(f.Type, seen) {
-				return true
-			}
-		}
-		return false
-	default:
 		return false
 	}
 }

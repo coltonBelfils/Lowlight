@@ -224,12 +224,12 @@ func (fc *funcChecker) checkRawOp(op string, call *ast.CallExpr, expected types.
 		}
 		return result(ty, &types.Ptr{Elem: ty})
 
-	case "raw.ref_at", "raw.view_at":
+	case "raw.view_at":
 		if !nargs(1) {
 			return result(types.TypeInvalid, nil)
 		}
 		elem := ptrArg(0)
-		return result(elem, &types.Ref{Elem: elem, ReadOnly: op == "raw.view_at"})
+		return result(elem, &types.View{Elem: elem})
 
 	case "raw.copy_bytes":
 		noTypeArgs()

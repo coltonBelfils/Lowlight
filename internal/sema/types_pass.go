@@ -1879,7 +1879,7 @@ func distinctSelfReference(target *types.Distinct, t types.Type, seen map[types.
 		next, nextIndirect = []types.Type{tt.Key, tt.Value}, true
 	case *types.Ptr:
 		next, nextIndirect = []types.Type{tt.Elem}, true
-	case *types.Ref:
+	case *types.View:
 		next, nextIndirect = []types.Type{tt.Elem}, true
 	case *types.Struct:
 		switch tt.Lang {
@@ -2356,7 +2356,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		a.Rep.ErrorWithHint(
 			v.Span,
 			"borrowed reference `&T` is second-class and cannot be stored in structs/collections or returned from functions",
-			"store an owned value `T` (via `.copy()` or `own`), or use `Arena` `ref[T]` for region graphs",
+			"store an owned value `T` (via `.copy()` or `own`), or use `Arena` `Ref[T]` for region graphs",
 		)
 		return types.TypeInvalid
 
@@ -2505,8 +2505,8 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			return types.TypeInvalid
 		}
 
-		// Built-in `ref[T]` and `view[T]`
-		if v.Module == "" && (v.Name == "ref" || v.Name == "view") {
+		// Built-in `view[T]`
+		if v.Module == "" && v.Name == "view" {
 			if len(v.TypeArgs) != 1 {
 				a.Rep.Errorf(v.Span, "`%s[T]` requires exactly 1 type argument", v.Name)
 				return types.TypeInvalid
@@ -2515,7 +2515,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			if el == types.TypeInvalid {
 				return types.TypeInvalid
 			}
-			return &types.Ref{Elem: el, ReadOnly: v.Name == "view"}
+			return &types.View{Elem: el}
 		}
 
 		// Check generic type parameter substitution first
@@ -2676,7 +2676,7 @@ func (a *Analyzer) checkSingleStructRecursion(root *types.Struct) {
 		a.Rep.ErrorWithHint(
 			span,
 			fmt.Sprintf("recursive struct %q contains itself by value (infinite size)", root.String()),
-			fmt.Sprintf("use an optional field (`?%s`) for automatic heap boxing, `[%s]`, or `ref[%s]`", root.Name, root.Name, root.Name),
+			fmt.Sprintf("use an optional field (`?%s`) for automatic heap boxing, `[%s]`, or `Ref[%s]`", root.Name, root.Name, root.Name),
 		)
 		return
 	}
@@ -2695,7 +2695,7 @@ func (a *Analyzer) checkSingleEnumRecursion(root *types.Enum) {
 		a.Rep.ErrorWithHint(
 			span,
 			fmt.Sprintf("recursive enum %q contains itself by value (infinite size)", root.String()),
-			fmt.Sprintf("wrap recursive payloads in `ref[%s]` (with an `Arena`) or `[%s]`", root.String(), root.String()),
+			fmt.Sprintf("wrap recursive payloads in `Ref[%s]` (with an `Arena`) or `[%s]`", root.String(), root.String()),
 		)
 	}
 }
@@ -3118,7 +3118,7 @@ func containsTypeParam(t types.Type) bool {
 			}
 		}
 		return false
-	case *types.Ref:
+	case *types.View:
 		return containsTypeParam(v.Elem)
 	case *types.Ptr:
 		return containsTypeParam(v.Elem)
@@ -4537,7 +4537,7 @@ func typeUsesSelfVisited(t types.Type, seen map[types.Type]bool) bool {
 		return typeUsesSelfVisited(v.Key, seen) || typeUsesSelfVisited(v.Value, seen)
 	case *types.Ptr:
 		return typeUsesSelfVisited(v.Elem, seen)
-	case *types.Ref:
+	case *types.View:
 		return typeUsesSelfVisited(v.Elem, seen)
 	case *types.Tuple:
 		for _, el := range v.Elems {
@@ -5273,10 +5273,10 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 			return &types.Ptr{Elem: sub}
 		}
 		return t
-	case *types.Ref:
+	case *types.View:
 		sub := a.substituteSelf(v.Elem, concrete)
 		if sub != v.Elem {
-			return &types.Ref{Elem: sub, ReadOnly: v.ReadOnly}
+			return &types.View{Elem: sub}
 		}
 		return t
 	case *types.Tuple:
@@ -5746,7 +5746,7 @@ func (a *Analyzer) checkAnchorSignature(sig *types.Func, hasReceiver bool, names
 			"the result would need to say which anchor it is tied to, which takes lifetime annotations; split the function")
 	case pins == 0 && !hasReceiver:
 		a.Rep.ErrorWithHint(span, "a `scoped` result needs an anchor: a `pin` parameter or a method receiver",
-			"write `pin` on the parameter the result depends on, e.g. `fn(arena: pin &Arena) scoped ref[T]`")
+			"write `pin` on the parameter the result depends on, e.g. `fn(arena: pin &Arena) scoped Ref[T]`")
 	case pins == 0 && len(sig.Params) > 0 && sig.Params[0].Mode == types.ModeOwn:
 		a.reportOwnSelfResult(at(0))
 	}

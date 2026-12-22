@@ -201,7 +201,7 @@ func (d *debugInfo) typeNode(t types.Type) int {
 	case *types.Ptr:
 		return alias(d.pointerTo(v.Elem))
 
-	case *types.Ref:
+	case *types.View:
 		return alias(d.pointerTo(v.Elem))
 
 	case *types.Optional:

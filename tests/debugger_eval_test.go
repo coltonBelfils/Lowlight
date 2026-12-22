@@ -18,6 +18,11 @@ define Point struct [
 	name: string,
 ]
 
+define Node struct [
+	name: string,
+	parent?: ?Ref[Node],
+]
+
 bind take = fn(s: own string) int: s.len()
 
 const limits = [4, 8]
@@ -41,7 +46,11 @@ bind main = fn(): {
 	let maybe?: ?int = 5
 	let nothing?: ?int = none
 	let used = take(own gone)
-	println("${n} ${small} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label}") //stop
+	let arena = Arena.new()
+	let root = arena.alloc(Node[name: "root", parent?: none])
+	let leaf = arena.alloc(Node[name: "leaf", parent?: root])
+	let count = arena.alloc(3)
+	println("${n} ${small} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label} ${leaf.name} ${*count}") //stop
 }
 `
 
@@ -92,6 +101,14 @@ func TestDebuggerEvaluate(t *testing.T) {
 		{"p.z", "error: Point has no field z"},
 		{"t.0", "1"},
 		{"t.1", `"two"`},
+		{"leaf.name", `"leaf"`},
+		{"leaf.parent?.name", `"root"`},
+		{"leaf.parent?.parent?.name ?? \"no one\"", `"no one"`},
+		{"leaf.parent? == root", "true"},
+		{"leaf == root", "false"},
+		{"*count + 1", "4"},
+		{"*n", "error: `*` needs a reference, not i64"},
+		{"leaf.name.len()", "4"},
 		{"color", "green"},
 		{"color == Color.green", "true"},
 		{"color == Color.red", "false"},

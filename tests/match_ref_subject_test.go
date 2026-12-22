@@ -13,34 +13,34 @@ define Point struct [
 bind Point.eq = fn(self, other: Point) bool: self.x == other.x and self.y == other.y
 bind Point.is_origin = fn(self) bool: self.x == 0 and self.y == 0
 
-bind match_int = fn(r: ref[int]) int: {
+bind match_int = fn(r: Ref[int]) int: {
 	match(r):
 		when 0: 100
 		when in 1..10: 200
 		default: 300
 }
 
-bind match_str = fn(r: ref[string]) int: {
+bind match_str = fn(r: Ref[string]) int: {
 	match(r):
 		when "alpha": 1
 		when "beta": 2
 		default: 3
 }
 
-bind match_char = fn(r: ref[char]) int: {
+bind match_char = fn(r: Ref[char]) int: {
 	match(r):
 		when 'x': 10
 		when in 'a'..='f': 20
 		default: 30
 }
 
-bind match_bool = fn(r: ref[bool]) int: {
+bind match_bool = fn(r: Ref[bool]) int: {
 	match(r):
 		when true: 11
 		default false: 22
 }
 
-bind match_struct = fn(r: ref[Point]) int: {
+bind match_struct = fn(r: Ref[Point]) int: {
 	let target = Point[x: 3, y: 4]
 	match(r):
 		when target: 34
@@ -48,8 +48,10 @@ bind match_struct = fn(r: ref[Point]) int: {
 		default: 99
 }
 
-bind match_opt = fn(r: ref[?int]) int: {
-	match(r):
+define Slot struct [value?: ?int]
+
+bind match_opt = fn(r: Ref[Slot]) int: {
+	match(r.value?):
 		when none: -1
 		when 7: 77
 		default: 55
@@ -88,6 +90,10 @@ bind main = fn(): {
 	assert(match_struct(p1) == 34)
 	assert(match_struct(p2) == 1)
 	assert(match_struct(p3) == 99)
+
+	assert(match_opt(arena.alloc(Slot[value?: none])) == -1)
+	assert(match_opt(arena.alloc(Slot[value?: 7])) == 77)
+	assert(match_opt(arena.alloc(Slot[value?: 8])) == 55)
 }
 `
 	runInlineStrict(t, "match_ref_subject", src, false)

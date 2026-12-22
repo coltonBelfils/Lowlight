@@ -5,9 +5,9 @@ import "testing"
 func TestSliceRefBase(t *testing.T) {
 	rep := checkSrc(`
 bind check_slices = fn(
-	rl: ref[[int]],
-	ra: ref[[4: int]],
-	rs: ref[string],
+	rl: Ref[[int]],
+	ra: Ref[[4: int]],
+	rs: Ref[string],
 ) int: {
 	let l1 = rl[1..3]
 	let l2 = rl[1..=2]
@@ -33,6 +33,6 @@ bind check_slices = fn(
 }
 `)
 	if rep.HasErrors() {
-		t.Fatalf("unexpected sema errors slicing ref[T] bases:\n%s", rep.Format())
+		t.Fatalf("unexpected sema errors slicing Ref[T] bases:\n%s", rep.Format())
 	}
 }

@@ -327,7 +327,7 @@ const eval_bin = fn(op: TokKind, lhs: int, rhs: int) Result[int]:
 
 ## 6. Ownership, Memory, and Data Structures
 
-Lowlight uses **Model 2A** ownership: every value is either **Plain** (implicitly copied: integers, floats, `bool`, `char`, `raw.Ptr[T]`, `ref[T]`, pure tag enums, structs of Plain fields) or a **Resource** (single-owner with deterministic LIFO `Drop`: `string`, `[T]`, `#[T]`, `#[K: V]`, structs/unions containing Resources).
+Lowlight uses **Model 2A** ownership: every value is either **Plain** (implicitly copied: integers, floats, `bool`, `char`, `raw.Ptr[T]`, `Ref[T]`, pure tag enums, structs of Plain fields) or a **Resource** (single-owner with deterministic LIFO `Drop`: `string`, `[T]`, `#[T]`, `#[K: V]`, structs/unions containing Resources).
 
 ### Parameter & Receiver Modes
 
@@ -348,9 +348,9 @@ const record_if_bad = fn(errors: &[string], ok: bool, msg: string):
 - Borrow instead of copying in helper signatures (`(s: string)`, not `(s: own string)` when you only inspect `s`).
 - Inside loops and builders, transfer ownership with `own` when the local binding is at the end of its lifetime (`items.push(own line)`, `Token[kind: TokKind.ident, text: own name]`).
 
-### `Arena` + `ref[T]` vs `Pool[T]` vs `unsafe`
+### `Arena` + `Ref[T]` vs `Pool[T]` vs `unsafe`
 
-- **`Arena` + `ref[T]`:** Ideal for ASTs, IR graphs, compilers, and per-request scratch allocation. Nodes allocate at bump-pointer speed, cycles are allowed, destructors of fields run on reset/exit, and the compiler statically prevents `ref[T]` from escaping the arena's scope.
+- **`Arena` + `Ref[T]`:** Ideal for ASTs, IR graphs, compilers, and per-request scratch allocation. Nodes allocate at bump-pointer speed, cycles are allowed, destructors of fields run on reset/exit, and the compiler statically prevents `Ref[T]` from escaping the arena's scope.
 - **`std/pool` (`Pool[T]` + `Handle[T]`):** Ideal for long-lived game entities, caches, or graphs needing arbitrary individual deletion and O(1) slot reuse with stale-handle detection.
 - **`unsafe { ... }`:** Keep `unsafe` blocks as small as possible, wrap raw pointer arithmetic behind safe abstractions, and document the upheld invariants under a `// # Safety` doc section.
 - **`Drop`:** Implement `bind Type.drop = fn(&self): ...` only when a type owns non-Lowlight resources (OS handles, FFI memory, custom buffers). Plain composite Resources free their fields automatically in reverse declaration order.

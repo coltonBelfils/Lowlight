@@ -142,14 +142,14 @@ bind main = fn(): {
 
 	// Optional arena ref
 	let a = Arena.new()
-	let ar?: ?ref[Counter] = a.alloc(Counter[n: 4])
-	let arn?: ?ref[Counter] = none
+	let ar?: ?Ref[Counter] = a.alloc(Counter[n: 4])
+	let arn?: ?Ref[Counter] = none
 	let ar_res = ar?.bump() ?? -1
 	let arn_res = arn?.bump() ?? -1
 	println("arena:${ar_res}:${ar?.n ?? -1}:${arn_res}")
 
 	// Optional arena ref to struct with nested field
-	let hr?: ?ref[Holder] = a.alloc(Holder[c: Counter[n: 7]])
+	let hr?: ?Ref[Holder] = a.alloc(Holder[c: Counter[n: 7]])
 	let hr_res = hr?.c.bump() ?? -1
 	println("arena_field:${hr_res}:${hr?.c.n ?? -1}")
 

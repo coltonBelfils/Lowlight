@@ -24,7 +24,7 @@ func canEqVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool) bool
 	switch v := t.(type) {
 	case *types.Primitive:
 		return v.Kind != types.PrimVoid
-	case *types.Ptr, *types.Ref:
+	case *types.Ptr, *types.View:
 		return true
 	case *types.Distinct:
 		return canEqVisited(prog, v.Base, seen)
@@ -91,7 +91,7 @@ func canToStringVisited(prog *ir.Program, t types.Type, seen map[types.Type]bool
 	switch v := t.(type) {
 	case *types.Primitive:
 		return v.Kind != types.PrimVoid
-	case *types.Ptr, *types.Ref:
+	case *types.Ptr, *types.View:
 		return true
 	case *types.Enum:
 		return !v.IsTagged
@@ -2429,7 +2429,7 @@ func (g *llvmEmitter) emitValueCopyInline(dstPtr, srcPtr string, t types.Type) {
 		g.indentLine(1, "store ptr %s, ptr %s, align 8", r, dstPtr)
 		return
 	}
-	if _, isRef := t.(*types.Ref); isRef {
+	if _, isRef := t.(*types.View); isRef {
 		r := g.newReg()
 		g.indentLine(1, "%s = load ptr, ptr %s, align 8", r, srcPtr)
 		g.indentLine(1, "store ptr %s, ptr %s, align 8", r, dstPtr)
@@ -2564,7 +2564,7 @@ func (g *llvmEmitter) emitValueEqInline(ptrA, ptrB string, t types.Type) string 
 		g.indentLine(1, "%s = icmp eq ptr %s, %s", r, a, b)
 		return r
 	}
-	if _, isRef := t.(*types.Ref); isRef {
+	if _, isRef := t.(*types.View); isRef {
 		a := g.newReg()
 		b := g.newReg()
 		r := g.newReg()
@@ -2639,7 +2639,7 @@ func (g *llvmEmitter) emitValueHashInline(ptrVal string, t types.Type) string {
 		g.indentLine(1, "%s = call i64 @ll_hash_mix64(i64 %s)", r, i)
 		return r
 	}
-	if _, isRef := t.(*types.Ref); isRef {
+	if _, isRef := t.(*types.View); isRef {
 		v := g.newReg()
 		i := g.newReg()
 		r := g.newReg()
@@ -2686,7 +2686,7 @@ func (g *llvmEmitter) emitValueToStrInline(outStrPtr, valPtr string, t types.Typ
 		g.indentLine(1, "call void @ll_tostr_ptr_p(ptr %s, ptr %s)", outStrPtr, v)
 		return
 	}
-	if _, isRef := t.(*types.Ref); isRef {
+	if _, isRef := t.(*types.View); isRef {
 		v := g.newReg()
 		g.indentLine(1, "%s = load ptr, ptr %s, align 8", v, valPtr)
 		g.indentLine(1, "call void @ll_tostr_ptr_p(ptr %s, ptr %s)", outStrPtr, v)

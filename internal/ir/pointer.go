@@ -78,7 +78,7 @@ func (fl *funcLowerer) targetOf(p *sema.PointerType, val Expr) Expr {
 // address of a value of type t, and the result that of the value it is used for. If t is not a pointer,
 // that is the value itself.
 func (fl *funcLowerer) followPayload(e ast.Expr, at Expr, t types.Type) (Expr, types.Type) {
-	if rf, ok := t.(*types.Ref); ok {
+	if rf, ok := t.(*types.View); ok {
 		slot := fl.allocSlot("_ll_at", &types.Ptr{Elem: rf.Elem})
 		fl.assignLocal(slot, &ExprCast{Val: &ExprDeref{Ptr: at, Typ: rf}, From: rf, To: &types.Ptr{Elem: rf.Elem}})
 		return NewLocalExpr(slot), rf.Elem
@@ -93,7 +93,7 @@ func (fl *funcLowerer) followPayload(e ast.Expr, at Expr, t types.Type) (Expr, t
 // payloadVal returns the value that opt, a local holding the optional e, is used for.
 func (fl *funcLowerer) payloadVal(e ast.Expr, local *Local, opt *types.Optional) (Expr, types.Type) {
 	val := optUnwrapValExpr(local, opt)
-	if rf, ok := opt.Elem.(*types.Ref); ok {
+	if rf, ok := opt.Elem.(*types.View); ok {
 		return &ExprDeref{Ptr: val, Typ: rf.Elem}, rf.Elem
 	}
 	use := fl.info(e).Pointer

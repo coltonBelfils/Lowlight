@@ -27,7 +27,7 @@ func anyPart(t types.Type, seen map[types.Type]bool, f func(types.Type) bool) bo
 	switch v := types.CollView(t).(type) {
 	case *types.Ptr:
 		return anyPart(v.Elem, seen, f)
-	case *types.Ref:
+	case *types.View:
 		return anyPart(v.Elem, seen, f)
 	case *types.Optional:
 		return anyPart(v.Elem, seen, f)
@@ -103,7 +103,7 @@ func maySendBorrow(t types.Type) bool {
 			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
 		case *types.Enum:
 			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
-		case *types.Ref:
+		case *types.View:
 			return types.MissingProp(t, types.PropSendable) == nil
 		}
 		return isSentClosure(t)

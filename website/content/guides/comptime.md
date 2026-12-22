@@ -93,7 +93,7 @@ cbf43926
 
 ### What can cross to runtime
 
-Plain values (`int`, `float`, `bool`, `char`, `Range`, tag enums, arrays, structs/tuples/enums without `Drop`), `string`, `[T]`, `none` optionals, and non-closure `const` `fn` references cross cleanly from `comptime` to runtime. `Map`, `Set`, `Arena`, `ref[T]`, `raw.Ptr[T]`, closures, and `@comptime_only` types cannot cross directly: use them freely inside `@comptime_only` builders and project the result into a `const` list, array, or struct.
+Plain values (`int`, `float`, `bool`, `char`, `Range`, tag enums, arrays, structs/tuples/enums without `Drop`), `string`, `[T]`, `none` optionals, and non-closure `const` `fn` references cross cleanly from `comptime` to runtime. `Map`, `Set`, `Arena`, `Ref[T]`, `raw.Ptr[T]`, closures, and `@comptime_only` types cannot cross directly: use them freely inside `@comptime_only` builders and project the result into a `const` list, array, or struct.
 
 ## Const generic parameters
 

@@ -133,7 +133,7 @@ bind main = fn(): {
 
 	assertComptimeError(t, "H10_collecting_for_nested_arena_escape", `
 bind main = fn() int: {
-	let out = comptime for(i in 0..2) [ref[int]]: {
+	let out = comptime for(i in 0..2) [Ref[int]]: {
 		let inner = Arena.new()
 		inner.alloc(i)
 	} else: []
@@ -146,7 +146,7 @@ bind main = fn() int: {
 define FnBox [fn() int]
 bind FnBox.must_get = fn(self, i: int) fn() int: self.underlying()[i]
 bind call_distinct_vec = fn(box: FnBox) int: box[0]()
-bind call_ref_vec = fn(r: ref[[fn() int]]) int: r[0]()
+bind call_ref_vec = fn(r: Ref[[fn() int]]) int: r[0]()
 bind call_arr = fn(arr: [1: fn() int]) int: arr[0]()
 bind main = fn(): {
 	let b = FnBox([fn() int: 42])

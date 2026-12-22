@@ -345,7 +345,7 @@ Tables for looking things up. Each row links to its full definition.
 | `fn(A, B) R` · `fn(A)` | Function returning `R` · returning nothing | plain | [§3.12](#312-functions-and-closures) |
 | `cl(A, B) R` · `cl(A)` | Closure returning `R` · returning nothing | resource | [§3.12](#312-functions-and-closures) |
 | `extern fn(A, B) R` | C function pointer | plain | [§10.5](#105-c-function-pointers) |
-| `Arena` · `ref[T]` | Region allocator · reference into it | resource · plain | [§3.13](#313-arenas) |
+| `Arena` · `Ref[T]` | Region allocator · reference into it | resource · plain | [§3.13](#313-arenas) |
 | `raw.Ptr[T]` | Raw pointer, from `std/raw` | plain | [§3.14](#314-raw-pointers) |
 | `void` · `never` | No value (return types only) · does not return | | [§3.15](#315-void-and-never) |
 
@@ -662,7 +662,7 @@ These words are **contextual**: they have special meaning only in the positions 
 | `result` | after `define Name[...]` | `define Lookup result [...]` |
 | `packed` | between `define` and a struct name | `define packed Header struct [...]` |
 | `pin` | before a parameter's mode and type, or before `self` | `arena: pin &Arena`, `fn(pin &self)` |
-| `scoped` | before a function's return type or a closure parameter's type, or after a type's name in `define` | `fn(pin &self, v: own T) scoped ref[T]`, `f: scoped cl()`, `define View scoped struct [...]` |
+| `scoped` | before a function's return type or a closure parameter's type, or after a type's name in `define` | `fn(pin &self, v: own T) scoped Ref[T]`, `f: scoped cl()`, `define View scoped struct [...]` |
 | `lock` | followed by `(`, an optional `&`, a name, and `in` | `lock(&v in m): v.push(1)` |
 | `timeout` | after the `when(...)` clause of a `lock` expression | `lock(&q in m) when(q.len() > 0) timeout(d): ...` |
 
@@ -731,7 +731,7 @@ bind main = fn(): {
 
 Every type belongs to exactly one of two categories.
 
-**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `raw.Ptr[T]`, `ref[T]`, `view[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)), `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
+**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `raw.Ptr[T]`, `Ref[T]`, `view[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)), `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
 
 **Resource types** own something that must be released: heap memory (`string`, `[T]`, `#[T]`, `#[K: V]`), an arena, a closure environment, an interface box, or an operating-system resource. A struct, array, tuple, enum, or distinct type that contains a resource is a resource, and so is any type with a `Drop` implementation. A resource has exactly one owner. Assigning or passing it **moves** it, and when its owner's scope ends without moving it, it is destroyed ([§7.5](#75-destruction)).
 
@@ -1010,11 +1010,11 @@ bind main = fn(): {
 
 ### 3.13 Arenas
 
-An `Arena` is a region allocator: `arena.alloc(value)` moves `value` into the arena and returns a `ref[T]`, a plain reference that is valid as long as the arena is. Dropping the arena (or `arena.reset()`) frees everything in it at once, running any `Drop` implementations in reverse order of allocation.
+An `Arena` is a region allocator: `arena.alloc(value)` moves `value` into the arena and returns a `Ref[T]`, a plain reference that is valid as long as the arena is. Dropping the arena (or `arena.reset()`) frees everything in it at once, running any `Drop` implementations in reverse order of allocation.
 
-The compiler guarantees that no `ref[T]` outlives its arena ([§7.6](#76-anchors-and-references)). `Arena.new()` creates one, and `Arena.with_capacity(bytes)` one whose first chunk holds `bytes`. `arena.bytes_used()` reports the bytes handed out since the last reset, including alignment padding.
+The compiler guarantees that no `Ref[T]` outlives its arena ([§7.6](#76-anchors-and-references)). `Arena.new()` creates one, and `Arena.with_capacity(bytes)` one whose first chunk holds `bytes`. `arena.bytes_used()` reports the bytes handed out since the last reset, including alignment padding.
 
-`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. `reset` keeps the largest chunk for reuse. Its lifetime rules are not special-cased: `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, and the general anchor rules of [§7.6](#76-anchors-and-references) apply. The `@lang("arena")` marker remains only for code generation and compile-time evaluation.
+`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. `reset` keeps the largest chunk for reuse. Its lifetime rules are not special-cased: `alloc` is declared `fn(pin &self, value: own T) scoped Ref[T]`, and the general anchor rules of [§7.6](#76-anchors-and-references) apply. The `@lang("arena")` marker remains only for code generation and compile-time evaluation.
 
 ### 3.14 Raw pointers
 
@@ -1057,7 +1057,7 @@ Type properties are computed by the compiler from a type's parts, after substitu
 **Promises.** Two attributes state a type's properties:
 
 - `@guarantee(P, ...)` is checked: the declaration is an error if the type does not have the property. It accepts `Plain`, `Sendable`, and `Shareable`. On a generic type it holds whenever the type arguments have the property.
-- `@unsafe_guarantee(P, ...)` is trusted, not checked. It accepts `Sendable`, `Shareable`, and the `Lockable` interface ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)); `@unsafe_guarantee(Plain)` is an error. On a generic type the claim holds when every type argument has the property, unless a condition replaces that rule: `@unsafe_guarantee(Sendable when T: Sendable + Shareable)`.
+- `@unsafe_guarantee(P, ...)` is trusted, not checked. It accepts `Sendable`, `Shareable`, and the interfaces `Lockable` ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)) and `Pointer` ([§7.6](#76-anchors-and-references)); `@unsafe_guarantee(Plain)` is an error. On a generic type the claim holds when every type argument has the property, unless a condition replaces that rule: `@unsafe_guarantee(Sendable when T: Sendable + Shareable)`.
 
 ---
 
@@ -1098,7 +1098,7 @@ Target  = ( Name | "_" ) [ ":" Type ] ;
   - A `const` variable/constant is evaluated at compile time during semantic checking (inside a bounded interpreter: default `1_000_000` steps, max call depth `1024`, max heap budget `64 MB`, configurable per declaration with `@comptime_limit(steps: N, memory: M)` or `@comptime_limit(N)`). A local `const` inside a function may reference outer `const`s, compile-time locals in the same `comptime` context, and `const` functions, and fails with an error if it depends on a runtime local.
   - A `const` function or method may be called in **both** compile-time contexts (`const` initializers, `comptime` blocks/expressions, other `const` functions) and runtime `bind` code. Calling host I/O (`print`, `println`, `read_line`), `args()`, `exit()`, `extern` C functions, or user `unsafe` blocks inside a `const` function is an error. (Built-in `std/` `unsafe` pointer/memory intrinsics run on the compiler's bounds- and lifetime-checked simulated heap.)
   - **Conditional generics & `@derive`.** Generic `const` functions/methods (`const Box[T].show = ...`) and `@derive(...)` methods are **conditionally `const`**: an instantiation `Box[Point].show` is compile-time callable when every operation it invokes on its type arguments is `const`; otherwise that specific instantiation becomes runtime-only without breaking compilation. Calling a downgraded instantiation in a `const`/`comptime` context fails with the diagnostic chain to the underlying non-`const` dependency.
-  - Inline **`comptime expr` / `comptime { ... }`**: forces evaluation of `expr` or the block at compile time and splices the validated result into runtime code. A `comptime` value that crosses into runtime must satisfy **crossing rules**: Plain values, `string`, `Range`, `[T]`, tuples/structs/enums built from crossable fields (without custom `Drop`), `none` optionals, and non-closure `const` `fn` pointers may cross; `Map`, `Set`, `Arena`, `ref[T]`, `raw.Ptr[T]`, `cl` closures, `@comptime_only` functions, and `@comptime_only` types cannot cross and must either stay in `@comptime_only` helpers or be projected into crossable values (`List`, arrays, tuples, plain structs). Static `[T]` and `string` values backed into `.rodata` are immutable read-only slices (`cap == 0`) with copy-on-write behavior on safe `List`/`string` mutation APIs.
+  - Inline **`comptime expr` / `comptime { ... }`**: forces evaluation of `expr` or the block at compile time and splices the validated result into runtime code. A `comptime` value that crosses into runtime must satisfy **crossing rules**: Plain values, `string`, `Range`, `[T]`, tuples/structs/enums built from crossable fields (without custom `Drop`), `none` optionals, and non-closure `const` `fn` pointers may cross; `Map`, `Set`, `Arena`, `Ref[T]`, `raw.Ptr[T]`, `cl` closures, `@comptime_only` functions, and `@comptime_only` types cannot cross and must either stay in `@comptime_only` helpers or be projected into crossable values (`List`, arrays, tuples, plain structs). Static `[T]` and `string` values backed into `.rodata` are immutable read-only slices (`cap == 0`) with copy-on-write behavior on safe `List`/`string` mutation APIs.
   - **Target introspection & top-level `comptime if` pruning.** `comp.TARGET` is an `@comptime_only` constant of type `comp.Target` (with enums `comp.TargetOs`, `comp.TargetArch`, `comp.Endian` and fields `os`, `arch`, `endian`, `is_unix`, `ptr_size`, `ptr_bits`, `triple`) describing the active `--target`. Top-level `comptime if(cond): { ... }` evaluates `cond` before type/signature resolution and keeps only declarations from the selected branch (`import` is forbidden in any top-level `comptime if` branch so package dependencies stay target-independent). Single-file `comptime if(comp.TARGET...)` is preferred over file-suffix target filtering ([§4.6](#46-packages-and-imports)). Untaken target branches can be checked across all canonical targets with `lowlight check --all-targets`, and expanded source can be inspected with `lowlight expand`.
   - **Compile-time file embedding.** `comp.embed_str(path)` (`string`, UTF-8 validated) and `comp.embed_bytes(path)` (`[u8]`) are `@comptime_only` built-ins that read static asset files at compile time and embed them in `.rodata` (`cap == 0`). Paths resolve relative to the declaring `.ll` file and are strictly confined to the declaring package/project root sandbox (rejecting empty paths, NUL bytes, absolute paths, `..`/backslash traversal escapes, symlinks escaping the sandbox, non-regular files, directories, and third-party dependency access outside that dependency's own package directory).
   - **Top-level `comptime assert`.** `comptime assert(cond)` or `comptime assert(cond, message)` at top level checks `cond` at compile time, after constants are resolved, and is a compile error if it is false. It generates no code: `comptime assert(type.size_of[Header]() == 16, "Header layout changed")`.
@@ -1928,15 +1928,15 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 
 ### 7.6 Anchors and references
 
-An **anchor** is a value that other values depend on: an `Arena` and the `ref[T]` references it hands out, or a collection and a view into it. Lowlight has no lifetime annotations. Instead, two contextual words in signatures ([§2.6](#26-keywords)) say which values depend on which, and the compiler keeps every dependent value inside the block that its anchor is pinned or lent for.
+An **anchor** is a value that other values depend on: an `Arena` and the `Ref[T]` references it hands out, or a collection and a view into it. Lowlight has no lifetime annotations. Instead, two contextual words in signatures ([§2.6](#26-keywords)) say which values depend on which, and the compiler keeps every dependent value inside the block that its anchor is pinned or lent for.
 
 - `pin` before a parameter's mode (`x: pin &T`, `pin self`, `pin &self`) makes that argument an anchor. `pin own` is an error: an anchor that is moved into the call cannot stay pinned afterwards.
 - `scoped` before the return type (`fn(...) scoped T`) marks the result as dependent: it cannot outlive its anchor.
 - `scoped` before a closure parameter's type (`f: scoped cl()`) lets the argument borrow the caller's variables ([§7.7](#77-closures-and-captures)).
 
-A type becomes an anchor just by having `pin` methods; there is no type-level marker for anchors. The values that depend on an anchor are different: their type must be declared as **borrowing** (see below), unless it is `ref[T]`.
+A type becomes an anchor just by having `pin` methods; there is no type-level marker for anchors. The values that depend on an anchor are different: their type must be **borrowing** (see below), as `Ref[T]` is.
 
-**Arenas.** An `Arena` owns many values that are destroyed together. `arena.alloc(v)` moves `v` into the arena and returns a `ref[T]`, a plain, non-null reference usable like the value itself (`r.field`, `r.method()`). `alloc` is declared `fn(pin &self, value: own T) scoped ref[T]`, so the rules below are what keep every `ref[T]` from outliving its arena.
+**Arenas.** An `Arena` owns many values that are destroyed together. `arena.alloc(v)` moves `v` into the arena and returns a `Ref[T]`, a plain reference to it. `alloc` is declared `fn(pin &self, value: own T) scoped Ref[T]`, so the rules below are what keep every `Ref[T]` from outliving its arena.
 
 ```lowlight
 define Node struct [
@@ -1949,6 +1949,50 @@ bind main = fn(): {
 	println(n.value)
 }
 ```
+
+**References.** `Ref[T]` is a prelude struct written in Lowlight (`std/core/ref.ll`). It holds the address of a `T` that lives elsewhere, is never null, and is used like the `T` itself. For `r: Ref[T]`:
+
+| Written | Means |
+|---|---|
+| `r.field`, `r.method()`, `r[i]`, `for(x in r)`, `match(r)`, `lock(&v in r)` | the same on the value, to read or to change it |
+| `*r` | the value itself: `let n = *r` copies a plain value, `*r = v` replaces it. This isn't `unsafe` |
+| `"$r"` | the value's text, if `T` is `Printable` |
+| `f(r)`, where `f` takes `x: T` | lets `f` read the value |
+| `f(&r)`, where `f` takes `x: &T` | lets `f` change the value |
+| `r.copy()` | a copy of the value |
+| `let q = r` | a second reference to the same value |
+| `r == q`, `#[r]`, `#[r: 1]` | compares and hashes the address: two references are equal if they refer to the same value |
+
+- A change through one reference is seen by every other. A read-only parameter `r: Ref[T]`, or a `bind`, only fixes *which* value is referred to; the value can still be changed through it.
+- A reference doesn't own its value, so the value can't be moved out of it: `own r.name`, `f(own r)` for an `x: own T`, and `own self` methods are errors.
+- `*r` is needed where the reference itself would also be possible, or where nothing says that the value is meant: `let n: int = *r`, `*r + 1`, `*r == 5`.
+- A parameter of type `Ref[T]`, or a type parameter that is inferred, gets the reference itself.
+- A reference that may be missing is a `?Ref[T]`, as in `node.parent?.name`. `T` can't be optional ([§8.3](#83-type-parameters-are-never-optional)).
+
+Functions take, store and return references without a word in their signature. The result is scoped to whatever the arguments were:
+
+```lowlight fragment
+define Node struct [name: string, parent?: ?Ref[Node]]
+
+bind leaf = fn(name: string, up: Ref[Node]) Node: Node[name: name.copy(), parent?: up]
+bind Node.up = fn(self) ?Ref[Node]: self.parent?
+
+let l = arena.alloc(leaf("l", root))
+println(l.up()?.name ?? "none")
+```
+
+A reference may be stored behind another one (`n.parent? = m`, `n.kids.push(m)`) if the value that `m` refers to lives at least as long as the one that `n` refers to. Two references into the same arena always do. This is checked for stores made in functions too: a call that could store a reference into a shorter-lived arena behind a longer-lived one is an error.
+
+**Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good:
+
+```lowlight fragment
+@unsafe_guarantee(Pointer)
+define Handle[T] scoped struct [_at: raw.Ptr[T]]
+
+bind Handle[T].target = fn(self) raw.Ptr[T]: self._at
+```
+
+Only the compiler and the type's own package may call `target`. If the pointer type and `T` have a method with the same name, the pointer type's own is called, and `(*h).name()` calls the other. `Ref[T]` has two such methods, `eq` and `hash`.
 
 **Pinning.** Calling a `pin` method, or passing a value to a `pin` parameter, pins the value until the end of the enclosing block. While it is pinned:
 
@@ -1983,7 +2027,7 @@ define View scoped struct [
 define Pick[T] scoped result [...]
 ```
 
-A type is **borrowing** if it is `ref[T]`, `view[T]`, a type declared `scoped`, or a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count as borrowing too, since they may hold one. Only borrowing values carry a tether: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
+A type is **borrowing** if it is a `view[T]`, a type declared `scoped` (such as `Ref[T]`), or a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count as borrowing too, since they may hold one. Only borrowing values carry a tether: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
 
 **Scoped results.** A `scoped` result is **tethered** to its anchors: the `pin` receiver and `pin` arguments of the call, or the lent receiver. Its type must be borrowing: `fn(self) scoped int` is an error, since an `int` could not carry the tether into the next call. Any other call or constructor whose result type is borrowing carries the tethers of its arguments: if `v` is tethered, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. A tethered value cannot leave the block its anchor is pinned or lent in. It cannot be yielded out of that block, returned, stored into a variable, collection or field declared outside it, or captured by a closure that escapes it.
 
@@ -1994,17 +2038,17 @@ A cell that several handles share, such as a channel, can't hold a tethered valu
 **Values a closure or interface may keep.** A closure can store its own parameter in a captured variable or cell. Such a closure can only be given borrows that live at least as long as that variable:
 
 ```lowlight fragment
-bind each = fn(ns: [ref[Node]], f: scoped cl(ref[Node])): for(n in ns): f(n)
-bind give = fn(f: scoped cl(ref[Node])): { let a = Arena.new(); f(a.alloc(Node[value: 1])) }
+bind each = fn(ns: [Ref[Node]], f: scoped cl(Ref[Node])): for(n in ns): f(n)
+bind give = fn(f: scoped cl(Ref[Node])): { let a = Arena.new(); f(a.alloc(Node[value: 1])) }
 
 let arena = Arena.new()
 let nodes = [arena.alloc(Node[value: 7])]
-let kept: [ref[Node]] = []
-each(nodes, cl(n: ref[Node]): (&kept).push(n))    // ok: `nodes` lives as long as `kept`
-give(cl(n: ref[Node]): (&kept).push(n))           // error: the arena `a` ends inside `give`
+let kept: [Ref[Node]] = []
+each(nodes, cl(n: Ref[Node]): (&kept).push(n))    // ok: `nodes` lives as long as `kept`
+give(cl(n: Ref[Node]): (&kept).push(n))           // error: the arena `a` ends inside `give`
 ```
 
-The compiler follows a closure through local variables and the functions it is passed to. It can't follow one that is stored in a field or collection, returned, or passed to an optional parameter. A closure used that way can't keep a parameter that is a `ref[T]`, a `view[T]` or a `scoped` type. It may keep a closure or interface value. If a stored closure in the program does, stored closures like it can't be called with a value that holds a borrow.
+The compiler follows a closure through local variables and the functions it is passed to. It can't follow one that is stored in a field or collection, returned, or passed to an optional parameter. A closure used that way can't keep a parameter that is a `view[T]` or of a `scoped` type. It may keep a closure or interface value. If a stored closure in the program does, stored closures like it can't be called with a value that holds a borrow.
 
 A call through an interface is checked against every type the program uses as that interface. If one of them can store the argument in itself, the argument must live as long as the interface value.
 
@@ -2019,7 +2063,7 @@ let cell = sync.OnceCell[int].new()
 remember(cell.get_or_init(cl(): 1))            // error: `SEEN` outlives `cell`
 ```
 
-A function that stores a `ref[T]`, `view[T]` or `scoped`-type parameter this way also can't be used as a value, except as an argument for a closure parameter, where the compiler can follow it.
+A function that stores a `view[T]` or `scoped`-type parameter this way also can't be used as a value, except as an argument for a closure parameter, where the compiler can follow it.
 
 **Values another thread may keep.** A parameter that is not `scoped` and whose type contains a `+ Sendable` or `+ Shareable` closure or interface may hand it to a detached thread, so its argument can't hold a borrow. A function can't pass on such a borrow from one of its own parameters either, such as a `view[T]` parameter captured by a closure for `thread.spawn`, because it can't tell where the caller got it.
 
@@ -2034,11 +2078,12 @@ let t = {
 
 1. a function with a `scoped` result takes at most one `pin` parameter, and the result is tied to it (more than one would need lifetime annotations);
 2. a method with a `scoped` result and no `pin` parameter lends its receiver, and may return values lent from that receiver;
-3. a `scoped` result with neither a `pin` parameter nor a receiver is an error;
-4. a function that returns a type containing `ref[T]` must mark the result `scoped` and take the arena as `pin &Arena`.
+3. a `scoped` result with neither a `pin` parameter nor a receiver is an error.
+
+So a function that allocates marks its result `scoped` and takes the arena as `pin &Arena`:
 
 ```lowlight fragment
-bind Node.make = fn(arena: pin &Arena, name: string) scoped ref[Node]:
+bind Node.make = fn(arena: pin &Arena, name: string) scoped Ref[Node]:
 	arena.alloc(Node[name: name.copy(), edges: []])
 ```
 
@@ -2318,7 +2363,7 @@ The following operations are **unsafe**: each is an error unless it appears insi
 - every method of `raw.Ptr[T]`, and every function of `std/raw` that is marked unsafe below ([§10.2](#102-raw-pointers), [§10.3](#103-raw-memory));
 - calling an `extern` function, or an `extern fn` value.
 
-One check is relaxed rather than an operation added: inside `unsafe`, storing a value tied to an anchor (a `ref[T]`, a `scoped` result or a `scoped` closure parameter) into a longer-lived place is allowed ([§7.7](#77-closures-and-captures)).
+One check is relaxed rather than an operation added: inside `unsafe`, storing a value tied to an anchor (a `Ref[T]`, a `scoped` result or a `scoped` closure parameter) into a longer-lived place is allowed ([§7.7](#77-closures-and-captures)).
 
 In unsafe code the programmer, not the compiler, guarantees that pointers are valid, aligned, non-null where required, and point to live memory of the right type, and that stored anchored values don't outlive what they borrow. All other rules (types, moves, borrows, destruction) still apply.
 
@@ -2342,7 +2387,7 @@ The package `std/raw` holds everything that works with memory directly. None of 
 | `raw.null[T]()` | `raw.Ptr[T]` | the null pointer |
 | `raw.from_addr[T](n)` | `raw.Ptr[T]` | a pointer to the address `n`, a `u64` |
 | `raw.addr_of(place)` | `raw.Ptr[T]` | the address of a variable, field, or element |
-| `raw.ref_at(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
+| `raw.ref_at(p)` | `Ref[T]` | a reference to the value at `p`, for a container such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
 | `raw.view_at(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `raw.Cell` or other heap memory rather than at a field |
 
 `*p = v`, `p[i] = v`, and `(*p).field = v` are ordinary assignments: they destroy the value that is there and move `v` in ([§7](#7-ownership-borrowing-and-destruction)). Memory that holds no value, because it was just allocated or its value was moved out with `read`, must be filled with `p.write(v)` instead.
@@ -2549,6 +2594,7 @@ The prelude is ordinary Lowlight source in `std/core`. Where the language relies
 | `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V`, `must_get: fn(self, key: K) V` (panics when absent) | `key_indexable` | `v[k]` on user types |
 | `KeyIndexAssignable[K, V]` | `insert: fn(&self, key: own K, val: own V)` | — | `v[k] = x` on user types |
 | `Containable[T]` | `contains: fn(self, item: T) bool` | `containable` | `when in v:` patterns |
+| `Pointer[T]` | `target: fn(self) raw.Ptr[T]`, with `@unsafe_guarantee(Pointer)` | `pointer` | using a value like the one it points at ([§7.6](#76-anchors-and-references)) |
 
 The prelude also binds `list`, `array`, `set`, `map`, and `range` hooks to the types `List`, `Array`, `Set`, `Map`, and `Range`, which implement `[T]`, `[N: T]`, `#[T]`, `#[K: V]`, and `lo..hi`. Implementing an interface's methods on your own type is all it takes for that type to work with the corresponding syntax.
 
@@ -3081,7 +3127,7 @@ This chapter describes the representation used by the reference compiler. It is 
 | list `[T]` | `{ data: *T, len: i64, cap: i64 }`. `cap == 0` with `len > 0` denotes a static `.rodata` slice promoted copy-on-write on mutation. |
 | set, map | open-addressing hash tables: a bucket index array plus an insertion-ordered entry array (so iteration follows insertion order) |
 | distinct type | the base type's representation |
-| `ref[T]` | a non-null pointer into an arena |
+| `Ref[T]` | a struct with one field, the non-null address of the value |
 | `raw.Ptr[T]` | a raw C pointer |
 
 ### 18.2 Optionals
@@ -3199,7 +3245,7 @@ An implementation is conforming when it does all of the following. Each item lin
 - [ ] Requires `own` for moves of existing variables, and rejects use after move, including maybe-moved variables ([§7.2](#72-moves)).
 - [ ] Enforces parameter modes and the borrowing rules ([§7.3](#73-parameter-modes), [§7.4](#74-borrowing-rules)).
 - [ ] Destroys values deterministically in reverse declaration order, running `drop` first ([§7.5](#75-destruction)).
-- [ ] Prevents `ref[T]` from outliving its arena ([§7.6](#76-anchors-and-references)).
+- [ ] Prevents `Ref[T]` from outliving its arena ([§7.6](#76-anchors-and-references)).
 
 **Generics, comptime, failure, unsafe, testing**
 - [ ] Monomorphizes type and const generic parameters (`[N: const Type]`), checks bounds, and rejects optional type arguments ([§8](#8-generics)).
@@ -3262,14 +3308,14 @@ Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model
 - Composite types (structs, enums, result declarations, tuples, fixed arrays, distinct types, `List`, `Set`, `Map`, `?T`, `Result[T]`) derive `Sendable` / `Shareable` structurally when all of their parts have the property.
 - A type parameter `T` has a property only through its bound (`[T: Sendable]`).
 - `raw.Ptr[T]` is **neither** `Sendable` nor `Shareable`. Any type with a `raw.Ptr[T]` field (including standard library containers) must explicitly opt in with `@unsafe_guarantee(...)`.
-- `ref[T]` is **neither** `Sendable` nor `Shareable` (it is confined to its creating thread).
+- `Ref[T]` is **neither** `Sendable` nor `Shareable` (it is confined to its creating thread).
 - `Arena` is `Sendable` only (not `Shareable`).
 - `raw.Cell[T]` is **neither** `Plain` nor `Shareable`, and is `Sendable` when `T` is; real interior-mutability types wrap it and assert `@unsafe_guarantee(Shareable ...)` when their synchronization makes that safe.
 - A closure literal derives its properties from its captures ([§7.7](#77-closures-and-captures)):
   - it is `Sendable` (may run on another thread) when every capture moved or copied in is `Sendable`, every capture borrowed read-only is `Shareable`, and every capture borrowed with `&` is `Sendable`. A `&` borrow gives the task exclusive access, so it could swap the value out, which moves it to another thread;
   - it is `Shareable` (may be called by several threads at once) when every capture is `Shareable` and none is borrowed with `&`.
 - `cl` types and interface value types have only the properties written in their `+` suffix ([§3.17](#317-type-properties)).
-- Top-level `bind` constants must be `Shareable`, because any thread may read them. This makes a top-level constant holding a `raw.Ptr[T]` or `ref[T]` an error unless it is wrapped in a type that asserts `Shareable`.
+- Top-level `bind` constants must be `Shareable`, because any thread may read them. This makes a top-level constant holding a `raw.Ptr[T]` or `Ref[T]` an error unless it is wrapped in a type that asserts `Shareable`.
 - `view[T]` is `Sendable` and `Shareable` when `T` is `Shareable`.
 - `Mutex[T]` is `Sendable` and `Shareable` when `T` is `Sendable`. `RwLock[T]` is `Sendable` when `T` is, and `Shareable` when `T` is both, since several readers see the value at once.
 
@@ -3411,7 +3457,6 @@ TypeCore    = PrimitiveType | "string" | "void" | "never"
             | "#[" Type ":" Type "]"                            (* map *)
             | "+[" [ Type { "," Type } ] "]"                    (* tuple *)
             | ( "fn" | "cl" ) "(" [ ParamType { "," ParamType } ] ")" [ [ "scoped" ] TypeCore ]  (* function, closure *)
-            | "ref" "[" Type "]" | "ptr" "[" Type "]"
             | "Self"
             | [ Ident "." ] Ident [ TypeArgs ] ;                (* named, possibly from a package *)
 ParamType   = [ "pin" | "scoped" ] [ "&" | "own" ] Type ;
@@ -3532,7 +3577,7 @@ ChainEnd    = "default" [ FailureCases ] ":" Body
 | `lock` | `lock(&v in m): ...`, `lock(v in m): ...` |
 | `timeout` | `lock(...) when(...) timeout(d): ...` |
 
-**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `ref`, `ptr`, `view`, the built-in type properties (`Plain`, `Sendable`, `Shareable`), the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
+**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `view`, the built-in type properties (`Plain`, `Sendable`, `Shareable`), the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
 
 ## Appendix C: Operator Precedence
 
@@ -3588,7 +3633,7 @@ Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-ari
 
 | Term | Meaning |
 |---|---|
-| **arena** | an owner of many values destroyed together, handing out `ref[T]` references ([§7.6](#76-anchors-and-references)) |
+| **arena** | an owner of many values destroyed together, handing out `Ref[T]` references ([§7.6](#76-anchors-and-references)) |
 | **associated function** | a function attached to a type without a receiver, called as `Type.name()` ([§4.4](#44-methods-and-associated-functions)) |
 | **bind** | declare an immutable name ([§4.2](#42-bind-const-and-let)) |
 | **body** | the block or single expression after a `:` in a function, `if`, loop, or arm ([§6.1](#61-bodies)) |
@@ -3611,6 +3656,7 @@ Arithmetic overflow is **not** a trap: integer arithmetic wraps ([§5.3](#53-ari
 | **plain value** | a value with no owned resources, copied freely ([§3.1](#31-plain-values-and-resources)) |
 | **prelude** | `std/core`, imported implicitly into every file ([§12](#12-the-prelude)) |
 | **receiver** | the `self` parameter of a method, in mode `self`, `&self`, or `own self` ([§4.4](#44-methods-and-associated-functions)) |
+| **reference** | a `Ref[T]`: a plain value that stands for a `T` that lives elsewhere ([§7.6](#76-anchors-and-references)) |
 | **resource** | a value that owns memory or another resource and therefore moves instead of copying ([§3.1](#31-plain-values-and-resources)) |
 | **result chain** | `expr: when ... default ...`, handling a result's failures and evaluating to its value ([§6.6](#66-result-chains)) |
 | **result type** | a type declared with `result`, with one `value` member and one or more failures ([§3.9](#39-results)) |

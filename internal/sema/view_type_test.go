@@ -39,7 +39,7 @@ func TestViewReadOnly(t *testing.T) {
 		{"optional", `let w?: ?view[P] = v; if(w? as &q): q.x = 1`, "through the read-only view[P]"},
 		{"consume", `v.eat()`, "cannot call consuming `own self` method"},
 		{"move field", `let l = own v.l; println(l.len())`, "cannot move"},
-		{"not a ref", `let r: ref[P] = v`, "type mismatch"},
+		{"not a ref", `let r: Ref[P] = v`, "type mismatch"},
 		{"whole list", `let l = [1]; let w = unsafe raw.view_at(raw.addr_of(l)); w[0] = 1`, "through the read-only view[[int]]"},
 		{"whole list loop", `let l = [1]; let w = unsafe raw.view_at(raw.addr_of(l)); for(&x in w): x = 1`, "through the read-only view[[int]]"},
 		{"whole map", `let m = #[1: 2]; let w = unsafe raw.view_at(raw.addr_of(m)); w[1] = 1`, "through the read-only view["},

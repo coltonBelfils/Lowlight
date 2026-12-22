@@ -811,7 +811,7 @@ bind main = fn(): {
 		s.push("_edit")
 	}
 
-	// Non-Copyable Resource (CustomPay) zero-copy borrow + mutation via as_variant & ref[Msg]
+	// Non-Copyable Resource (CustomPay) zero-copy borrow + mutation via as_variant & Ref[Msg]
 	let drop_cnt = 0
 	{
 		let cm = make_variant[Msg](comp.variants_of[Msg]()[2], CustomPay[txt: "noncopy".copy(), drops: unsafe raw.addr_of(drop_cnt)])
@@ -831,7 +831,7 @@ bind main = fn(): {
 		panic("expected temp_msg")
 	}
 
-	// Arena ref[Msg] + optional chaining ?.is_variant / ?.payload
+	// Arena Ref[Msg] + optional chaining ?.is_variant / ?.payload
 	let ar = Arena.new()
 	let rm = ar.alloc(make_variant[Msg](comp.variants_of[Msg]()[3], 41))
 	rm.payload(comp.variants_of[Msg]()[3]) += 1

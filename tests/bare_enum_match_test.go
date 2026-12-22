@@ -207,7 +207,7 @@ bind main = fn(): {
 	println(describe_local(3))
 	println(describe_local(25))
 
-	// 7. Arena ref[Enum]
+	// 7. Arena Ref[Enum]
 	let arena = Arena.new()
 	let eref = arena.alloc(Expr.Num(123))
 	let arena_val = match (eref):
@@ -578,7 +578,7 @@ bind main = fn(): {
 		default: ""
 }
 `,
-			want: "cannot move `own` resource payload out of ref[",
+			want: "cannot move `own` resource payload out of Ref[",
 		},
 		{
 			name: "mut_from_immutable_bind",

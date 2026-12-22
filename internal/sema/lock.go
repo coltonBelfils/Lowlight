@@ -35,7 +35,7 @@ type heldLock struct {
 
 // claimsLockable reports whether t, or what it refers to, is marked `@unsafe_guarantee(Lockable)`.
 func claimsLockable(t types.Type) bool {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		t = r.Elem
 	}
 	return claims(t, "Lockable")
@@ -63,7 +63,7 @@ func isLockHook(name string) bool {
 
 // lockHooks returns the type guarded by t's acquire/release pair, or nil if t has no such methods.
 func (a *Analyzer) lockHooks(t types.Type, acquire, release string) types.Type {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		t = r.Elem
 	}
 	hook := func(name string) types.Type {
@@ -109,7 +109,7 @@ func (fc *funcChecker) reportLockHook(name string, span diag.Span) {
 // canWait reports whether t has the `wait` hook. Interface values never do: no lock interface has
 // both `acquire` and `wait`.
 func (a *Analyzer) canWait(t types.Type) bool {
-	if r, ok := t.(*types.Ref); ok {
+	if r, ok := t.(*types.View); ok {
 		t = r.Elem
 	}
 	if _, ok := t.(*types.Interface); ok {
@@ -302,7 +302,7 @@ func (fc *funcChecker) checkLockExpr(le *ast.LockExpr, expected types.Type, need
 	if needValue && ty != types.TypeVoid && ty != types.TypeNever {
 		ad := fc.arenaDepthOfExpr(le.Body)
 		if ad > outerDepth {
-			fc.a.Rep.Errorf(le.Body.GetSpan(), "value tied to an anchor (a `ref[T]` or `scoped` result) cannot escape the `lock` body")
+			fc.a.Rep.Errorf(le.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the `lock` body")
 		}
 		inf.YieldArenaDepth = ad
 		if typeMayHoldArenaRef(ty) || ad > 0 {

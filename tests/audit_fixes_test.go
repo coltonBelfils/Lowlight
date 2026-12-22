@@ -149,10 +149,10 @@ func TestArenaEscapeAnalysisRecursion(t *testing.T) {
 	// Escape via struct field member expression
 	srcMember := `
 define Node struct [ val: int ]
-define Holder struct [ node: ref[Node] ]
+define Holder struct [ node: Ref[Node] ]
 
 bind main = fn(): {
-    let outer_ref: ?ref[Node] = none
+    let outer_ref: ?Ref[Node] = none
     {
         let a = Arena.new()
         let n = a.alloc(Node[val: 42])
@@ -178,7 +178,7 @@ bind main = fn(): {
 define Node struct [ val: int ]
 
 bind main = fn(): {
-    let outer_ref: ?ref[Node] = none
+    let outer_ref: ?Ref[Node] = none
     let a1 = Arena.new()
     let n1 = a1.alloc(Node[val: 1])
     {
