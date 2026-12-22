@@ -201,9 +201,6 @@ func (d *debugInfo) typeNode(t types.Type) int {
 	case *types.Ptr:
 		return alias(d.pointerTo(v.Elem))
 
-	case *types.View:
-		return alias(d.pointerTo(v.Elem))
-
 	case *types.Optional:
 		if v.IsBoxed() {
 			// lldb shows every null pointer as NULL, which a formatter can't change to `none`.

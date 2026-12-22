@@ -315,8 +315,6 @@ func buildPackageSubProgram(prog *ir.Program, pkg *sema.Package, pkgFuncSet map[
 		switch v := t.(type) {
 		case *types.Ptr:
 			markType(v.Elem)
-		case *types.View:
-			markType(v.Elem)
 		case *types.Distinct:
 			markType(v.Base)
 		case *types.Enum:

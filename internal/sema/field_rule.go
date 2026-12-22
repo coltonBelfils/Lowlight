@@ -200,6 +200,9 @@ func (w *fieldWalker) addParams(f *fieldFacts) {
 func (w *fieldWalker) hold(p fieldPlace, span diag.Span, what string) *fieldHold {
 	h := &fieldHold{place: p, span: span, what: what}
 	w.holds = append(w.holds[:len(w.holds):len(w.holds)], h)
+	for _, q := range p.others {
+		w.holds = append(w.holds, &fieldHold{place: q, span: span, what: what})
+	}
 	return h
 }
 
@@ -251,15 +254,12 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 		if lit, ok := stripOwn(v.Value).(*ast.FuncLit); ok {
 			w.lits[sym] = w.a.litFacts[litKey{w.bm, lit}]
 		}
-		// A result borrowed from a place keeps it borrowed until the block ends.
-		if call := lentCall(v.Value); call != nil && w.lends(call) {
-			if p, ok := w.basePlace(w.info(call).MethodRecv); ok && p.base != baseOwned {
-				h := w.hold(p, v.Span, fmt.Sprintf("%q", v.Name))
-				if _, isRef := w.a.pointee(sym.Type); !isRef {
-					p = p.step("*", sym.Type)
-					p.from = append(p.from[:len(p.from):len(p.from)], h)
-					w.names[sym] = p
-				}
+		// A value borrowed from a place keeps it borrowed until the block ends.
+		if p, ok := w.lentPlace(v, sym.Type); ok && p.base != baseOwned {
+			h := w.hold(p, v.Span, fmt.Sprintf("%q", v.Name))
+			if _, isRef := w.a.pointee(sym.Type); !isRef {
+				p.from = append(p.from[:len(p.from):len(p.from)], h)
+				w.names[sym] = p
 			}
 		}
 	case *ast.AssignStmt:
@@ -267,17 +267,21 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 	}
 }
 
-// lentCall returns the call whose result e is, through `??`, `unsafe` and results.
-func lentCall(e ast.Expr) *ast.CallExpr {
-	switch v := unwrapExprWrappers(e).(type) {
-	case *ast.CallExpr:
-		return v
-	case *ast.BinaryExpr:
-		if v.Op == token.QuestQuest {
-			return lentCall(v.Left)
+// lentPlace returns the place that the new variable v, whose type is t, borrows from: what a
+// `let scoped` variable names, and what a call it is declared with borrows its result from.
+func (w *fieldWalker) lentPlace(v *ast.VarStmt, t types.Type) (p fieldPlace, ok bool) {
+	for _, e := range w.bm.results(v.Value) {
+		call, isCall := e.(*ast.CallExpr)
+		switch {
+		case isCall:
+			q, okQ := w.resultPlace(call, t)
+			p, ok = eitherPlace(p, ok, q, okQ)
+		case v.Scoped:
+			q, okQ := w.place(e)
+			p, ok = eitherPlace(p, ok, q, okQ)
 		}
 	}
-	return nil
+	return p, ok
 }
 
 func (w *fieldWalker) assign(v *ast.AssignStmt) {
@@ -669,19 +673,39 @@ func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
 	return f
 }
 
-// lends reports whether the result of call borrows its receiver.
-func (w *fieldWalker) lends(call *ast.CallExpr) bool {
-	inf := w.info(call)
-	if inf.MethodRecv == nil {
-		return false
+// sources returns what the result of call is borrowed from.
+func (w *fieldWalker) sources(call *ast.CallExpr) []callSource {
+	return callSources(call, w.info(call), func() types.Type { return w.info(w.a.resolvedCallee(call)).OwnType() })
+}
+
+// resultPlace returns the place that the result of call, a value of type t, is borrowed from. If there
+// can be several, the others are in p.others.
+func (w *fieldWalker) resultPlace(call *ast.CallExpr, t types.Type) (p fieldPlace, ok bool) {
+	for _, s := range w.sources(call) {
+		q, okQ := w.basePlace(s.arg)
+		if okQ {
+			q = q.step("*", t)
+		}
+		p, ok = eitherPlace(p, ok, q, okQ)
 	}
+	return p, ok
+}
+
+// eitherPlace returns the place of a value that is in p or in q, of which either may not be a place.
+func eitherPlace(p fieldPlace, okP bool, q fieldPlace, okQ bool) (fieldPlace, bool) {
 	switch {
-	case inf.CallKind == CallInterfaceMethod && inf.InterfaceMeth != nil:
-		return inf.InterfaceMeth.ScopedRet
-	case inf.TargetFunc != nil && inf.TargetFunc.Sig != nil:
-		return inf.TargetFunc.Sig.ScopedRet
+	case !okQ:
+		return p, okP
+	case !okP:
+		return q, true
+	case p.base == baseOwned:
+		p, q = q, p
 	}
-	return false
+	if q.base != baseOwned {
+		p.others = append(p.others[:len(p.others):len(p.others)], q)
+	}
+	p.others = append(p.others[:len(p.others):len(p.others)], q.others...)
+	return p, true
 }
 
 // arg describes an argument e for a parameter p.
@@ -1194,7 +1218,7 @@ func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
 		effects := a.effects(f, ev)
 		for _, e := range effects {
 			for _, h := range ev.holds {
-				if !reachedThrough(e.place, h) && a.clash(f, h.place, e.place, ev.span) {
+				if !reachedThrough(e.place, h) && !a.spares(e.place, h.place) && a.clash(f, h.place, e.place, ev.span) {
 					found(conflict{span: ev.span, held: h.place, reader: h.what, at: h.span, change: e.place, cause: e.cause})
 				}
 			}

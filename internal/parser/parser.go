@@ -1370,6 +1370,58 @@ func (p *Parser) atParenType() bool {
 	}
 }
 
+// atSourceList reports whether the parser is at the list of `scoped(a, b) T`: names in parentheses, with
+// a type after them. Otherwise the parentheses belong to the type itself, as in `scoped (cl() + Sendable)`.
+func (p *Parser) atSourceList() bool {
+	if p.cur().Kind != token.LParen {
+		return false
+	}
+	for off := 1; ; off++ {
+		switch p.peekAt(off).Kind {
+		case token.Ident, token.OptIdent, token.KwSelf, token.Comma:
+		case token.RParen:
+			switch p.peekAt(off + 1).Kind {
+			case token.Ident, token.KwSelfType, token.Question, token.LBracket, token.HashBrack, token.PlusBrack,
+				token.LParen, token.KwFn, token.KwCl, token.KwExtern, token.Amp, token.KwOwn:
+				return true
+			}
+			return false
+		default:
+			return false
+		}
+	}
+}
+
+// parseSourceList parses the `(a, b)` of `scoped(a, b) T`.
+func (p *Parser) parseSourceList() []ast.SourceName {
+	openP := p.advance()
+	var names []ast.SourceName
+	var lastEnd diag.Pos
+	hadComma := true
+	for p.cur().Kind != token.RParen {
+		tk := p.advance()
+		if tk.Kind == token.Comma {
+			if hadComma {
+				p.rep.Errorf(tk.Span, "expected the name of a parameter in `scoped(...)`")
+			}
+			hadComma = true
+			continue
+		}
+		if !hadComma {
+			p.rep.Errorf(tk.Span, "expected a comma between the names in `scoped(...)`")
+		}
+		names = append(names, ast.SourceName{Name: tk.Text, Span: tk.Span})
+		lastEnd, hadComma = tk.Span.End, false
+	}
+	closeP := p.advance()
+	if len(names) == 0 {
+		p.rep.ErrorWithHint(diag.Span{Start: openP.Span.Start, End: closeP.Span.End}, "`scoped()` doesn't say what the value is borrowed from",
+			"name the parameters, as in `scoped(a, b)`; `scoped` without a list means `self`")
+	}
+	p.checkTrailingComma(openP, closeP, len(names), lastEnd, hadComma, "`scoped(...)` list")
+	return names
+}
+
 // parseType parses a type. With suffix it takes a `+` property suffix; without, it leaves the
 // suffix for the type around it (`cl() Shape + Sendable` is a Sendable closure).
 func (p *Parser) parseType(suffix bool) ast.TypeExpr {
@@ -1393,8 +1445,12 @@ func (p *Parser) parseTypeCore(suffix bool) ast.TypeExpr {
 	}
 	if p.typeModifierAt(0, "scoped") {
 		p.advance()
+		var sources []ast.SourceName
+		if p.atSourceList() {
+			sources = p.parseSourceList()
+		}
 		elem := p.parseType(suffix)
-		return &ast.ScopedType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
+		return &ast.ScopedType{Sources: sources, Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
 	}
 	switch p.cur().Kind {
 	case token.Question:

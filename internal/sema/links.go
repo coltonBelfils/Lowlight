@@ -743,14 +743,6 @@ func (l *linker) followsRefs(fi *FuncInstance) bool {
 }
 
 func (l *linker) usesRefs(bm *BodyMaps, seen map[*FuncInstance]bool, todo []*FuncInstance) (bool, []*FuncInstance) {
-	isView := func(e ast.Expr) bool {
-		inf := bm.ExprInfos[e]
-		if inf == nil || inf.Type == nil {
-			return false
-		}
-		_, ok := inf.Type.(*types.View)
-		return ok
-	}
 	visit := func(fi *FuncInstance) {
 		if fi != nil && !seen[fi] {
 			seen[fi] = true
@@ -762,10 +754,6 @@ func (l *linker) usesRefs(bm *BodyMaps, seen map[*FuncInstance]bool, todo []*Fun
 			return true, todo
 		}
 		switch v := e.(type) {
-		case *ast.MemberExpr:
-			if isView(v.Base) {
-				return true, todo
-			}
 		case *ast.CallExpr:
 			switch inf.CallKind {
 			case CallClosureValue:
@@ -920,7 +908,9 @@ func (w *linkWalk) stmt(s ast.Stmt) {
 		if s := w.bm.VarSymbols[v]; s != nil {
 			w.assignVar(s, vals, v.Span)
 			if v.Scoped {
-				w.standFor(s, w.place(v.Value))
+				for _, e := range w.bm.results(v.Value) {
+					w.standFor(s, w.place(e))
+				}
 			}
 		}
 	case *ast.AssignStmt:
@@ -1324,9 +1314,6 @@ func (w *linkWalk) base(e ast.Expr) linkPlace {
 	if o, ok := t.(*types.Optional); ok {
 		t = o.Elem
 	}
-	if v, ok := t.(*types.View); ok {
-		return w.follow(w.valuesAt(e, p), v.Elem)
-	}
 	return p
 }
 
@@ -1351,9 +1338,6 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 			if oi.Pointer != nil {
 				return w.steps(w.valuesAt(op, w.ownPlace(op)), oi.Pointer.Steps)
 			}
-			if vt, ok := oi.Type.(*types.View); ok {
-				return w.follow(w.valuesAt(op, w.ownPlace(op)), vt.Elem)
-			}
 			return w.place(v.Operand) // a raw pointer: up to the unsafe code
 		}
 	case *ast.MemberExpr:
@@ -1368,7 +1352,14 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 	case *ast.SliceExpr:
 		return w.base(v.Base)
 	case *ast.CallExpr:
-		if inf.MethodRecv != nil && (isProjectionBuiltin(inf.BuiltinName) || inf.Loan || isRawPtr(inf.Type)) {
+		if inf.Loan {
+			var p linkPlace
+			for _, s := range callSources(v, inf, func() types.Type { return w.info(w.a.resolvedCallee(v)).OwnType() }) {
+				p = p.with(w.base(s.arg))
+			}
+			return p
+		}
+		if inf.MethodRecv != nil && (isProjectionBuiltin(inf.BuiltinName) || isRawPtr(inf.Type)) {
 			return w.base(inf.MethodRecv)
 		}
 	}

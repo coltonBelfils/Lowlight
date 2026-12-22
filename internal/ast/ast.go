@@ -2,6 +2,8 @@
 package ast
 
 import (
+	"strings"
+
 	"lowlight/internal/diag"
 	"lowlight/internal/token"
 )
@@ -355,10 +357,30 @@ type PinType struct {
 func (*PinType) typeNode()            {}
 func (t *PinType) GetSpan() diag.Span { return t.Span }
 
-// ScopedType: `scoped T` on a parameter or return type: the value cannot escape its anchor.
+// ScopedType: `scoped T` or `scoped(a, b) T` on a parameter or return type. The value is borrowed from
+// the parameters in the list, or from the receiver if there is no list.
 type ScopedType struct {
-	Elem TypeExpr
+	Sources []SourceName
+	Elem    TypeExpr
+	Span    diag.Span
+}
+
+// SourceName is a parameter in the list of a ScopedType: `self`, `users` or `user?`.
+type SourceName struct {
+	Name string
 	Span diag.Span
+}
+
+// Word returns what is written before the type: `scoped` or `scoped(a, b)`.
+func (t *ScopedType) Word() string {
+	if len(t.Sources) == 0 {
+		return "scoped"
+	}
+	names := make([]string, len(t.Sources))
+	for i, s := range t.Sources {
+		names[i] = s.Name
+	}
+	return "scoped(" + strings.Join(names, ", ") + ")"
 }
 
 func (*ScopedType) typeNode()            {}

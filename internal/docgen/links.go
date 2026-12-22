@@ -183,7 +183,6 @@ var builtinUniverseTargets = map[string]string{
 	"bool": "Boolean type", "char": "Unicode scalar value", "string": "UTF-8 owned string",
 	"void": "Unit void type", "never": "Bottom uninhabited type", "none": "Empty optional value",
 	"compile_error": "Compile-time fatal error intrinsic",
-	"view":          "Read-only reference view[T]",
 	"println":       "Built-in print with newline", "print": "Built-in print",
 	"eprintln": "Built-in stderr print with newline", "eprint": "Built-in stderr print",
 	"panic": "Unrecoverable abort", "assert": "Runtime assertion",
@@ -852,7 +851,7 @@ func formatTypeCore(te ast.TypeExpr) string {
 	case *ast.PropType:
 		return "(" + formatTypeStr(v) + ")"
 	case *ast.ScopedType:
-		return "scoped " + formatTypeCore(v.Elem)
+		return v.Word() + " " + formatTypeCore(v.Elem)
 	}
 	return formatTypeStr(te)
 }
@@ -884,7 +883,7 @@ func formatTypeStr(t ast.TypeExpr) string {
 	case *ast.PinType:
 		return "pin " + formatTypeStr(v.Elem)
 	case *ast.ScopedType:
-		return "scoped " + formatTypeStr(v.Elem)
+		return v.Word() + " " + formatTypeStr(v.Elem)
 	case *ast.PropType:
 		out := formatTypeCore(v.Elem)
 		for _, pr := range v.Props {

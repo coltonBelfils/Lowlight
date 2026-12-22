@@ -1362,9 +1362,6 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 			if p, ok := uBase.(*types.Ptr); ok {
 				uBase = types.UnwrapDistinct(p.Elem)
 				baseIsPtr = true
-			} else if r, ok := uBase.(*types.View); ok {
-				uBase = types.UnwrapDistinct(r.Elem)
-				baseIsPtr = true
 			}
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
 				return true
@@ -1387,9 +1384,6 @@ func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 			baseIsPtr := false
 			if p, ok := uBase.(*types.Ptr); ok {
 				uBase = types.UnwrapDistinct(p.Elem)
-				baseIsPtr = true
-			} else if r, ok := uBase.(*types.View); ok {
-				uBase = types.UnwrapDistinct(r.Elem)
 				baseIsPtr = true
 			}
 			if st, ok := uBase.(*types.Struct); ok && st.Packed {
@@ -1494,9 +1488,6 @@ func (fl *funcLowerer) buildPackedDirectPlace(expr ast.Expr) (Expr, bool) {
 		if p, ok := uBase.(*types.Ptr); ok {
 			isPtr = true
 			uBase = types.UnwrapDistinct(p.Elem)
-		} else if r, ok := uBase.(*types.View); ok {
-			isPtr = true
-			uBase = types.UnwrapDistinct(r.Elem)
 		}
 		if tup, isTup := uBase.(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
@@ -1627,9 +1618,6 @@ func (fl *funcLowerer) buildPackedDirectPlace(expr ast.Expr) (Expr, bool) {
 		if p, ok := uRecv.(*types.Ptr); ok {
 			isPtr = true
 			uRecv = types.UnwrapDistinct(p.Elem)
-		} else if r, ok := uRecv.(*types.View); ok {
-			isPtr = true
-			uRecv = types.UnwrapDistinct(r.Elem)
 		}
 		var basePlace Expr
 		baseIsPtr := false

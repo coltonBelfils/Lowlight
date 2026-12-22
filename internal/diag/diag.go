@@ -78,6 +78,10 @@ type Diagnostic struct {
 type Reporter struct {
 	sources map[string][]string
 	diags   []Diagnostic
+
+	// Context is added to the notes of every error reported while it is set: how the code being
+	// checked was reached, innermost first.
+	Context []RelatedInfo
 }
 
 // NewReporter creates an empty diagnostic reporter.
@@ -93,9 +97,11 @@ func (r *Reporter) AddSource(filename, content string) {
 	r.sources[filename] = strings.Split(normalized, "\n")
 }
 
-// Errorf records an error diagnostic at the given span.
 // Report appends a fully specified diagnostic.
 func (r *Reporter) Report(d Diagnostic) {
+	if d.Severity == Error && len(r.Context) > 0 {
+		d.Related = append(d.Related[:len(d.Related):len(d.Related)], r.Context...)
+	}
 	r.diags = append(r.diags, d)
 }
 
@@ -108,8 +114,9 @@ func (r *Reporter) LineLen(file string, line int) (int, bool) {
 	return len(lines[line-1]), true
 }
 
+// Errorf records an error diagnostic at the given span.
 func (r *Reporter) Errorf(span Span, format string, args ...any) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Severity: Error,
 		Span:     span,
 		Message:  fmt.Sprintf(format, args...),
@@ -118,7 +125,7 @@ func (r *Reporter) Errorf(span Span, format string, args ...any) {
 
 // ErrorCode records an error diagnostic with an explicit error code.
 func (r *Reporter) ErrorCode(span Span, code, format string, args ...any) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Code:     code,
 		Severity: Error,
 		Span:     span,
@@ -128,7 +135,7 @@ func (r *Reporter) ErrorCode(span Span, code, format string, args ...any) {
 
 // ErrorWithHint records an error diagnostic with an actionable hint.
 func (r *Reporter) ErrorWithHint(span Span, msg, hint string) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Severity: Error,
 		Span:     span,
 		Message:  msg,
@@ -138,7 +145,7 @@ func (r *Reporter) ErrorWithHint(span Span, msg, hint string) {
 
 // ErrorCodeWithHint records an error diagnostic with an error code and an actionable hint.
 func (r *Reporter) ErrorCodeWithHint(span Span, code, msg, hint string) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Code:     code,
 		Severity: Error,
 		Span:     span,
@@ -149,7 +156,7 @@ func (r *Reporter) ErrorCodeWithHint(span Span, code, msg, hint string) {
 
 // Warnf records a non-fatal warning diagnostic.
 func (r *Reporter) Warnf(span Span, format string, args ...any) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Severity: Warning,
 		Span:     span,
 		Message:  fmt.Sprintf(format, args...),
@@ -158,7 +165,7 @@ func (r *Reporter) Warnf(span Span, format string, args ...any) {
 
 // Notef records an informational compile-time note diagnostic (e.g. `comp.log`).
 func (r *Reporter) Notef(span Span, format string, args ...any) {
-	r.diags = append(r.diags, Diagnostic{
+	r.Report(Diagnostic{
 		Severity: Note,
 		Span:     span,
 		Message:  fmt.Sprintf(format, args...),

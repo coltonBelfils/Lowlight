@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -79,7 +80,7 @@ func namedHoldsBorrow(te *ast.NamedType, t types.Type) bool {
 			return true
 		}
 		args = v.TypeArgs
-	case *types.Interface, *types.Func, *types.View:
+	case *types.Interface, *types.Func:
 	default:
 		return borrows(t, false, map[types.Type]bool{})
 	}
@@ -117,8 +118,6 @@ func borrows(t types.Type, inNominal bool, seen map[types.Type]bool) bool {
 		return v.Closure && !inNominal
 	case *types.Interface:
 		return !inNominal
-	case *types.View:
-		return true
 	case *types.Optional:
 		return borrows(v.Elem, inNominal, seen)
 	case *types.Vector:
@@ -161,17 +160,9 @@ func borrows(t types.Type, inNominal bool, seen map[types.Type]bool) bool {
 	return false
 }
 
-// loanSource returns the expression that a call's lent result belongs to, or nil if it lends nothing.
-func (fc *funcChecker) loanSource(call *ast.CallExpr) ast.Expr {
-	if inf := fc.a.infoFor(call); inf != nil && inf.Loan {
-		return inf.MethodRecv
-	}
-	return nil
-}
-
-// loanInside returns the source of the lending call that the place e is inside of, or nil. The call can
-// lend any part of its source, so a place in what it lends stands for the whole source.
-func (fc *funcChecker) loanInside(e ast.Expr) ast.Expr {
+// loanInside returns the sources of the lending call that the place e is inside of, if it is in one. The
+// call can lend any part of them, so a place in what it lends stands for all of each.
+func (fc *funcChecker) loanInside(e ast.Expr) []callSource {
 	for {
 		switch v := e.(type) {
 		case *ast.UnaryExpr:
@@ -188,8 +179,8 @@ func (fc *funcChecker) loanInside(e ast.Expr) ast.Expr {
 		case *ast.SliceExpr:
 			e = v.Base
 		case *ast.CallExpr:
-			if src := fc.loanSource(v); src != nil {
-				return src
+			if from := fc.loanSources(v); len(from) > 0 {
+				return from
 			}
 			inf := fc.a.infoFor(v)
 			if inf == nil || !isProjectionBuiltin(inf.BuiltinName) || inf.MethodRecv == nil {
@@ -260,12 +251,15 @@ func (fc *funcChecker) loanCall(e ast.Expr) *ast.CallExpr {
 // loanName names what a lending call lends, for messages: `dir.get_owner()`.
 func (fc *funcChecker) loanName(call *ast.CallExpr) string {
 	mem, ok := fc.a.resolvedCallee(call).(*ast.MemberExpr)
-	if !ok {
-		return "this value"
-	}
 	args := ""
 	if len(call.Args) > 0 {
 		args = "..."
+	}
+	if !ok || fc.a.infoFor(call).MethodRecv == nil {
+		if name := calleeName(fc.a.resolvedCallee(call)); name != "" {
+			return fmt.Sprintf("`%s(%s)`", name, args)
+		}
+		return "this value"
 	}
 	if root, path := fc.placePath(fc.a.resolvedMemberBase(mem)); root != nil {
 		return fmt.Sprintf("`%s.%s(%s)`", placeName(root, path), mem.Member, args)
@@ -291,12 +285,21 @@ func (fc *funcChecker) rejectLoan(e ast.Expr, name string) bool {
 // lender is what a borrowed value belongs to: a place, or something that is always there.
 type lender struct {
 	place ast.Expr // nil for a constant
+	path  []string // the path of place in sym, as placePath gives it
 	sym   *Symbol  // the variable place is in, or nil if a raw pointer leads to it
-	loan  *ast.CallExpr
+	excl  bool     // a call lends it from a `&` parameter, so nothing else may use it meanwhile
 }
 
 // lenders returns what the value of e belongs to. ok is false if e makes a new value.
 func (fc *funcChecker) lenders(e ast.Expr) (from []lender, ok bool) {
+	from, ok = fc.lendersOf(e)
+	for i, l := range from {
+		_, from[i].path = fc.placePath(l.place)
+	}
+	return from, ok
+}
+
+func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 	e = unwrapExprWrappers(e)
 	inf := fc.a.infoFor(e)
 	if inf.through() {
@@ -341,17 +344,21 @@ func (fc *funcChecker) lenders(e ast.Expr) (from []lender, ok bool) {
 		if v.Op != token.QuestQuest {
 			return nil, false
 		}
-		from, ok := fc.lenders(v.Left)
+		from, ok := fc.lendersOf(v.Left)
 		if fc.a.infoFor(v.Right).Type == types.TypeNever {
 			return from, ok
 		}
-		other, okRight := fc.lenders(v.Right)
+		other, okRight := fc.lendersOf(v.Right)
 		return append(from, other...), ok && okRight
 	case *ast.CallExpr:
-		if src := fc.loanSource(v); src != nil {
-			from, ok := fc.partOf(e, src)
-			for i := range from {
-				from[i].loan = v
+		if srcs := fc.loanSources(v); len(srcs) > 0 {
+			ok = true
+			for _, s := range srcs {
+				one, okOne := fc.lendersOf(s.arg)
+				for i := range one {
+					one[i].excl = one[i].excl || s.mode == types.ModeMut
+				}
+				from, ok = append(from, one...), ok && okOne
 			}
 			return from, ok
 		}
@@ -372,7 +379,10 @@ func isLiteral(e ast.Expr) bool {
 
 // partOf returns the lenders of the place e, which is inside base.
 func (fc *funcChecker) partOf(e, base ast.Expr) ([]lender, bool) {
-	from, ok := fc.lenders(base)
+	from, ok := fc.lendersOf(base)
+	if len(fc.loanInside(e)) > 0 {
+		return from, ok // what a call lends can be any part of its sources
+	}
 	for i := range from {
 		from[i].place = e
 	}
@@ -390,12 +400,18 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 	if expect != nil && s.FallbackUnwind != nil {
 		expect = types.NewOptional(expect)
 	}
-	if b, ok := unwrapExprWrappers(s.Value).(*ast.BinaryExpr); ok && b.Op == token.QuestQuest {
-		fc.markLent(s.Value, lentVar)
-		fc.markLent(b, lentVar)
-	}
+	outer := fc.loanVar
+	fc.loanVar = &loanVar{depth: fc.curDepth()}
+	value := unwrapExprWrappers(s.Value)
+	fc.markLent(s.Value, lentVar)
+	fc.markLent(value, lentVar)
 	ty := fc.checkExprExpect(s.Value, expect, true)
 	valTy := ty
+	if ty != types.TypeInvalid && ty != types.TypeNever {
+		fc.consumeValue(value, ty, false)
+	}
+	lv := fc.loanVar
+	fc.loanVar = outer
 	if s.FallbackUnwind != nil {
 		fc.checkFallbackUnwindStmt(s.FallbackUnwind)
 		if o, ok := ty.(*types.Optional); ok {
@@ -418,32 +434,18 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 	}
 	fc.a.checkOptionalIdentRule(s.Name, s.IsOptName, ty, s.Span, "variable")
 
-	from, ok := fc.lenders(s.Value)
-	if isLiteral(s.Value) {
-		ok = false
+	if ty != types.TypeInvalid && ty != types.TypeNever {
+		fc.reportNotLent(s.Name, value, lv)
 	}
-	switch {
-	case ty == types.TypeInvalid || ty == types.TypeNever:
-	case !ok && fc.loanCall(s.Value) != nil:
-		fc.a.Rep.ErrorWithHint(s.Value.GetSpan(),
-			fmt.Sprintf("%s belongs to a temporary value, which is destroyed at the end of the statement", fc.loanName(fc.loanCall(s.Value))),
-			"put that value in a variable first, for example `let a = ...`, so it lives until the end of the block")
-	case !ok:
-		fc.a.Rep.ErrorWithHint(s.Value.GetSpan(), "`let scoped` needs a value that belongs to something else, but this one is new",
-			fmt.Sprintf("write `let %s = ...` to own it", s.Name))
-	}
-	fc.markViewIfApplicable(unwrapExprWrappers(s.Value), valTy)
-	fc.a.infoFor(unwrapExprWrappers(s.Value)).Lent = true
+	fc.markViewIfApplicable(value, valTy)
 
 	sym := fc.declareLocal(s.Name, ty, true, BindReadBorrow, s.Span)
-	sym.From, sym.IsLoan = from, true
-	for _, l := range from {
+	sym.From, sym.IsLoan = lv.from, true
+	for _, l := range lv.from {
 		if l.sym == nil || l.sym == sym {
 			continue
 		}
-		_, path := fc.placePath(l.place)
-		excl := l.loan != nil && fc.a.infoFor(l.loan).MethodRecvMode == types.ModeMut
-		fc.addLend(l.sym, lendState{path: path, depth: fc.curDepth(), exclusive: excl, binding: s.Name, loan: true})
+		fc.addLend(l.sym, lendState{path: l.path, depth: fc.curDepth(), exclusive: l.excl, binding: s.Name, loan: true})
 	}
 	fc.setTether(sym, fc.arenaDepthOfExpr(s.Value), s.Value)
 	fc.a.curBM.VarSymbols[s] = sym
@@ -451,6 +453,78 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 		return types.TypeNever
 	}
 	return types.TypeVoid
+}
+
+// loanVar collects what the value of a `let scoped` variable belongs to, one result at a time, while the
+// variables that a result names are in scope.
+type loanVar struct {
+	depth int // the scope the variable is declared in
+	from  []lender
+	lent  bool     // some result belongs to something
+	bad   ast.Expr // a result that is new, or gone when the value has been worked out
+	local *Symbol  // the variable inside the value that bad belongs to, if it does
+}
+
+// add notes that e can be the value of the variable.
+func (fc *funcChecker) addToLoanVar(e ast.Expr) {
+	lv := fc.loanVar
+	if lv == nil || isLiteral(e) {
+		return
+	}
+	from, ok := fc.lenders(e)
+	if !ok && lv.bad == nil {
+		lv.bad = e
+	}
+	lv.lent = lv.lent || ok
+	seen := map[*Symbol]bool{}
+	var add func(l lender, excl bool)
+	add = func(l lender, excl bool) {
+		l.excl = l.excl || excl
+		if l.sym == nil || l.sym.ScopeDepth <= lv.depth {
+			lv.from = append(lv.from, l)
+			return
+		}
+		if seen[l.sym] {
+			return
+		}
+		seen[l.sym] = true
+		if len(l.sym.From) == 0 && lv.bad == nil {
+			lv.bad, lv.local = e, l.sym
+		}
+		for _, f := range l.sym.From {
+			add(f, l.excl)
+		}
+	}
+	for _, l := range from {
+		add(l, false)
+	}
+}
+
+// reportNotLent reports a `let scoped` variable called name if its value doesn't belong to something
+// that is still there afterwards.
+func (fc *funcChecker) reportNotLent(name string, value ast.Expr, lv *loanVar) {
+	at := lv.bad
+	if at == nil {
+		if lv.lent {
+			return
+		}
+		at = value
+	}
+	switch call := fc.loanCall(at); {
+	case lv.local != nil:
+		fc.a.Rep.ErrorWithHint(at.GetSpan(), fmt.Sprintf("%q is gone at the end of its block, so %q can't borrow it", lv.local.Name, name),
+			fmt.Sprintf("declare %q before %q", lv.local.Name, name))
+	case call != nil:
+		fc.a.Rep.ErrorWithHint(at.GetSpan(),
+			fmt.Sprintf("%s belongs to a temporary value, which is destroyed at the end of the statement", fc.loanName(call)),
+			"put that value in a variable first, for example `let a = ...`, so it lives until the end of the block")
+	case at != value:
+		fc.a.Rep.ErrorWithHint(at.GetSpan(), "`let scoped` needs a value that belongs to something else, but this one is new",
+			fmt.Sprintf("put it in a variable before %q, for example `let a = ...`", name))
+	default:
+		fc.a.Rep.ErrorWithHint(at.GetSpan(), "`let scoped` needs a value that belongs to something else, but this one is new",
+			fmt.Sprintf("write `let %s = ...` to own it", name))
+	}
 }
 
 // loanVarName names a `let scoped` variable for messages: `"boss", which is lent by "dir"`.
@@ -471,6 +545,13 @@ const (
 	lentResult         // the result of a lending function, which must belong to its source
 	lentVar            // a `let scoped` variable
 )
+
+func lendsResult(lends bool) lentUse {
+	if lends {
+		return lentResult
+	}
+	return notLent
+}
 
 // markLent marks the expressions that can give the value of e, which its owner keeps. consumeValue then
 // leaves the value where it is, and checks what it belongs to.
@@ -518,7 +599,11 @@ func (fc *funcChecker) checkLent(e ast.Expr, ty types.Type, use lentUse) {
 		fc.markViewIfApplicable(v, ty)
 	}
 	inf := fc.a.infoFor(e)
-	if use == lentVar || inf.Type == types.TypeInvalid || inf.Type == types.TypeNever {
+	if inf.Type == types.TypeInvalid || inf.Type == types.TypeNever {
+		return
+	}
+	if use == lentVar {
+		fc.addToLoanVar(e)
 		return
 	}
 	from, ok := fc.lenders(e)
@@ -529,25 +614,72 @@ func (fc *funcChecker) checkLent(e ast.Expr, ty types.Type, use lentUse) {
 	}
 	for _, l := range from {
 		if sym := fc.notSource(l, map[*Symbol]bool{}); sym != nil {
-			if sym.BindKind == BindOwned {
+			sources := fc.sourceNames()
+			switch {
+			case sym.DeclFuncDepth < fc.funcDepth:
+				fc.a.Rep.ErrorWithHint(e.GetSpan(), fmt.Sprintf("the result is borrowed from %s, but this value belongs to %q, which the closure captured", quoted(sources), sym.Name),
+					"give the closure a parameter for it, and name that")
+			case sym.BindKind == BindOwned:
 				fc.a.Rep.ErrorWithHint(e.GetSpan(), fmt.Sprintf("%q is destroyed when the function returns, so it can't be lent", sym.Name),
 					"return part of what the function borrows from, or drop `scoped` to give the value away")
-			} else {
-				fc.a.Rep.Errorf(e.GetSpan(), "the result is borrowed from `self`, but this value belongs to %q", sym.Name)
+			default:
+				fc.a.Rep.ErrorWithHint(e.GetSpan(), fmt.Sprintf("the result is borrowed from %s, but this value belongs to %q", quoted(sources), sym.Name),
+					fmt.Sprintf("write `scoped(%s) ...` to borrow from both", strings.Join(append(sources, sym.Name), ", ")))
 			}
 			return
 		}
 	}
 }
 
+// sourceNames returns the parameters that the result of the function being checked is borrowed from.
+func (fc *funcChecker) sourceNames() []string {
+	var names []string
+	for _, sc := range fc.scopes {
+		var in []*Symbol
+		for _, sym := range sc.vars {
+			if sym.IsLendAnchor && sym.DeclFuncDepth == fc.funcDepth {
+				in = append(in, sym)
+			}
+		}
+		slices.SortFunc(in, func(x, y *Symbol) int { return x.Span.Start.Offset - y.Span.Start.Offset })
+		for _, sym := range in {
+			names = append(names, sym.Name)
+		}
+	}
+	return names
+}
+
+// quoted writes names as `"a" and "b"`.
+func quoted(names []string) string {
+	out := ""
+	for i, n := range names {
+		switch {
+		case i > 0 && i == len(names)-1:
+			out += " and "
+		case i > 0:
+			out += ", "
+		}
+		if n == "self" {
+			out += "`self`"
+		} else {
+			out += fmt.Sprintf("%q", n)
+		}
+	}
+	return out
+}
+
 // notSource returns the variable l belongs to if this function's result is not borrowed from it.
 func (fc *funcChecker) notSource(l lender, seen map[*Symbol]bool) *Symbol {
-	if l.sym == nil || l.sym.IsLendAnchor || seen[l.sym] {
+	if l.sym == nil || seen[l.sym] {
+		return nil
+	}
+	own := l.sym.DeclFuncDepth == fc.funcDepth
+	if own && l.sym.IsLendAnchor {
 		return nil
 	}
 	seen[l.sym] = true
-	if l.sym.BindKind == BindOwned || len(l.sym.From) == 0 {
-		return l.sym
+	if !own || len(l.sym.From) == 0 {
+		return l.sym // it owns its value, or stands for one that nothing here lends
 	}
 	for _, f := range l.sym.From {
 		if bad := fc.notSource(f, seen); bad != nil {

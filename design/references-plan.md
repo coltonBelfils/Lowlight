@@ -102,12 +102,12 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 ## Task 4: loans
 
-- [ ] **4a.** `scoped(a, b) T` results in the grammar, formatter and checker. `scoped(` is a source list when a type follows the closing parenthesis, and otherwise starts a tuple type.
-- [ ] **4b.** A lending function may return what section 6.3 lists; anything it owns is an error. The value is passed back as a bitwise copy that the caller never destroys, as for a read-only parameter.
-- [ ] **4c.** `let scoped`, required and only allowed for a loan or a place. Tests for every item in 6.1, both lists, and the messages of 6.5.
-- [ ] **4d.** When a loan ends: one test per row of section 5's table, and review focus 1 and 4.
-- [ ] **4e.** `Lazy.get`, `OnceCell`, `process.Kept[T]`. `view[T]`, `view_from_ptr` and `@lang("keep")` go away.
-- [ ] **4f.** Specification sections 7.3 and 7.6, formatter, language server, grammars.
+- [x] **4a.** `scoped(a, b) T` results in the grammar, formatter and checker. `scoped(` is a source list when a type follows the closing parenthesis, and otherwise starts a tuple type.
+- [x] **4b.** A lending function may return what section 6.3 lists; anything it owns is an error. The value is passed back as a bitwise copy that the caller never destroys, as for a read-only parameter.
+- [x] **4c.** `let scoped`, required and only allowed for a loan or a place. Tests for every item in 6.1, both lists, and the messages of 6.5.
+- [x] **4d.** When a loan ends: one test per row of section 5's table, and review focus 1 and 4.
+- [x] **4e.** `Lazy.get`, `OnceCell`, `process.Kept[T]`. `view[T]`, `view_from_ptr` and `@lang("keep")` go away.
+- [x] **4f.** Specification sections 7.3 and 7.6, formatter, language server, grammars.
 
 ## Task 5: no more `pin`
 

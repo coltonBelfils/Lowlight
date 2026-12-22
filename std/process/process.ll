@@ -77,9 +77,18 @@ bind _touch[T] = fn(v: T): {}
 
 bind _hold = fn(owner: own cl() + Sendable): lock(&k in _kept): k.owners.push(own owner)
 
-// Moves `value` into storage that lives until the process exits, and returns a read-only reference
-// to it that any thread can use, including detached ones. Use it for setup and configuration, not
-// for data made per request: nothing frees a kept value earlier.
+// A value that lives until the process exits, made by [`keep`]. A copy refers to the same value, and
+// any thread can use it, including detached ones.
+@unsafe_guarantee(Sendable when T: Shareable, Shareable when T: Shareable)
+define Kept[T] struct [
+	_at: raw.Ptr[T],
+]
+
+// Returns the value.
+bind Kept[T].get = fn(self) scoped T: unsafe *self._at
+
+// Moves `value` into storage that lives until the process exits. Use it for setup and configuration,
+// not for data made per request: nothing frees a kept value earlier. The value can't hold a borrow.
 //
 // Kept values are destroyed when `main` returns, newest first, unless a detached thread is still
 // running. If cleanup must happen, such as flushing a file, do it explicitly.
@@ -88,14 +97,15 @@ bind _hold = fn(owner: own cl() + Sendable): lock(&k in _kept): k.owners.push(ow
 // ```lowlight
 // define Config struct [port: int]
 // bind CONFIG = process.keep(Config[port: 8080])
+//
+// bind port = fn() int: CONFIG.get().port
 // ```
-@lang("keep")
-bind keep[T: Sendable + Shareable] = fn(value: own T) view[T]: {
+bind keep[T: Sendable + Shareable] = fn(value: own T) Kept[T]: {
 	let cell = raw.Cell[T].new(own value)
 	let at = cell.get()
-	unsafe _hold(cl(): _touch(cell))
+	_hold(cl(): _touch(cell))
 	unsafe _note_kept()
-	unsafe raw.view_at(at)
+	Kept[T][_at: at]
 }
 
 // -----------------------------------------------------------------------------
@@ -970,8 +980,8 @@ bind test_keep = fn(): {
 		let words = ["a", "b"]
 		keep(own words)
 	}
-	let n = keep(list.len())
-	assert(list[1] == "b" and n.copy() == 2)
+	let n = keep(list.get().len())
+	assert(list.get()[1] == "b" and n.get() == 2)
 }
 
 @test("interrupt_token is cancelled by a signal")

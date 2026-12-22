@@ -1,6 +1,7 @@
 package sema
 
 import (
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -31,6 +32,9 @@ type fieldPlace struct {
 	// from holds the reads and borrows the place was reached through, such as the loop whose
 	// variable it starts with. Changing it doesn't conflict with those.
 	from []*fieldHold
+	// others are the places that the value may be in instead, when a function borrowed it from one of
+	// several arguments. They are only held, since such a value can't be changed.
+	others []fieldPlace
 }
 
 func newPlace(base placeBase, t types.Type) fieldPlace {
@@ -131,6 +135,18 @@ func (a *Analyzer) reaches(p, q fieldPlace) bool {
 		}
 	}
 	return a.holdsByValue(p.typ(), q.root())
+}
+
+// spares reports whether changing p can't affect held, a value that a function lent from an unknown part
+// of its source. Replacing a plain value frees nothing, so p has to be in held or the other way around,
+// and the types say whether it can be.
+func (a *Analyzer) spares(p, held fieldPlace) bool {
+	if !slices.Contains(held.steps, "*") || p.base == baseOwned || !isPlain(p.typ()) {
+		return false
+	}
+	t := held.typ()
+	return !slices.ContainsFunc(p.typs, func(u types.Type) bool { return sameType(t, u) }) &&
+		!a.holdsByValue(t, p.root()) && !a.holdsByValue(p.typ(), t)
 }
 
 // holdsByValue reports whether a value of type t can contain one of type u. What t only refers to
@@ -249,13 +265,14 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 	case *ast.SliceExpr:
 		return w.basePlace(v.Base)
 	case *ast.CallExpr:
-		if inf.MethodRecv != nil && (isProjectionBuiltin(inf.BuiltinName) || w.lends(v)) {
+		if inf.MethodRecv != nil && isProjectionBuiltin(inf.BuiltinName) {
 			p, ok = w.basePlace(inf.MethodRecv)
 			if !ok {
 				return p, false
 			}
 			return p.step("*", inf.Type), true
 		}
+		return w.resultPlace(v, inf.Type)
 	}
 	return p, false
 }

@@ -111,8 +111,8 @@ import "std/sync"
 import "std/thread"
 define R struct [n: int]
 bind R.drop = fn(&self): println("drop ${self.n}")
-define Named struct [r: view[R], name: string]
-bind Named.drop = fn(&self): println("${self.name} saw ${self.r.n}")
+define Named struct [r: process.Kept[R], name: string]
+bind Named.drop = fn(&self): println("${self.name} saw ${self.r.get().n}")
 bind RUNS = sync.Atomic[int].new(0)
 bind TABLE = sync.Lazy[[int]].new(cl(): { let _ = RUNS.add(1); for(i in 0..100) [int]: i })
 bind CONFIG = process.keep(["x", "y"])
@@ -133,7 +133,7 @@ bind main = fn(): {
 	println("${RUNS.load()} ${sum.load()} ${stored.load()}")
 	let r = process.keep(R[n: 7])
 	let _ = process.keep(Named[r: r, name: "late"])
-	let seen = thread.spawn(cl() int: r.n + CONFIG.len()).join()
+	let seen = thread.spawn(cl() int: r.get().n + CONFIG.get().len()).join()
 	println(seen)
 }
 `, "1 800 1\n9\nlate saw 7\ndrop 7")

@@ -87,22 +87,27 @@ func TestCellEscape(t *testing.T) {
 // Values that live in a OnceCell, a Lazy or until exit can't hold a shorter borrow.
 func TestOnceAndKeepEscape(t *testing.T) {
 	for _, c := range []struct{ name, body, want string }{
-		{"keep", `let xs = [1]; let _ = process.keep(Holds[v: cell_view(xs)])`, "borrow"},
-		{"keep from a parameter", `let f = fn(v: view[int]): { let _ = process.keep(Holds[v: v]) }; let _ = f`, "borrow"},
-		{"later from a parameter", `let f = fn(v: view[int]): later(cl(): println(v.copy())); let _ = f`, "borrow"},
-		{"lazy", `let l = sync.Lazy[int].new(cl() int: 0); { let xs = sync.OnceCell[int].new(); let v = xs.get_or_init(cl(): 1); l = sync.Lazy[int].new(cl() int: v.copy()) }; println(l.get().copy())`, "borrow"},
-		{"set", `let o = sync.OnceCell[view[int]].new(); { let i = sync.OnceCell[int].new(); let _ = o.set(i.get_or_init(cl(): 1)) }`, "tied to an anchor"},
-		{"init", `let o = sync.OnceCell[view[int]].new(); { let i = sync.OnceCell[int].new(); let v = i.get_or_init(cl(): 1); let _ = o.get_or_init(cl(): v) }`, "tied to an anchor"},
-		{"result outlives cell", `let n = 0; let o = process.keep(1); { let i = sync.OnceCell[int].new(); o = i.get_or_init(cl(): 1) }; println(o.copy() + n)`, "tied to an anchor"},
-		{"harmless init", `let o = sync.OnceCell[int].new(); { let i = sync.OnceCell[int].new(); let v = i.get_or_init(cl(): 1); let k = [2]; let _ = o.get_or_init(cl(): v.copy() + k[0]) }; println(o.get() == none)`, ""},
-		{"keep kept", `let a = process.keep([1]); let b = process.keep(Holds2[v: a]); later(cl(): println(b.v.len()))`, ""},
+		{"keep", `let xs = [1]; let _ = process.keep(Holds[v: view(xs)])`, "borrow"},
+		{"keep from a parameter", `let f = fn(v: V): { let _ = process.keep(Holds[v: v]) }; let _ = f`, "borrow"},
+		{"keep a reference", `let a = Arena.new(); let _ = process.keep(a.alloc(1))`, "Ref[int] is not Sendable"},
+		{"later from a parameter", `let f = fn(v: V): later(cl(): println(v.copy())); let _ = f`, "borrow"},
+		{"lazy", `let l = sync.Lazy[int].new(cl() int: 0); { let xs = sync.OnceCell[[int]].new(); let scoped v = xs.get_or_init(cl(): [1]); l = sync.Lazy[int].new(cl() int: v.len()) }; println(l.get())`, "cannot capture \"v\", which is lent by \"xs\""},
+		{"lazy, copied value", `let l = sync.Lazy[int].new(cl() int: 0); { let xs = sync.OnceCell[int].new(); let scoped v = xs.get_or_init(cl(): 1); l = sync.Lazy[int].new(cl() int: v + 1) }; println(l.get())`, ""},
+		{"set", `let o = sync.OnceCell[V].new(); { let xs = [1]; let _ = o.set(view(xs)) }`, "tied to an anchor"},
+		{"init", `let o = sync.OnceCell[V].new(); { let xs = [1]; let v = view(xs); println(o.get_or_init(cl(): v).copy()) }`, "tied to an anchor"},
+		{"result outlives cell", `let o: [V] = []; { let xs = [1]; let i = sync.OnceCell[V].new(); let scoped v = i.get_or_init(cl(): view(xs)); o.push(v) }; println(o.len())`, "tied to an anchor"},
+		{"harmless init", `let o = sync.OnceCell[int].new(); { let i = sync.OnceCell[int].new(); let scoped v = i.get_or_init(cl(): 1); let k = [2]; println(o.get_or_init(cl(): v.copy() + k[0])) }; println(o.get() == none)`, ""},
+		{"keep kept", `let a = process.keep([1]); let b = process.keep(Holds2[v: a]); later(cl(): println(b.get().v.get().len()))`, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep := checkSrcWithStd(t, "import \"std/process\"\n"+cellEscapePrelude+`
 
-define Holds struct [v: view[int]]
-define Holds2 struct [v: view[[int]]]
-bind cell_view = fn(xs: pin [int]) scoped view[int]: unsafe raw.view_at(raw.addr_of(xs[0]))
+define Holds struct [v: V]
+define Holds2 struct [v: process.Kept[[int]]]
+@unsafe_guarantee(Pointer, Sendable, Shareable)
+define V scoped struct [at: raw.Ptr[int]]
+bind V.target = fn(self) raw.Ptr[int]: self.at
+bind view = fn(xs: pin [int]) scoped V: V[at: unsafe raw.addr_of(xs[0])]
 bind main = fn(): {
 	`+c.body+"\n}\n")
 			if c.want == "" && rep.HasErrors() || !strings.Contains(rep.Format(), c.want) {
@@ -121,7 +126,6 @@ func TestChannelCarriesNoBorrow(t *testing.T) {
 	for _, c := range []struct{ name, body, want string }{
 		{"view", view + views + `let _ = tx.send(own v)`, no},
 		{"try_send", view + views + `let _ = tx.try_send(own v)`, no},
-		{"read-only view", `let c = sync.OnceCell[int].new(); let tx, rx = unpack channel.unbounded[view[int]](); let _ = tx.send(c.get_or_init(cl(): 1)); let _ = rx.recv()`, no},
 		{"closure", view + jobs + `let _ = tx.send(cl(): println((own v).len()))`, no},
 		{"through a function", view + views + `pass_on(tx, own v)`, no},
 		{"through a struct", view + views + `let o = Out[tx: own tx]; o.put(own v)`, no},
@@ -130,7 +134,7 @@ func TestChannelCarriesNoBorrow(t *testing.T) {
 
 		{"owned data", `let tx, rx = unpack channel.unbounded[[int]](); let xs = [1]; let _ = tx.send(own xs); let _ = rx.recv()`, ""},
 		{"owned job", `let tx = worker(); let xs = [1]; let _ = tx.send(cl(): println((own xs).len()))`, ""},
-		{"kept view", `let k = process.keep(1); let tx, rx = unpack channel.unbounded[view[int]](); let _ = tx.send(k); let _ = rx.recv()`, ""},
+		{"kept value", `let k = process.keep(1); let tx, rx = unpack channel.unbounded[process.Kept[int]](); let _ = tx.send(k); let _ = rx.recv()`, ""},
 		{"views, not sending", views + `let s = sync.CancelSource.new(); let _ = rx.recv_until(s.token()); let t = tx.handle(); println(1); let _ = t`, ""},
 		{"mutex of views", view + `let m = sync.Mutex[[MutView[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
 	} {

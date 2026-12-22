@@ -834,26 +834,13 @@ func (fl *funcLowerer) lowerLoopDriver(
 		emitCountedRange(loExpr, hiExpr, loTy, inclusive)
 
 	case ast.ForIter:
-		rawColTy := fl.info(condOrIter).Type
-		colTy := rawColTy
-		isArenaRef := false
-		if rf, ok := rawColTy.(*types.View); ok {
-			colTy = rf.Elem
-			isArenaRef = true
-		}
+		colTy := fl.info(condOrIter).Type
 
 		// `for(&x in xs)` writes through the element pointers, so a copy-on-write
 		// `.rodata`/view list (cap == 0) must be promoted to its own buffer first.
 		mutBinding := (loc1 != nil && loc1.IsMutPtr) || (loc2 != nil && loc2.IsMutPtr)
 		var colPtrExpr Expr
-		if isArenaRef {
-			ptrTmp := fl.allocSlot("_ll_colp", rawColTy)
-			fl.assignLocal(ptrTmp, fl.lowerExprRead(condOrIter))
-			colPtrExpr = NewLocalExpr(ptrTmp)
-			if mutBinding {
-				colPtrExpr = fl.ensureVecCoWPtr(colTy, colPtrExpr)
-			}
-		} else if fl.isAddressable(condOrIter) {
+		if fl.isAddressable(condOrIter) {
 			ptrTmp := fl.allocSlot("_ll_colp", &types.Ptr{Elem: colTy})
 			if mutBinding {
 				fl.assignLocal(ptrTmp, fl.ensureVecCoWPtr(colTy, fl.lowerLValueAddrMut(condOrIter)))
@@ -1186,9 +1173,7 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 	}
 
 	type scrutLowerInfo struct {
-		rawTy         types.Type
 		scrutTy       types.Type
-		isArenaRef    bool
 		scrutPtrExpr  Expr
 		scrutValExpr  Expr
 		packedZeroDst Expr
@@ -1197,25 +1182,10 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 	scrutInfos := make([]scrutLowerInfo, numScrut)
 	scrutBorrowsTemp := false
 	for i, s := range me.Scrutinees {
-		rawScrutTy := fl.info(s).Type
-		sTy := rawScrutTy
-		isRef := false
-		if rf, ok := rawScrutTy.(*types.View); ok {
-			sTy = rf.Elem
-			isRef = true
-		}
+		sTy := fl.info(s).Type
 		fl.tc.visit(sTy)
-		info := scrutLowerInfo{
-			rawTy:      rawScrutTy,
-			scrutTy:    sTy,
-			isArenaRef: isRef,
-		}
-		if isRef {
-			ptrSlot := fl.allocSlot("_ll_scrutp", rawScrutTy)
-			fl.assignLocal(ptrSlot, fl.lowerExprRead(s))
-			info.scrutPtrExpr = NewLocalExpr(ptrSlot)
-			info.scrutValExpr = &ExprDeref{Ptr: info.scrutPtrExpr, Typ: sTy}
-		} else if !fl.info(s).WrapOptional && fl.isAddressable(s) && !fl.involvesPackedStruct(s) {
+		info := scrutLowerInfo{scrutTy: sTy}
+		if !fl.info(s).WrapOptional && fl.isAddressable(s) && !fl.involvesPackedStruct(s) {
 			ptrSlot := fl.allocSlot("_ll_scrutp", &types.Ptr{Elem: sTy})
 			fl.assignLocal(ptrSlot, fl.lowerLValueAddrMode(s, scrutNeedsMut[i]))
 			info.scrutPtrExpr = NewLocalExpr(ptrSlot)
@@ -2014,7 +1984,7 @@ func (fl *funcLowerer) buildEqualityExpr(ty types.Type, lhs, rhs any, isNeq bool
 			Right: rhsExpr,
 			Typ:   types.TypeBool,
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return &ExprBinary{
 			Op:    op,
 			Left:  lhsExpr,
@@ -2067,24 +2037,6 @@ func (fl *funcLowerer) lowerMemberExpr(m *ast.MemberExpr, inf *sema.ExprInfo, fo
 	mBase := fl.resolvedMemberBase(m)
 	mName := fl.resolvedMemberName(m)
 	baseTy := fl.info(mBase).Type
-	if rf, isRef := baseTy.(*types.View); isRef {
-		rfElem := rf.Elem
-		if d, isDist := rfElem.(*types.Distinct); isDist {
-			if dtTup, isTup := d.Base.(*types.Tuple); isTup {
-				rfElem = dtTup
-			}
-		}
-		if tup, isTup := rfElem.(*types.Tuple); isTup {
-			fIdx := inf.TupleFieldIdx
-			fName := fmt.Sprintf("_%d", fIdx)
-			ptr := fl.lowerExprRead(mBase)
-			return &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true}
-		}
-		st := rf.Elem.(*types.Struct)
-		sf, _ := st.FieldByName(mName)
-		ptr := fl.lowerExprRead(mBase)
-		return &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: sf.CName, Typ: sf.Type, IsPtr: true}
-	}
 	if p, isPtr := baseTy.(*types.Ptr); isPtr {
 		pElem := p.Elem
 		if d, isDist := pElem.(*types.Distinct); isDist {
@@ -2349,13 +2301,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		}
 	}
 
-	rawBaseTy := fl.info(idx.Base).Type
-	baseTy := rawBaseTy
-	isArenaRef := false
-	if rf, ok := rawBaseTy.(*types.View); ok {
-		baseTy = rf.Elem
-		isArenaRef = true
-	}
+	baseTy := fl.info(idx.Base).Type
 
 	file, line := formatSpanLoc(idx)
 	idxVal := fl.lowerExprRead(idx.Index)
@@ -2368,16 +2314,6 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		return &ExprField{Base: EnsureExpr(baseExpr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: v.Elems[fIdx], IsPtr: false}
 
 	case *types.Vector:
-		if isArenaRef {
-			ptr := fl.lowerExprRead(idx.Base)
-			pTmp := fl.allocSlot("_ll_vp", rawBaseTy)
-			fl.assignLocal(pTmp, ptr)
-			iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
-			lenExpr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
-			fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
-			dataPtr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: true}
-			return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
-		}
 		if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
 			bPtr := fl.lowerLValueAddr(idx.Base)
 			pTmp := fl.allocSlot("_ll_vp", &types.Ptr{Elem: v})
@@ -2401,11 +2337,6 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		iTmp := fl.allocSlot("_ll_ai", types.TypeInt)
 		lenExpr := NewLitInt(uint64(v.Size), false, types.TypeInt)
 		fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
-		if isArenaRef {
-			ptr := fl.lowerExprRead(idx.Base)
-			dataPtr := &ExprField{Base: EnsureExpr(ptr, rawBaseTy), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: true}
-			return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
-		}
 		if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
 			bPtr := fl.lowerLValueAddr(idx.Base)
 			dataPtr := &ExprField{Base: EnsureExpr(bPtr, &types.Ptr{Elem: v}), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: true}
@@ -2432,12 +2363,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 	case *types.Map:
 		fl.tc.visit(baseTy)
 		fl.tc.visit(inf.Type)
-		var recv Expr
-		if isArenaRef {
-			recv = &ExprDeref{Ptr: EnsureExpr(fl.lowerExprRead(idx.Base), rawBaseTy), Typ: baseTy}
-		} else {
-			recv = EnsureExpr(fl.lowerExprRead(idx.Base), baseTy)
-		}
+		recv := EnsureExpr(fl.lowerExprRead(idx.Base), baseTy)
 		return fl.callMethod(baseTy, "get", recv, EnsureExpr(idxVal, v.Key))
 
 	case *types.Ptr:
@@ -2446,26 +2372,11 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 
 	case *types.Struct:
 		if elemTy, ok := types.MutViewElem(v); ok {
-			var bPtr Expr
-			if isArenaRef {
-				bPtr = fl.lowerExprRead(idx.Base)
-			} else {
-				bPtr = fl.lowerLValueAddr(idx.Base)
-			}
+			bPtr := fl.lowerLValueAddr(idx.Base)
 			return &ExprDeref{Ptr: fl.indexElementPtr(v, bPtr, idxVal, file, line), Typ: elemTy}
 		}
 		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			elemTy := v.TypeArgs[0]
-			if isArenaRef {
-				ptr := fl.lowerExprRead(idx.Base)
-				pTmp := fl.allocSlot("_ll_vp", rawBaseTy)
-				fl.assignLocal(pTmp, ptr)
-				iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
-				lenExpr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
-				fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
-				dataPtr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "data", Typ: &types.Ptr{Elem: elemTy}, IsPtr: true}
-				return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: elemTy}
-			}
 			if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
 				bPtr := fl.lowerLValueAddr(idx.Base)
 				pTmp := fl.allocSlot("_ll_vp", &types.Ptr{Elem: v})
@@ -2539,13 +2450,7 @@ func (fl *funcLowerer) inclusiveSliceHi(hiExpr Expr) Expr {
 }
 
 func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Expr {
-	rawBaseTy := fl.info(sl.Base).Type
-	baseTy := rawBaseTy
-	isArenaRef := false
-	if rf, ok := rawBaseTy.(*types.View); ok {
-		baseTy = rf.Elem
-		isArenaRef = true
-	}
+	baseTy := fl.info(sl.Base).Type
 
 	var loVal Expr
 	if sl.Low != nil {
@@ -2575,22 +2480,15 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		fl.tc.visit(baseTy)
 		var baseRef Expr
 		var hiVal Expr
-		if isArenaRef {
-			pTmp := fl.allocSlot("_ll_slp", rawBaseTy)
-			fl.assignLocal(pTmp, fl.lowerExprRead(sl.Base))
-			baseRef = &ExprDeref{Ptr: NewLocalExpr(pTmp), Typ: baseTy}
-			hiVal = sliceHiVal(NewLocalExpr(pTmp), rawBaseTy, true)
+		bVal := fl.lowerExprRead(sl.Base)
+		if fl.isAddressable(sl.Base) {
+			baseRef = bVal
 		} else {
-			bVal := fl.lowerExprRead(sl.Base)
-			if fl.isAddressable(sl.Base) {
-				baseRef = bVal
-			} else {
-				slot := fl.allocSlot("_ll_slv", baseTy)
-				fl.assignLocal(slot, bVal)
-				baseRef = NewLocalExpr(slot)
-			}
-			hiVal = sliceHiVal(baseRef, baseTy, false)
+			slot := fl.allocSlot("_ll_slv", baseTy)
+			fl.assignLocal(slot, bVal)
+			baseRef = NewLocalExpr(slot)
 		}
+		hiVal = sliceHiVal(baseRef, baseTy, false)
 		return fl.callMethodAt(sl, baseTy, method,
 			EnsureExpr(baseRef, baseTy),
 			EnsureExpr(loVal, types.TypeInt),
@@ -2601,9 +2499,7 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		vecTy := inf.Type.(*types.Vector)
 		fl.tc.visit(vecTy)
 		var arrExpr Expr
-		if isArenaRef {
-			arrExpr = EnsureExpr(fl.lowerExprRead(sl.Base), rawBaseTy)
-		} else if fl.isAddressable(sl.Base) && !fl.involvesPackedStruct(sl.Base) {
+		if fl.isAddressable(sl.Base) && !fl.involvesPackedStruct(sl.Base) {
 			arrAddr := fl.lowerLValueAddr(sl.Base)
 			arrExpr = EnsureExpr(arrAddr, &types.Ptr{Elem: v})
 		} else {
@@ -2620,7 +2516,7 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		} else {
 			hiVal = NewLitInt(uint64(v.Size), false, types.TypeInt)
 		}
-		dataField := &ExprField{Base: arrExpr, FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: isArenaRef}
+		dataField := &ExprField{Base: arrExpr, FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: false}
 		viewExpr := &ExprSliceView{VecType: vecTy, DataPtr: dataField, Len: NewLitInt(uint64(v.Size), false, types.TypeInt)}
 		return fl.callMethodAt(sl, vecTy, method,
 			viewExpr,
@@ -2680,7 +2576,7 @@ func (fl *funcLowerer) toStringCallExpr(ty types.Type, valExpr Expr) Expr {
 		if v.Kind == types.PrimVoid || v.Kind == types.PrimNever {
 			panic(fmt.Sprintf("ICE: void/never type %s cannot convert to string", ty.String()))
 		}
-	case *types.Ptr, *types.View, *types.Vector, *types.StackArray:
+	case *types.Ptr, *types.Vector, *types.StackArray:
 	case *types.Enum:
 		if v.IsTagged {
 			panic(fmt.Sprintf("ICE: tagged enum %s has no to_string method", ty.String()))

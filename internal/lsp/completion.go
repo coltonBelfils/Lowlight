@@ -3038,7 +3038,7 @@ func formatTypeCore(te ast.TypeExpr, subst map[string]string) string {
 	case *ast.PropType:
 		return "(" + formatTypeExprSubst(v, subst) + ")"
 	case *ast.ScopedType:
-		return "scoped " + formatTypeCore(v.Elem, subst)
+		return v.Word() + " " + formatTypeCore(v.Elem, subst)
 	}
 	return formatTypeExprSubst(te, subst)
 }
@@ -3079,7 +3079,7 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 	case *ast.PinType:
 		return "pin " + formatTypeExprSubst(v.Elem, subst)
 	case *ast.ScopedType:
-		return "scoped " + formatTypeExprSubst(v.Elem, subst)
+		return v.Word() + " " + formatTypeExprSubst(v.Elem, subst)
 	case *ast.PropType:
 		out := formatTypeCore(v.Elem, subst)
 		for _, pr := range v.Props {

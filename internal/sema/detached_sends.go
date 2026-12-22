@@ -27,8 +27,6 @@ func anyPart(t types.Type, seen map[types.Type]bool, f func(types.Type) bool) bo
 	switch v := types.CollView(t).(type) {
 	case *types.Ptr:
 		return anyPart(v.Elem, seen, f)
-	case *types.View:
-		return anyPart(v.Elem, seen, f)
 	case *types.Optional:
 		return anyPart(v.Elem, seen, f)
 	case *types.Vector:
@@ -78,7 +76,7 @@ func isSentClosure(t types.Type) bool {
 
 // sendsAway reports whether the function may hand what it gets for p to a detached thread.
 func sendsAway(p types.FuncParam) bool {
-	return p.Kept || !p.Scoped && !p.Pin && !p.Opaque && anyPart(p.Type, map[types.Type]bool{}, isSentClosure)
+	return !p.Scoped && !p.Pin && !p.Opaque && anyPart(p.Type, map[types.Type]bool{}, isSentClosure)
 }
 
 // recvParam is fi's receiver as sendsAway sees it: in `List[T].push`, what T holds is not the
@@ -103,8 +101,6 @@ func maySendBorrow(t types.Type) bool {
 			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
 		case *types.Enum:
 			return v.Borrowing && types.MissingProp(t, types.PropSendable) == nil
-		case *types.View:
-			return types.MissingProp(t, types.PropSendable) == nil
 		}
 		return isSentClosure(t)
 	})
@@ -128,12 +124,6 @@ func (fc *funcChecker) checkSentAway(arg ast.Expr, p types.FuncParam) {
 		return // reported as a scoped closure that escapes
 	}
 	hint := "let the function finish with the closure before it returns (`scoped` on its parameter), or move owned data into the closure instead"
-	if p.Kept {
-		if fc.ownDepth(arg) > 0 || fc.borrowingParam != nil && !fc.outlivesCall(arg) {
-			fc.a.Rep.ErrorWithHint(arg.GetSpan(), "this value may hold a borrow, but it is kept until the process exits", "keep owned data instead")
-		}
-		return
-	}
 	if fc.ownDepth(arg) > 0 {
 		fc.a.Rep.ErrorWithHint(arg.GetSpan(),
 			fmt.Sprintf("this value holds a borrow, but the function may keep the `+ Sendable` closure in its %s parameter after it returns", p.Type), hint)

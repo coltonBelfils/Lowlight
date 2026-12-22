@@ -1,7 +1,6 @@
 package sema_test
 
 import (
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -64,7 +63,10 @@ import "std/raw"
 import "std/sync"
 import "std/channel"
 define C struct [c: raw.Cell[[int]]]
-bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
+@unsafe_guarantee(Pointer, Sendable, Shareable)
+define V scoped struct [at: raw.Ptr[[int]]]
+bind V.target = fn(self) raw.Ptr[[int]]: self.at
+bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
 bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])
 bind JOBS = sync.Mutex[[cl() + Sendable]].new([])
@@ -118,14 +120,13 @@ bind count = fn(v: V): { let l = [v]; lock(&g in LENS): { for(x in l): g.push(x.
 bind add = fn(l: &[V], v: V): l.push(v)
 bind id = fn(v: V) V: v
 bind enqueue = fn(j: own cl() + Sendable): lock(&g in JOBS): g.push(own j)
-bind forever = fn() V: unsafe raw.view_at(raw.null[[int]]())
+bind forever = fn() V: V[at: unsafe raw.null[[int]]()]
 bind local = fn(v: V): { let l: [V] = []; add(&l, v); l.push(v); println(l.len()) }
 bind main = fn(): {
 	let s = C[c: raw.Cell[[int]].new([1])]
 	BODY
 }
 `, "BODY", c.body)
-			src = regexp.MustCompile(`\bV\b`).ReplaceAllString(src, "view[[int]]")
 			rep := checkSrcWithStd(t, src)
 			if c.want == "" && rep.HasErrors() || c.want != "" && (!rep.HasErrors() || !strings.Contains(rep.Format(), c.want)) {
 				t.Fatalf("expected %q, got:\n%s", c.want, rep.Format())
@@ -194,7 +195,7 @@ func TestImplicitMethodGlobalKeeps(t *testing.T) {
 			name: "contains keeps item",
 			extra: `
 define Bag struct [x: int]
-bind Bag.contains = fn(self, item: view[[int]]) bool: { keep(item); item.len() == self.x }`,
+bind Bag.contains = fn(self, item: V) bool: { keep(item); item.len() == self.x }`,
 			body: `let b = Bag[x: 1]; match(s.view()): when in b: println("y") default: println("n")`,
 			want: kept,
 		},
@@ -236,14 +237,17 @@ import "std/raw"
 import "std/sync"
 import "std/channel"
 define C struct [c: raw.Cell[[int]]]
-bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
-define W scoped struct [v: view[[int]]]
-bind G = sync.Mutex[[view[[int]]]].new([])
+@unsafe_guarantee(Pointer, Sendable, Shareable)
+define V scoped struct [at: raw.Ptr[[int]]]
+bind V.target = fn(self) raw.Ptr[[int]]: self.at
+bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
+define W scoped struct [v: V]
+bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])
-bind keep = fn(v: view[[int]]): lock(&g in G): g.push(v)
-bind relay = fn(v: view[[int]]): keep(v)
-bind send = fn(v: view[[int]]): { let tx, rx = unpack channel.unbounded[view[[int]]](); let _ = tx.send(v); let _ = rx.try_recv() }
-bind keep_len = fn(v: view[[int]]): lock(&g in LENS): g.push(v.len())
+bind keep = fn(v: V): lock(&g in G): g.push(v)
+bind relay = fn(v: V): keep(v)
+bind send = fn(v: V): { let tx, rx = unpack channel.unbounded[V](); let _ = tx.send(v); let _ = rx.try_recv() }
+bind keep_len = fn(v: V): lock(&g in LENS): g.push(v.len())
 EXTRA
 bind main = fn(): {
 	let s = C[c: raw.Cell[[int]].new([1])]

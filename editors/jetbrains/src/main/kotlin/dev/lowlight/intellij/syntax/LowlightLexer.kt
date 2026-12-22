@@ -53,6 +53,8 @@ class LowlightLexer : LexerBase() {
         private val TYPE_MEMBERS = setOf(
             "size_of", "align_of", "is_plain"
         )
+
+        private val SCOPED_REST = Regex("""^(?:\([\w\s,]*\))?\s+(?!(?:and|or|as|in)\b)(?:[A-Za-z_?\[#&]|\+\[)""")
     }
 
     override fun start(buffer: CharSequence, startOffset: Int, endOffset: Int, initialState: Int) {
@@ -186,6 +188,7 @@ class LowlightLexer : LexerBase() {
                 word == "result" && precededByDefineName(pos) -> LowlightTokenTypes.KEYWORD
                 word == "default" && isDefaultArm(p) -> LowlightTokenTypes.KEYWORD
                 word == "panic" && isDefaultPanic(pos, p) -> LowlightTokenTypes.KEYWORD
+                word == "scoped" && isScopedWord(p) -> LowlightTokenTypes.KEYWORD
                 (word == "comp" || word == "type") && followedByDot -> LowlightTokenTypes.PRIMITIVE_TYPE
                 precededByCompDot && word in COMP_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
                 precededByTypeDot && word in TYPE_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
@@ -307,6 +310,13 @@ class LowlightLexer : LexerBase() {
         var p = end
         while (p < endOffset && (buffer[p] == ' ' || buffer[p] == '\t')) p++
         return p < endOffset && (buffer[p] == ':' || isIdentStart(buffer[p]))
+    }
+
+    // `scoped` before a type or a variable's name: `let scoped x`, `fn(...) scoped T`,
+    // `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`. Elsewhere it is a name.
+    private fun isScopedWord(end: Int): Boolean {
+        val rest = buffer.subSequence(end, minOf(endOffset, end + 200))
+        return SCOPED_REST.containsMatchIn(rest)
     }
 
     // `panic` in a result chain's `default panic` arm (not a `panic(...)` call).

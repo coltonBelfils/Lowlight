@@ -85,7 +85,7 @@ func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 		default:
 			return false
 		}
-		if _, isRef := fc.a.infoFor(e).Type.(*types.View); isRef || fc.a.infoFor(e).through() {
+		if fc.a.infoFor(e).through() {
 			return false
 		}
 	}
@@ -116,8 +116,6 @@ func (a *Analyzer) storesBehind(t types.Type) bool {
 		switch v := t.(type) {
 		case *types.Interface:
 			return true
-		case *types.View:
-			return typeMayHoldArenaRef(v.Elem)
 		case *types.Struct:
 			return v.Borrowing && holdsCellOfBorrowing(v)
 		case *types.Enum:
@@ -157,8 +155,6 @@ func fitsBehind(val, dest types.Type) bool {
 				if v.Closure {
 					out["any"] = true
 				}
-			case *types.View:
-				out[typeKey(t)] = true
 			case *types.Struct:
 				if v.Borrowing {
 					out[typeKey(t)] = true

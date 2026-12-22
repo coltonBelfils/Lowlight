@@ -10,13 +10,24 @@ func TestLoans(t *testing.T) {
 		{"example", loanExampleSrc, loanExampleWant},
 		{"forms", loanFormsSrc, loanFormsWant},
 		{"fallback", loanFallbackSrc, loanFallbackWant},
+		{"sources", loanSourcesSrc, loanSourcesWant},
+		{"branches", loanBranchesSrc, loanBranchesWant},
+		{"ends", loanEndsSrc, loanEndsWant},
+		{"comptime", loanComptimeSrc, loanComptimeWant},
+		{"derived", loanDerivedSrc, loanDerivedWant},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			if out := runInlineStrict(t, "loan_"+c.name, c.src, false); out != c.want {
-				t.Fatalf("got:\n%s\nwant:\n%s", out, c.want)
+		for _, release := range []bool{false, true} {
+			name := c.name
+			if release {
+				name += "_release"
 			}
-		})
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				if out := runInlineStrict(t, "loan_"+name, c.src, release); out != c.want {
+					t.Fatalf("got:\n%s\nwant:\n%s", out, c.want)
+				}
+			})
+		}
 	}
 }
 
@@ -250,3 +261,399 @@ const loanFallbackWant = "bob\n" +
 	"dflt\n" +
 	"t1\n" +
 	"-\n"
+
+// `scoped(a, b)` results, borrowed from parameters, temporaries, other loans, `self` and through a closure,
+// a function value and an interface.
+const loanSourcesSrc = `define User struct [ name: string, age: int, ]
+define Dir struct [ owner: User, users: [User], ]
+define Tree struct [ name: string, kid?: ?Tree, ]
+define Chooser interface [ choose: fn(self, other: User) scoped(self, other) User, ]
+
+bind User.drop = fn(&self): println("-${self.name}")
+bind user = fn(name: string, age: int) User: User[name: name + "", age: age]
+bind older = fn(a: User, b: User) scoped(a, b) User: if(a.age >= b.age): a else: b
+bind longest = fn(a: string, b: string) scoped(a, b) string: if(a.len() >= b.len()): a else: b
+bind first = fn(us: [User]) scoped(us) ?User: if(us.len() > 0): us[0]
+bind pick[T] = fn(a: T, b: T, left: bool) scoped(a, b) T: if(left): a else: b
+bind oldest = fn(us: [User]) scoped(us) ?User: {
+	let best? = first(us)?.age
+	for(u in us): { if(u.age >= (best? ?? 0)): { best? = u.age } }
+	for(u in us): { if(u.age == (best? ?? 0)): { func <- u } }
+	none
+}
+bind kid_of = fn(t: Tree, other: Tree) scoped(t, other) ?Tree: if(t.kid? as k): k else: other.kid?
+bind aged = fn(d: &Dir) scoped(d) User: { d.owner.age += 1; d.owner }
+bind Dir.choose = fn(self, other: User) scoped(self, other) User: older(self.owner, other)
+bind via = fn(c: Chooser, u: User) string: c.choose(u).name.copy()
+bind key_of = fn(u: User, key: cl(u: User) scoped(u) string) int: key(u).len()
+bind apply = fn(f: fn(a: User, b: User) scoped(a, b) User, a: User, b: User) string: f(a, b).name.copy()
+
+bind main = fn(): {
+	let d = Dir[owner: user("owner", 5), users: [user("a", 1), user("bb", 9), user("c", 3)]]
+	let x = user("xx", 7)
+	println(older(d.owner, x).name)
+	println(older(user("t1", 1), user("t2", 2)).name)
+	println(longest("abc", longest(x.name, "z")))
+	if(oldest(d.users) as u): println("oldest ${u.name}")
+	if(oldest([user("only", 4)]) as u): println("oldest ${u.name}")
+	println("${first([]) == none} ${pick(1, 2, false)} ${pick("p", "q", true)}")
+	for(u in pick(d.users, [user("t3", 0)], false)): println("in ${u.name}")
+	for(u in pick(d.users, [user("t4", 0)], true)): println("in ${u.name}")
+	{
+		let t = Tree[name: "t".copy(), kid?: Tree[name: "k".copy(), kid?: none]]
+		if(kid_of(Tree[name: "n".copy(), kid?: none], t) as k): println("kid ${k.name}")
+		let scoped k = kid_of(t, t) ?? t
+		println("kid ${k.name} ${kid_of(k, k) == none}")
+	}
+	println("aged ${aged(&d).age} ${aged(&d).name}")
+	println("${via(d, x)} ${key_of(x, cl(u: User): u.name)} ${apply(older, d.owner, x)}")
+	let n = 0
+	let f = cl(a: User, b: User) scoped(a, b) User: { if(n > 9): func <- b; if(a.name.len() > b.name.len()): a else: b }
+	{
+		let scoped o = f(x, d.users[0])
+		let scoped p = d.choose(o)
+		println("${o.name} ${p.name}")
+	}
+	d.users.clear()
+	x.age = 1
+	println(older(d.owner, x).name)
+}
+`
+
+const loanSourcesWant = `xx
+t2
+-t2
+-t1
+abc
+oldest bb
+oldest only
+-only
+true 2 p
+in t3
+-t3
+in a
+in bb
+in c
+-t4
+kid k
+kid k true
+aged 6 owner
+owner 2 owner
+xx owner
+-c
+-bb
+-a
+owner
+-xx
+-owner
+`
+
+// Loans that `if`, `match`, a labelled block or `??` choose between, of plain, nested and recursive types.
+const loanBranchesSrc = `define User struct [ name: string, age: int, ]
+define Item enum [ one: User, many: [User], count: int, empty, ]
+define Tree struct [ user: User, item: Item, kid?: ?Tree, ]
+
+bind User.drop = fn(&self): println("-${self.name}")
+bind user = fn(name: string) User: User[name: name + "", age: name.len()]
+bind tree = fn(tag: string, item: own Item, kid?: own ?Tree) Tree: Tree[user: user("u" + tag), item: item, kid?: kid?]
+bind Tree.below = fn(self) scoped ?Tree: self.kid?
+bind Tree.first = fn(self) scoped ?User: match(self.item):
+	when one(u): u
+	when many(us): if(us.len() > 0): us[0]
+	default: none
+bind Tree.count = fn(self) scoped ?int: match(self.item): when count(n): n default: none
+bind Tree.deepest = fn(self) scoped User: if(self.kid? as k): k.deepest() else: self.user
+bind say = fn(what: string, u: User): println("${what} ${u.name}")
+
+bind look = fn(t: Tree, how: int): {
+	let scoped a = if(how == 0): t.user else: t.first() ?? t.deepest()
+	say("if", a)
+	let scoped b = match(t.item):
+		when one(u): u
+		when many(us): { if(us.len() == 0): match <- t.user; us[us.len() - 1] }
+		default: a
+	say("match", b)
+	let scoped c? = if(how != 1): t.below()
+	if(c? as k): say("below", k.user) else: println("below none")
+	let scoped d = pick: {
+		for(i in 0..3): { if(i == how): pick <- (if(t.kid? as k): k.user else: a) }
+		b
+	}
+	say("label", d)
+	let scoped e = { let scoped n = t.below() ?? t; n.user.name }
+	println("block ${e}")
+	let scoped n = if(how == 2): t.count() ?? 7 else: d.age
+	println("plain ${n}")
+	let scoped s = if(how == 0): "literal" else: d.name
+	println("text ${s}")
+}
+
+bind main = fn(): {
+	let leaf = tree("leaf", Item.many([user("x"), user("yy")]), none)
+	let root = tree("root", Item.one(user("solo")), own leaf)
+	for(how in 0..3): look(root, how)
+	let numbers = tree("num", Item.count(5), none)
+	look(numbers, 2)
+	{
+		let scoped u = if(root.kid? as k): k.first() ?? root.user else: root.user
+		say("kept", u)
+	}
+	root.kid? = none
+	say("after", root.deepest())
+}
+`
+
+const loanBranchesWant = `if uroot
+match solo
+below uleaf
+label uleaf
+block uleaf
+plain 5
+text literal
+if solo
+match solo
+below none
+label uleaf
+block uleaf
+plain 5
+text uleaf
+if solo
+match solo
+below uleaf
+label uleaf
+block uleaf
+plain 7
+text uleaf
+if unum
+match unum
+below none
+label unum
+block unum
+plain 5
+text unum
+kept x
+-yy
+-x
+-uleaf
+after uroot
+-unum
+-solo
+-uroot
+`
+
+// When a loan ends: with the statement on every turn of a loop, when its construct is left early, with
+// the temporary value it comes from, and with the block.
+const loanEndsSrc = `import "std/sync"
+
+define User struct [ name: string, age: int, ]
+define Dir struct [ owner: User, users: [User], hits: int, ]
+
+bind User.drop = fn(&self): println("-${self.name}")
+bind User.copy = fn(self) User: user(self.name + "'")
+bind user = fn(name: string) User: User[name: name.copy(), age: 1]
+bind dir = fn(tag: string) Dir: Dir[owner: user("o" + tag), users: [user("a" + tag), user("b" + tag)], hits: 0]
+bind Dir.owner_of = fn(self) scoped User: self.owner
+bind Dir.first = fn(self) scoped ?User: if(self.users.len() > 0): self.users[0]
+bind Dir.all = fn(self) scoped [User]: self.users
+bind Dir.touch = fn(&self): { self.hits += 1; self.owner = user("o${self.hits}") }
+bind Dir.pop = fn(&self) bool: { if(self.users.len() == 0): func <- false; let _ = self.users.remove(0); true }
+bind say = fn(u: User): println(u.name)
+
+// The loan ends with the statement, on every turn.
+bind each_turn = fn(d: &Dir): {
+	for(i in 0..2): { println("${i} ${d.owner_of().name}"); d.touch() }
+	while(d.owner_of().age + d.hits < 5): d.touch()
+	let n = 0
+	while(d.all().len() > 0): { n += 1; if(not d.pop()): panic("empty") }
+	println("popped ${n}")
+}
+
+// Leaving from inside a loan.
+bind leave = fn(d: Dir, how: int) string: {
+	let mine = user("mine${how}")
+	for(u in d.all()): {
+		if(how == 0): next <-
+		if(d.first() as f): { if(how == 1): func <- f.name + "/" + mine.name }
+		let scoped o = d.owner_of()
+		match(d.first()):
+			when none: println("none")
+			default: { if(how == 2): for <- }
+		if(how == 3): func <- o.name + "/" + u.name
+	}
+	let scoped o = if(how == 4): d.owner_of() else: d.first() ?? { func <- "nobody" }
+	"end " + o.name
+}
+
+// A temporary source lives as long as what is lent from it.
+bind temps = fn(): {
+	println("t " + dir("1").owner_of().name)
+	if(dir("2").first() as u): { say(u); println("in if") }
+	println("after if")
+	for(u in dir("3").all()): say(u)
+	println("after for")
+	match(dir("4").first()):
+		when none: println("none")
+		default: println("in match")
+	println("after match")
+	if(dir("5").owner_of().age == 1): println("plain condition")
+	while(dir("6").all().len() == 0): println("never")
+}
+
+bind main = fn(): {
+	{
+		let d = dir("")
+		each_turn(&d)
+	}
+	{
+		let d = dir("")
+		for(how in 0..6): println(leave(d, how))
+	}
+	temps()
+	let m = sync.Mutex[Dir].new(dir("m"))
+	lock(&v in m): { say(v.owner_of()); v.touch(); let scoped o = v.owner_of(); say(o) }
+	let d = dir("x")
+	{ let scoped o = d.owner_of(); say(o) }
+	d.touch()
+	let scoped o = d.owner_of()
+	say(o)
+}
+`
+
+const loanEndsWant = `0 o
+-o
+1 o1
+-o1
+-o2
+-o3
+-a
+-b
+popped 2
+-o4
+-mine0
+end a
+-mine1
+a/mine1
+-mine2
+end a
+-mine3
+o/a
+-mine4
+end o
+-mine5
+end a
+-b
+-a
+-o
+t o1
+-b1
+-a1
+-o1
+a2
+in if
+-b2
+-a2
+-o2
+after if
+a3
+b3
+-b3
+-a3
+-o3
+after for
+in match
+-b4
+-a4
+-o4
+after match
+-b5
+-a5
+-o5
+plain condition
+-b6
+-a6
+-o6
+om
+-om
+o1
+ox
+-ox
+o1
+-bx
+-ax
+-o1
+-bm
+-am
+-o1
+`
+
+// Loans while a constant is worked out give the same result as when the program runs.
+const loanComptimeSrc = `define User struct [ name: string, age: int, ]
+define Dir struct [ owner: User, users: [User], ]
+const user = fn(name: string, age: int) User: User[name: name.copy(), age: age]
+const older = fn(a: User, b: User) scoped(a, b) User: if(a.age >= b.age): a else: b
+const first = fn(us: [User]) scoped(us) ?User: if(us.len() > 0): us[0]
+const bump = fn(d: &Dir) scoped(d) User: { d.owner.age += 1; d.owner }
+const Dir.owner_of = fn(self) scoped User: self.owner
+const pick[T] = fn(a: T, b: T, l: bool) scoped(a, b) T: if(l): a else: b
+const names = fn(c: bool) string: {
+	let d = Dir[owner: user("o", 3), users: [user("a", 1), user("b", 9)]]
+	let x = user("x", 5)
+	let out = older(d.owner, x).name.copy()
+	{
+		let scoped l = if(c): older(d.users[1], x) else: first(d.users) ?? x
+		out = out + l.name
+	}
+	if(first(d.users) as u): { out = out + u.name }
+	for(u in pick(d.users, d.users, true)): { out = out + u.name }
+	{ let scoped b = bump(&d); out = out + "${b.age}" }
+	let f = older
+	let keep = { let scoped z = f(d.owner_of(), user2(x)); z.copy2() }
+	d.owner.age = 100
+	out + keep + "${older(x, d.owner).age}"
+}
+const user2 = fn(u: User) scoped(u) User: u
+const User.copy2 = fn(self) string: self.name + "!"
+const A = names(true)
+const B = names(false)
+const N = comptime { let scoped p = pick(1, 2, false); p + 1 }
+bind main = fn(): {
+	println("$A $B ${N}")
+	println("${names(true)} ${names(false)}")
+}
+`
+
+const loanComptimeWant = `xbaab4x!100 xaaab4x!100 3
+xbaab4x!100 xaaab4x!100
+`
+
+// A method that `@derive` attaches lends what the function behind it lends.
+const loanDerivedSrc = `@derivable(name_of: derive_name)
+define Named interface [ name_of: fn(self) scoped string, ]
+
+const derive_name[T] = fn(v: T) scoped(v) string: v.name
+
+@derivable(pick: derive_pick)
+define Picks interface [ pick: fn(self, by: cl(a: string, b: string) scoped(a, b) string) string, ]
+
+const derive_pick[T] = fn(v: T, by: cl(a: string, b: string) scoped(a, b) string) string: by(v.name, "zz").copy()
+
+@derive(Named, Picks)
+define User struct [ name: string, ]
+
+bind show = fn(n: Named): println(n.name_of())
+
+bind main = fn(): {
+	let u = User[name: "ada".copy()]
+	println(u.name_of())
+	let scoped n = u.name_of()
+	println(n)
+	println(u.pick(cl(a: string, b: string): if(a.len() > b.len()): a else: b))
+	show(u)
+}
+`
+
+const loanDerivedWant = `ada
+ada
+ada
+ada
+`

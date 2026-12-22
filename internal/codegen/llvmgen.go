@@ -334,7 +334,7 @@ func (g *llvmEmitter) llvmType(t types.Type) string {
 		}
 	case *types.Distinct:
 		return g.llvmType(v.Base)
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return "ptr"
 	case *types.Enum:
 		if !v.IsTagged {
@@ -484,7 +484,7 @@ func (g *llvmEmitter) typeAlign(t types.Type) int {
 		default:
 			return 8
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return 8
 	case *types.Distinct:
 		return g.typeAlign(v.Base)
@@ -568,8 +568,6 @@ func (g *llvmEmitter) isPackedLValue(e ir.Expr) bool {
 				baseTy := v.Base.Type()
 				if p, ok := baseTy.(*types.Ptr); ok {
 					baseTy = p.Elem
-				} else if r, ok := baseTy.(*types.View); ok {
-					baseTy = r.Elem
 				}
 				if st, ok := unwrapDistinctType(baseTy).(*types.Struct); ok && st.Packed {
 					return true
@@ -590,8 +588,6 @@ func (g *llvmEmitter) isPackedLValue(e ir.Expr) bool {
 					baseTy := f.Base.Type()
 					if p, ok := baseTy.(*types.Ptr); ok {
 						baseTy = p.Elem
-					} else if r, ok := baseTy.(*types.View); ok {
-						baseTy = r.Elem
 					}
 					if _, isArr := unwrapDistinctType(baseTy).(*types.StackArray); isArr {
 						e = f
@@ -635,7 +631,7 @@ func (g *llvmEmitter) typeSize(t types.Type) int {
 		default:
 			return 8
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return 8
 	case *types.Distinct:
 		return g.typeSize(v.Base)
@@ -1598,8 +1594,6 @@ func (g *llvmEmitter) emitInstr(instr ir.Instr) {
 			} else if v.Expr.Type() != nil {
 				if _, isPtr := v.Expr.Type().(*types.Ptr); isPtr {
 					isAddr = true
-				} else if _, isRef := v.Expr.Type().(*types.View); isRef {
-					isAddr = true
 				}
 			}
 			if isAddr {
@@ -1829,8 +1823,6 @@ func (g *llvmEmitter) declareHelper(fn, retTy, paramTypes string) {
 func (g *llvmEmitter) resolveFieldIdx(baseTy types.Type, fieldName string, explicitIdx int) int {
 	if p, ok := baseTy.(*types.Ptr); ok {
 		baseTy = p.Elem
-	} else if r, ok := baseTy.(*types.View); ok {
-		baseTy = r.Elem
 	}
 	switch t := baseTy.(type) {
 	case *types.Struct:
@@ -1949,8 +1941,6 @@ func (g *llvmEmitter) resolveVariantFieldOffset(v *ir.ExprField) (int, bool) {
 	}
 	if p, isPtr := enTy.(*types.Ptr); isPtr {
 		enTy = p.Elem
-	} else if r, isRef := enTy.(*types.View); isRef {
-		enTy = r.Elem
 	}
 	en, ok := enTy.(*types.Enum)
 	if !ok {
@@ -2003,9 +1993,6 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 		var baseAddr string
 		if p, ok := baseTy.(*types.Ptr); ok {
 			baseTy = p.Elem
-			baseAddr = g.emitExpr(v.Base)
-		} else if r, ok := baseTy.(*types.View); ok {
-			baseTy = r.Elem
 			baseAddr = g.emitExpr(v.Base)
 		} else if v.IsPtr {
 			baseAddr = g.emitExpr(v.Base)
@@ -2066,14 +2053,6 @@ func (g *llvmEmitter) emitLValueAddr(e ir.Expr) string {
 			elReg := g.newReg()
 			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s",
 				elReg, g.llvmType(p.Elem), baseVal, idxVal)
-			return elReg
-		}
-		if r, isRef := baseTy.(*types.View); isRef {
-			baseVal := g.emitExpr(v.Base)
-			idxVal := g.emitExpr(v.Index)
-			elReg := g.newReg()
-			g.indentLine(1, "%s = getelementptr inbounds %s, ptr %s, i64 %s",
-				elReg, g.llvmType(r.Elem), baseVal, idxVal)
 			return elReg
 		}
 		baseAddr := g.emitLValueAddr(v.Base)
@@ -2303,8 +2282,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			baseTy := v.Base.Type()
 			if p, ok := baseTy.(*types.Ptr); ok {
 				baseTy = p.Elem
-			} else if r, ok := baseTy.(*types.View); ok {
-				baseTy = r.Elem
 			}
 			if _, isArr := baseTy.(*types.StackArray); isArr && v.FieldName == "data" {
 				return fReg
@@ -2694,8 +2671,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 		var dataPtr string
 		if _, isPtr := v.Value.Type().(*types.Ptr); isPtr {
 			dataPtr = g.emitExpr(v.Value)
-		} else if _, isRef := v.Value.Type().(*types.View); isRef {
-			dataPtr = g.emitExpr(v.Value)
 		} else {
 			dataPtr = g.emitLValueAddr(v.Value)
 		}
@@ -2782,14 +2757,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			g.indentLine(1, "%s = load %%struct.ll_string, ptr %s, align 8", r, resSlot)
 			return r
 		}
-		if _, isRef := v.ValType.(*types.View); isRef {
-			val := g.emitExpr(v.Val)
-			resSlot := g.allocaEntry("%struct.ll_string", 8)
-			g.indentLine(1, "call void @ll_tostr_ptr_p(ptr %s, ptr %s)", resSlot, val)
-			r := g.newReg()
-			g.indentLine(1, "%s = load %%struct.ll_string, ptr %s, align 8", r, resSlot)
-			return r
-		}
 		srcAddr := g.emitLValueAddr(v.Val)
 		resSlot := g.allocaEntry("%struct.ll_string", 8)
 		g.emitValueToStrInline(resSlot, srcAddr, v.ValType)
@@ -2846,14 +2813,6 @@ func (g *llvmEmitter) emitExpr(e ir.Expr) string {
 			return r
 		}
 		if _, isPtr := v.ValType.(*types.Ptr); isPtr {
-			val := g.emitExpr(v.Val)
-			i := g.newReg()
-			r := g.newReg()
-			g.indentLine(1, "%s = ptrtoint ptr %s to i64", i, val)
-			g.indentLine(1, "%s = call i64 @ll_hash_mix64(i64 %s)", r, i)
-			return r
-		}
-		if _, isRef := v.ValType.(*types.View); isRef {
 			val := g.emitExpr(v.Val)
 			i := g.newReg()
 			r := g.newReg()
@@ -2934,7 +2893,7 @@ func (g *llvmEmitter) isScalar(t types.Type) bool {
 	switch v := t.(type) {
 	case *types.Primitive:
 		return v.Kind != types.PrimVoid && v.Kind != types.PrimString && !g.isFloat(t)
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return true
 	case *types.Enum:
 		return !v.IsTagged
@@ -3001,8 +2960,6 @@ func (g *llvmEmitter) emitBinaryOp(op token.Kind, lVal, rVal string, t types.Typ
 		elemTy := "i8"
 		if p, ok := t.(*types.Ptr); ok && !p.Elem.Equals(types.TypeVoid) {
 			elemTy = g.llvmType(p.Elem)
-		} else if rf, ok := t.(*types.View); ok {
-			elemTy = g.llvmType(rf.Elem)
 		}
 		switch op {
 		case token.Plus:

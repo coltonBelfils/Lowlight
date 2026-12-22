@@ -334,11 +334,6 @@ func (a *Analyzer) checkAttributes(attrs []ast.Attribute, target any, span diag.
 			if kind == "struct field" || kind == "enum variant" {
 				a.Rep.Errorf(attr.Span, "@lang attribute cannot be applied to a %s", kind)
 			}
-			if fi, ok := target.(*FuncInstance); ok && len(attr.Args) > 0 && strings.Trim(attr.Args[0], "\"") == "keep" {
-				for i := range fi.Sig.Params {
-					fi.Sig.Params[i].Kept = true
-				}
-			}
 			// handled specially on interfaces and top-level func/symbols
 		case "derive":
 			if kind != "struct" && kind != "enum" && kind != "distinct type" {
@@ -1879,8 +1874,6 @@ func distinctSelfReference(target *types.Distinct, t types.Type, seen map[types.
 		next, nextIndirect = []types.Type{tt.Key, tt.Value}, true
 	case *types.Ptr:
 		next, nextIndirect = []types.Type{tt.Elem}, true
-	case *types.View:
-		next, nextIndirect = []types.Type{tt.Elem}, true
 	case *types.Struct:
 		switch tt.Lang {
 		case "list", "set", "map":
@@ -1954,12 +1947,13 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 					ifc.UsesSelf = true
 				}
 			}
-			a.checkInterfaceResult(m)
+			a.checkInterfaceResult(m, fparams)
 			ifc.Methods = append(ifc.Methods, types.InterfaceMethod{
 				Name:      m.Name,
 				RecvMode:  recvModeToParamMode(m.RecvMode),
 				RecvPin:   m.RecvPin,
 				ScopedRet: isScopedResult(m.Ret),
+				From:      interfaceResultSources(m, fparams),
 				Loan:      isLoan(m.Ret, ret),
 				Params:    fparams,
 				Ret:       ret,
@@ -2487,9 +2481,16 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		if v.Ret != nil {
 			ret = a.resolveReturnType(mod, v.Ret, subst, allowSelf)
 		}
-		ft := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(v.Ret), Loan: isLoan(v.Ret, ret), Closure: v.Closure, Extern: v.Extern}
+		ft := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(v.Ret), From: resultSources(v.Ret, ps, false), Loan: isLoan(v.Ret, ret), Closure: v.Closure, Extern: v.Extern}
 		if v.Extern {
 			a.checkCSignature(ft, v.Span)
+		}
+		if ft.ScopedRet && !a.anchorSigChecked[v] {
+			if a.anchorSigChecked == nil {
+				a.anchorSigChecked = make(map[any]bool)
+			}
+			a.anchorSigChecked[v] = true
+			a.checkResultSources(v.Ret, ps, false, v.Span)
 		}
 		return ft
 
@@ -2503,19 +2504,6 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			}
 			a.Rep.Errorf(v.Span, "`Self` is only valid inside `interface` declarations")
 			return types.TypeInvalid
-		}
-
-		// Built-in `view[T]`
-		if v.Module == "" && v.Name == "view" {
-			if len(v.TypeArgs) != 1 {
-				a.Rep.Errorf(v.Span, "`%s[T]` requires exactly 1 type argument", v.Name)
-				return types.TypeInvalid
-			}
-			el := a.resolveValueType(mod, v.TypeArgs[0], subst, allowSelf)
-			if el == types.TypeInvalid {
-				return types.TypeInvalid
-			}
-			return &types.View{Elem: el}
 		}
 
 		// Check generic type parameter substitution first
@@ -3118,8 +3106,6 @@ func containsTypeParam(t types.Type) bool {
 			}
 		}
 		return false
-	case *types.View:
-		return containsTypeParam(v.Elem)
 	case *types.Ptr:
 		return containsTypeParam(v.Elem)
 	case *types.Func:
@@ -3412,12 +3398,13 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 				inst.UsesSelf = true
 			}
 		}
-		a.checkInterfaceResult(m)
+		a.checkInterfaceResult(m, fparams)
 		inst.Methods = append(inst.Methods, types.InterfaceMethod{
 			Name:      m.Name,
 			RecvMode:  recvModeToParamMode(m.RecvMode),
 			RecvPin:   m.RecvPin,
 			ScopedRet: isScopedResult(m.Ret),
+			From:      interfaceResultSources(m, fparams),
 			Loan:      isLoan(m.Ret, ret),
 			Params:    fparams,
 			Ret:       ret,
@@ -4087,10 +4074,10 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 				} else {
 					kind := strings.Trim(langAttr.Args[0], "\"")
 					switch kind {
-					case "panic", "assert", "format_loc", "keep":
+					case "panic", "assert", "format_loc":
 						// valid function lang item
 					default:
-						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\", \"keep\"", kind)
+						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\"", kind)
 					}
 				}
 			}
@@ -4364,11 +4351,11 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 	} else if tag := a.moduleTag(mod); tag != "" {
 		cname = fmt.Sprintf("ll_fn_%s_%s", tag, sanitizeSymbolName(name))
 	}
-	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), Loan: isLoan(fl.Ret, ret), Extern: fl.Extern}
+	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), From: resultSources(fl.Ret, ps, false), Loan: isLoan(fl.Ret, ret), Extern: fl.Extern}
 	if fl.Extern {
 		a.checkCSignature(sig, fl.Span)
 	}
-	a.checkAnchorSignatureOnce(fl, sig, false, pnames, pspans, fl.Span)
+	a.checkAnchorSignatureOnce(fl, sig, fl.Ret, false, pnames, pspans, fl.Span)
 	return &FuncInstance{
 		Name:        name,
 		CName:       cname,
@@ -4439,7 +4426,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 	fi := &FuncInstance{
 		Name:          fmt.Sprintf("%s.%s", recvTy.String(), decl.Name),
 		CName:         fmt.Sprintf("ll_m_%s_%s", recvTy.Mangled(), sanitizeSymbolName(cSuffix)),
-		Sig:           &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(decl.Ret), Loan: isLoan(decl.Ret, ret)},
+		Sig:           &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(decl.Ret), From: resultSources(decl.Ret, ps, !isStatic), Loan: isLoan(decl.Ret, ret)},
 		IsMethod:      true,
 		IsStaticAssoc: isStatic,
 		RecvType:      recvTy,
@@ -4461,7 +4448,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		fi.DeriveIfaceName = deriveInfoEntry.Iface
 	}
 	a.checkAttributes(decl.Attributes, fi, decl.Span, "method")
-	a.checkAnchorSignatureOnce(decl, fi.Sig, !isStatic, pnames, pspans, decl.Span)
+	a.checkAnchorSignatureOnce(decl, fi.Sig, decl.Ret, !isStatic, pnames, pspans, decl.Span)
 	if deriveInfoEntry != nil && fi.IsConst && fi.Sig != nil && types.FindComptimeOnlyType(fi.Sig) != nil {
 		fi.ComptimeOnly = true
 	}
@@ -4536,8 +4523,6 @@ func typeUsesSelfVisited(t types.Type, seen map[types.Type]bool) bool {
 	case *types.Map:
 		return typeUsesSelfVisited(v.Key, seen) || typeUsesSelfVisited(v.Value, seen)
 	case *types.Ptr:
-		return typeUsesSelfVisited(v.Elem, seen)
-	case *types.View:
 		return typeUsesSelfVisited(v.Elem, seen)
 	case *types.Tuple:
 		for _, el := range v.Elems {
@@ -4783,6 +4768,7 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 
 	decl := tmpl.MethodDecl
 	subst := make(map[string]types.Type)
+	badBounds := false
 	var keyParts []string
 	keyParts = append(keyParts, recvTy.Mangled())
 
@@ -4815,7 +4801,7 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 			}
 			subst[tp.Name] = methodTypeArgs[i]
 			keyParts = append(keyParts, methodTypeArgs[i].Mangled())
-			a.verifyBounds(tmpl.Mod, tp, methodTypeArgs[i], span, decl.Name)
+			badBounds = !a.verifyBounds(tmpl.Mod, tp, methodTypeArgs[i], span, decl.Name) || badBounds
 		}
 	}
 	if deriveTarget != nil {
@@ -4840,7 +4826,7 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 
 	funcsBase := len(a.Prog.Funcs)
 	fi := a.buildMethodInstance(tmpl.Mod, recvTy, decl, subst)
-	fi.IsGenericInst = true
+	fi.IsGenericInst, fi.UsedAt, fi.BadBounds = true, span, badBounds
 	fi.DeriveTarget = deriveTarget
 	fi.DerivePkg = derivePkg
 	if len(methodTypeArgs) > 0 {
@@ -4918,6 +4904,7 @@ func (a *Analyzer) instantiateGenericFuncWithDeriveAttr(tmpl *GenericFuncTemplat
 	subst := make(map[string]types.Type, len(typeArgs))
 	parts := make([]string, len(typeArgs))
 	displayParts := make([]string, len(typeArgs))
+	badBounds := false
 	for i, tp := range decl.TypeParams {
 		if !a.verifyNonOptionalTypeArg(tp.Name, typeArgs[i], span, decl.Name) {
 			return nil
@@ -4925,7 +4912,7 @@ func (a *Analyzer) instantiateGenericFuncWithDeriveAttr(tmpl *GenericFuncTemplat
 		subst[tp.Name] = typeArgs[i]
 		parts[i] = typeArgs[i].Mangled()
 		displayParts[i] = typeArgs[i].String()
-		a.verifyBounds(tmpl.Mod, tp, typeArgs[i], span, decl.Name)
+		badBounds = !a.verifyBounds(tmpl.Mod, tp, typeArgs[i], span, decl.Name) || badBounds
 	}
 	key := strings.Join(parts, "\x00")
 	if deriveTarget != nil {
@@ -4948,7 +4935,7 @@ func (a *Analyzer) instantiateGenericFuncWithDeriveAttr(tmpl *GenericFuncTemplat
 	fi.DeclSpan = decl.Span
 	fi.Doc = decl.Doc
 	fi.IsConst = decl.IsConst
-	fi.IsGenericInst = true
+	fi.IsGenericInst, fi.UsedAt, fi.BadBounds = true, span, badBounds
 	fi.DeriveTarget = deriveTarget
 	fi.DerivePkg = derivePkg
 	fi.DeriveIfaceName = deriveIfaceName
@@ -5006,28 +4993,32 @@ func (a *Analyzer) hasUserMustGet(concrete types.Type) bool {
 	return fi != nil && len(fi.Sig.Params) == 2
 }
 
-func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Type, span diag.Span, contextName string) {
+// verifyBounds reports the bounds of tp that concrete doesn't meet, and whether it meets them all.
+func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Type, span diag.Span, contextName string) (ok bool) {
 	if tp.IsConst {
-		return
+		return true
 	}
 	if _, isTP := concrete.(*types.TypeParamVar); isTP {
-		return
+		return true
 	}
+	ok = true
 	for _, bName := range tp.Bounds {
 		if p := types.PropNamed(bName); p != 0 {
-			a.requireProps(concrete, p, span, "required by "+contextName)
+			ok = a.requireProps(concrete, p, span, "required by "+contextName) && ok
 			continue
 		}
 		bTy := a.lookupTypeInModule(mod, "", bName)
-		ifc, ok := bTy.(*types.Interface)
-		if !ok {
+		ifc, isIface := bTy.(*types.Interface)
+		if !isIface {
 			a.Rep.Errorf(tp.Span, "bound %q is not an interface", bName)
 			continue
 		}
 		if !a.ImplementsInterface(concrete, ifc) {
 			a.Rep.Errorf(span, "type %s does not satisfy interface %s required by %s", concrete.String(), ifc.Name, contextName)
+			ok = false
 		}
 	}
+	return ok
 }
 
 // ImplementsInterface checks structural satisfaction (including built-in Printable, Copyable, Drop)
@@ -5197,7 +5188,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 {
 			return false
 		}
-		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.Loan != req.Loan {
+		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.From != req.From || fi.Sig.Loan != req.Loan {
 			return false
 		}
 		for pi, rp := range req.Params {
@@ -5273,12 +5264,6 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 			return &types.Ptr{Elem: sub}
 		}
 		return t
-	case *types.View:
-		sub := a.substituteSelf(v.Elem, concrete)
-		if sub != v.Elem {
-			return &types.View{Elem: sub}
-		}
-		return t
 	case *types.Tuple:
 		changed := false
 		elems := make([]types.Type, len(v.Elems))
@@ -5297,7 +5282,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 		params := make([]types.FuncParam, len(v.Params))
 		for i, p := range v.Params {
 			sub := a.substituteSelf(p.Type, concrete)
-			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped, Opaque: p.Opaque, Kept: p.Kept}
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped, Opaque: p.Opaque}
 			if sub != p.Type {
 				changed = true
 			}
@@ -5307,7 +5292,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 			changed = true
 		}
 		if changed {
-			return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Loan: v.Loan, Closure: v.Closure, Extern: v.Extern}
+			return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, From: v.From, Loan: v.Loan, Closure: v.Closure, Extern: v.Extern}
 		}
 		return t
 	case *types.Struct:
@@ -5696,7 +5681,7 @@ func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeE
 // checkAnchorSignature applies the signature rules for `pin` and `scoped` (§7.6): a `pin` parameter
 // is read-only or `&`; a `scoped` result is tied to exactly one anchor (the single `pin` parameter,
 // or else the receiver it lends out); `scoped` parameters are not implemented yet.
-func (a *Analyzer) checkAnchorSignature(sig *types.Func, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
+func (a *Analyzer) checkAnchorSignature(sig *types.Func, ret ast.TypeExpr, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
 	if sig == nil {
 		return
 	}
@@ -5737,19 +5722,12 @@ func (a *Analyzer) checkAnchorSignature(sig *types.Func, hasReceiver bool, names
 			}
 		}
 	}
-	if !sig.ScopedRet {
-		return
-	}
-	switch {
-	case pins > 1:
+	if st, ok := ret.(*ast.ScopedType); ok && pins > 1 && len(st.Sources) == 0 {
 		a.Rep.ErrorWithHint(span, "a function with a `scoped` result may take at most one `pin` parameter",
 			"the result would need to say which anchor it is tied to, which takes lifetime annotations; split the function")
-	case pins == 0 && !hasReceiver:
-		a.Rep.ErrorWithHint(span, "a `scoped` result needs an anchor: a `pin` parameter or a method receiver",
-			"write `pin` on the parameter the result depends on, e.g. `fn(arena: pin &Arena) scoped Ref[T]`")
-	case pins == 0 && len(sig.Params) > 0 && sig.Params[0].Mode == types.ModeOwn:
-		a.reportOwnSelfResult(at(0))
+		return
 	}
+	a.checkResultSources(ret, sig.Params, hasReceiver, span)
 }
 
 func (a *Analyzer) reportOwnSelfResult(span diag.Span) {
@@ -5758,20 +5736,20 @@ func (a *Analyzer) reportOwnSelfResult(span diag.Span) {
 }
 
 // checkInterfaceResult is checkAnchorSignature for a method that an interface requires.
-func (a *Analyzer) checkInterfaceResult(m ast.InterfaceMethod) {
-	if !isScopedResult(m.Ret) || recvModeToParamMode(m.RecvMode) != types.ModeOwn || a.anchorSigChecked[m.Span] {
+func (a *Analyzer) checkInterfaceResult(m ast.InterfaceMethod, ps []types.FuncParam) {
+	if !isScopedResult(m.Ret) || a.anchorSigChecked[m.Span] {
 		return
 	}
 	if a.anchorSigChecked == nil {
 		a.anchorSigChecked = make(map[any]bool)
 	}
 	a.anchorSigChecked[m.Span] = true
-	a.reportOwnSelfResult(m.Span)
+	a.checkResultSources(m.Ret, withReceiver(m, ps), true, m.Span)
 }
 
 // checkAnchorSignatureOnce runs checkAnchorSignature once per declaration, however many generic
 // instances are built from it.
-func (a *Analyzer) checkAnchorSignatureOnce(key any, sig *types.Func, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
+func (a *Analyzer) checkAnchorSignatureOnce(key any, sig *types.Func, ret ast.TypeExpr, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
 	if a.anchorSigChecked == nil {
 		a.anchorSigChecked = make(map[any]bool)
 	}
@@ -5779,5 +5757,5 @@ func (a *Analyzer) checkAnchorSignatureOnce(key any, sig *types.Func, hasReceive
 		return
 	}
 	a.anchorSigChecked[key] = true
-	a.checkAnchorSignature(sig, hasReceiver, names, spans, span)
+	a.checkAnchorSignature(sig, ret, hasReceiver, names, spans, span)
 }

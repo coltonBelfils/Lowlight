@@ -67,7 +67,7 @@ import "std/raw"
 define N struct [x: int]
 define C struct [c: raw.Cell[[int]]]
 bind C.new = fn() C: C[c: raw.Cell[[int]].new([1])]
-bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
+bind C.view = fn(pin self) scoped V: unsafe raw.ref_at(self.c.get())
 define Cell[T] struct [c: raw.Cell[T]]
 bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: raw.Cell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
@@ -108,7 +108,7 @@ bind test = fn(k: V): {
 }
 bind main = fn(): {}
 `, "BODY", c.body)
-			src = regexp.MustCompile(`\bV\b`).ReplaceAllString(src, "view[[int]]")
+			src = regexp.MustCompile(`\bV\b`).ReplaceAllString(src, "Ref[[int]]")
 			rep := checkSrcWithStd(t, src)
 			if c.want == "" && rep.HasErrors() || c.want != "" && (!rep.HasErrors() || !strings.Contains(rep.Format(), c.want)) {
 				t.Fatalf("expected %q, got:\n%s", c.want, rep.Format())

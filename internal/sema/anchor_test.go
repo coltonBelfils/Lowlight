@@ -63,7 +63,7 @@ bind main = fn(): {}
 		{"scoped_result_without_anchor", `
 bind f = fn(x: int) scoped int: x
 bind main = fn(): {}
-`, "a `scoped` result needs an anchor"},
+`, "this `scoped` result doesn't say which parameter it is borrowed from"},
 		{"pin_own_param", `
 define Pool struct [n: int]
 bind f = fn(p: pin own Pool): {}
@@ -124,7 +124,7 @@ bind main = fn(): {
 	let _ = f("a")
 }
 `)
-	if n := strings.Count(rep.Format(), "a `scoped` result needs an anchor"); n != 1 {
+	if n := strings.Count(rep.Format(), "this `scoped` result doesn't say which parameter it is borrowed from"); n != 1 {
 		t.Fatalf("want the error once, got %d times:\n%s", n, rep.Format())
 	}
 }

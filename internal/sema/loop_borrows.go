@@ -102,9 +102,9 @@ func (fc *funcChecker) checkLoopCarried(lf *loopFrame, repeats bool) {
 		}
 		if l, ok := fc.carriedLend(lf, u); ok {
 			reported[u.sym] = true
-			how, held := "exclusively ", fmt.Sprintf("lent to the `scoped` result of `.%s()`", l.method)
+			how, held := "exclusively ", fmt.Sprintf("lent to the `scoped` result of `%s`", l.method)
 			if l.task {
-				how, held = "mutably ", fmt.Sprintf("borrowed by a closure passed to `.%s()`", l.method)
+				how, held = "mutably ", fmt.Sprintf("borrowed by a closure passed to `%s`", l.method)
 			}
 			if l.exclusive {
 				held = how + held

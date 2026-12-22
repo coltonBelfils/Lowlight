@@ -669,7 +669,7 @@ func isCScalarType(t types.Type) bool {
 		return v.Kind != types.PrimString
 	case *types.Enum:
 		return !v.IsTagged
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return true
 	case *types.Func:
 		return !v.Closure
@@ -1745,8 +1745,6 @@ func CType(t types.Type) string {
 			return "void*"
 		}
 		return CType(v.Elem) + "*"
-	case *types.View:
-		return CType(v.Elem) + "*"
 	case *types.Enum:
 		return v.CName
 	case *types.Distinct:
@@ -1857,9 +1855,8 @@ func isPtrRef(t types.Type) bool {
 	if t == nil {
 		return false
 	}
-	_, isPtr := t.(*types.Ptr)
-	_, isRef := t.(*types.View)
-	return isPtr || isRef
+	_, ok := t.(*types.Ptr)
+	return ok
 }
 
 func (g *cEmitter) emitInstrList(indent int, ins []ir.Instr) {
@@ -2211,7 +2208,7 @@ func (g *cEmitter) eqInlineExpr(t types.Type, a, b string) string {
 		if !v.IsTagged {
 			return fmt.Sprintf("((%s) == (%s))", a, b)
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return fmt.Sprintf("((%s) == (%s))", a, b)
 	case *types.Distinct:
 		if isCScalarType(v.Base) {
@@ -2291,7 +2288,7 @@ func (g *cEmitter) toStrFn(t types.Type) string {
 		return custom.CName
 	}
 	switch t.(type) {
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return "ll_tostr_ptr"
 	}
 	if CanToStringType(g.prog, t) {

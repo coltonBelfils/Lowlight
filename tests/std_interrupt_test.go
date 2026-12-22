@@ -33,7 +33,7 @@ bind main = fn(): {
 	println("ready")
 	flush()
 	scope.wait()
-	println("stopping ${KEPT.n}")
+	println("stopping ${KEPT.get().n}")
 	if(args().len() > 1): { flush(); while(true): {} }
 }
 `

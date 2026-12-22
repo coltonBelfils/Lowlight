@@ -57,8 +57,6 @@ func mayHoldChangingClosureVisited(t types.Type, seen map[types.Type]bool) bool 
 		return any(v.Elem)
 	case *types.StackArray:
 		return any(v.Elem)
-	case *types.View:
-		return any(v.Elem)
 	case *types.Ptr:
 		return any(v.Elem)
 	case *types.Tuple:

@@ -458,17 +458,6 @@ func (p *Ptr) Equals(other Type) bool {
 }
 func (p *Ptr) IsPlain() bool { return true }
 
-// View is `view[Elem]`, a read-only reference.
-type View struct{ Elem Type }
-
-func (v *View) String() string  { return "view[" + v.Elem.String() + "]" }
-func (v *View) Mangled() string { return "view_" + v.Elem.Mangled() }
-func (v *View) Equals(other Type) bool {
-	o, ok := other.(*View)
-	return ok && v.Elem.Equals(o.Elem)
-}
-func (v *View) IsPlain() bool { return true }
-
 // StructField describes a resolved field on a Struct.
 // Attribute holds a resolved source attribute attached to a type, field, or variant.
 type Attribute struct {
@@ -811,8 +800,6 @@ func findComptimeOnlyRec(t Type, seen map[Type]bool) Type {
 		}
 	case *Ptr:
 		return findComptimeOnlyRec(v.Elem, seen)
-	case *View:
-		return findComptimeOnlyRec(v.Elem, seen)
 	case *Optional:
 		return findComptimeOnlyRec(v.Elem, seen)
 	case *Vector:
@@ -884,8 +871,6 @@ func TypePkgDir(t Type) string {
 		return v.PkgDir
 	case *Ptr:
 		return TypePkgDir(v.Elem)
-	case *View:
-		return TypePkgDir(v.Elem)
 	case *Optional:
 		return TypePkgDir(v.Elem)
 	case *Vector:
@@ -911,9 +896,6 @@ type FuncParam struct {
 	// Opaque marks a parameter whose type is written with type parameters, so the function can't tell
 	// whether its value contains a `+ Sendable` closure. Not part of the function's type.
 	Opaque bool
-	// Kept marks a parameter whose value the function keeps until exit (`@lang("keep")`). Not part of
-	// the function's type.
-	Kept bool
 }
 
 // Prefix renders the parameter's mode words, e.g. `pin &` or `scoped own `.
@@ -928,6 +910,23 @@ func (p FuncParam) Prefix() string {
 	return s + p.Mode.Prefix()
 }
 
+// ParamSet is a set of a function's parameters, by position. The receiver of a method is parameter 0.
+type ParamSet uint64
+
+// MaxParamSet is how many parameters a ParamSet can hold.
+const MaxParamSet = 64
+
+// Has reports whether parameter i is in the set.
+func (s ParamSet) Has(i int) bool { return i < MaxParamSet && s&(1<<i) != 0 }
+
+// With returns the set with parameter i added.
+func (s ParamSet) With(i int) ParamSet {
+	if i >= MaxParamSet {
+		return s
+	}
+	return s | 1<<i
+}
+
 // Func represents `(params...): Ret` (or void when Ret == TypeVoid).
 // Note: A closure value may own heap captures at runtime, so a first-class Func
 // stored in a variable carries a `drop_env` hook in C and is treated as a Resource
@@ -939,9 +938,9 @@ func (p FuncParam) Prefix() string {
 type Func struct {
 	Params []FuncParam
 	Ret    Type // TypeVoid if void
-	// ScopedRet marks a `scoped` result: tethered to the function's `pin` parameter, or (with no `pin`
-	// parameter) lending out the receiver until the end of the caller's block.
+	// ScopedRet marks a `scoped` result, which is borrowed from the parameters in From.
 	ScopedRet bool
+	From      ParamSet
 	// Loan marks a `scoped` result that lends a value of an ordinary type: the caller must not destroy it.
 	Loan    bool
 	Closure bool
@@ -954,8 +953,20 @@ type Func struct {
 
 func (f *Func) String() string {
 	ps := make([]string, len(f.Params))
+	var from []string
 	for i, p := range f.Params {
 		ps[i] = p.Prefix() + p.Type.String()
+		if f.From == 0 {
+			continue
+		}
+		name := p.Name
+		if name == "" {
+			name = fmt.Sprintf("p%d", i+1)
+		}
+		ps[i] = name + ": " + ps[i]
+		if f.From.Has(i) {
+			from = append(from, name)
+		}
 	}
 	kw := "fn"
 	if f.Closure {
@@ -967,7 +978,9 @@ func (f *Func) String() string {
 		return kw + "(" + strings.Join(ps, ", ") + ")" + f.Props.suffix()
 	}
 	ret := propParens(f.Ret)
-	if f.ScopedRet {
+	if len(from) > 0 {
+		ret = "scoped(" + strings.Join(from, ", ") + ") " + ret
+	} else if f.ScopedRet {
 		ret = "scoped " + ret
 	}
 	return fmt.Sprintf("%s(%s) %s%s", kw, strings.Join(ps, ", "), ret, f.Props.suffix())
@@ -999,12 +1012,12 @@ func (f *Func) SameSignature(o *Func) bool {
 			return false
 		}
 	}
-	return f.ScopedRet == o.ScopedRet && f.Loan == o.Loan && f.Ret.Equals(o.Ret)
+	return f.ScopedRet == o.ScopedRet && f.From == o.From && f.Loan == o.Loan && f.Ret.Equals(o.Ret)
 }
 
 // AsClosure returns the closure type with f's signature.
 func (f *Func) AsClosure() *Func {
-	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, Loan: f.Loan, Closure: true}
+	return &Func{Params: f.Params, Ret: f.Ret, ScopedRet: f.ScopedRet, From: f.From, Loan: f.Loan, Closure: true}
 }
 
 func (f *Func) Mangled() string {
@@ -1034,7 +1047,7 @@ func (f *Func) Mangled() string {
 	}
 	sb.WriteString("__ret_")
 	if f.ScopedRet {
-		sb.WriteString("scoped_")
+		fmt.Fprintf(&sb, "scoped%x_", uint64(f.From))
 	}
 	if f.Ret == nil {
 		sb.WriteString("void")
@@ -1062,7 +1075,8 @@ type InterfaceMethod struct {
 	Params    []FuncParam
 	Ret       Type // may be TypeSelf inside Copyable
 	ScopedRet bool
-	Loan      bool // see Func.Loan
+	From      ParamSet // see Func.From; the receiver is 0, and Params[i] is i+1
+	Loan      bool     // see Func.Loan
 	Doc       string
 }
 
@@ -1336,7 +1350,7 @@ func SupportsEq(t Type) bool {
 	switch v := t.(type) {
 	case *Primitive:
 		return v.Kind != PrimVoid
-	case *Ptr, *View:
+	case *Ptr:
 		return true
 	case *Distinct:
 		return SupportsEq(v.Base)

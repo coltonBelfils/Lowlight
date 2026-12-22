@@ -232,7 +232,7 @@ func findTypeAtOffset(prog *sema.CheckedProgram, mod *sema.Module, offset int, t
 				fi := findFuncInstanceForDecl(prog, mod, decl.Span)
 				if fi != nil {
 					for i, p := range fl.Params {
-						if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i < len(fi.ParamSyms) && fi.ParamSyms[i] != nil {
+						if atParam(p, fl.Params, fl.Ret, offset, tok) && i < len(fi.ParamSyms) && fi.ParamSyms[i] != nil {
 							return fi.ParamSyms[i].Type
 						}
 					}
@@ -253,7 +253,7 @@ func findTypeAtOffset(prog *sema.CheckedProgram, mod *sema.Module, offset int, t
 					pOffset = 1
 				}
 				for i, p := range decl.Params {
-					if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i+pOffset < len(fi.ParamSyms) && fi.ParamSyms[i+pOffset] != nil {
+					if atParam(p, decl.Params, decl.Ret, offset, tok) && i+pOffset < len(fi.ParamSyms) && fi.ParamSyms[i+pOffset] != nil {
 						return fi.ParamSyms[i+pOffset].Type
 					}
 				}
@@ -893,7 +893,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 								return r
 							}
 						}
-						if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i < len(li.ParamSyms) {
+						if atParam(p, v.Params, v.Ret, offset, tok) && i < len(li.ParamSyms) {
 							return resolveFromSym(li.ParamSyms[i], lBodySpan, lbm)
 						}
 					}
@@ -1294,7 +1294,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 					pOff = 1
 				}
 				for i, p := range decl.Params {
-					if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i+pOff < len(fi.ParamSyms) && fi.ParamSyms[i+pOff] != nil {
+					if atParam(p, decl.Params, decl.Ret, offset, tok) && i+pOff < len(fi.ParamSyms) && fi.ParamSyms[i+pOff] != nil {
 						return resolveFromSym(fi.ParamSyms[i+pOff], decl.Span, bm)
 					}
 				}
@@ -1331,7 +1331,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 								return r
 							}
 						}
-						if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i < len(fi.ParamSyms) && fi.ParamSyms[i] != nil {
+						if atParam(p, fl.Params, fl.Ret, offset, tok) && i < len(fi.ParamSyms) && fi.ParamSyms[i] != nil {
 							return resolveFromSym(fi.ParamSyms[i], decl.Span, bm)
 						}
 					}
@@ -1908,6 +1908,9 @@ func collectOccsInModule(
 								if tk, okTk := findHeaderToken(toks, p.Span, p.Name); okTk {
 									addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
 								}
+								for _, sp := range sourcesNamed(p.Name, v.Params, v.Ret) {
+									addOcc(refOccurrence{filePath: absPath, startOff: sp.Start.Offset, endOff: sp.End.Offset, isUnwrap: unwrap})
+								}
 							}
 						}
 					}
@@ -2258,6 +2261,9 @@ func collectOccsInModule(
 								if tk, okTk := findHeaderToken(toks, p.Span, p.Name); okTk {
 									addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
 								}
+								for _, sp := range sourcesNamed(p.Name, decl.Params, decl.Ret) {
+									addOcc(refOccurrence{filePath: absPath, startOff: sp.Start.Offset, endOff: sp.End.Offset, isUnwrap: unwrap})
+								}
 							}
 						}
 					}
@@ -2287,6 +2293,9 @@ func collectOccsInModule(
 									if tk, okTk := findHeaderToken(toks, p.Span, p.Name); okTk {
 										addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true, isUnwrap: unwrap})
 									}
+									for _, sp := range sourcesNamed(p.Name, fl.Params, fl.Ret) {
+										addOcc(refOccurrence{filePath: absPath, startOff: sp.Start.Offset, endOff: sp.End.Offset, isUnwrap: unwrap})
+									}
 								}
 							}
 						}
@@ -2304,4 +2313,38 @@ func collectOccsInModule(
 			}
 		}
 	}
+}
+
+// sourcesNamed returns where the `scoped(...)` lists of a function, given by its parameters and result,
+// name the parameter name.
+func sourcesNamed(name string, params []ast.Param, ret ast.TypeExpr) []diag.Span {
+	var out []diag.Span
+	in := func(te ast.TypeExpr) {
+		if st, ok := te.(*ast.ScopedType); ok {
+			for _, s := range st.Sources {
+				if s.Name == name {
+					out = append(out, s.Span)
+				}
+			}
+		}
+	}
+	for _, p := range params {
+		in(p.Type)
+	}
+	in(ret)
+	return out
+}
+
+// atParam reports whether tok, at offset, names the parameter p of a function, given by its parameters
+// and result: where p is declared or in a `scoped(...)` list.
+func atParam(p ast.Param, params []ast.Param, ret ast.TypeExpr, offset int, tok token.Token) bool {
+	if tok.Text != p.Name {
+		return false
+	}
+	for _, sp := range sourcesNamed(p.Name, params, ret) {
+		if spanContainsOffset(sp, offset) {
+			return true
+		}
+	}
+	return spanContainsOffset(p.Span, offset)
 }

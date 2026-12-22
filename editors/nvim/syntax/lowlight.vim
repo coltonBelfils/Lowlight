@@ -26,6 +26,8 @@ syn keyword lowlightSelf             self
 syn match   lowlightKeyword          "\(\<define\s\+\h\w*\(\[[^]]*\]\)\?\s\+\)\@<=result\>"
 syn match   lowlightKeyword          "^\s*\zsdefault\>\ze\s*\(:\|\h\)"
 syn match   lowlightKeyword          "\<default\s\+\zspanic\>\ze\s*\((\)\@!"
+" `let scoped x`, `fn(...) scoped T`, `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`
+syn match   lowlightKeyword          "\<scoped\>\ze\(([A-Za-z0-9_, ]*)\)\?\s\+\(\(and\|or\|as\|in\)\>\)\@!\([A-Za-z_?[#&]\|+\[\)"
 
 " Result identifiers (`cfg!`) and optional identifiers (`user?`)
 syn match   lowlightResultIdent      "\<\h\w*!\(=\)\@!"

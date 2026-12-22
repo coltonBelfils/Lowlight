@@ -9,12 +9,15 @@ const repeatedPrelude = `
 import "std/raw"
 
 define C struct [c: raw.Cell[[int]]]
-bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
+@unsafe_guarantee(Pointer, Sendable, Shareable)
+define V scoped struct [at: raw.Ptr[[int]]]
+bind V.target = fn(self) raw.Ptr[[int]]: self.at
+bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
 bind later = fn(f: own cl() + Sendable): {}
 bind twice = fn(f: scoped cl()): { f(); f() }
 bind main = fn(): {}
-bind test = fn(kp: raw.Ptr[[int]], c: bool, c_int: int) view[[int]]: {
-	let k = unsafe raw.view_at(kp)
+bind test = fn(kp: raw.Ptr[[int]], c: bool, c_int: int) V: {
+	let k = V[at: kp]
 	let o = k
 	{
 		let src = C[c: raw.Cell[[int]].new([1])]

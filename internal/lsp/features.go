@@ -398,7 +398,7 @@ func (s *Server) hoverFromDecls(prog *sema.CheckedProgram, mod *sema.Module, dec
 				fi := findFuncInstanceForDecl(prog, mod, decl.Span)
 				if fi != nil {
 					for i, p := range fl.Params {
-						if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i < len(fi.ParamSyms) {
+						if atParam(p, fl.Params, fl.Ret, offset, tok) && i < len(fi.ParamSyms) {
 							return s.formatSymbolHover(prog, mod, fi.ParamSyms[i])
 						}
 					}
@@ -459,7 +459,7 @@ func (s *Server) hoverFromDecls(prog *sema.CheckedProgram, mod *sema.Module, dec
 					pOffset = 1
 				}
 				for i, p := range decl.Params {
-					if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i+pOffset < len(fi.ParamSyms) {
+					if atParam(p, decl.Params, decl.Ret, offset, tok) && i+pOffset < len(fi.ParamSyms) {
 						return s.formatSymbolHover(prog, mod, fi.ParamSyms[i+pOffset])
 					}
 				}
@@ -720,7 +720,7 @@ func (s *Server) hoverInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *se
 			if li.Lit == v {
 				lbm = li.BodyMaps
 				for i, p := range v.Params {
-					if spanContainsOffset(p.Span, offset) && tok.Text == p.Name && i < len(li.ParamSyms) {
+					if atParam(p, v.Params, v.Ret, offset, tok) && i < len(li.ParamSyms) {
 						return s.formatSymbolHover(prog, mod, li.ParamSyms[i])
 					}
 				}
@@ -1878,6 +1878,9 @@ func definitionSpanFromAST(prog *sema.CheckedProgram, mod *sema.Module, offset i
 				if fi != nil {
 					bm = fi.BodyMaps
 				}
+				if sp := sourceDefinition(fl.Params, fl.Ret, offset, tok); sp.Start.File != "" {
+					return sp
+				}
 				for _, p := range fl.Params {
 					if p.Type != nil && spanContainsOffset(p.Type.GetSpan(), offset) {
 						if sp := definitionSpanInTypeExpr(prog, mod, p.Type, offset, tok); sp.Start.File != "" {
@@ -1909,6 +1912,9 @@ func definitionSpanFromAST(prog *sema.CheckedProgram, mod *sema.Module, offset i
 					return gst.Decl.Span
 				}
 			}
+			if sp := sourceDefinition(decl.Params, decl.Ret, offset, tok); sp.Start.File != "" {
+				return sp
+			}
 			fi := findFuncInstanceForDecl(prog, mod, decl.Span)
 			var bm *sema.BodyMaps
 			if fi != nil {
@@ -1925,6 +1931,17 @@ func definitionSpanFromAST(prog *sema.CheckedProgram, mod *sema.Module, offset i
 					}
 				}
 			}
+		}
+	}
+	return diag.Span{}
+}
+
+// sourceDefinition returns where the parameter is declared that tok, at offset, names in a `scoped(...)`
+// list of a function, given by its parameters and result.
+func sourceDefinition(params []ast.Param, ret ast.TypeExpr, offset int, tok token.Token) diag.Span {
+	for _, p := range params {
+		if !spanContainsOffset(p.Span, offset) && atParam(p, params, ret, offset, tok) {
+			return p.Span
 		}
 	}
 	return diag.Span{}
@@ -2182,6 +2199,9 @@ func definitionSpanInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.
 		}
 
 	case *ast.FuncLit:
+		if sp := sourceDefinition(v.Params, v.Ret, offset, tok); sp.Start.File != "" {
+			return sp
+		}
 		lbm := bm
 		for _, li := range prog.Lambdas {
 			if li.Lit == v {

@@ -216,20 +216,6 @@ bind main = fn(): {
 			want: "temporary",
 		},
 		{
-			name: "read-only view",
-			src: `
-import "std/raw"
-
-define C struct [c: raw.Cell[[int]]]
-bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
-bind main = fn(): {
-	let s = C[c: raw.Cell[[int]].new([1])]
-	let v?: ?view[[int]] = s.view()
-	v?.push(2)
-}`,
-			want: "read-only",
-		},
-		{
 			name: "consuming own self method",
 			src: `
 define Item struct [n: int]

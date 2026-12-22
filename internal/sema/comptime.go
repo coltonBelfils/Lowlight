@@ -2112,8 +2112,6 @@ func (s *ctState) zeroCtVal(t types.Type) *ctVal {
 		}
 	case *types.Ptr:
 		return &ctVal{kind: ctPointer, ty: t, ptrVal: &ctPtr{elemTy: v.Elem, elemSize: s.simElemSize(v.Elem)}}
-	case *types.View:
-		return &ctVal{kind: ctPointer, ty: t, ptrVal: &ctPtr{elemTy: v.Elem, elemSize: s.simElemSize(v.Elem)}}
 	case *types.Distinct:
 		zv := s.zeroCtVal(v.Base)
 		zv.ty = t
@@ -3314,8 +3312,6 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 		return msg
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
-	case *types.View:
-		return fmt.Sprintf("reference type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Map:
 		return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
 	case *types.Set:
@@ -3431,8 +3427,6 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 		return a.validateCrossVal(val, t.Base, seen, activeVals, depth+1)
 	case *types.Ptr:
 		return fmt.Sprintf("pointer type %s cannot cross from compile time to runtime", ty.String())
-	case *types.View:
-		return fmt.Sprintf("reference type %s cannot cross from compile time to runtime", ty.String())
 	case *types.Map:
 		return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
 	case *types.Set:
@@ -4311,7 +4305,7 @@ func (a *Analyzer) typeAlign(t types.Type) int64 {
 		default:
 			return 8
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return ptrSz
 	case *types.Distinct:
 		return a.typeAlign(v.Base)
@@ -4382,7 +4376,7 @@ func (a *Analyzer) typeSize(t types.Type) int64 {
 		default:
 			return ptrSz
 		}
-	case *types.Ptr, *types.View:
+	case *types.Ptr:
 		return ptrSz
 	case *types.Distinct:
 		return a.typeSize(v.Base)
@@ -4869,8 +4863,6 @@ func (s *ctState) memberAddrOffset(baseTy types.Type, member string, inf *ExprIn
 		switch v := baseTy.(type) {
 		case *types.Ptr:
 			baseTy = v.Elem
-		case *types.View:
-			baseTy = v.Elem
 		case *types.Distinct:
 			baseTy = v.Base
 		default:
@@ -4895,7 +4887,7 @@ func (s *ctState) evalDerefBasePlace(base ast.Expr, span diag.Span) (ctPlace, ct
 	baseInf := s.infoFor(base)
 	if baseInf != nil {
 		switch baseInf.Type.(type) {
-		case *types.Ptr, *types.View:
+		case *types.Ptr:
 			pv, sig := s.evalExpr(base)
 			if sig.kind != sigNone {
 				return ctPlace{}, sig
@@ -8221,7 +8213,7 @@ func (s *ctState) isCtLvalueExpr(e ast.Expr) bool {
 						mBase := s.a.resolvedMemberBase(mem)
 						if bInf := s.infoFor(mBase); bInf != nil {
 							switch bInf.Type.(type) {
-							case *types.Ptr, *types.View:
+							case *types.Ptr:
 								return true
 							}
 						}
@@ -10852,8 +10844,6 @@ func (s *ctState) evalCompKindOf(ty types.Type, span diag.Span) (*ctVal, ctSigna
 		}
 	case *types.Ptr:
 		variantName = "ptr_kind"
-	case *types.View:
-		variantName = "ref_kind"
 	default:
 		return nil, abortSig(span, "`comp.kind_of` unsupported type %v", ty)
 	}

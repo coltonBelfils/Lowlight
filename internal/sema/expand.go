@@ -377,7 +377,7 @@ func (ex *astExpander) expandDerivedMethodDecl(md *ast.MethodDecl, fi *FuncInsta
 	if fi.Sig != nil {
 		if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 			if retTE := ex.typeToASTTypeExpr(fi.Sig.Ret); retTE != nil {
-				cm.Ret = retTE
+				cm.Ret = scopedResult(fi.Sig.From, argOffset, cm.Params, retTE, expandSynthSpan)
 			}
 		}
 		for i := range cm.Params {
@@ -435,7 +435,7 @@ func (ex *astExpander) buildExpandedDerivedGenericSpec(md *ast.MethodDecl, fi *F
 	}
 	var retAST ast.TypeExpr
 	if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
-		retAST = ex.typeToASTTypeExpr(fi.Sig.Ret)
+		retAST = scopedResult(fi.Sig.From, 0, params, ex.typeToASTTypeExpr(fi.Sig.Ret), expandSynthSpan)
 	}
 	body, ok := ex.expandDerivedMethodBody(fi, md, true, paramRenames, retAST == nil)
 	if !ok {
@@ -536,7 +536,7 @@ func (ex *astExpander) buildExpandedFuncSpec(orig *ast.VarDecl, fl *ast.FuncLit,
 			}
 			if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 				if retTE := ex.typeToASTTypeExpr(fi.Sig.Ret); retTE != nil {
-					cfl.Ret = retTE
+					cfl.Ret = scopedResult(fi.Sig.From, 0, cfl.Params, retTE, expandSynthSpan)
 				}
 			} else {
 				cfl.Ret = nil
@@ -581,7 +581,7 @@ func (ex *astExpander) buildExpandedMethodSpec(orig *ast.MethodDecl, fi *FuncIns
 		}
 		if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 			if retTE := ex.typeToASTTypeExpr(fi.Sig.Ret); retTE != nil {
-				cm.Ret = retTE
+				cm.Ret = scopedResult(fi.Sig.From, argOffset, cm.Params, retTE, expandSynthSpan)
 			}
 		} else {
 			cm.Ret = nil
@@ -1111,9 +1111,6 @@ func (ex *astExpander) expandExprWithBM(e ast.Expr, bm *BodyMaps, isVoid, hasExp
 				if rinf := bm.ExprInfos[inf.MethodRecv]; rinf != nil {
 					recvTy = rinf.Type
 				}
-				if rf, isRef := recvTy.(*types.View); isRef {
-					recvTy = rf.Elem
-				}
 				if _, isArr := recvTy.(*types.StackArray); isArr && !inf.IsOptChain {
 					return &ast.IndexExpr{Base: base, Index: &ast.IntLit{Val: uint64(inf.TupleFieldIdx), Span: v.Span}, Span: v.Span}, true
 				}
@@ -1426,6 +1423,7 @@ func (ex *astExpander) expandTypeExpr(te ast.TypeExpr) ast.TypeExpr {
 		return &cp
 	case *ast.ScopedType:
 		cp := *v
+		cp.Sources = append([]ast.SourceName(nil), v.Sources...)
 		cp.Elem = ex.expandTypeExpr(v.Elem)
 		return &cp
 	default:
@@ -1836,12 +1834,6 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			return nil
 		}
 		return &ast.NamedType{Module: ex.rawAlias(), Name: "Ptr", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
-	case *types.View:
-		elem := ex.typeToASTTypeExpr(v.Elem)
-		if elem == nil {
-			return nil
-		}
-		return &ast.NamedType{Name: "view", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
 	case *types.ConstValue:
 		ce := constValueToASTExpr(v)
 		if ce == nil {
@@ -1893,7 +1885,11 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 				pt = &ast.MutBorrowType{Elem: pt, Span: expandSynthSpan}
 			}
 			pt = wrapParamModeWords(p, pt)
-			params = append(params, ast.Param{Type: pt, Span: expandSynthSpan})
+			param := ast.Param{Type: pt, Span: expandSynthSpan}
+			if v.From != 0 {
+				param.Name, param.IsOptName = p.Name, strings.HasSuffix(p.Name, "?")
+			}
+			params = append(params, param)
 		}
 		var retAST ast.TypeExpr
 		if v.Ret != nil && v.Ret != types.TypeVoid {
@@ -1901,9 +1897,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			if retAST == nil {
 				return nil
 			}
-			if v.ScopedRet {
-				retAST = &ast.ScopedType{Elem: retAST, Span: expandSynthSpan}
-			}
+			retAST = scopedResult(v.From, 0, params, retAST, expandSynthSpan)
 		}
 		return withPropSuffix(&ast.FuncType{Params: params, Ret: retAST, Closure: v.Closure, Span: expandSynthSpan}, v.Props, expandSynthSpan)
 	}

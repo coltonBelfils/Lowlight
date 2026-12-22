@@ -55,6 +55,7 @@ class LowlightPluginTest : BasePlatformTestCase() {
             bind run = fn(opt?: int) void: {
             	let arr = +[1, 0xff, 0b101, 3.5]
             	let k = 2
+            	let scoped name = cfg.name
             	let f = cl(x: int) int: x * k
             	if(opt?) println("val=${'$'}opt")
             	<- none
@@ -77,6 +78,7 @@ class LowlightPluginTest : BasePlatformTestCase() {
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "enum" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "fn" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "cl" })
+        assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "scoped" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.OPTIONAL_IDENT && it.second == "opt?" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.PRIMITIVE_TYPE && it.second == "int" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.PLUS_BRACKET && it.second == "+[" })

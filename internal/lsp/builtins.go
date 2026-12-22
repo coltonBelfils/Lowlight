@@ -70,6 +70,7 @@ var BuiltinKeywords = []KeywordDoc{
 	{Word: "self", Detail: "method receiver value", Summary: "Refers to the receiver instance inside a method (`(self)`, `(&self)`, or `(own self)`)."},
 	{Word: "Self", Detail: "implementing type inside `interface`", Summary: "Refers to the concrete implementing type inside an `interface` signature (e.g. `Copyable`)."},
 	{Word: "own", Detail: "explicit ownership transfer", Summary: "Marks ownership transfer on consuming parameters (`x: own T`) and call-site moves (`consume(own buf)`)."},
+	{Word: "scoped", Detail: "borrowed value or result", Summary: "Marks something borrowed: a result that a function only lends (`fn(self) scoped User`, `fn(a: T, b: T) scoped(a, b) T`), a variable that names a lent value (`let scoped boss = dir.get_owner()`), a closure parameter that may borrow the caller's variables (`f: scoped cl()`), or a type whose values hold a borrow (`define View scoped struct [...]`)."},
 	{Word: "and", Detail: "short-circuit logical AND", Summary: "Short-circuit boolean conjunction (`a and b`)."},
 	{Word: "or", Detail: "short-circuit logical OR", Summary: "Short-circuit boolean disjunction (`a or b`)."},
 	{Word: "not", Detail: "logical negation", Summary: "Boolean negation (`not flag`). Lowlight uses `not` instead of `!`."},
@@ -320,7 +321,6 @@ var BuiltinTypes = []BuiltinTypeDoc{
 	{Name: "bool", Kind: KindStruct, Detail: "boolean (`true` or `false`)", Summary: "Boolean value (`true` or `false`). Plain value type."},
 	{Name: "char", Kind: KindStruct, Detail: "Unicode scalar value (32-bit rune)", Summary: "32-bit Unicode scalar value (`'a'`, `'\\n'`, `'\\u{1F680}'`). Plain value type."},
 	{Name: "string", Kind: KindStruct, Detail: "UTF-8 string (Resource / zero-copy view)", Summary: "Owned heap UTF-8 string (or zero-allocation borrowed view when passed read-only). Automatically freed at scope exit."},
-	{Name: "view", Kind: KindStruct, Detail: "view[T] — read-only reference", Snippet: "view[${1:T}]", Summary: "Non-null, plain-copyable, read-only reference `view[T]`: allows field reads and `self` methods, and never destroys the value. Sendable and Shareable when `T` is Shareable."},
 	{Name: "Printable", Kind: KindInterface, Detail: "interface `[to_string: fn(self) string]`", Summary: "Interpolation and `println`. Primitives, strings, tuples, and collections of `Printable` implement it; structs and enums do with a `to_string` method or `@derive(Printable)`."},
 	{Name: "Copyable", Kind: KindInterface, Detail: "generic bound `[copy: fn(self) Self]`", Summary: "`.copy()`. Plain types, strings, and tuples and collections of `Copyable` implement it; a non-plain struct or enum does with a `copy` method or `@derive(Copyable)`."},
 	{Name: "Drop", Kind: KindInterface, Detail: "custom destructor `[drop: fn(&self)]`", Summary: "Implemented via `bind MyType.drop = fn(&self): ...` to run custom cleanup deterministically before fields are freed."},
@@ -735,16 +735,14 @@ func BuiltinMethodsForType(recvTy types.Type, isOptChain bool) []BuiltinMethodDo
 		if _, isSt := recvTy.(*types.Struct); !isSt {
 			if _, isFn := recvTy.(*types.Func); !isFn {
 				if _, isPtr := recvTy.(*types.Ptr); !isPtr {
-					if _, isRef := recvTy.(*types.View); !isRef {
-						add(BuiltinMethodDoc{
-							Name:       "to_string",
-							RecvMode:   "self",
-							Signature:  "(self) string",
-							ReturnType: "string",
-							Snippet:    "to_string()",
-							Summary:    "Formats `self` as a new owned `string` (`Printable`).",
-						})
-					}
+					add(BuiltinMethodDoc{
+						Name:       "to_string",
+						RecvMode:   "self",
+						Signature:  "(self) string",
+						ReturnType: "string",
+						Snippet:    "to_string()",
+						Summary:    "Formats `self` as a new owned `string` (`Printable`).",
+					})
 				}
 			}
 		}

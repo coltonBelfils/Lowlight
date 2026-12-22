@@ -24,7 +24,7 @@ import (
 // rawFuncOps and ptrMethodOps are the operations std/raw may name with `@lang`.
 var rawFuncOps = map[string]bool{
 	"raw.alloc": true, "raw.alloc_uninit": true, "raw.realloc": true, "raw.free": true,
-	"raw.null": true, "raw.from_addr": true, "raw.addr_of": true, "raw.view_at": true,
+	"raw.null": true, "raw.from_addr": true, "raw.addr_of": true,
 	"raw.copy_bytes": true, "raw.zero_bytes": true, "raw.fill_bytes": true,
 	"raw.fn_at": true, "raw.fn_addr": true, "raw.c_str": true, "raw.syscall": true,
 }

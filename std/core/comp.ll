@@ -22,7 +22,6 @@ define TypeKind enum [
 	cl_kind,
 	extern_fn_kind,
 	ptr_kind,
-	ref_kind,
 	arena_kind,
 	range_kind,
 ]

@@ -35,9 +35,6 @@ type heldLock struct {
 
 // claimsLockable reports whether t, or what it refers to, is marked `@unsafe_guarantee(Lockable)`.
 func claimsLockable(t types.Type) bool {
-	if r, ok := t.(*types.View); ok {
-		t = r.Elem
-	}
 	return claims(t, "Lockable")
 }
 
@@ -63,9 +60,6 @@ func isLockHook(name string) bool {
 
 // lockHooks returns the type guarded by t's acquire/release pair, or nil if t has no such methods.
 func (a *Analyzer) lockHooks(t types.Type, acquire, release string) types.Type {
-	if r, ok := t.(*types.View); ok {
-		t = r.Elem
-	}
 	hook := func(name string) types.Type {
 		if ifc, ok := t.(*types.Interface); ok {
 			for _, m := range ifc.BaseIface().Methods {
@@ -109,9 +103,6 @@ func (fc *funcChecker) reportLockHook(name string, span diag.Span) {
 // canWait reports whether t has the `wait` hook. Interface values never do: no lock interface has
 // both `acquire` and `wait`.
 func (a *Analyzer) canWait(t types.Type) bool {
-	if r, ok := t.(*types.View); ok {
-		t = r.Elem
-	}
 	if _, ok := t.(*types.Interface); ok {
 		return false
 	}

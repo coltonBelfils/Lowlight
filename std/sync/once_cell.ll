@@ -31,18 +31,18 @@ define OnceCell[T] struct [
 bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][_once: Once.new(), _value: raw.Cell[[T]].new([])]
 
 // Returns the value, or `none` if there is none yet. Never waits.
-bind OnceCell[T].get = fn(self) scoped ?view[T]: {
+bind OnceCell[T].get = fn(self) scoped ?T: {
 	if(not self._once.is_done()): func <- none
-	unsafe raw.view_at(self._first())
+	unsafe *self._first()
 }
 
 // Returns the value, first storing what `init` returns if the cell is empty. If other threads call
 // this at the same time, one runs its `init` and the rest wait for it. Panics if `init` uses the
 // same cell this way, which could never finish.
 @track_caller
-bind OnceCell[T].get_or_init = fn(self, init: scoped cl() T) scoped view[T]: {
+bind OnceCell[T].get_or_init = fn(self, init: scoped cl() T) scoped T: {
 	self._once.call(cl(): unsafe self._store(init()))
-	unsafe raw.view_at(self._first())
+	unsafe *self._first()
 }
 
 // Stores `value` if the cell is empty. Waits if another thread is storing one.
@@ -90,7 +90,7 @@ bind Lazy[T].new = fn(init: own cl() T + Sendable) Lazy[T]: Lazy[T][_cell: OnceC
 // Returns the value, computing it on the first call. Other threads that call this meanwhile wait.
 // Panics if `init` uses the same [`Lazy`], which could never finish.
 @track_caller
-bind Lazy[T].get = fn(self) scoped view[T]: self._cell.get_or_init(self._init)
+bind Lazy[T].get = fn(self) scoped T: self._cell.get_or_init(self._init)
 
 bind _test_lazy = Lazy[[string]].new(cl(): ["a", "b"])
 
@@ -100,8 +100,8 @@ bind test_once_cell = fn(): {
 	{
 		assert(c.get() == none)
 		assert(c.get_or_init(cl(): "one").len() == 3)
-		assert(c.get_or_init(cl(): "three").copy() == "one")
-		if(c.get() as v): assert(v.copy() == "one") else: panic("no value")
+		assert(c.get_or_init(cl(): "three") == "one")
+		if(c.get() as v): assert(v == "one") else: panic("no value")
 		match(c.set("two")):
 			when value: panic("set twice")
 			default already_set(s): assert(s == "two")
@@ -111,9 +111,9 @@ bind test_once_cell = fn(): {
 	let d = OnceCell[int].new()
 	d.set(4):
 		default panic
-	assert(d.get_or_init(cl(): 5).copy() == 4)
+	assert(d.get_or_init(cl(): 5) == 4)
 	let n = 20
 	let l = Lazy[int].new(cl(): n + 1)
-	assert(l.get().copy() == 21 and l.get().copy() == 21)
+	assert(l.get() == 21 and l.get() == 21)
 	assert(_test_lazy.get().len() == 2 and _test_lazy.get()[1] == "b")
 }

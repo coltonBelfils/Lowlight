@@ -603,6 +603,9 @@ func (c *semTokCollector) visitTypeExpr(te ast.TypeExpr) {
 		c.visitTypeExpr(v.Elem)
 	case *ast.ScopedType:
 		c.emitFirstIdentInSpan(v.Span, "scoped", semTokKeyword, 0)
+		for _, src := range v.Sources {
+			c.emitFirstIdentInSpan(src.Span, src.Name, semTokParameter, 0) // `self` is a keyword
+		}
 		c.visitTypeExpr(v.Elem)
 	case *ast.VectorType:
 		c.visitTypeExpr(v.Elem)
@@ -834,6 +837,10 @@ func (c *semTokCollector) visitStmt(bm *sema.BodyMaps, st ast.Stmt) {
 				c.visitTypeExpr(uv.Type)
 			}
 		} else {
+			if s.Scoped {
+				c.emitFirstIdentInSpan(s.Span, "scoped", semTokKeyword, 0)
+				mods |= semModReadonly
+			}
 			c.emitHeaderIdentInSpan(s.Span, s.Name, semTokVariable, mods)
 			c.visitTypeExpr(s.Type)
 		}

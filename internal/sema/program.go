@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"lowlight/internal/diag"
 	"lowlight/internal/manifest"
 	"lowlight/internal/parser"
+	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
 
@@ -179,6 +181,8 @@ type FuncInstance struct {
 	IsNoInline     bool
 	IsConst         bool
 	IsGenericInst   bool
+	UsedAt          diag.Span  // for a generic instance: the first use, which made it
+	BadBounds       bool       // for a generic instance: its type arguments break a bound (reported)
 	DeriveTarget    types.Type // non-nil when instantiated via `@derive` for target type T (`H16`)
 	DerivePkg       string     // package ID/dir authorized for private `_` members of DeriveTarget (`H16`)
 	DeriveAttrSpan  diag.Span  // `@derive(...)` span for error attribution on concrete/generic derives
@@ -232,6 +236,7 @@ type UnrolledFor struct {
 type BodyMaps struct {
 	ExprInfos        map[ast.Expr]*ExprInfo
 	UnwindInfos      map[*ast.UnwindStmt]*UnwindInfo
+	Yields           map[int][]ast.Expr // by TargetID: the values that `<-` leaves a construct with
 	VarSymbols       map[*ast.VarStmt]*Symbol
 	UnpackVarSymbols map[*ast.VarStmt][]*Symbol
 	ForSymbols       map[*ast.ForExpr][2]*Symbol   // [Var1Sym, Var2Sym]
@@ -263,6 +268,7 @@ func NewBodyMaps() *BodyMaps {
 	return &BodyMaps{
 		ExprInfos:           make(map[ast.Expr]*ExprInfo),
 		UnwindInfos:         make(map[*ast.UnwindStmt]*UnwindInfo),
+		Yields:              make(map[int][]ast.Expr),
 		VarSymbols:          make(map[*ast.VarStmt]*Symbol),
 		UnpackVarSymbols:    make(map[*ast.VarStmt][]*Symbol),
 		ForSymbols:          make(map[*ast.ForExpr][2]*Symbol),
@@ -281,6 +287,61 @@ func NewBodyMaps() *BodyMaps {
 		ComptimeMatchArm:    make(map[*ast.MatchExpr]int),
 		ComptimeForUnrolls:  make(map[*ast.ForExpr]*UnrolledFor),
 	}
+}
+
+func (bm *BodyMaps) addYield(target int, e ast.Expr) {
+	if !slices.Contains(bm.Yields[target], e) {
+		bm.Yields[target] = append(bm.Yields[target], e)
+	}
+}
+
+// results returns the expressions that can give the value of e: e itself, or the results of the blocks,
+// `if`s and `match`es it consists of, and both sides of a `??`.
+func (bm *BodyMaps) results(e ast.Expr) []ast.Expr {
+	e = unwrapExprWrappers(e)
+	var parts []ast.Expr
+	switch v := e.(type) {
+	case nil:
+		return nil
+	case *ast.BinaryExpr:
+		if v.Op != token.QuestQuest {
+			return []ast.Expr{e}
+		}
+		parts = []ast.Expr{v.Left, v.Right}
+	case *ast.BlockExpr:
+		parts = []ast.Expr{v.Tail}
+	case *ast.IfExpr:
+		b, chosen := bm.ComptimeIfBranch[v]
+		if !v.IsComptime || !chosen || b == 0 {
+			parts = append(parts, v.Then)
+		}
+		if !v.IsComptime || !chosen || b == 1 || b == 2 {
+			parts = append(parts, v.Else)
+		}
+	case *ast.MatchExpr:
+		arms := v.Arms
+		if m, ok := bm.MatchArms[v]; ok {
+			arms = m
+		}
+		chosen, comptime := bm.ComptimeMatchArm[v]
+		for i, arm := range arms {
+			if !comptime || i == chosen {
+				parts = append(parts, arm.Body)
+			}
+		}
+	default:
+		return []ast.Expr{e}
+	}
+	if inf := bm.ExprInfos[e]; inf != nil && inf.TargetID != 0 {
+		parts = append(parts, bm.Yields[inf.TargetID]...)
+	}
+	var out []ast.Expr
+	for _, p := range parts {
+		if p != nil {
+			out = append(out, bm.results(p)...)
+		}
+	}
+	return out
 }
 
 // Capture represents a variable captured by an anonymous lambda (`*ast.FuncLit`).
@@ -2550,8 +2611,6 @@ func (a *Analyzer) typeModule(t types.Type) *Module {
 	case *types.Distinct:
 		return a.Prog.DistinctMods[v]
 	case *types.Ptr:
-		return a.typeModule(v.Elem)
-	case *types.View:
 		return a.typeModule(v.Elem)
 	case *types.Optional:
 		return a.typeModule(v.Elem)

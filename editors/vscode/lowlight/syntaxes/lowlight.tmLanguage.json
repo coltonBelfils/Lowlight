@@ -368,6 +368,11 @@
           "match": "\\b(own|unsafe|unpack)(?!\\?)\\b"
         },
         {
+          "comment": "`let scoped x`, `fn(...) scoped T`, `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`; elsewhere a name",
+          "name": "storage.modifier.ownership.lowlight",
+          "match": "\\bscoped\\b(?=(?:\\([\\w\\s,]*\\))?\\s+(?!(?:and|or|as|in)\\b)(?:[A-Za-z_?\\[#&]|\\+\\[))"
+        },
+        {
           "comment": "`fn` (a function that captures nothing) and `cl` (a closure) start function literals and types",
           "name": "storage.type.function.lowlight",
           "match": "\\b(fn|cl)(?=\\s*\\()"
@@ -390,7 +395,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lowlight",
-          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|Ref|view(?=\\[))(?!\\?)\\b"
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|Ref)(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.interface.lowlight",

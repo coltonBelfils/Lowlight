@@ -1268,7 +1268,7 @@ func (p *printer) printTypeCore(t ast.TypeExpr) {
 		p.printTypeExpr(v)
 		p.write(")")
 	case *ast.ScopedType:
-		p.write("scoped ")
+		p.write(v.Word() + " ")
 		p.printTypeCore(v.Elem)
 	default:
 		p.printTypeExpr(t)
@@ -1314,7 +1314,7 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 		p.write("pin ")
 		p.printTypeExpr(v.Elem)
 	case *ast.ScopedType:
-		p.write("scoped ")
+		p.write(v.Word() + " ")
 		p.printTypeExpr(v.Elem)
 	case *ast.VectorType:
 		p.write("[")

@@ -23,7 +23,7 @@ import (
 //     program check if it is passed to a function, since that function may lend it its own locals
 //     (Analyzer.lends) or pass it on.
 //   - Closures stored elsewhere (fields, lists, results) can't be followed. They may not keep
-//     parameters that are borrows by nature (`Ref[T]`, `view[T]`, `scoped` types); closures and
+//     parameters that are borrows by nature (`Ref[T]`, `scoped` types); closures and
 //     interface values they may keep. If one in the program does (Analyzer.storedKeeper), calling a
 //     stored closure with such an argument that borrows is an error.
 
@@ -75,8 +75,6 @@ type pendingClosure struct {
 func isBorrowType(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
 		switch v := t.(type) {
-		case *types.View:
-			return true
 		case *types.Struct:
 			return v.Borrowing
 		case *types.Enum:

@@ -203,6 +203,7 @@ func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) ty
 		fc.registerReadPath(mem.Base)
 	}
 	retTy := fc.checkCallExprInner(call, expected)
+	fc.borrowSources(call)
 	fc.noteReentrantCall(call)
 	fc.followClosures(call)
 	if mem, ok := call.Callee.(*ast.MemberExpr); ok && mem.BaseMark != 0 {
@@ -810,20 +811,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	}
 
 	// Unwrap `Ref[T]` when calling methods on an arena-allocated value (`node_ref.sum()`)!
-	viaRef, isArenaRef := actualRecvTy.(*types.View)
-	if isArenaRef && !isOptChain && mem.Member == "copy" && len(call.Args) == 0 {
-		// In generic code, `v.copy()` on a T is a T, also when T is a reference.
-		for _, arg := range fc.subst {
-			if viaRef.Equals(arg) {
-				inf.CallKind, inf.MethodRecv, inf.BuiltinName, inf.Type = CallBuiltinMethod, mBase, "ref.copy", viaRef
-				return viaRef
-			}
-		}
-	}
-	through := ""
-	if isArenaRef {
-		through, actualRecvTy = viaRef.String(), viaRef.Elem
-	}
+	isArenaRef, through := false, ""
 	if at := fc.through(mBase, actualRecvTy, fc.methodIsOwn(mem.Member, len(call.Args))); at != actualRecvTy {
 		through, actualRecvTy, isArenaRef = actualRecvTy.String(), at, true
 	}
@@ -1061,7 +1049,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			fc.a.Rep.Errorf(call.Span, "cannot call consuming `own self` method %q via optional `?.` chain", mem.Member)
 		}
 		var mutRecvRoot *Symbol
-		var readRecvRoot *Symbol
+		var readRecv []*Symbol
 		if inMatchPattern {
 			if recvMode != types.ModeRead {
 				modeStr := "&self"
@@ -1086,21 +1074,17 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			case types.ModeRead:
 				fc.markViewIfApplicable(mBase, actualRecvTy)
 				if !actualRecvTy.IsPlain() {
-					readRecvRoot = fc.rootSymbolOfExpr(mBase)
+					readRecv = fc.roots(mBase)
 				}
 			}
 		}
 
-		if readRecvRoot != nil {
-			fc.activeBorrows[readRecvRoot]++
-		}
+		unlock := fc.lock(readRecv)
 		fc.checkSignatureArgs(fi.Sig.Params[1:], call.Args, fc.changedRecv(mBase, mutRecvRoot), call.Span)
-		if readRecvRoot != nil {
-			fc.activeBorrows[readRecvRoot]--
-		}
+		unlock()
 		if !inMatchPattern {
 			fc.checkSentAway(mBase, recvParam(fi.Sig.Params[0]))
-			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot, fi.Sig.ScopedRet && !fi.Sig.Loan && !hasPinParam(fi.Sig.Params))
+			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot)
 		}
 		if !inMatchPattern && (recvMode == types.ModeMut || recvMode == types.ModeRead && holdsCellOfBorrowing(actualRecvTy)) {
 			fc.checkMutatingMethodRecvEscape(mBase, fi.Sig.Params[0].Pin, fi.Sig.Params[1:], call.Args, call.Span)
@@ -1136,14 +1120,14 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 // checked): a `pin` method pins its receiver until the end of the block, and cannot be handed the
 // anchor itself; any other `&self` method is refused while the receiver is pinned (it could
 // invalidate values that depend on it, as `Arena.reset` would).
-func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.MemberExpr, call *ast.CallExpr, mutRecv *Symbol, lends bool) {
+func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.MemberExpr, call *ast.CallExpr, mutRecv *Symbol) {
 	sym := mutRecv
 	if sym == nil {
 		sym = fc.rootSymbolOfExpr(fc.a.resolvedMemberBase(mem))
 	}
 	if sym == nil {
 		// A temporary receiver is destroyed at the end of the statement, so nothing may depend on it.
-		if recv.Pin || lends {
+		if recv.Pin {
 			fc.a.Rep.ErrorWithHint(call.Span,
 				fmt.Sprintf("cannot call `.%s()` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live", mem.Member),
 				"bind it to a variable first, for example `let a = ...`, so it lives until the end of the block")
@@ -1174,10 +1158,6 @@ func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.Memb
 		return
 	}
 	fc.pendingScopedLits = nil
-	if lends {
-		_, lpath := fc.placePath(fc.a.resolvedMemberBase(mem))
-		defer fc.lend(sym, lpath, call, recv.Mode == types.ModeMut, mem.Member)
-	}
 	if recv.Mode != types.ModeMut {
 		return
 	}
@@ -1624,7 +1604,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	mBase := fc.a.resolvedMemberBase(mem)
 	fc.checkMemberMark(mem, found.RecvMode, true)
 	var mutRoot *Symbol
-	var readRecvRoot *Symbol
+	var readRecv []*Symbol
 	if found.RecvMode == types.ModeMut {
 		if inMatchPattern {
 			fc.a.Rep.Errorf(call.Span, "method `%s.%s` in `match` pattern must take read-only `self` (got `&self`)", ifc.Name, mem.Member)
@@ -1633,17 +1613,13 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 			defer fc.holdWhole(mBase, mutRoot)()
 		}
 	} else if !inMatchPattern && found.RecvMode == types.ModeRead {
-		readRecvRoot = fc.rootSymbolOfExpr(mBase)
+		readRecv = fc.roots(mBase)
 	}
-	if readRecvRoot != nil {
-		fc.activeBorrows[readRecvRoot]++
-	}
+	unlock := fc.lock(readRecv)
 	fc.checkSignatureArgs(found.Params, call.Args, fc.changedRecv(mBase, mutRoot), call.Span)
-	if readRecvRoot != nil {
-		fc.activeBorrows[readRecvRoot]--
-	}
+	unlock()
 	if !inMatchPattern {
-		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot, found.ScopedRet && !found.Loan && !found.RecvPin && !hasPinParam(found.Params))
+		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot)
 	}
 	if !inMatchPattern && found.RecvMode == types.ModeMut {
 		fc.checkMutatingMethodRecvEscape(mBase, found.RecvPin, found.Params, call.Args, call.Span)
@@ -1699,13 +1675,8 @@ func (fc *funcChecker) markScopedLit(arg ast.Expr, param ast.TypeExpr) {
 }
 
 func (fc *funcChecker) withActiveBorrowSym(enabled func() bool, expr ast.Expr, fn func()) {
-	var sym *Symbol
 	if enabled() && expr != nil {
-		sym = fc.rootSymbolOfExpr(expr)
-	}
-	if sym != nil {
-		fc.activeBorrows[sym]++
-		defer func() { fc.activeBorrows[sym]-- }()
+		defer fc.lock(fc.roots(expr))()
 	}
 	fn()
 }
@@ -1921,7 +1892,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 					pinArgNames = append(pinArgNames, param.Name)
 				}
 			}
-			if r := fc.rootSymbolOfExpr(arg); r != nil {
+			for _, r := range fc.roots(arg) {
 				isPlain := aty != nil && aty.IsPlain()
 				readRoots = append(readRoots, readEntry{sym: r, isPlainCopy: isPlain, throughRef: fc.isThroughRef(arg), span: arg.GetSpan()})
 				if !isPlain {
@@ -3190,9 +3161,6 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 		}
 		aty := fc.throughMark(call.Args[0], fc.checkExpr(call.Args[0], true))
 		effTy := aty
-		if rf, isRef := effTy.(*types.View); isRef {
-			effTy = rf.Elem
-		}
 		en, ok := effTy.(*types.Enum)
 		if !ok {
 			if aty != types.TypeInvalid {
@@ -3748,7 +3716,7 @@ func (fc *funcChecker) holdScopedTasks(anchor *Symbol, uses []scopedLitUse, what
 						fmt.Sprintf("declare %q before %q, or move it into the closure by marking a use `own %s`", sym.Name, anchor.Name, sym.Name))
 					continue
 				}
-				fc.addLend(sym, lendState{depth: anchorDepth, exclusive: c.Mut, method: what, task: true})
+				fc.addLend(sym, lendState{depth: anchorDepth, exclusive: c.Mut, method: "." + what + "()", task: true})
 				continue
 			}
 			// Moved or copied in: a borrowing value keeps its anchors' pins and lends.

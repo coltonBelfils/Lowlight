@@ -969,3 +969,24 @@ func TestFormatBacktickBackslashes(t *testing.T) {
 		t.Fatalf("got %q", out)
 	}
 }
+
+func TestResultSourcesRoundTrip(t *testing.T) {
+	src := `define Pick interface [
+	pick: fn(self, other: string) scoped(self, other) string
+]
+
+bind longest = fn(a: string, b: string) scoped(a, b) string:
+	if(a.len() >= b.len()): a else: b
+
+bind or_else = fn(a?: ?string, b: string) scoped(a?, b) string: a? ?? b
+
+bind via = fn(f: fn(a: string, b: string) scoped(a, b) string) (cl() + Sendable): cl(): println("x")
+`
+	in := strings.NewReplacer("scoped(a, b)", "scoped ( a,b )", "scoped(self, other)", "scoped(self,\n\t\tother,\n\t)").Replace(src)
+	for _, s := range []string{in, src} {
+		got := mustFormat(t, s, format.DefaultOptions())
+		if got != src {
+			t.Fatalf("got:\n%s\nwant:\n%s", got, src)
+		}
+	}
+}

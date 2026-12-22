@@ -131,9 +131,6 @@ func (prog *CheckedProgram) Behind(t types.Type) types.Type {
 		case *types.Optional:
 			t = v.Elem
 			continue
-		case *types.View:
-			t = v.Elem
-			continue
 		}
 		p := prog.PointerTo(t)
 		if p == nil {
@@ -154,9 +151,6 @@ func (prog *CheckedProgram) PointerTo(t types.Type) *PointerType {
 
 // pointee returns what a pointer type points at.
 func (a *Analyzer) pointee(t types.Type) (types.Type, bool) {
-	if r, ok := types.UnwrapDistinct(t).(*types.View); ok {
-		return r.Elem, true
-	}
 	if p := a.pointerType(t); p != nil {
 		return p.Elem, true
 	}
@@ -179,9 +173,6 @@ func (a *Analyzer) followed(t types.Type) types.Type {
 // a pointer type, through marks e as used for what it points at, unless stop says that the
 // pointer type itself provides what is asked for.
 func (fc *funcChecker) through(e ast.Expr, t types.Type, stop func(types.Type) bool) types.Type {
-	if r, ok := t.(*types.View); ok {
-		return r.Elem
-	}
 	var steps []*PointerType
 	for {
 		p := fc.a.pointerType(t)
@@ -305,9 +296,6 @@ func (fc *funcChecker) checkTargetUse(fi *FuncInstance, span diag.Span) {
 
 // throughMark is through for something that a pointer type can't provide itself.
 func (fc *funcChecker) throughMark(e ast.Expr, t types.Type) types.Type {
-	if _, ok := t.(*types.View); ok {
-		return t
-	}
 	return fc.through(e, t, nil)
 }
 

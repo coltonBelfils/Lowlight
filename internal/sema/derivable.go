@@ -341,12 +341,6 @@ func (a *Analyzer) substSelfInType(t types.Type, repl types.Type, span diag.Span
 			return t
 		}
 		return &types.Ptr{Elem: el}
-	case *types.View:
-		el := a.substSelfInType(v.Elem, repl, span)
-		if el == v.Elem {
-			return t
-		}
-		return &types.View{Elem: el}
 	case *types.Tuple:
 		elems := make([]types.Type, len(v.Elems))
 		changed := false
@@ -391,7 +385,7 @@ func (a *Analyzer) substSelfInType(t types.Type, repl types.Type, span diag.Span
 		if !changed {
 			return t
 		}
-		return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, Loan: v.Loan, Closure: v.Closure, Extern: v.Extern}
+		return &types.Func{Params: params, Ret: ret, ScopedRet: v.ScopedRet, From: v.From, Loan: v.Loan, Closure: v.Closure, Extern: v.Extern}
 	case *types.Struct:
 		if len(v.TypeArgs) > 0 && a != nil && a.Prog != nil {
 			args := make([]types.Type, len(v.TypeArgs))
@@ -661,12 +655,12 @@ func (a *Analyzer) synthesizeDerivedWrapper(
 		default:
 			callArgs[1+i] = &ast.IdentExpr{Name: pname, Span: attrSpan}
 		}
-		params[i] = ast.Param{Name: pname, Type: pte, Span: attrSpan}
+		params[i] = ast.Param{Name: pname, Type: wrapParamModeWords(ip, pte), Span: attrSpan}
 	}
 
 	var retExpr ast.TypeExpr
 	if im.Ret != nil && !im.Ret.Equals(types.TypeVoid) {
-		retExpr = a.typeExprFromInterfaceType(im.Ret, selfTypeExpr, attrSpan)
+		retExpr = scopedResult(im.From, 1, params, a.typeExprFromInterfaceType(im.Ret, selfTypeExpr, attrSpan), attrSpan)
 	}
 
 	call := &ast.CallExpr{
@@ -691,6 +685,7 @@ func (a *Analyzer) synthesizeDerivedWrapper(
 		RecvTypeParams: recvTPs,
 		Name:           im.Name,
 		RecvMode:       recvMode,
+		RecvPin:        im.RecvPin,
 		Params:         params,
 		Ret:            retExpr,
 		Body:           call,
@@ -732,12 +727,6 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 		}
 		a.synthGenericStructs[te] = a.Prog.GenStructPtr
 		return te
-	case *types.View:
-		return &ast.NamedType{
-			Name:     "view",
-			TypeArgs: []ast.TypeExpr{a.typeExprFromInterfaceType(v.Elem, selfTE, span)},
-			Span:     span,
-		}
 	case *types.Tuple:
 		elems := make([]ast.TypeExpr, len(v.Elems))
 		for i, el := range v.Elems {
@@ -765,11 +754,11 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 			case types.ModeOwn:
 				pt = &ast.OwnType{Elem: pt, Span: span}
 			}
-			params[i] = ast.Param{Name: p.Name, Type: pt, Span: span}
+			params[i] = ast.Param{Name: p.Name, IsOptName: strings.HasSuffix(p.Name, "?"), Type: wrapParamModeWords(p, pt), Span: span}
 		}
 		var ret ast.TypeExpr
 		if v.Ret != nil && v.Ret != types.TypeVoid {
-			ret = a.typeExprFromInterfaceType(v.Ret, selfTE, span)
+			ret = scopedResult(v.From, 0, params, a.typeExprFromInterfaceType(v.Ret, selfTE, span), span)
 		}
 		return withPropSuffix(&ast.FuncType{Params: params, Ret: ret, Closure: v.Closure, Extern: v.Extern, Span: span}, v.Props, span)
 	case *types.Struct:
@@ -832,8 +821,6 @@ func typeContainsSelf(ty types.Type) bool {
 	case *types.StackArray:
 		return typeContainsSelf(v.Elem)
 	case *types.Ptr:
-		return typeContainsSelf(v.Elem)
-	case *types.View:
 		return typeContainsSelf(v.Elem)
 	case *types.Set:
 		return typeContainsSelf(v.Elem)

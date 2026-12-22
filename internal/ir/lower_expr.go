@@ -176,8 +176,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 						rawBaseType = bInf.Type
 						uBase := types.UnwrapDistinct(bInf.Type)
 						_, isPtr := uBase.(*types.Ptr)
-						_, isRef := uBase.(*types.View)
-						if !isPtr && !isRef {
+						if !isPtr {
 							if fl.involvesPackedStruct(mBase) {
 								if packedPlace, ok := fl.buildPackedDirectPlace(mBase); ok {
 									baseAddrExpr = packedPlace
@@ -198,8 +197,7 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 				if baseLoc != nil || baseAddrExpr != nil {
 					baseTy := types.UnwrapDistinct(rawBaseType)
 					_, isPtr := baseTy.(*types.Ptr)
-					_, isRef := baseTy.(*types.View)
-					if !isPtr && !isRef {
+					if !isPtr {
 						var basePlaceExpr Expr
 						isPtrPlace := false
 						if baseLoc != nil {
@@ -570,9 +568,6 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		}
 		// `map[k]` clones `?V`, whereas `vec[i]` / `arr[i]` reads in-place!
 		baseTy := fl.info(v.Base).Type
-		if rf, ok := baseTy.(*types.View); ok {
-			baseTy = rf.Elem
-		}
 		_, _, isMap := types.MapKV(baseTy)
 		return isMap
 	case *ast.UnaryExpr:
@@ -624,9 +619,6 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		mBase := fl.resolvedMemberBase(v)
 		baseTy := fl.info(mBase).Type
-		if _, ok := baseTy.(*types.View); ok {
-			return true
-		}
 		if _, ok := baseTy.(*types.Ptr); ok {
 			return true
 		}
@@ -636,11 +628,6 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			return false
 		}
 		baseTy := fl.info(v.Base).Type
-		isRef := false
-		if rf, ok := baseTy.(*types.View); ok {
-			baseTy = rf.Elem
-			isRef = true
-		}
 		switch bt := types.UnwrapDistinct(baseTy).(type) {
 		case *types.Vector, *types.StackArray, *types.Ptr:
 			return true
@@ -650,7 +637,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			}
 			return bt.Lang == "mut_view"
 		case *types.Tuple:
-			return isRef || fl.isAddressable(v.Base)
+			return fl.isAddressable(v.Base)
 		default:
 			// `map[k]` and `str[i]` return computed/cloned rvalues, NOT addressable places!
 			return false
@@ -663,12 +650,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		inf := fl.info(v)
 		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
 			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
-				mBase := fl.resolvedMemberBase(mem)
-				baseTy := fl.info(mBase).Type
-				if _, isRef := baseTy.(*types.View); isRef {
-					return true
-				}
-				return fl.isAddressable(mBase)
+				return fl.isAddressable(fl.resolvedMemberBase(mem))
 			}
 		}
 		return false
@@ -750,30 +732,6 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		mBase := fl.resolvedMemberBase(v)
 		mName := fl.resolvedMemberName(v)
 		baseTy := fl.info(mBase).Type
-		if rf, isRef := baseTy.(*types.View); isRef {
-			rfElem := rf.Elem
-			if d, isDist := rfElem.(*types.Distinct); isDist {
-				if dtTup, isTup := d.Base.(*types.Tuple); isTup {
-					rfElem = dtTup
-				}
-			}
-			if tup, isTup := rfElem.(*types.Tuple); isTup {
-				fIdx := inf.TupleFieldIdx
-				fName := fmt.Sprintf("_%d", fIdx)
-				ptr := fl.lowerExprRead(mBase)
-				return &ExprAddrOf{
-					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
-					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
-				}
-			}
-			st := types.UnwrapDistinct(rf.Elem).(*types.Struct)
-			sf, _ := st.FieldByName(mName)
-			ptr := fl.lowerExprRead(mBase)
-			return &ExprAddrOf{
-				Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: sf.CName, Typ: sf.Type, IsPtr: true},
-				Typ:   &types.Ptr{Elem: sf.Type},
-			}
-		}
 		if _, isVec := baseTy.(*types.Vector); isVec {
 			basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 			return &ExprAddrOf{
@@ -852,17 +810,6 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 
 	case *ast.IndexExpr:
 		baseTy := fl.info(v.Base).Type
-		if rf, isRef := baseTy.(*types.View); isRef {
-			if tup, isTup := types.UnwrapDistinct(rf.Elem).(*types.Tuple); isTup {
-				fIdx := inf.TupleFieldIdx
-				fName := fmt.Sprintf("_%d", fIdx)
-				ptr := fl.lowerExprRead(v.Base)
-				return &ExprAddrOf{
-					Place: &ExprField{Base: EnsureExpr(ptr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: tup.Elems[fIdx], IsPtr: true},
-					Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
-				}
-			}
-		}
 		if tup, isTup := types.UnwrapDistinct(baseTy).(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
 			basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
@@ -874,13 +821,6 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		}
 		idxExpr := fl.lowerExprRead(v.Index)
 		file, line := formatSpanLoc(v)
-		if rf, isRef := baseTy.(*types.View); isRef {
-			ptr := fl.lowerExprRead(v.Base)
-			if mutable {
-				ptr = fl.ensureVecCoWPtr(rf.Elem, ptr)
-			}
-			return fl.indexElementPtr(rf.Elem, ptr, idxExpr, file, line)
-		}
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			ptr := fl.lowerExprRead(v.Base)
 			return &ExprBinary{Op: token.Plus, Left: EnsureExpr(ptr, baseTy), Right: EnsureExpr(idxExpr, types.TypeInt), Typ: baseTy}
@@ -895,19 +835,8 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
 			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				mBase := fl.resolvedMemberBase(mem)
-				rawBaseTy := fl.info(mBase).Type
-				baseTy := rawBaseTy
-				isRef := false
-				if rf, ok := rawBaseTy.(*types.View); ok {
-					baseTy = rf.Elem
-					isRef = true
-				}
-				var basePtr Expr
-				if isRef {
-					basePtr = fl.lowerExprRead(mBase)
-				} else {
-					basePtr = fl.lowerLValueAddrMode(mBase, mutable)
-				}
+				baseTy := fl.info(mBase).Type
+				basePtr := fl.lowerLValueAddrMode(mBase, mutable)
 				switch {
 				case inf.BuiltinName == "struct.field":
 					st := types.UnwrapDistinct(baseTy).(*types.Struct)
@@ -1579,15 +1508,9 @@ func (fl *funcLowerer) lowerEnumVariantCondBind(ie *ast.IfExpr, en *types.Enum, 
 		fl.bindLocal(unwrapSym, uLoc)
 		return uLoc
 	}
-	_, isArenaRef := fl.info(recvExpr).Type.(*types.View)
-	if ie.MutUnwrap || isArenaRef || (fl.isAddressable(recvExpr) && !fl.involvesPackedStruct(recvExpr)) {
+	if ie.MutUnwrap || (fl.isAddressable(recvExpr) && !fl.involvesPackedStruct(recvExpr)) {
 		ptrTmp := fl.allocSlot("_ll_ifvarp", &types.Ptr{Elem: en})
-		var addrExpr Expr
-		if isArenaRef {
-			addrExpr = fl.lowerExprRead(recvExpr)
-		} else {
-			addrExpr = fl.lowerLValueAddrMode(recvExpr, ie.MutUnwrap)
-		}
+		addrExpr := fl.lowerLValueAddrMode(recvExpr, ie.MutUnwrap)
 		fl.assignLocal(ptrTmp, EnsureExpr(addrExpr, &types.Ptr{Elem: en}))
 		deref := &ExprDeref{Ptr: NewLocalExpr(ptrTmp), Typ: en}
 		condExpr = enumVariantTagEqExpr(deref, en, vr)
