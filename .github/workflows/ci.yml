@@ -29,10 +29,11 @@ jobs:
         with:
           go-version: stable
 
-      # Lowlight compiles through clang, and std/http loads OpenSSL at run time.
-      - name: Install clang and OpenSSL (Linux)
+      # Lowlight compiles through clang, std/http loads OpenSSL at run time, and the debugger tests
+      # drive lldb.
+      - name: Install clang, lldb and OpenSSL (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y clang lldb libssl-dev
       - name: Install OpenSSL (macOS)
         if: runner.os == 'macOS'
         run: brew list openssl@3 || brew install openssl@3
