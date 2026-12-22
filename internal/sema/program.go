@@ -2482,6 +2482,10 @@ func (prog *CheckedProgram) SamePackage(modA, modB *Module) bool {
 		if modA.Pkg == modB.Pkg {
 			return true
 		}
+		// std/raw is compiled as one unit with std/core, and each uses the other's internals.
+		if isCoreUnit(modA.Pkg.ID) && isCoreUnit(modB.Pkg.ID) {
+			return true
+		}
 		if modA.Pkg.IsStandalone || modB.Pkg.IsStandalone {
 			return modA.Path == modB.Path
 		}

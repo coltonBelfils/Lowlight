@@ -12,9 +12,15 @@ const string_at = fn(s: Ptr[u8]) string: string_from(s, strlen(s))
 const string_from = fn(data: Ptr[u8], count: int) string: {
 	if(count <= 0 or unsafe data.is_null()): func <- ""
 	let out = ""
-	out.push_bytes(data, count)
+	out._push_bytes(data, count)
 	out
 }
+
+// Adds the `count` bytes at `data` to the end of `to`. They may be bytes of `to` itself.
+//
+// # Panics
+// If the new length would not fit in an `int`.
+const push_bytes = fn(to: &string, data: Ptr[u8], count: int): to._push_bytes(data, count)
 
 // Returns the number of bytes before the zero that ends the C string at `s`, or 0 for a null pointer.
 const strlen = fn(s: Ptr[u8]) int: unsafe {

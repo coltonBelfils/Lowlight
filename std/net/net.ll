@@ -180,9 +180,11 @@ bind raw_close = fn(fd: int): {
 	}
 }
 
-// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
-// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.send`] / [`TcpStream.send_bytes`] in application code.
-bind raw_send_all = fn(fd: int, buf: raw.Ptr[u8], length: int) int: {
+// Low-level POSIX socket primitive: sends all of `data` over socket `fd`, returning `0` on success or `-1` on failure.
+// Used internally by `std/http`; prefer [`TcpStream.send`] / [`TcpStream.send_bytes`] in application code.
+bind raw_send_all = fn(fd: int, data: [u8]) int: _send_all(fd, data.data, data.len())
+
+bind _send_all = fn(fd: int, buf: raw.Ptr[u8], length: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
 	if(unsafe buf.is_null()): func <- -1
@@ -220,7 +222,7 @@ bind raw_send_all = fn(fd: int, buf: raw.Ptr[u8], length: int) int: {
 	} else: -1
 }
 
-// Darwin body of raw_send_all_timeout: sends until `deadline_ms` (milliseconds on the
+// Darwin body of _send_all_timeout: sends until `deadline_ms` (milliseconds on the
 // time.now_nanos clock). Expects `fd` to be non-blocking.
 bind _darwin_send_all_deadline = fn(fd: int, buf: raw.Ptr[u8], length: int, deadline_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
@@ -256,14 +258,16 @@ bind _darwin_send_all_deadline = fn(fd: int, buf: raw.Ptr[u8], length: int, dead
 	}
 }
 
-// Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd` within
-// `timeout_ms` milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on
-// timeout, or `-1` on failure.
-bind raw_send_all_timeout = fn(fd: int, buf: raw.Ptr[u8], length: int, timeout_ms: int) int: {
+// Low-level POSIX socket primitive: sends all of `data` over socket `fd` within `timeout_ms`
+// milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on timeout, or
+// `-1` on failure.
+bind raw_send_all_timeout = fn(fd: int, data: [u8], timeout_ms: int) int: _send_all_timeout(fd, data.data, data.len(), timeout_ms)
+
+bind _send_all_timeout = fn(fd: int, buf: raw.Ptr[u8], length: int, timeout_ms: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
 	if(unsafe buf.is_null()): func <- -1
-	if(timeout_ms < 0): func <- raw_send_all(fd, buf, length)
+	if(timeout_ms < 0): func <- _send_all(fd, buf, length)
 	// Saturate: a huge timeout_ms must not wrap the deadline negative.
 	let start_ms = time.now_nanos() / 1000000
 	let deadline_ms = if(timeout_ms > 9223372036854775807 - start_ms): 9223372036854775807 else: start_ms + timeout_ms
@@ -322,10 +326,18 @@ bind raw_send_all_timeout = fn(fd: int, buf: raw.Ptr[u8], length: int, timeout_m
 	} else: -1
 }
 
-// Low-level POSIX socket primitive: receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
-// waits indefinitely). Returns `> 0` bytes read, `0` on EOF, `-2` on timeout, or `-1` on error.
-// Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.recv`] in application code.
-bind raw_recv = fn(fd: int, buf: raw.Ptr[u8], max_len: int, timeout_ms: int) int: {
+// Low-level POSIX socket primitive: receives up to `max_len` bytes from `fd`, adding them to the end of `buf`, with optional
+// millisecond timeout (`timeout_ms < 0` waits indefinitely). Returns `> 0` bytes read, `0` on EOF, `-2` on timeout, or `-1` on
+// error. Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.recv`] in application code.
+bind raw_recv = fn(fd: int, buf: &[u8], max_len: int, timeout_ms: int) int: {
+	if(max_len <= 0): func <- -1
+	buf.reserve(buf.len() + max_len)
+	let n = _recv(fd, unsafe buf.data.add(buf.len()), max_len, timeout_ms)
+	if(n > 0): buf.len += n
+	n
+}
+
+bind _recv = fn(fd: int, buf: raw.Ptr[u8], max_len: int, timeout_ms: int) int: {
 	if(fd < 0 or max_len <= 0 or unsafe buf.is_null()): func <- -1
 	if(timeout_ms >= 0): {
 		let pr = _net_poll_read(fd, timeout_ms)
@@ -795,7 +807,7 @@ bind TcpStream.is_open = fn(self) bool: self._fd >= 0
 // with the OS's description.
 bind TcpStream.send = fn(&self, data: string) Result[int]: {
 	if(self._fd < 0): func <- !.err(Error.new("send on closed TcpStream"))
-	let res = unsafe raw_send_all(self._fd, raw.c_str(data), data.len())
+	let res = _send_all(self._fd, unsafe raw.c_str(data), data.len())
 	if(res == 0): !.value(data.len()) else: !.err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
@@ -822,20 +834,18 @@ const _recv_limit = fn(max_len: int) int:
 bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string]: {
 	if(self._fd < 0): func <- !.err(Error.new("recv on closed TcpStream"))
 	let limit = _recv_limit(max_len)
-	unsafe {
-		let buf = raw.alloc[u8](limit)
-		let n = raw_recv(self._fd, buf, limit, timeout_ms)
-		if(n <= 0): {
-			let code = os.last_errno()
-			raw.free(buf)
-			if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
-			if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
-			func <- !.err(os.error_from_errno(code, "failed to receive"))
-		}
-		let out = raw.string_from(buf, n)
-		raw.free(buf)
-		!.value(own out)
-	}
+	let buf = raw.Buffer[u8].new(limit)
+	let n = _recv(self._fd, buf.ptr(), limit, timeout_ms)
+	if(n <= 0): func <- _recv_failure(n, timeout_ms)
+	!.value(raw.string_from(buf.ptr(), n))
+}
+
+// The failure for a `_recv` that returned `n`, which is 0 or less.
+bind _recv_failure[T] = fn(n: int, timeout_ms: int) RecvResult[T]: {
+	let code = os.last_errno()
+	if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
+	if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
+	!.err(os.error_from_errno(code, "failed to receive"))
 }
 
 // Writes all of `data` to the socket and returns the number of bytes sent.
@@ -845,7 +855,7 @@ bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string
 bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
 	if(self._fd < 0): func <- !.err(Error.new("send on closed TcpStream"))
 	if(data.len() == 0): func <- !.value(0)
-	let res = unsafe raw_send_all(self._fd, data.data, data.len())
+	let res = raw_send_all(self._fd, data)
 	if(res == 0): !.value(data.len()) else: !.err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
@@ -859,22 +869,11 @@ bind TcpStream.send_bytes = fn(&self, data: [u8]) Result[int]: {
 bind TcpStream.recv_bytes = fn(&self, max_len: int, timeout_ms: int) RecvResult[[u8]]: {
 	if(self._fd < 0): func <- !.err(Error.new("recv on closed TcpStream"))
 	let limit = _recv_limit(max_len)
-	unsafe {
-		let out = List[u8].with_capacity(limit)
-		let n = raw_recv(self._fd, out.data, limit, timeout_ms)
-		if(n <= 0): {
-			let code = os.last_errno()
-			if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
-			if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
-			func <- !.err(os.error_from_errno(code, "failed to receive"))
-		}
-		out.len = n
-		if(limit > 65536 and n * 4 < limit): {
-			let shrunk = out.copy()
-			func <- !.value(own shrunk)
-		}
-		!.value(own out)
-	}
+	let out: [u8] = []
+	let n = raw_recv(self._fd, &out, limit, timeout_ms)
+	if(n <= 0): func <- _recv_failure(n, timeout_ms)
+	if(limit > 65536 and n * 4 < limit): func <- !.value(out.copy())
+	!.value(own out)
 }
 
 // Which directions [`TcpStream.shutdown`] closes.
@@ -1309,7 +1308,7 @@ bind test_net_socketpair_bidirectional = fn(): {
 bind test_net_send_huge_timeout = fn(): {
 	let pair = socketpair(): default panic
 	let msg = "deadline"
-	let rc = unsafe raw_send_all_timeout(pair.first.raw_fd(), raw.c_str(msg), msg.len(), 9223372036854775807)
+	let rc = raw_send_all_timeout(pair.first.raw_fd(), msg.bytes(), 9223372036854775807)
 	assert(rc == 0, "sent instead of reporting a timeout")
 	let got = pair.second.recv(1024, 1000): default panic
 	assert(got == "deadline", "the peer received the bytes")

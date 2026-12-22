@@ -15,7 +15,7 @@ func TestStdCapacityOverflowPanics(t *testing.T) {
 		{"map_with_capacity", "let m = Map[int, int].with_capacity(3458764513820540928)\n\tprintln(m.len())", "capacity 3458764513820540928 is too large"},
 		{"set_with_capacity", "let s = Set[int].with_capacity(3458764513820540928)\n\tprintln(s.len())", "capacity 3458764513820540928 is too large"},
 		{"string_reserve", "let s = \"ab\".copy()\n\ts.reserve(9223372036854775807)", "string capacity overflow"},
-		{"string_push_bytes", "let s = \"ab\".copy()\n\tlet t = \"cd\".copy()\n\tunsafe s.push_bytes(raw.c_str(t), 9223372036854775807)", "string length overflow"},
+		{"raw_push_bytes", "let s = \"ab\".copy()\n\tlet t = \"cd\".copy()\n\traw.push_bytes(&s, unsafe raw.c_str(t), 9223372036854775807)", "string length overflow"},
 	}
 	for _, tc := range cases {
 		src := "import \"std/raw\"\nbind main = fn(): {\n\t" + tc.body + "\n}\n"

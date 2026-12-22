@@ -2416,7 +2416,7 @@ bind main = fn(): {
 - Every call is unsafe.
 - The declaration is the only signature that matters: it may differ from a C header's prototype of the same function (`extern write: fn(fd: i32, buf: raw.Ptr[u8], n: int) int` against `<unistd.h>`'s `const void*` and `size_t`), as long as the two agree at the machine level.
 - A `@test_only` extern is declared only in test builds.
-- `std/raw` has functions for C strings: `raw.c_str(s)` gives the address of the bytes of a string, which end with a zero byte, for as long as the string is there and isn't changed (unsafe); `raw.string_at(p)` copies a C string into a `string`, and `raw.string_from(p, n)` the `n` bytes at `p`; `raw.strlen(p)` and `raw.compare_bytes(a, b, n)` do what C's `strlen` and `memcmp` do.
+- `std/raw` has functions for C strings: `raw.c_str(s)` gives the address of the bytes of a string, which end with a zero byte, for as long as the string is there and isn't changed (unsafe); `raw.string_at(p)` copies a C string into a `string`, and `raw.string_from(p, n)` the `n` bytes at `p`; `raw.push_bytes(&s, p, n)` adds them to the end of `s`; `raw.strlen(p)` and `raw.compare_bytes(a, b, n)` do what C's `strlen` and `memcmp` do.
 - Foreign functions are outside Lowlight's guarantees. They must not unwind through Lowlight frames, and pointers they keep must not outlive the memory they point to.
 
 ### 10.5 C function pointers

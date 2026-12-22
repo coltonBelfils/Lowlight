@@ -515,7 +515,7 @@ bind _core_read_file = fn(path: string) ?string: {
 					failed = true
 					for <-
 				}
-				out.push_bytes(buf, n)
+				out._push_bytes(buf, n)
 			}
 			let close_rc = syscall(sys_close, fd, 0, 0, 0, 0, 0)
 			free(buf)
@@ -538,7 +538,7 @@ bind _core_read_file = fn(path: string) ?string: {
 			for(true): {
 				let n = _core_fread(buf, 1, chunk_size, fp)
 				if(n <= 0): for <-
-				out.push_bytes(buf, n)
+				out._push_bytes(buf, n)
 			}
 			let had_err = _core_ferror(fp) != i32(0)
 			let close_rc = _core_fclose(fp)
@@ -1042,11 +1042,7 @@ const string.push_byte = fn(&self, b: u8): unsafe {
 	(*r).len = len + 1
 }
 
-// Appends `count` raw bytes read from `bytes`.
-//
-// # Panics
-// If the new length would not fit in an `int`.
-const string.push_bytes = fn(&self, bytes: Ptr[u8], count: int): unsafe {
+const string._push_bytes = fn(&self, bytes: Ptr[u8], count: int): unsafe {
 	if(count <= 0): func <-
 	let r = addr_of(self).cast[_StringRaw]()
 	let len = (*r).len

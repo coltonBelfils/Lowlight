@@ -676,7 +676,7 @@ bind File.read_to_string = fn(&self) Result[string]: {
 		for(true): {
 			let n = self._read_raw(buf, chunk_size)
 			if(n <= 0): for <-
-			out.push_bytes(buf, n)
+			raw.push_bytes(&out, buf, n)
 		}
 		raw.free(buf)
 		if(self._has_err):

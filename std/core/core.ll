@@ -70,7 +70,7 @@ bind test_core_string_buffer = fn(): {
 	assert(c == "aé€𝄞" and c.len() == 10, "push_char encodes one to four bytes")
 	c.push_byte(u8(33))
 	let first = "a"
-	unsafe c.push_bytes(c_str(first), 1)
+	unsafe c._push_bytes(c_str(first), 1)
 	assert(c == "aé€𝄞!a", "push_byte and push_bytes")
 
 	let cap = c.cap()

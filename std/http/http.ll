@@ -1118,12 +1118,15 @@ bind _MessageReader.over_tls = fn(session: raw.Ptr[u8]) _MessageReader:
 bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 	if(self.eof): func <- !.value(0)
 	let chunk_size = 8192
-	let n = unsafe {
-		let chunk = raw.alloc[u8](chunk_size)
-		let got = if(self.tls.is_null()): net.raw_recv(self.fd, chunk, chunk_size, timeout_ms)
-		else: sys_tls_recv(self.tls, chunk, chunk_size, timeout_ms)
-		if(got > 0): self.buf.push_bytes(chunk, got)
-		raw.free(chunk)
+	let n = if(unsafe self.tls.is_null()): {
+		let chunk: [u8] = []
+		let got = net.raw_recv(self.fd, &chunk, chunk_size, timeout_ms)
+		raw.push_bytes(&self.buf, chunk.data, got)
+		got
+	} else: {
+		let chunk = raw.Buffer[u8].new(chunk_size)
+		let got = unsafe sys_tls_recv(self.tls, chunk.ptr(), chunk_size, timeout_ms)
+		raw.push_bytes(&self.buf, chunk.ptr(), got)
 		got
 	}
 	if(n == -2): func <- !.err(Error.coded("timeout", "timeout waiting for HTTP data"))
@@ -1949,6 +1952,13 @@ bind Server.listen = fn(&self) ListenResult: {
 // Formats the remote address of a connected socket, or returns an empty string when unknown.
 bind _peer_addr = fn(fd: int) string: net.peer_addr_of(fd) ?? ""
 
+// Sends `text` over socket `fd`. Returns whether all of it went out in time.
+bind _send = fn(fd: int, text: string, timeout_ms: int) bool: {
+	// A string is laid out like a list of its bytes, so this sends them without a copy.
+	let bytes = unsafe raw.addr_of(text).cast[[u8]]()
+	net.raw_send_all_timeout(fd, unsafe *bytes, timeout_ms) == 0
+}
+
 // Serves the HTTP requests on connection `conn_fd`, then closes it.
 //
 // Requests the client has already pipelined on the connection are answered in order; the
@@ -1966,14 +1976,14 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 			default err(own e): {
 				if(e.has_code("malformed")): {
 					let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-					let _ = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(bad), bad.len(), self.write_timeout_ms)
+					let _ = _send(conn_fd, bad, self.write_timeout_ms)
 				}
 				while <-
 			}
 		let req = Request.parse(raw_req):
 			default err(own e): {
 				let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-				let _ = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(bad), bad.len(), self.write_timeout_ms)
+				let _ = _send(conn_fd, bad, self.write_timeout_ms)
 				while <-
 			}
 		req.remote_addr = remote.copy()
@@ -1986,9 +1996,9 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 		let close = client_closes or reader.buf.trim().is_empty()
 		if(close): resp.set_header("Connection", "close")
 		let wire = resp.format()
-		let sent = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(wire), wire.len(), self.write_timeout_ms)
+		let sent = _send(conn_fd, wire, self.write_timeout_ms)
 		served = true
-		if(close or sent != 0): while <-
+		if(close or not sent): while <-
 	}
 	net.raw_close(conn_fd)
 	served

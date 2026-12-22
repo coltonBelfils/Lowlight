@@ -1109,7 +1109,7 @@ bind main = fn(): {
 		}
 	}
 
-	// Also verify std/net raw_send_all itself prevents SIGPIPE on an unconfigured raw socketpair fd
+	// Also verify that what std/net raw_send_all calls prevents SIGPIPE on an unconfigured raw socketpair fd
 	// (e.g. from external C / extern calls) on both C11 and LLVM backends.
 	root := projectRoot(t)
 	opts := driver.Options{
@@ -1129,10 +1129,10 @@ bind main = fn(): {
 
 	t.Run("RawFD_C11", func(t *testing.T) {
 		tmp := t.TempDir()
-		rawSendRe := regexp.MustCompile(`\b(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
+		rawSendRe := regexp.MustCompile(`\b(ll_fn_[A-Za-z0-9_]*__send_all)\(`)
 		m := rawSendRe.FindStringSubmatch(cSrc)
 		if len(m) < 2 {
-			t.Fatal("failed to locate C11 raw_send_all function")
+			t.Fatal("failed to locate C11 _send_all function")
 		}
 		rawSendSym := m[1]
 		patchedC := strings.Replace(cSrc, "int main(int argc, char** argv)", "int ll_unused_main(int argc, char** argv)", 1)
@@ -1166,10 +1166,10 @@ int main(void) {
 
 	t.Run("RawFD_LLVM", func(t *testing.T) {
 		tmp := t.TempDir()
-		rawSendRe := regexp.MustCompile(`define (?:internal )?i64 @(ll_fn_[A-Za-z0-9_]*raw_send_all)\(`)
+		rawSendRe := regexp.MustCompile(`define (?:internal )?i64 @(ll_fn_[A-Za-z0-9_]*__send_all)\(`)
 		m := rawSendRe.FindStringSubmatch(llvmSrc)
 		if len(m) < 2 {
-			t.Fatal("failed to locate LLVM raw_send_all definition")
+			t.Fatal("failed to locate LLVM _send_all definition")
 		}
 		rawSendSym := m[1]
 		patchedLL := strings.Replace(llvmSrc, "define i32 @main(i32 %argc, ptr %argv)", "define i32 @ll_unused_main(i32 %argc, ptr %argv)", 1)
@@ -1177,7 +1177,7 @@ int main(void) {
 			t.Fatal("failed to locate LLVM main entrypoint")
 		}
 		patchedLL += fmt.Sprintf(`
-define i64 @test_raw_send_all(i64 %%fd, ptr %%data, i64 %%len) {
+define i64 @test_send_all(i64 %%fd, ptr %%data, i64 %%len) {
 entry:
     %%rc = call i64 @%s(i64 %%fd, ptr %%data, i64 %%len)
     ret i64 %%rc
@@ -1188,13 +1188,13 @@ entry:
 #include <sys/socket.h>
 #include <unistd.h>
 
-extern int64_t test_raw_send_all(int64_t fd, const uint8_t* data, int64_t len);
+extern int64_t test_send_all(int64_t fd, const uint8_t* data, int64_t len);
 
 int main(void) {
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return 1;
     close(fds[1]);
-    int64_t rc = test_raw_send_all((int64_t)fds[0], (const uint8_t*)"raw_sigpipe", 11);
+    int64_t rc = test_send_all((int64_t)fds[0], (const uint8_t*)"raw_sigpipe", 11);
     close(fds[0]);
     return (rc == -1LL) ? 0 : 2;
 }

@@ -34,9 +34,6 @@ bind MutView[T].len = fn(self) int: self._len
 // Reports whether the view has no elements.
 bind MutView[T].is_empty = fn(self) bool: self._len == 0
 
-// Returns a pointer to the first element, for `unsafe` code.
-bind MutView[T].as_ptr = fn(self) Ptr[T]: self._data
-
 // Returns a copy of the element at `idx`, or `none` if out of bounds.
 bind MutView[T].get = fn(self, idx: int) ?T: {
 	if(idx < 0 or idx >= self._len): func <- none

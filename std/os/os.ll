@@ -293,7 +293,7 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 			for(true): {
 				set_last_errno(0)
 				let n = _os_fread(buf, 1, chunk_size, stream)
-				if(n > 0): out_str.push_bytes(buf, n)
+				if(n > 0): raw.push_bytes(&out_str, buf, n)
 				if(n < chunk_size): {
 					if(_os_ferror(stream) != i32(0)): {
 						let code = last_errno()

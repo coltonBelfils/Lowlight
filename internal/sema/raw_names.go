@@ -37,6 +37,9 @@ func (a *Analyzer) rawDir() string {
 	return filepath.Join(filepath.Clean(a.StdDir), "raw")
 }
 
+// isCoreUnit reports whether the package is one of the two that are compiled as one unit.
+func isCoreUnit(id string) bool { return id == "std/core" || id == "std/raw" }
+
 // loadRaw loads std/raw, whether or not anything imports it, and shows its names to std/core.
 func (a *Analyzer) loadRaw(isEntry bool) {
 	a.rawPkg = a.loadPackageDir(a.rawDir(), "std/raw", "raw", true, false, isEntry, false, diag.Span{})

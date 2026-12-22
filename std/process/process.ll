@@ -629,7 +629,7 @@ bind Child.wait_with_output = fn(&self) Result[Output]: {
 					if(ready.revents == i16(0)): next <-
 					let n = _proc_read(ready.fd, buf, size)
 					if(n > 0):
-						if(i == 0): out.push_bytes(buf, n) else: errs.push_bytes(buf, n)
+						if(i == 0): raw.push_bytes(&out, buf, n) else: raw.push_bytes(&errs, buf, n)
 					else: {
 						let code = if(n < 0): os.last_errno() else: 0
 						if(code == 4): next <-

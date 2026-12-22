@@ -439,8 +439,8 @@ bind main = fn(): {
 	runInlineStrict(t, "drop_signature_check", src, false)
 }
 
-// 13. Item 9: string.push_bytes(raw.Ptr[u8], int)
-func TestStringPushBytes(t *testing.T) {
+// 13. Item 9: raw.push_bytes(&string, raw.Ptr[u8], int)
+func TestRawPushBytes(t *testing.T) {
 	t.Parallel()
 	src := `
 import "std/raw"
@@ -456,14 +456,14 @@ bind main = fn(): {
         *p.add(4) = u8(114) // 'r'
         *p.add(5) = u8(108) // 'l'
         *p.add(6) = u8(100) // 'd'
-        s.push_bytes(p, 7)
+        raw.push_bytes(&s, p, 7)
         raw.free(p)
     }
     assert(s == "Hello, World")
     assert(s.len() == 12)
 }
 `
-	runInlineStrict(t, "string_push_bytes", src, false)
+	runInlineStrict(t, "raw_push_bytes", src, false)
 }
 
 // 12. Top-level complex constants (e.g., vector literals) requiring temporary local slots
