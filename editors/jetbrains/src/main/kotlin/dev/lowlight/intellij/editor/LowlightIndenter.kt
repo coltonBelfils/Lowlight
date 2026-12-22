@@ -43,7 +43,7 @@ class LowlightIndenter(private val lines: List<String>, private val unit: String
                 val top = stack.lastOrNull()
                 if (top == '"' || top == '`') {
                     when {
-                        ch == '\\' -> j++
+                        ch == '\\' && (top == '"' || j + 1 < line.length && (line[j + 1] == '`' || line[j + 1] == '$')) -> j++
                         ch == top -> { stack.removeAt(stack.size - 1); sb.append(ch) }
                         ch == '$' && j + 1 < line.length && line[j + 1] == '{' -> { stack.add('I'); j++ }
                     }

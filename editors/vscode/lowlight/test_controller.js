@@ -862,6 +862,40 @@ function createLowlightTestController(context, deps) {
   );
 
   controller.createRunProfile(
+    'Debug',
+    vscode.TestRunProfileKind.Debug,
+    async (request, token) => {
+      const { startDebugging, sessionEnded } = require('./debug');
+      // One debugging session runs the chosen tests of one file.
+      const items = [];
+      (request.include || []).forEach((item) => items.push(item));
+      if (items.length === 0) {
+        controller.items.forEach((item) => items.push(item));
+      }
+      const files = new Set(items.map((item) => (itemMetaById.get(item) || {}).file));
+      if (files.size !== 1 || files.has(undefined)) {
+        vscode.window.showInformationMessage('Choose tests of one file to debug.');
+        return;
+      }
+      const [file] = files;
+      const wholeFile = items.some((item) => itemMetaById.get(item).kind === 'file');
+      const names = wholeFile ? [] : items.map((item) => itemMetaById.get(item).name);
+      const run = controller.createTestRun(request, 'Debug', false);
+      items.forEach((item) => run.started(item));
+      const session = await startDebugging(file, names);
+      if (session) {
+        const cancelled = token.onCancellationRequested(() => vscode.debug.stopDebugging(session));
+        await sessionEnded(session);
+        cancelled.dispose();
+      }
+      // The debugger shows what happened; the run records no result.
+      items.forEach((item) => run.skipped(item));
+      run.end();
+    },
+    false
+  );
+
+  controller.createRunProfile(
     'Run (Release)',
     vscode.TestRunProfileKind.Run,
     createProfileHandler(true),

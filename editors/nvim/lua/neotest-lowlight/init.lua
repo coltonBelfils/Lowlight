@@ -83,8 +83,27 @@ function M.build_spec(args)
   end
   table.insert(command, position.path)
 
+  local strategy
+  if args.strategy == 'dap' then
+    -- neotest's dap strategy starts this configuration with nvim-dap.
+    strategy = {
+      type = 'lowlight',
+      request = 'launch',
+      name = 'Debug ' .. position.name,
+      program = position.path,
+      cwd = root_dir,
+      test = true,
+    }
+    for i, arg in ipairs(command) do
+      if arg == '-run' then
+        strategy.run = command[i + 1]
+      end
+    end
+  end
+
   return {
     command = command,
+    strategy = strategy,
     cwd = root_dir,
     env = env,
     context = {

@@ -42,6 +42,7 @@ syn keyword lowlightType             int i8 i16 i32 i64 u8 u16 u32 u64
 syn keyword lowlightType             float f32 f64 bool char string
 syn keyword lowlightType             Arena ptr ref void never Self
 " Prelude interfaces (operators, loops, interpolation, and `@derive` arguments)
+syn keyword lowlightInterface        Plain Sendable Shareable
 syn keyword lowlightInterface        Printable Copyable Drop Equatable Comparable Hashable Addable AddAssignable
 syn keyword lowlightInterface        Iterator Iterable Collectable Indexable KeyIndexable Containable
 
@@ -54,7 +55,8 @@ syn keyword lowlightBuiltin          print println eprint eprintln assert panic 
 syn keyword lowlightBuiltin          sqrt abs min max read_file write_file args
 syn keyword lowlightBuiltin          caller_location caller_file caller_line caller_col variant_index make_variant
 syn keyword lowlightIntrinsic        alloc_raw realloc_raw free_raw null_ptr is_null
-syn keyword lowlightIntrinsic        addr_of ptr_add ptr_read ptr_write ptr_cast ptr_addr copy_bytes zero_bytes alloc_uninit fill_bytes syscall ref_from_ptr
+syn keyword lowlightIntrinsic        addr_of ptr_add ptr_read ptr_write ptr_cast ptr_addr copy_bytes zero_bytes alloc_uninit fill_bytes syscall ref_from_ptr view_from_ptr
+syn keyword lowlightIntrinsic        atomic_load atomic_store atomic_swap atomic_add atomic_sub atomic_and atomic_or atomic_xor atomic_min atomic_max atomic_compare_exchange atomic_fence
 syn match   lowlightIntrinsic        "\<comp\.\(TARGET\|embed_str\|embed_bytes\|type_name\|kind_of\|fields_of\|variants_of\|elems_of\|underlying_of\|attrs_of\|implements\|compile_error\|log\)\>"
 syn match   lowlightIntrinsic        "\<type\.\(size_of\|align_of\|is_plain\)\>"
 syn keyword lowlightNamespace        comp type
@@ -80,8 +82,9 @@ syn match   lowlightCharacter        "'\\\(x[0-9a-fA-F]\{2}\|u{[0-9a-fA-F]\+}\|[
 
 " String Literals & Interpolation
 syn region  lowlightString           start=+"+ skip=+\\"+ end=+"+ contains=lowlightEscape,lowlightInterpolation
-syn region  lowlightBacktickString   start=+`+ skip=+\\`+ end=+`+ contains=lowlightEscape,lowlightInterpolation
-syn match   lowlightEscape           contained "\\\(x[0-9a-fA-F]\{2}\|u{[0-9a-fA-F]\+}\|[nrt0\\'"\`$]\)"
+syn region  lowlightBacktickString   start=+`+ skip=+\\`+ end=+`+ contains=lowlightBacktickEscape,lowlightInterpolation
+syn match   lowlightEscape           contained "\\\(x[0-9a-fA-F]\{2}\|u{[0-9a-fA-F]\+}\|[nrt0\\'"$]\)"
+syn match   lowlightBacktickEscape   contained "\\[`$]"
 syn match   lowlightInterpolation    contained "\$[a-zA-Z_][a-zA-Z0-9_]*"
 syn region  lowlightInterpolation    contained matchgroup=lowlightInterpDelim start="\${" end="}" contains=TOP
 
@@ -110,6 +113,7 @@ hi def link lowlightCharacter        Character
 hi def link lowlightString           String
 hi def link lowlightBacktickString   String
 hi def link lowlightEscape           SpecialChar
+hi def link lowlightBacktickEscape   SpecialChar
 hi def link lowlightInterpolation    Special
 hi def link lowlightInterpDelim      Delimiter
 

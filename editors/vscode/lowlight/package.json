@@ -12,7 +12,9 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:lowlight"
+    "onLanguage:lowlight",
+    "onDebugResolve:lowlight",
+    "onDebugDynamicConfigurations:lowlight"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -95,6 +97,16 @@
       {
         "command": "lowlight.showOutput",
         "title": "Lowlight: Show Language Server Output"
+      },
+      {
+        "command": "lowlight.debugFile",
+        "title": "Lowlight: Debug Current File",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "lowlight.debugTest",
+        "title": "Lowlight: Debug Test",
+        "icon": "$(debug-alt)"
       }
     ],
     "menus": {
@@ -102,6 +114,11 @@
         {
           "when": "resourceLangId == lowlight",
           "command": "lowlight.runFile",
+          "group": "navigation"
+        },
+        {
+          "when": "resourceLangId == lowlight",
+          "command": "lowlight.debugFile",
           "group": "navigation"
         }
       ]
@@ -165,6 +182,150 @@
           "description": "Run tests via the integrated terminal instead of VS Code's native Testing UI."
         }
       }
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "lowlight"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "lowlight",
+        "label": "Lowlight",
+        "languages": [
+          "lowlight"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .ll file or package directory to build and debug.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Arguments for the program.",
+                "default": []
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Extra environment variables.",
+                "default": {}
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Directory to run in and to resolve `program` from.",
+                "default": "${workspaceFolder}"
+              },
+              "release": {
+                "type": "boolean",
+                "description": "Build with --release (optimized; variables may be unavailable).",
+                "default": false
+              },
+              "target": {
+                "type": "string",
+                "description": "Target triple; must match this machine."
+              },
+              "test": {
+                "type": "boolean",
+                "description": "Debug the tests of `program` instead of its main.",
+                "default": false
+              },
+              "run": {
+                "type": "string",
+                "description": "With `test`: regular expression choosing the tests to run (as `lowlight test -run`)."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Stop before the program starts.",
+                "default": false
+              },
+              "runInTerminal": {
+                "type": "boolean",
+                "description": "Run the program in the integrated terminal, for programs that read input.",
+                "default": false
+              },
+              "showRegisters": {
+                "type": "boolean",
+                "description": "Show the CPU registers in the Variables view.",
+                "default": false
+              }
+            }
+          },
+          "attach": {
+            "required": [
+              "pid"
+            ],
+            "properties": {
+              "pid": {
+                "type": [
+                  "number",
+                  "string"
+                ],
+                "description": "Process ID to attach to. Build the program with -g first.",
+                "default": "${command:pickProcess}"
+              },
+              "showRegisters": {
+                "type": "boolean",
+                "description": "Show the CPU registers in the Variables view.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "lowlight",
+            "request": "launch",
+            "name": "Debug current file",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Lowlight: Debug program",
+            "description": "Build and debug a program",
+            "body": {
+              "type": "lowlight",
+              "request": "launch",
+              "name": "Debug program",
+              "program": "^\"\\${workspaceFolder}\"",
+              "args": [],
+              "cwd": "^\"\\${workspaceFolder}\""
+            }
+          },
+          {
+            "label": "Lowlight: Debug tests",
+            "description": "Build and debug the tests of a file or package",
+            "body": {
+              "type": "lowlight",
+              "request": "launch",
+              "name": "Debug tests",
+              "program": "^\"\\${file}\"",
+              "test": true,
+              "run": ""
+            }
+          },
+          {
+            "label": "Lowlight: Attach to process",
+            "description": "Attach to a running Lowlight program",
+            "body": {
+              "type": "lowlight",
+              "request": "attach",
+              "name": "Attach",
+              "pid": "^\"\\${command:pickProcess}\""
+            }
+          }
+        ]
+      }
+    ]
   }
 }

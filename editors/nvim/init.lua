@@ -18,6 +18,64 @@ local function find_lowlight_root(fname)
   return root or vim.fs.dirname(path)
 end
 
+-- 2b. Debugging with nvim-dap, when it is installed. `lowlight dap` builds the program with debug
+-- info and runs lldb-dap.
+local function lowlight_dap()
+  local ok, dap = pcall(require, 'dap')
+  if not ok then
+    return nil
+  end
+  if not dap.adapters.lowlight then
+    dap.adapters.lowlight = function(callback, config)
+      local options = {}
+      local root = find_lowlight_root(config.program ~= '' and config.program or nil)
+      if vim.fn.isdirectory(root .. '/std') == 1 then
+        local env = vim.fn.environ()
+        env.LOWLIGHT_ROOT = root
+        options.env = env
+      end
+      callback({ type = 'executable', command = 'lowlight', args = { 'dap' }, options = options })
+    end
+  end
+  if not dap.configurations.lowlight then
+    dap.configurations.lowlight = {
+      { type = 'lowlight', request = 'launch', name = 'Debug file', program = '${file}', cwd = '${workspaceFolder}' },
+      { type = 'lowlight', request = 'launch', name = 'Debug tests in file', program = '${file}', cwd = '${workspaceFolder}', test = true },
+      {
+        type = 'lowlight',
+        request = 'attach',
+        name = 'Attach to process',
+        pid = function()
+          return require('dap.utils').pick_process()
+        end,
+      },
+    }
+  end
+  return dap
+end
+
+-- debug_config returns the launch configuration for a file, or with test_name (a bind name, or '' for
+-- every test) for its tests.
+local function debug_config(fname, test_name)
+  local config = {
+    type = 'lowlight',
+    request = 'launch',
+    name = 'Debug ' .. vim.fs.basename(fname),
+    program = fname,
+    cwd = find_lowlight_root(fname),
+  }
+  if test_name then
+    config.test = true
+    if test_name ~= '' then
+      config.run = '^' .. test_name:gsub('([%^%$%(%)%%%.%[%]%*%+%-%?|])', '\\%1') .. '$'
+      config.name = 'Debug test ' .. test_name
+    end
+  end
+  return config
+end
+
+_G.LowlightDebug = { config = debug_config, setup = lowlight_dap }
+
 -- 3. LSP Auto-Attachment for Lowlight
 vim.api.nvim_create_autocmd('FileType', {
   pattern = 'lowlight',
@@ -43,6 +101,8 @@ vim.api.nvim_create_autocmd('FileType', {
           captures = true,
         },
         target = '',
+        -- Debug beside Run, with nvim-dap.
+        debugLenses = lowlight_dap() ~= nil,
       },
     }
 
@@ -169,6 +229,26 @@ vim.api.nvim_create_autocmd('FileType', {
       else
         vim.cmd('!lowlight test ' .. vim.fn.fnameescape(fname))
       end
+    end
+
+    local function debug_command(command, test)
+      local args = command.arguments or {}
+      local fname = args[1] or vim.api.nvim_buf_get_name(0)
+      if type(fname) == 'string' and fname:sub(1, 7) == 'file://' then
+        fname = vim.uri_to_fname(fname)
+      end
+      local dap = lowlight_dap()
+      if not dap then
+        vim.notify('Debugging needs nvim-dap', vim.log.levels.WARN)
+        return
+      end
+      dap.run(debug_config(fname, test and (args[2] or '') or nil))
+    end
+    vim.lsp.commands['lowlight.debugFile'] = function(command, _ctx)
+      debug_command(command, false)
+    end
+    vim.lsp.commands['lowlight.debugTest'] = function(command, _ctx)
+      debug_command(command, true)
     end
 
     vim.lsp.commands['lowlight.runAllTests'] = function(command, _ctx)
@@ -332,13 +412,17 @@ vim.api.nvim_create_autocmd('FileType', {
 
       -- Enable Code Lens (displays '▶ Run Test' above @test functions)
       if vim.lsp.codelens then
-        vim.lsp.codelens.refresh({ bufnr = bufnr })
-        vim.api.nvim_create_autocmd({ 'BufEnter', 'CursorHold', 'InsertLeave' }, {
-          buffer = bufnr,
-          callback = function()
-            vim.lsp.codelens.refresh({ bufnr = bufnr })
-          end,
-        })
+        if vim.lsp.codelens.enable then
+          vim.lsp.codelens.enable(true, { bufnr = bufnr })
+        else
+          vim.lsp.codelens.refresh({ bufnr = bufnr })
+          vim.api.nvim_create_autocmd({ 'BufEnter', 'CursorHold', 'InsertLeave' }, {
+            buffer = bufnr,
+            callback = function()
+              vim.lsp.codelens.refresh({ bufnr = bufnr })
+            end,
+          })
+        end
       end
     end
   end,

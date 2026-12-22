@@ -157,7 +157,7 @@
           "patterns": [
             {
               "name": "constant.character.escape.lowlight",
-              "match": "\\\\([nrt\\\\'\"0$`]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]{1,6}\\})"
+              "match": "\\\\[$`]"
             },
             {
               "name": "meta.embedded.line.lowlight",
@@ -390,11 +390,11 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lowlight",
-          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|ptr|ref)(?!\\?)\\b"
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|ptr|ref|view(?=\\[))(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.interface.lowlight",
-          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable)(?!\\?)\\b"
+          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable|Plain|Sendable|Shareable)(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.lowlight",
@@ -414,7 +414,7 @@
         },
         {
           "name": "support.function.intrinsic.lowlight",
-          "match": "\\b(size_of|align_of|alloc_raw|realloc_raw|free_raw|null_ptr|is_null|addr_of|ptr_add|ptr_read|ptr_write|ptr_cast|ptr_addr|copy_bytes|zero_bytes|alloc_uninit|fill_bytes|syscall|ref_from_ptr)(?=\\s*(\\[|\\())"
+          "match": "\\b(size_of|align_of|alloc_raw|realloc_raw|free_raw|null_ptr|is_null|addr_of|ptr_add|ptr_read|ptr_write|ptr_cast|ptr_addr|copy_bytes|zero_bytes|alloc_uninit|fill_bytes|syscall|ref_from_ptr|view_from_ptr|atomic_(load|store|swap|add|sub|and|or|xor|min|max|compare_exchange|fence))(?=\\s*(\\[|\\())"
         }
       ]
     },

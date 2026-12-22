@@ -5,6 +5,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const { createLowlightTestController } = require('./test_controller');
+const { registerDebugging } = require('./debug');
 
 /** @type {LowlightClient | null} */
 let client = null;
@@ -124,6 +125,8 @@ function getLspSettings() {
       parameters: cfg.get('inlayHints.parameters', true),
     },
     target: String(cfg.get('target', '') || '').trim(),
+    // This extension handles lowlight.debugFile and lowlight.debugTest.
+    debugLenses: true,
   };
 }
 
@@ -1138,6 +1141,8 @@ function activate(context) {
       }
     },
   });
+
+  registerDebugging(context, { resolveServerBinary, resolveStdlibRoot });
 
   const selector = [{ language: 'lowlight', scheme: 'file' }];
 

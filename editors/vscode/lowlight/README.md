@@ -23,15 +23,17 @@ Official **Lowlight v1.0** language extension powered by the native Go `lowlight
 - **Canonical Formatting (`Shift+Alt+F`)**:
   - Built-in AST formatter respecting `.lowlightfmt` or VS Code `lowlight.format.*` settings (`\t` tabs, 100-char line width, `if(`/single-expression block unwrapping)
 - **Run Button (`▶`)**: Run the active `.ll` file directly from the editor title bar (`Lowlight: Run Current File`)
+- **Debugging**: set breakpoints in `.ll` files and press `F5` to debug the open file (no `launch.json` needed), or use `Debug` beside `▶ Run` on `main` and on each test, the debug button in the editor title bar, or the `Debug` profile in the Test Explorer. Variables show Lowlight values (strings, lists, maps, optionals, enums, results, interfaces) and the program stops where it panics, with the message (turn this off under **Breakpoints → Panics**). Needs `lldb-dap`: on macOS it comes with the Xcode Command Line Tools; on Linux install `lldb` (LLVM 16 or newer). `lowlight env` shows which one is used. A `launch.json` configuration of type `lowlight` takes `program` (a file or package directory), `args`, `env`, `cwd`, `release`, `target`, `test` and `run` (debug tests matching a regular expression), `stopOnEntry`, `runInTerminal` (for programs that read input) and `showRegisters`; `"request": "attach"` takes a `pid`.
 - **Rich TextMate Highlighting & Snippets**: Full syntax coloring for `?` optional and `!` result identifiers, `define Name result [...]`, `default panic`, `${...}` string interpolation, `<-` targeted unwinds, `Arena`/`own`/`unsafe`, the `fn`/`cl` function keywords, the interfaces inside `@derive(...)`, and built-in code snippets that expand to exactly what `lowlight fmt` produces (`fn`, `fne`, `fnl`, `cl`, `meth`, `struct`, `derive`, `enum`, `result`, `interface`, `if`, `if?`, `ifas`, `forr`, `forin`, `fori`, `while`, `match`, `chain`, `chainw`, `unwrap`, `test`, `unsafe`)
 - **Smart Enter Indentation**: Pressing Enter after a header ending in `:` (`if(x):`, `bind f = fn(x: int) int:`, `else:`, `when X:`, a result chain `load(path):`) indents the body; after a single-expression body the next line returns to the header's level, ready for `else:` or the next statement. Splitting a `//` comment continues it on the new line.
-- **Result Types**: hover, go to definition, semantic highlighting, and completion for `define Name result [...]`, a chain's bare failure names (`when missing(why):`), and bare members (`value(x)`, `err(e)`); quick fixes rename a result variable to end in `!` everywhere it is used
+- **Result Types**: hover, go to definition, semantic highlighting, and completion for `define Name result [...]`, a chain's bare failure names (`when missing(why):`), and members after `!.` (`!.value(x)`, `!.err(e)`); quick fixes rename a result variable to end in `!` everywhere it is used
 
 ## Commands
 
 | Command | Description |
 | :--- | :--- |
 | `Lowlight: Run Current File` | Compiles and runs the active `.ll` file in the integrated terminal |
+| `Lowlight: Debug Current File` | Builds the active `.ll` file with debug info and starts debugging it (`lowlight.debugFile`) |
 | `Lowlight: Expand Document (Comptime & Derives)` | Opens a virtual preview showing the `comptime` and `@derive`-expanded source (`lowlight.expandDocument`) |
 | `Lowlight: Switch Compilation Target` | Switches the active IDE target triple via `lowlight/setTarget` (`lowlight.setTarget`) |
 | `Lowlight: Restart Language Server` | Restarts the `lowlight lsp --stdio` background process |

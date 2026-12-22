@@ -75,6 +75,14 @@ require('neotest').setup({
 })
 ```
 
+### Debugging with nvim-dap
+
+With [nvim-dap](https://github.com/mfussenegger/nvim-dap) installed, the plugin registers a `lowlight` adapter (`lowlight dap`, which builds with debug info and runs `lldb-dap`) and three configurations for `require('dap').continue()`: **Debug file**, **Debug tests in file** and **Attach to process**. Breakpoints are nvim-dap's (`require('dap').toggle_breakpoint()`). `Debug` and `Debug Test` lenses appear beside `▶ Run`, and the program stops where it panics, with the message. `lldb-dap` comes with the Xcode Command Line Tools on macOS; on Linux install `lldb` (LLVM 16 or newer). `lowlight env` shows which one is used.
+
+To debug the nearest test from neotest: `require('neotest').run.run({ strategy = 'dap' })`.
+
+A configuration can also set `args`, `env`, `release`, `target`, `run` (with `test = true`, a regular expression choosing tests), `stopOnEntry` and `showRegisters`.
+
 ---
 
 ## 4. Editor-Agnostic Interface Discovery & Dropdown Navigation

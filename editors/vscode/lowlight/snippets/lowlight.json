@@ -260,7 +260,7 @@
     "prefix": "chain",
     "body": [
       "${1:load()}:",
-      "\tdefault err(${2:e}): func <- err($2.wrap(\"${3:context}\"))"
+      "\tdefault err(${2:e}): func <- !.err($2.wrap(\"${3:context}\"))"
     ],
     "description": "Evaluate to the value; propagate `err` with context"
   },

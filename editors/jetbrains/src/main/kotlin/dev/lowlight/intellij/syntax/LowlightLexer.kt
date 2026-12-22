@@ -31,7 +31,7 @@ class LowlightLexer : LexerBase() {
         )
 
         private val INTERFACES = setOf(
-            "Printable", "Copyable", "Drop", "Equatable", "Comparable",
+            "Plain", "Sendable", "Shareable", "Printable", "Copyable", "Drop", "Equatable", "Comparable",
             "Hashable", "Addable", "AddAssignable", "Iterator", "Iterable",
             "Collectable", "Indexable", "KeyIndexable", "Containable"
         )
@@ -45,7 +45,10 @@ class LowlightLexer : LexerBase() {
             "alloc_raw", "realloc_raw", "free_raw",
             "null_ptr", "is_null", "addr_of", "ptr_add", "ptr_read",
             "ptr_write", "ptr_cast", "ptr_addr", "copy_bytes", "zero_bytes",
-            "alloc_uninit", "fill_bytes", "syscall", "ref_from_ptr"
+            "alloc_uninit", "fill_bytes", "syscall", "ref_from_ptr", "view_from_ptr",
+            "atomic_load", "atomic_store", "atomic_swap", "atomic_add", "atomic_sub",
+            "atomic_and", "atomic_or", "atomic_xor", "atomic_min", "atomic_max",
+            "atomic_compare_exchange", "atomic_fence"
         )
 
         private val COMP_MEMBERS = setOf(
@@ -258,7 +261,8 @@ class LowlightLexer : LexerBase() {
         var p = start + 1
         while (p < endOffset) {
             val c = buffer[p]
-            if (c == '\\' && p + 1 < endOffset) {
+            // In a backtick string, a backslash only escapes a backtick or a dollar sign.
+            if (c == '\\' && p + 1 < endOffset && (quote == '"' || buffer[p + 1] == '`' || buffer[p + 1] == '$')) {
                 p += 2
                 continue
             }
