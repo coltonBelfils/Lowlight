@@ -1700,10 +1700,6 @@ func (fl *funcLowerer) assignToTargetLValue(target ast.Expr, targetTy types.Type
 	if ue, isUnsafe := target.(*ast.UnsafeExpr); isUnsafe {
 		target = ue.Expr
 	}
-	isRawDeref := false
-	if u, ok := target.(*ast.UnaryExpr); ok && u.Op == token.Star {
-		isRawDeref = true
-	}
 	if id, isId := target.(*ast.IdentExpr); isId {
 		if sym := fl.info(id).Sym; sym != nil {
 			if loc, ok := fl.symLocals[sym]; ok && !loc.IsMutPtr {
@@ -1716,7 +1712,7 @@ func (fl *funcLowerer) assignToTargetLValue(target ast.Expr, targetTy types.Type
 		}
 	}
 	if dstPlace, ok := fl.lowerPackedDirectPlace(target); ok {
-		if !targetTy.IsPlain() && !isRawDeref {
+		if !targetTy.IsPlain() {
 			oldSlot := fl.allocSlot("_ll_old", targetTy)
 			fl.assignLocal(oldSlot, dstPlace)
 			fl.emit(&InstrExpr{Expr: &ExprDrop{Ptr: &ExprAddrOf{Place: NewLocalExpr(oldSlot), Typ: &types.Ptr{Elem: targetTy}}, ValType: targetTy}})
@@ -1725,7 +1721,7 @@ func (fl *funcLowerer) assignToTargetLValue(target ast.Expr, targetTy types.Type
 		return
 	}
 	lhsPtr := fl.lowerLValueAddrMut(target)
-	if !targetTy.IsPlain() && !isRawDeref {
+	if !targetTy.IsPlain() {
 		// The address is used twice (drop the old value, store the new one): evaluate it
 		// once so side effects in the place (`xs[next()] = v`) run once.
 		ptrTy := &types.Ptr{Elem: targetTy}

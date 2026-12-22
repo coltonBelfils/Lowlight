@@ -290,8 +290,8 @@ bind main = fn(): {
 	runInlineStrict(t, "posix_dir_ops", src, false)
 }
 
-// 9. Security Hole 7: Raw pointer assignment without dropping uninitialized memory
-func TestRawPointerAssignmentNoPriorDrop(t *testing.T) {
+// 9. Security Hole 7: Writing to raw memory that holds no value yet destroys nothing
+func TestRawPointerWriteNoPriorDrop(t *testing.T) {
 	t.Parallel()
 	src := `
 import "std/raw"
@@ -307,15 +307,15 @@ bind Res.drop = fn(&self): {
 bind main = fn(): {
     unsafe {
         let p = raw.alloc[Res](1)
-        // Assigning to raw uninitialized memory *p must NOT attempt to drop uninitialized *p!
-        *p = Res[name: "hello from raw memory"]
+        // An assignment to *p would destroy the value that is not there yet.
+        p.write(Res[name: "hello from raw memory"])
         assert((*p).name == "hello from raw memory")
         // Manual cleanup
         raw.free(p)
     }
 }
 `
-	runInlineStrict(t, "raw_ptr_assign_no_drop", src, false)
+	runInlineStrict(t, "raw_ptr_write_no_drop", src, false)
 }
 
 // 10. Item 6: Result[T] and Error in prelude without import

@@ -2345,6 +2345,8 @@ The package `std/raw` holds everything that works with memory directly. None of 
 | `raw.ref_at(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
 | `raw.view_at(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `RawCell` or other heap memory rather than at a field |
 
+`*p = v`, `p[i] = v`, and `(*p).field = v` are ordinary assignments: they destroy the value that is there and move `v` in ([§7](#7-ownership-borrowing-and-destruction)). Memory that holds no value, because it was just allocated or its value was moved out with `read`, must be filled with `p.write(v)` instead.
+
 A type argument can be left out where the expected type or an argument gives it: `let p: raw.Ptr[int] = unsafe raw.alloc(3)`.
 
 A pointer to a value of the program is good for as long as the value stays where it is: moving the value, or growing the list it is in, leaves the pointer behind.

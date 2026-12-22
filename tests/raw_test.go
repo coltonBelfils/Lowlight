@@ -112,3 +112,65 @@ bind main = fn(): unsafe {
 }
 `, "b a")
 }
+
+// LOW-746: `*p = v` and `p[i] = v` destroy the value they replace, once, like any other assignment;
+// only `p.write(v)` doesn't.
+func TestRawAssignmentDestroysOldValue(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "raw_assign", `
+import "std/raw"
+define Loud struct [name: string]
+bind Loud.drop = fn(&self): println("drop ${self.name}")
+bind loud = fn(name: string) Loud: Loud[name: name.copy()]
+define Two struct [a: Loud, b: Loud]
+bind set[T] = fn(p: raw.Ptr[T], v: own T): unsafe { *p = own v }
+bind next = fn(n: &int) int: { n += 1; n - 1 }
+bind main = fn(): {
+	unsafe {
+		let p = raw.alloc[Loud](2)
+		p.write(loud("a"))
+		p.add(1).write(loud("b"))
+		println("star")
+		*p = loud("c")
+		println("index")
+		p[1] = loud("d")
+		println("generic")
+		set(p, loud("e"))
+		println("once")
+		let n = 0
+		*p.add(next(&n)) = loud("f")
+		println(n)
+		println("free")
+		let _ = p.read()
+		let _ = p.add(1).read()
+		raw.free(p)
+		let q = raw.alloc[Two](1)
+		q.write(Two[a: loud("x"), b: loud("y")])
+		(*q).a = loud("z")
+		println("two")
+		*q = Two[a: loud("1"), b: loud("2")]
+		println("end")
+		let _ = q.read()
+		raw.free(q)
+	}
+}
+`, `star
+drop a
+index
+drop b
+generic
+drop c
+once
+drop e
+1
+free
+drop x
+two
+drop y
+drop z
+end
+drop 2
+drop 1
+drop d
+drop f`)
+}
