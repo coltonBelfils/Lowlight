@@ -926,10 +926,10 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 				return inExpr(bm, mem.Base, bodySpan)
 			}
 			if inf := exprInfoFromBM(prog, bm, v); inf != nil {
-				if inf.CallKind == sema.CallDirectFunc && inf.TargetFunc != nil {
-					sp := inf.TargetFunc.DeclSpan
+				if fi := inf.Callee(); fi != nil {
+					sp := fi.DeclSpan
 					kind := refTopSym
-					if inf.TargetFunc.IsMethod {
+					if fi.IsMethod {
 						kind = refMethod
 					}
 					if _, isMem := v.Callee.(*ast.MemberExpr); isMem {
@@ -1928,7 +1928,8 @@ func collectOccsInModule(
 			}
 			inf := exprInfoFromBM(prog, bm, v)
 			if inf != nil {
-				if tgt.kind == refMethod && inf.CallKind == sema.CallDirectFunc && inf.TargetFunc != nil && canonicalSpanKey(inf.TargetFunc.DeclSpan) == tgt.declKey {
+				callee := inf.Callee()
+				if tgt.kind == refMethod && callee != nil && canonicalSpanKey(callee.DeclSpan) == tgt.declKey {
 					if mem, ok := v.Callee.(*ast.MemberExpr); ok {
 						scanExpr(bm, mem.Base)
 						if tk, okTk := findLastTokenNamed(toks, mem.Span, mem.Member); okTk {
@@ -1937,7 +1938,7 @@ func collectOccsInModule(
 						return
 					}
 				}
-				if tgt.kind == refTopSym && ((inf.CallKind == sema.CallDirectFunc && inf.TargetFunc != nil && canonicalSpanKey(inf.TargetFunc.DeclSpan) == tgt.declKey) || (inf.CallKind == sema.CallExternC && inf.TargetExtern != nil && canonicalSpanKey(inf.TargetExtern.Span) == tgt.declKey)) {
+				if tgt.kind == refTopSym && ((callee != nil && canonicalSpanKey(callee.DeclSpan) == tgt.declKey) || (inf.CallKind == sema.CallExternC && inf.TargetExtern != nil && canonicalSpanKey(inf.TargetExtern.Span) == tgt.declKey)) {
 					if mem, ok := v.Callee.(*ast.MemberExpr); ok {
 						scanExpr(bm, mem.Base)
 						if tk, okTk := findLastTokenNamed(toks, mem.Span, mem.Member); okTk {

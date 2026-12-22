@@ -344,6 +344,7 @@ type ExprInfo struct {
 	// Call resolution (for *ast.CallExpr)
 	CallKind       CallKind
 	TargetFunc     *FuncInstance
+	RawDecl        *FuncInstance // in an editor, the declaration of the std/raw operation called
 	TargetExtern   *ExternFunc
 	BuiltinName    string
 	InterfaceMeth  *types.InterfaceMethod
@@ -394,6 +395,15 @@ type ExprInfo struct {
 	TargetID        int
 	YieldArenaDepth int  // max ArenaDepth yielded/captured by BlockExpr, IfExpr, MatchExpr, ForExpr, or FuncLit
 	MatchMutScrut   bool // true on MatchExpr when any arm destructures with `&` mutable borrow
+}
+
+// Callee returns the declaration of the function or method that a call calls directly, or nil. For a
+// built-in one that is a declaration in std/raw, which only editors see.
+func (inf *ExprInfo) Callee() *FuncInstance {
+	if inf.CallKind == CallDirectFunc {
+		return inf.TargetFunc
+	}
+	return inf.RawDecl
 }
 
 // ContainsKind identifies how a `when in <expr>` match pattern checks membership.

@@ -41,7 +41,7 @@ var primitiveNames = map[string]bool{
 	"int": true, "i8": true, "i16": true, "i32": true, "i64": true,
 	"u8": true, "u16": true, "u32": true, "u64": true,
 	"float": true, "f32": true, "f64": true, "bool": true, "char": true,
-	"string": true, "void": true, "never": true, "ptr": true, "ref": true,
+	"string": true, "void": true, "never": true, "ref": true,
 }
 
 // HighlightLowlight returns Lowlight source as HTML with token classes.

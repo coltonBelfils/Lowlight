@@ -157,7 +157,7 @@ def sequence_parts(value):
     if not data.IsValid():
         data, length = value.GetChildMemberWithName("_data"), unsigned(value, "_len")
     elem = data.GetType().GetPointeeType()
-    if not elem.IsValid():  # a ptr[T] is a typedef
+    if not elem.IsValid():  # a raw.Ptr[T] is a typedef
         elem = data.GetType().GetCanonicalType().GetPointeeType()
     address = data.GetValueAsUnsigned(0)
     if not readable(value, address, length, elem.GetByteSize()):
@@ -492,7 +492,7 @@ def shown(value):
 
 
 def cell_value(cell):
-    """The value a RawCell points to, or None."""
+    """The value a raw.Cell points to, or None."""
     pointer = member(cell, "_p")
     return pointer.Dereference() if pointer.GetValueAsUnsigned(0) else None
 

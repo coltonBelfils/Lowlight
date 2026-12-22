@@ -390,7 +390,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lowlight",
-          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|ptr|ref|view(?=\\[))(?!\\?)\\b"
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|ref|view(?=\\[))(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.interface.lowlight",
@@ -411,10 +411,6 @@
         {
           "name": "support.function.builtin.comptime.lowlight",
           "match": "\\b(?:comp\\.(?:TARGET|embed_str|embed_bytes|type_name|kind_of|fields_of|variants_of|elems_of|underlying_of|attrs_of|implements|compile_error|log)|type\\.(?:size_of|align_of|is_plain))\\b"
-        },
-        {
-          "name": "support.function.intrinsic.lowlight",
-          "match": "\\b(size_of|align_of|alloc_raw|realloc_raw|free_raw|null_ptr|is_null|addr_of|ptr_add|ptr_read|ptr_write|ptr_cast|ptr_addr|copy_bytes|zero_bytes|alloc_uninit|fill_bytes|syscall|ref_from_ptr|view_from_ptr|atomic_(load|store|swap|add|sub|and|or|xor|min|max|compare_exchange|fence))(?=\\s*(\\[|\\())"
         }
       ]
     },

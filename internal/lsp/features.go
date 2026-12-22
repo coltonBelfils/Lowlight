@@ -1164,24 +1164,25 @@ func (s *Server) formatCallHover(prog *sema.CheckedProgram, mod *sema.Module, bm
 	if mod != nil {
 		modPath = mod.Path
 	}
-	switch inf.CallKind {
-	case sema.CallDirectFunc:
-		if inf.TargetFunc != nil {
-			base := formatFuncInstanceHoverHeader(inf.TargetFunc)
-			fModPath := modPath
-			if inf.TargetFunc.Mod != nil && inf.TargetFunc.Mod.Path != "" {
-				fModPath = inf.TargetFunc.Mod.Path
-			}
-			curType := ""
-			if inf.TargetFunc.IsMethod {
-				if dot := strings.IndexByte(inf.TargetFunc.Name, '.'); dot > 0 {
-					curType = inf.TargetFunc.Name[:dot]
-				}
-			}
-			sp := inf.TargetFunc.DeclSpan
-			rendered := s.renderDocMarkdown(prog, fModPath, curType, inf.TargetFunc.Doc, sp.Start.File, sp.Start.Line, true)
-			return appendRenderedDoc(base, rendered)
+	if fi := inf.Callee(); fi != nil {
+		base := formatFuncInstanceHoverHeader(fi)
+		fModPath := modPath
+		if fi.Mod != nil && fi.Mod.Path != "" {
+			fModPath = fi.Mod.Path
 		}
+		curType := ""
+		if fi.IsMethod {
+			if _, isPtr := fi.RecvType.(*types.Ptr); isPtr {
+				curType = "Ptr"
+			} else if dot := strings.IndexByte(fi.Name, '.'); dot > 0 {
+				curType = fi.Name[:dot]
+			}
+		}
+		sp := fi.DeclSpan
+		rendered := s.renderDocMarkdown(prog, fModPath, curType, fi.Doc, sp.Start.File, sp.Start.Line, true)
+		return appendRenderedDoc(base, rendered)
+	}
+	switch inf.CallKind {
 	case sema.CallExternC:
 		if inf.TargetExtern != nil {
 			base := fmt.Sprintf("```lowlight\nextern %s: %s\n```\n*C11 ABI function* (requires `unsafe`)", inf.TargetExtern.Name, inf.TargetExtern.Sig.String())
@@ -2206,8 +2207,8 @@ func definitionSpanInExpr(prog *sema.CheckedProgram, mod *sema.Module, bm *sema.
 				return definitionSpanInExpr(prog, mod, bm, mem.Base, offset, tok)
 			}
 			if inf := exprInfoFromBM(prog, bm, v); inf != nil {
-				if inf.TargetFunc != nil && inf.TargetFunc.DeclSpan.Start.File != "" {
-					return inf.TargetFunc.DeclSpan
+				if fi := inf.Callee(); fi != nil && fi.DeclSpan.Start.File != "" {
+					return fi.DeclSpan
 				}
 				if inf.TargetExtern != nil && inf.TargetExtern.Span.Start.File != "" {
 					return inf.TargetExtern.Span

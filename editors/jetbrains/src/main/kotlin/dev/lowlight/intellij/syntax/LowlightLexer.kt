@@ -27,7 +27,7 @@ class LowlightLexer : LexerBase() {
         private val PRIMITIVES = setOf(
             "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
             "float", "f32", "f64", "bool", "char", "string", "void", "never",
-            "Arena", "ptr", "ref"
+            "Arena", "ref"
         )
 
         private val INTERFACES = setOf(
@@ -41,14 +41,7 @@ class LowlightLexer : LexerBase() {
             "parse_int", "parse_float", "sqrt", "abs", "min", "max",
             "read_file", "write_file", "args",
             "caller_location", "caller_file", "caller_line", "caller_col",
-            "variant_index", "make_variant",
-            "alloc_raw", "realloc_raw", "free_raw",
-            "null_ptr", "is_null", "addr_of", "ptr_add", "ptr_read",
-            "ptr_write", "ptr_cast", "ptr_addr", "copy_bytes", "zero_bytes",
-            "alloc_uninit", "fill_bytes", "syscall", "ref_from_ptr", "view_from_ptr",
-            "atomic_load", "atomic_store", "atomic_swap", "atomic_add", "atomic_sub",
-            "atomic_and", "atomic_or", "atomic_xor", "atomic_min", "atomic_max",
-            "atomic_compare_exchange", "atomic_fence"
+            "variant_index", "make_variant"
         )
 
         private val COMP_MEMBERS = setOf(

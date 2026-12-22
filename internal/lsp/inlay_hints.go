@@ -258,17 +258,16 @@ func (s *Server) computeInlayHints(filePath string, src string, visRange Range) 
 				}
 
 				var paramNames []string
-				switch inf.CallKind {
-				case sema.CallDirectFunc:
-					if inf.TargetFunc != nil {
-						start := 0
-						if inf.TargetFunc.IsMethod && !inf.TargetFunc.IsStaticAssoc {
-							start = 1
-						}
-						if start < len(inf.TargetFunc.ParamNames) {
-							paramNames = inf.TargetFunc.ParamNames[start:]
-						}
+				if callee := inf.Callee(); callee != nil {
+					start := 0
+					if callee.IsMethod && !callee.IsStaticAssoc {
+						start = 1
 					}
+					if start < len(callee.ParamNames) {
+						paramNames = callee.ParamNames[start:]
+					}
+				}
+				switch inf.CallKind {
 				case sema.CallExternC:
 					if inf.TargetExtern != nil {
 						for _, p := range inf.TargetExtern.Sig.Params {

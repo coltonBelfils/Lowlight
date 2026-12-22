@@ -340,8 +340,8 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 				return fc.checkExternFnCall(sym, call, inf)
 			}
 			if sym.FuncInst != nil {
-				if op := sym.FuncInst.Intrinsic; op != "" {
-					return fc.checkRawCall(op, call, expected)
+				if sym.FuncInst.Intrinsic != "" {
+					return fc.checkRawCall(sym.FuncInst, nil, call, expected)
 				}
 				fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 				inf.CallKind = CallDirectFunc
@@ -603,8 +603,8 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 			}
 			if sym, ok := targetMod.Symbols[mem.Member]; ok {
 				if sym.FuncInst != nil {
-					if op := sym.FuncInst.Intrinsic; op != "" {
-						return fc.checkRawCall(op, call, expected)
+					if sym.FuncInst.Intrinsic != "" {
+						return fc.checkRawCall(sym.FuncInst, nil, call, expected)
 					}
 					fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 					inf.CallKind = CallDirectFunc
@@ -1477,7 +1477,7 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 		return types.TypeInvalid
 	}
 	if genFn.Intrinsic != "" {
-		return fc.checkRawCall(genFn.Intrinsic, call, expected)
+		return fc.checkRawCall(nil, genFn, call, expected)
 	}
 	var targs []types.Type
 
@@ -2823,7 +2823,7 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isO
 	// The operations of `raw.Ptr[T]`, which std/raw declares.
 	if ptr, isPtr := recvTy.(*types.Ptr); isPtr {
 		if m := fc.a.lookupGenericMethodTemplate(ptr, mem.Member); m != nil && m.Intrinsic != "" {
-			ret := fc.checkPtrMethod(m.Intrinsic, ptr, mem, call)
+			ret := fc.checkPtrMethod(m, ptr, mem, call)
 			if isOptChain && m.Intrinsic == "ptr.write" {
 				fc.a.Rep.ErrorWithHint(call.Span, "cannot write through an optional pointer with `?.`", "check it first: `if(p? as q): unsafe q.write(...)`")
 			}

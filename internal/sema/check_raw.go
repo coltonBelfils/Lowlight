@@ -39,8 +39,57 @@ func rawParams(ps ...types.FuncParam) []types.FuncParam {
 	return ps
 }
 
-// checkRawCall checks a call to the std/raw function that op names.
-func (fc *funcChecker) checkRawCall(op string, call *ast.CallExpr, expected types.Type) types.Type {
+// describeRaw returns a declaration in std/raw with its type parameters replaced, for editors to show.
+// It is not checked or compiled.
+func (a *Analyzer) describeRaw(tmpl *GenericFuncTemplate, recv, targ types.Type) *FuncInstance {
+	subst := map[string]types.Type{}
+	var fi *FuncInstance
+	if decl := tmpl.MethodDecl; decl != nil {
+		subst[decl.RecvTypeParams[0]] = recv.(*types.Ptr).Elem
+		for _, tp := range decl.TypeParams {
+			subst[tp.Name] = targ
+		}
+		fi = a.buildMethodInstance(tmpl.Mod, recv, decl, subst)
+	} else {
+		decl := tmpl.VarDecl
+		for _, tp := range decl.TypeParams {
+			subst[tp.Name] = targ
+		}
+		fi = a.buildFuncInstanceFromLit(tmpl.Mod, decl.Name, decl.Value.(*ast.FuncLit), subst)
+		fi.DeclSpan, fi.Doc, fi.IsConst = decl.Span, decl.Doc, decl.IsConst
+	}
+	if fi.Sig.Ret == nil {
+		fi.Sig.Ret = types.TypeVoid
+	}
+	return fi
+}
+
+// checkRawCall checks a call to a function of std/raw that the compiler implements: fi, or if it is
+// generic, tmpl.
+func (fc *funcChecker) checkRawCall(fi *FuncInstance, tmpl *GenericFuncTemplate, call *ast.CallExpr, expected types.Type) types.Type {
+	inf := fc.a.infoFor(call)
+	if tmpl == nil {
+		inf.RawDecl = fi
+		return fc.checkRawOp(fi.Intrinsic, call, expected)
+	}
+	ty := fc.checkRawOp(tmpl.Intrinsic, call, expected)
+	if fc.a.ideMode {
+		targ := inf.IntrinsicType
+		if targ == nil && len(call.Args) > 0 {
+			targ = fc.a.infoFor(call.Args[0]).Type
+			if p, ok := targ.(*types.Ptr); ok {
+				targ = p.Elem
+			}
+		}
+		if targ == nil {
+			targ = types.TypeInvalid
+		}
+		inf.RawDecl = fc.a.describeRaw(tmpl, nil, targ)
+	}
+	return ty
+}
+
+func (fc *funcChecker) checkRawOp(op string, call *ast.CallExpr, expected types.Type) types.Type {
 	if at := atomicIntrinsics[op]; at != nil {
 		return fc.checkAtomicCall(op, at, call)
 	}
@@ -228,11 +277,15 @@ func (fc *funcChecker) checkRawCall(op string, call *ast.CallExpr, expected type
 	return types.TypeVoid
 }
 
-// checkPtrMethod checks a call to the method of `Ptr[T]` that op names. The receiver is already
-// checked, and the caller has set the call's MethodRecv and IsOptChain.
-func (fc *funcChecker) checkPtrMethod(op string, ptr *types.Ptr, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
+// checkPtrMethod checks a call to tmpl, a method of `Ptr[T]` that the compiler implements. The receiver
+// is already checked, and the caller has set the call's MethodRecv and IsOptChain.
+func (fc *funcChecker) checkPtrMethod(tmpl *GenericFuncTemplate, ptr *types.Ptr, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
+	op := tmpl.Intrinsic
 	fc.requireUnsafe(call, "."+mem.Member+"()")
 	inf := fc.a.infoFor(call)
+	if fc.a.ideMode {
+		defer func() { inf.RawDecl = fc.a.describeRaw(tmpl, ptr, inf.IntrinsicType) }()
+	}
 	inf.BuiltinName = op
 	inf.IntrinsicType = ptr.Elem
 	if op != "ptr.cast" && len(call.TypeArgs) > 0 {
