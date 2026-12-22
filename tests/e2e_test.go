@@ -597,7 +597,9 @@ bind main = fn(): {
 		{
 			name: "raw_pointer_deref_outside_unsafe",
 			src: `
-bind read_ptr = fn(p: ptr[int]) int: {
+import "std/raw"
+
+bind read_ptr = fn(p: raw.Ptr[int]) int: {
     *p
 }
 bind main = fn(): {}

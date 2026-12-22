@@ -12,7 +12,7 @@ func TestConcurrencyTypePropertyFormatting(t *testing.T) {
 	Shareable
 )
 define Cell[T] struct [
-	p: ptr[T],
+	p: raw.Ptr[T],
 	f: cl() (Shape + Sendable) + Shareable,
 	g?: ?((Shape) + Sendable),
 ]
@@ -21,7 +21,7 @@ bind f = fn(a: scoped own cl((int)) int+Sendable, b: [Shape + Shareable]) (Shape
 `
 	want := `@unsafe_guarantee(Sendable when T: Sendable + Shareable, Shareable)
 define Cell[T] struct [
-	p: ptr[T],
+	p: raw.Ptr[T],
 	f: cl() (Shape + Sendable) + Shareable,
 	g?: ?(Shape + Sendable),
 ]

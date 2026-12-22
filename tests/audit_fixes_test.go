@@ -294,6 +294,8 @@ bind main = fn(): {
 func TestRawPointerAssignmentNoPriorDrop(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 define Res struct [
     name: string,
 ]
@@ -304,12 +306,12 @@ bind Res.drop = fn(&self): {
 
 bind main = fn(): {
     unsafe {
-        let p = alloc_raw[Res](1)
+        let p = raw.alloc[Res](1)
         // Assigning to raw uninitialized memory *p must NOT attempt to drop uninitialized *p!
         *p = Res[name: "hello from raw memory"]
         assert((*p).name == "hello from raw memory")
         // Manual cleanup
-        free_raw(p)
+        raw.free(p)
     }
 }
 `
@@ -437,23 +439,25 @@ bind main = fn(): {
 	runInlineStrict(t, "drop_signature_check", src, false)
 }
 
-// 13. Item 9: string.push_bytes(ptr[u8], int)
+// 13. Item 9: string.push_bytes(raw.Ptr[u8], int)
 func TestStringPushBytes(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 bind main = fn(): {
     let s = "Hello"
     unsafe {
-        let raw = alloc_raw[u8](7)
-        *ptr_add(raw, 0) = u8(44)  // ','
-        *ptr_add(raw, 1) = u8(32)  // ' '
-        *ptr_add(raw, 2) = u8(87)  // 'W'
-        *ptr_add(raw, 3) = u8(111) // 'o'
-        *ptr_add(raw, 4) = u8(114) // 'r'
-        *ptr_add(raw, 5) = u8(108) // 'l'
-        *ptr_add(raw, 6) = u8(100) // 'd'
+        let raw = raw.alloc[u8](7)
+        *raw.add(0) = u8(44)  // ','
+        *raw.add(1) = u8(32)  // ' '
+        *raw.add(2) = u8(87)  // 'W'
+        *raw.add(3) = u8(111) // 'o'
+        *raw.add(4) = u8(114) // 'r'
+        *raw.add(5) = u8(108) // 'l'
+        *raw.add(6) = u8(100) // 'd'
         s.push_bytes(raw, 7)
-        free_raw(raw)
+        raw.free(raw)
     }
     assert(s == "Hello, World")
     assert(s.len() == 12)

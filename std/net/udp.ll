@@ -4,23 +4,24 @@
 // (`send_to` / `recv_from`) or, after [`UdpSocket.connect`], to one fixed peer (`send` / `recv`).
 
 import "std/os"
+import "std/raw"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern sendto as _udp_c_sendto: fn(
 		fd: i32,
-		buf: ptr[u8],
+		buf: raw.Ptr[u8],
 		len: int,
 		flags: i32,
-		addr: ptr[u8],
+		addr: raw.Ptr[u8],
 		addrlen: u32,
 	) int
 	extern recvfrom as _udp_c_recvfrom: fn(
 		fd: i32,
-		buf: ptr[u8],
+		buf: raw.Ptr[u8],
 		len: int,
 		flags: i32,
-		addr: ptr[u8],
-		addrlen: ptr[u32],
+		addr: raw.Ptr[u8],
+		addrlen: raw.Ptr[u32],
 	) int
 }
 
@@ -28,10 +29,10 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 const MAX_DATAGRAM = 65507
 
 // Address family of raw socket address `sa`: `2` for IPv4, the platform's `AF_INET6` for IPv6.
-bind _sockaddr_family = fn(sa: ptr[u8]) int:
+bind _sockaddr_family = fn(sa: raw.Ptr[u8]) int:
 	unsafe {
-		comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(ptr_read(ptr_add(sa, 1)))
-		else: int(ptr_read(ptr_cast[u16](sa)))
+		comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(sa.add(1).read())
+		else: int(sa.cast[u16]().read())
 	}
 
 // Resolves `host:port` for a datagram socket and copies the first address whose family is
@@ -48,22 +49,22 @@ bind _udp_sockaddr = fn(host: string, port: int, family: int, passive: bool) ?[u
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let use_any = passive and (host.len() == 0 or host == "0.0.0.0" or host == "*")
 		let port_str = "$port"
-		let hints = unsafe alloc_raw[u8](48)
-		unsafe fill_bytes(hints, u8(0), 48)
+		let hints = unsafe raw.alloc[u8](48)
+		unsafe raw.fill_bytes(hints, u8(0), 48)
 		unsafe {
-			ptr_write(ptr_cast[i32](hints), if(use_any): i32(1) else: i32(0))
-			ptr_write(ptr_cast[i32](ptr_add(hints, 4)), if(use_any): i32(2) else: i32(family))
-			ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(2))
+			hints.cast[i32]().write(if(use_any): i32(1) else: i32(0))
+			hints.add(4).cast[i32]().write(if(use_any): i32(2) else: i32(family))
+			hints.add(8).cast[i32]().write(i32(2))
 		}
-		let res_slot = unsafe alloc_raw[ptr[u8]](1)
-		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let node_ptr = if(use_any): unsafe null_ptr[u8]() else: unsafe host_z.c_str()
-		let gai_rc = unsafe _net_getaddrinfo(node_ptr, port_str.c_str(), hints, res_slot)
-		let res0 = unsafe ptr_read(res_slot)
-		unsafe free_raw(res_slot)
-		unsafe free_raw(hints)
-		if(gai_rc != i32(0) or unsafe is_null(res0)): {
-			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+		let res_slot = unsafe raw.alloc[raw.Ptr[u8]](1)
+		unsafe res_slot.write(raw.null[u8]())
+		let node_ptr = if(use_any): unsafe raw.null[u8]() else: unsafe raw.c_str(host_z)
+		let gai_rc = unsafe _net_getaddrinfo(node_ptr, raw.c_str(port_str), hints, res_slot)
+		let res0 = unsafe res_slot.read()
+		unsafe raw.free(res_slot)
+		unsafe raw.free(hints)
+		if(gai_rc != i32(0) or unsafe res0.is_null()): {
+			if(unsafe not res0.is_null()): unsafe _net_freeaddrinfo(res0)
 			os.set_last_errno(22)
 			func <- none
 		}
@@ -71,12 +72,12 @@ bind _udp_sockaddr = fn(host: string, port: int, family: int, passive: bool) ?[u
 		let out: [u8] = []
 		let rp = res0
 		unsafe {
-			while(not is_null(rp) and out.len() == 0): {
-				let alen = int(ptr_read(ptr_cast[u32](ptr_add(rp, 16))))
-				let sa = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
-				if(not is_null(sa) and (family == 0 or _sockaddr_family(sa) == family)):
-					for(k in 0..alen): out.push(ptr_read(ptr_add(sa, k)))
-				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			while(not rp.is_null() and out.len() == 0): {
+				let alen = int(rp.add(16).cast[u32]().read())
+				let sa = rp.add(addr_off).cast[raw.Ptr[u8]]().read()
+				if(not sa.is_null() and (family == 0 or _sockaddr_family(sa) == family)):
+					for(k in 0..alen): out.push(sa.add(k).read())
+				rp = rp.add(40).cast[raw.Ptr[u8]]().read()
 			}
 			_net_freeaddrinfo(res0)
 		}
@@ -97,7 +98,7 @@ bind _udp_open = fn(family: int) int:
 		let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198
 		else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 41
 		else: comp.compile_error("std/net: unsupported Linux architecture for socket")
-		_net_syscall_res(unsafe syscall(sys_sock, family, 2 | 524288, 0, 0, 0, 0))
+		_net_syscall_res(unsafe raw.syscall(sys_sock, family, 2 | 524288, 0, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let s = int(unsafe _net_socket(i32(family), i32(2), i32(0)))
 		if(s >= 0): {
@@ -120,7 +121,7 @@ bind _udp_bind_or_connect = fn(fd: int, sa: [u8], connect: bool) int:
 		else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 42
 		else: comp.compile_error("std/net: unsupported Linux architecture for connect")
 		let num = if(connect): sys_connect else: sys_bind
-		_net_syscall_res(unsafe syscall(num, fd, int(ptr_addr(sa.data)), sa.len(), 0, 0, 0))
+		_net_syscall_res(unsafe raw.syscall(num, fd, int(sa.data.addr()), sa.len(), 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let rc = if(connect): unsafe _net_connect(i32(fd), sa.data, u32(sa.len()))
 		else: unsafe _net_bind(i32(fd), sa.data, u32(sa.len()))
@@ -133,20 +134,20 @@ bind _udp_bind_or_connect = fn(fd: int, sa: [u8], connect: bool) int:
 
 // `sendto(2)` of `len` bytes at `buf`; `sa` empty sends to the connected peer. Returns the
 // bytes sent, or `-1` with the errno set.
-bind _udp_sendto = fn(fd: int, buf: ptr[u8], len: int, sa: [u8]) int: {
-	let sa_ptr = if(sa.len() == 0): unsafe null_ptr[u8]() else: sa.data
+bind _udp_sendto = fn(fd: int, buf: raw.Ptr[u8], len: int, sa: [u8]) int: {
+	let sa_ptr = if(sa.len() == 0): unsafe raw.null[u8]() else: sa.data
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206
 		else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44
 		else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
 		for(true): {
-			let n = unsafe syscall(
+			let n = unsafe raw.syscall(
 				sys_sendto,
 				fd,
-				int(ptr_addr(buf)),
+				int(buf.addr()),
 				len,
 				0,
-				int(ptr_addr(sa_ptr)),
+				int(sa_ptr.addr()),
 				sa.len(),
 			)
 			if(n == -4): next <-
@@ -170,28 +171,28 @@ bind _udp_sendto = fn(fd: int, buf: ptr[u8], len: int, sa: [u8]) int: {
 // `recvfrom(2)` into `buf`, storing the sender's address in the 128-byte buffer `sa`. Returns
 // the datagram length, `-2` when nothing arrives within `timeout_ms` (negative waits
 // indefinitely), or `-1` with the errno set.
-bind _udp_recvfrom = fn(fd: int, buf: ptr[u8], len: int, sa: ptr[u8], timeout_ms: int) int: {
+bind _udp_recvfrom = fn(fd: int, buf: raw.Ptr[u8], len: int, sa: raw.Ptr[u8], timeout_ms: int) int: {
 	if(timeout_ms >= 0): {
 		let pr = _net_poll_read(fd, timeout_ms)
 		if(pr == 0): func <- -2
 		if(pr < 0): func <- -1
 	}
-	let len_slot = unsafe alloc_raw[u32](1)
+	let len_slot = unsafe raw.alloc[u32](1)
 	let n = -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_recvfrom = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 207
 		else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 45
 		else: comp.compile_error("std/net: unsupported Linux architecture for recvfrom")
 		for(true): {
-			unsafe ptr_write(len_slot, u32(128))
-			n = unsafe syscall(
+			unsafe len_slot.write(u32(128))
+			n = unsafe raw.syscall(
 				sys_recvfrom,
 				fd,
-				int(ptr_addr(buf)),
+				int(buf.addr()),
 				len,
 				0,
-				int(ptr_addr(sa)),
-				int(ptr_addr(len_slot)),
+				int(sa.addr()),
+				int(len_slot.addr()),
 			)
 			if(n == -4): next <-
 			n = _net_syscall_res(n)
@@ -199,7 +200,7 @@ bind _udp_recvfrom = fn(fd: int, buf: ptr[u8], len: int, sa: ptr[u8], timeout_ms
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		for(true): {
-			unsafe ptr_write(len_slot, u32(128))
+			unsafe len_slot.write(u32(128))
 			n = unsafe _udp_c_recvfrom(i32(fd), buf, len, i32(0), sa, len_slot)
 			if(n < 0 and os.last_errno() == 4): next <-
 			for <-
@@ -209,7 +210,7 @@ bind _udp_recvfrom = fn(fd: int, buf: ptr[u8], len: int, sa: ptr[u8], timeout_ms
 		let _ = buf
 		let _ = sa
 	}
-	unsafe free_raw(len_slot)
+	unsafe raw.free(len_slot)
 	n
 }
 
@@ -378,19 +379,19 @@ bind UdpSocket.recv_from = fn(&self, max_len: int) UdpRecvResult: {
 	let limit = if(max_len <= 0 or max_len > MAX_DATAGRAM): MAX_DATAGRAM else: max_len
 	unsafe {
 		let buf = List[u8].with_capacity(limit)
-		let sa = alloc_raw[u8](128)
-		fill_bytes(sa, u8(0), 128)
+		let sa = raw.alloc[u8](128)
+		raw.fill_bytes(sa, u8(0), 128)
 		let n = _udp_recvfrom(self._fd, buf.data, limit, sa, self._timeout_ms)
 		if(n < 0): {
 			let code = os.last_errno()
-			free_raw(sa)
+			raw.free(sa)
 			if(n == -2): func <- !.timeout(Error.new("no datagram within ${self._timeout_ms} ms"))
 			func <- !.err(os.error_from_errno(code, "failed to receive datagram"))
 		}
 		buf.len = n
-		let port = int(ptr_read(ptr_add(sa, 2))) << 8 | int(ptr_read(ptr_add(sa, 3)))
+		let port = int(sa.add(2).read()) << 8 | int(sa.add(3).read())
 		let ip? = _sockaddr_ip(sa)
-		free_raw(sa)
+		raw.free(sa)
 		let text = ip? ?? "?"
 		let from = if(text.contains_byte(u8(58))): "[$text]:$port" else: "$text:$port"
 		let data = if(limit > 4096 and n * 4 < limit): buf.copy() else: own buf

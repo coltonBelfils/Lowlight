@@ -7,30 +7,31 @@
 // result.
 
 import "std/os"
+import "std/raw"
 import "std/time"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	extern socket as _net_socket: fn(domain: i32, stype: i32, proto: i32) i32
-	extern setsockopt as _net_setsockopt: fn(fd: i32, level: i32, optname: i32, optval: ptr[u8], optlen: u32) i32
-	extern getsockopt as _net_getsockopt: fn(fd: i32, level: i32, optname: i32, optval: ptr[u8], optlen: ptr[u32]) i32
-	extern bind as _net_bind: fn(fd: i32, addr: ptr[u8], addrlen: u32) i32
+	extern setsockopt as _net_setsockopt: fn(fd: i32, level: i32, optname: i32, optval: raw.Ptr[u8], optlen: u32) i32
+	extern getsockopt as _net_getsockopt: fn(fd: i32, level: i32, optname: i32, optval: raw.Ptr[u8], optlen: raw.Ptr[u32]) i32
+	extern bind as _net_bind: fn(fd: i32, addr: raw.Ptr[u8], addrlen: u32) i32
 	extern listen as _net_listen: fn(fd: i32, backlog: i32) i32
-	extern accept as _net_accept: fn(fd: i32, addr: ptr[u8], addrlen: ptr[u32]) i32
-	extern connect as _net_connect: fn(fd: i32, addr: ptr[u8], addrlen: u32) i32
-	extern send as _net_send: fn(fd: i32, buf: ptr[u8], len: int, flags: i32) int
-	extern recv as _net_recv: fn(fd: i32, buf: ptr[u8], len: int, flags: i32) int
+	extern accept as _net_accept: fn(fd: i32, addr: raw.Ptr[u8], addrlen: raw.Ptr[u32]) i32
+	extern connect as _net_connect: fn(fd: i32, addr: raw.Ptr[u8], addrlen: u32) i32
+	extern send as _net_send: fn(fd: i32, buf: raw.Ptr[u8], len: int, flags: i32) int
+	extern recv as _net_recv: fn(fd: i32, buf: raw.Ptr[u8], len: int, flags: i32) int
 	extern shutdown as _net_shutdown: fn(fd: i32, how: i32) i32
 	extern close as _net_close: fn(fd: i32) i32
-	extern getsockname as _net_getsockname: fn(fd: i32, addr: ptr[u8], addrlen: ptr[u32]) i32
-	extern getpeername as _net_getpeername: fn(fd: i32, addr: ptr[u8], addrlen: ptr[u32]) i32
-	extern poll as _net_poll: fn(fds: ptr[u8], nfds: u32, timeout_ms: i32) i32
-	extern socketpair as _net_socketpair: fn(domain: i32, stype: i32, proto: i32, sv: ptr[i32]) i32
+	extern getsockname as _net_getsockname: fn(fd: i32, addr: raw.Ptr[u8], addrlen: raw.Ptr[u32]) i32
+	extern getpeername as _net_getpeername: fn(fd: i32, addr: raw.Ptr[u8], addrlen: raw.Ptr[u32]) i32
+	extern poll as _net_poll: fn(fds: raw.Ptr[u8], nfds: u32, timeout_ms: i32) i32
+	extern socketpair as _net_socketpair: fn(domain: i32, stype: i32, proto: i32, sv: raw.Ptr[i32]) i32
 	extern ll_rt_fcntl as _net_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
-	extern getaddrinfo as _net_getaddrinfo: fn(node: ptr[u8], service: ptr[u8], hints: ptr[u8], res: ptr[ptr[u8]]) i32
-	extern freeaddrinfo as _net_freeaddrinfo: fn(res: ptr[u8])
+	extern getaddrinfo as _net_getaddrinfo: fn(node: raw.Ptr[u8], service: raw.Ptr[u8], hints: raw.Ptr[u8], res: raw.Ptr[raw.Ptr[u8]]) i32
+	extern freeaddrinfo as _net_freeaddrinfo: fn(res: raw.Ptr[u8])
 } else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-	extern getaddrinfo as _net_getaddrinfo: fn(node: ptr[u8], service: ptr[u8], hints: ptr[u8], res: ptr[ptr[u8]]) i32
-	extern freeaddrinfo as _net_freeaddrinfo: fn(res: ptr[u8])
+	extern getaddrinfo as _net_getaddrinfo: fn(node: raw.Ptr[u8], service: raw.Ptr[u8], hints: raw.Ptr[u8], res: raw.Ptr[raw.Ptr[u8]]) i32
+	extern freeaddrinfo as _net_freeaddrinfo: fn(res: raw.Ptr[u8])
 }
 
 bind _net_syscall_res = fn(rc: int) int: {
@@ -44,10 +45,10 @@ bind _net_syscall_res = fn(rc: int) int: {
 bind _darwin_set_nosigpipe = fn(fd: int) bool: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let opt = alloc_raw[i32](1)
-			ptr_write(opt, i32(1))
-			let rc = _net_setsockopt(i32(fd), i32(65535), i32(4130), ptr_cast[u8](opt), u32(4))
-			free_raw(opt)
+			let opt = raw.alloc[i32](1)
+			opt.write(i32(1))
+			let rc = _net_setsockopt(i32(fd), i32(65535), i32(4130), opt.cast[u8](), u32(4))
+			raw.free(opt)
 			rc == i32(0)
 		}
 	} else: {
@@ -59,7 +60,7 @@ bind _darwin_set_nosigpipe = fn(fd: int) bool: {
 bind _net_get_flags = fn(fd: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 72 else: comp.compile_error("std/net: unsupported Linux architecture for fcntl")
-		_net_syscall_res(unsafe syscall(sys_fcntl, fd, 3, 0, 0, 0, 0))
+		_net_syscall_res(unsafe raw.syscall(sys_fcntl, fd, 3, 0, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		_net_syscall_res(int(unsafe _net_fcntl(i32(fd), i32(3), i32(0))))
 	} else: {
@@ -71,7 +72,7 @@ bind _net_get_flags = fn(fd: int) int: {
 bind _net_set_flags = fn(fd: int, flags: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_fcntl = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 25 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 72 else: comp.compile_error("std/net: unsupported Linux architecture for fcntl")
-		_net_syscall_res(unsafe syscall(sys_fcntl, fd, 4, flags, 0, 0, 0))
+		_net_syscall_res(unsafe raw.syscall(sys_fcntl, fd, 4, flags, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		_net_syscall_res(int(unsafe _net_fcntl(i32(fd), i32(4), i32(flags))))
 	} else: {
@@ -83,19 +84,19 @@ bind _net_set_flags = fn(fd: int, flags: int) int: {
 bind _net_get_so_error = fn(fd: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let opt = alloc_raw[i32](1)
-			ptr_write(opt, i32(0))
-			let len_slot = alloc_raw[u32](1)
-			ptr_write(len_slot, u32(4))
+			let opt = raw.alloc[i32](1)
+			opt.write(i32(0))
+			let len_slot = raw.alloc[u32](1)
+			len_slot.write(u32(4))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_getsockopt = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 209 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 55 else: comp.compile_error("std/net: unsupported Linux architecture for getsockopt")
 				_net_syscall_res(
-					syscall(sys_getsockopt, fd, 1, 4, int(ptr_addr(opt)), int(ptr_addr(len_slot)), 0),
+					raw.syscall(sys_getsockopt, fd, 1, 4, int(opt.addr()), int(len_slot.addr()), 0),
 				)
-			} else: int(_net_getsockopt(i32(fd), i32(65535), i32(4103), ptr_cast[u8](opt), len_slot))
-			let val = int(ptr_read(opt))
-			free_raw(len_slot)
-			free_raw(opt)
+			} else: int(_net_getsockopt(i32(fd), i32(65535), i32(4103), opt.cast[u8](), len_slot))
+			let val = int(opt.read())
+			raw.free(len_slot)
+			raw.free(opt)
 			if(rc == 0): val
 			else: {
 				let e = os.last_errno()
@@ -112,22 +113,22 @@ bind _net_poll_event = fn(fd: int, events: int, timeout_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_ppoll = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 73 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 271 else: comp.compile_error("std/net: unsupported Linux architecture for ppoll")
 		unsafe {
-			let pfd = alloc_raw[u8](8)
-			fill_bytes(pfd, u8(0), 8)
-			ptr_write(ptr_cast[i32](pfd), i32(fd))
-			ptr_write(ptr_cast[i16](ptr_add(pfd, 4)), i16(events))
-			let ts = alloc_raw[int](2)
+			let pfd = raw.alloc[u8](8)
+			raw.fill_bytes(pfd, u8(0), 8)
+			pfd.cast[i32]().write(i32(fd))
+			pfd.add(4).cast[i16]().write(i16(events))
+			let ts = raw.alloc[int](2)
 			let ts_ptr = if(timeout_ms < 0): 0 else: {
-				ptr_write(ts, timeout_ms / 1000)
-				ptr_write(ptr_add(ts, 1), (timeout_ms % 1000) * 1000000)
-				int(ptr_addr(ts))
+				ts.write(timeout_ms / 1000)
+				ts.add(1).write((timeout_ms % 1000) * 1000000)
+				int(ts.addr())
 			}
-			let rc = syscall(sys_ppoll, int(ptr_addr(pfd)), 1, ts_ptr, 0, 0, 0)
+			let rc = raw.syscall(sys_ppoll, int(pfd.addr()), 1, ts_ptr, 0, 0, 0)
 			while(rc == -4): {
-				rc = syscall(sys_ppoll, int(ptr_addr(pfd)), 1, ts_ptr, 0, 0, 0)
+				rc = raw.syscall(sys_ppoll, int(pfd.addr()), 1, ts_ptr, 0, 0, 0)
 			}
-			free_raw(ts)
-			free_raw(pfd)
+			raw.free(ts)
+			raw.free(pfd)
 			if(rc < 0): {
 				os.set_last_errno(-rc)
 				func <- -1
@@ -136,16 +137,16 @@ bind _net_poll_event = fn(fd: int, events: int, timeout_ms: int) int: {
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let pfd = alloc_raw[u8](8)
-			fill_bytes(pfd, u8(0), 8)
-			ptr_write(ptr_cast[i32](pfd), i32(fd))
-			ptr_write(ptr_cast[i16](ptr_add(pfd, 4)), i16(events))
+			let pfd = raw.alloc[u8](8)
+			raw.fill_bytes(pfd, u8(0), 8)
+			pfd.cast[i32]().write(i32(fd))
+			pfd.add(4).cast[i16]().write(i16(events))
 			let t = if(timeout_ms < 0): i32(-1) else: if(timeout_ms > 2147483647): i32(2147483647) else: i32(timeout_ms)
 			let rc = int(_net_poll(pfd, u32(1), t))
 			while(rc < 0 and os.last_errno() == 4): {
 				rc = int(_net_poll(pfd, u32(1), t))
 			}
-			free_raw(pfd)
+			raw.free(pfd)
 			rc
 		}
 	} else: {
@@ -159,11 +160,11 @@ bind _net_poll_read = fn(fd: int, timeout_ms: int) int: {
 	_net_poll_event(fd, 1, timeout_ms)
 }
 
-bind _sockaddr_is_inet = fn(sa: ptr[u8]) bool: {
+bind _sockaddr_is_inet = fn(sa: raw.Ptr[u8]) bool: {
 	unsafe {
-		let b0 = int(ptr_read(sa))
-		let b1 = int(ptr_read(ptr_add(sa, 1)))
-		comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b1 == 2 or b1 == 30) else: (ptr_read(ptr_cast[u16](sa)) == u16(2) or ptr_read(ptr_cast[u16](sa)) == u16(10))
+		let b0 = int(sa.read())
+		let b1 = int(sa.add(1).read())
+		comptime if(comp.TARGET.os == comp.TargetOs.darwin): (b1 == 2 or b1 == 30) else: (sa.cast[u16]().read() == u16(2) or sa.cast[u16]().read() == u16(10))
 	}
 }
 
@@ -173,7 +174,7 @@ bind raw_close = fn(fd: int): {
 	if(fd < 0): func <-
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/net: unsupported Linux architecture for close")
-		let _ = unsafe syscall(sys_close, fd, 0, 0, 0, 0, 0)
+		let _ = unsafe raw.syscall(sys_close, fd, 0, 0, 0, 0, 0)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let _ = unsafe _net_close(i32(fd))
 	}
@@ -181,18 +182,18 @@ bind raw_close = fn(fd: int): {
 
 // Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd`, returning `0` on success or `-1` on failure.
 // Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.send`] / [`TcpStream.send_bytes`] in application code.
-bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
+bind raw_send_all = fn(fd: int, buf: raw.Ptr[u8], length: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
-	if(unsafe is_null(buf)): func <- -1
+	if(unsafe buf.is_null()): func <- -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_sendto = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 206 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 44 else: comp.compile_error("std/net: unsupported Linux architecture for sendto")
 		let sent = 0
 		for(sent < length): {
-			let n = unsafe syscall(
+			let n = unsafe raw.syscall(
 				sys_sendto,
 				fd,
-				int(ptr_addr(ptr_add(buf, sent))),
+				int(buf.add(sent).addr()),
 				length - sent,
 				16384,
 				0,
@@ -210,7 +211,7 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 		let flags = if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)
 		let sent = 0
 		for(sent < length): {
-			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
+			let n = unsafe _net_send(i32(fd), buf.add(sent), length - sent, flags)
 			if(n < 0 and os.last_errno() == 4): next <-
 			if(n <= 0): func <- -1
 			sent += n
@@ -221,7 +222,7 @@ bind raw_send_all = fn(fd: int, buf: ptr[u8], length: int) int: {
 
 // Darwin body of raw_send_all_timeout: sends until `deadline_ms` (milliseconds on the
 // time.now_nanos clock). Expects `fd` to be non-blocking.
-bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline_ms: int) int: {
+bind _darwin_send_all_deadline = fn(fd: int, buf: raw.Ptr[u8], length: int, deadline_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let etimedout = 60
 		let flags = (if(_darwin_set_nosigpipe(fd)): i32(0) else: i32(524288)) + i32(128)
@@ -239,7 +240,7 @@ bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline
 				func <- -2
 			}
 			if(pr < 0): func <- -1
-			let n = unsafe _net_send(i32(fd), ptr_add(buf, sent), length - sent, flags)
+			let n = unsafe _net_send(i32(fd), buf.add(sent), length - sent, flags)
 			if(n < 0): {
 				let e = os.last_errno()
 				if(e == 4 or e == 35): next <-
@@ -250,7 +251,7 @@ bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline
 		}
 		0
 	} else: {
-		let _ = fd + length + deadline_ms + int(unsafe ptr_addr(buf))
+		let _ = fd + length + deadline_ms + int(unsafe buf.addr())
 		-1
 	}
 }
@@ -258,10 +259,10 @@ bind _darwin_send_all_deadline = fn(fd: int, buf: ptr[u8], length: int, deadline
 // Low-level POSIX socket primitive: sends all `length` bytes from `buf` over socket `fd` within
 // `timeout_ms` milliseconds (`timeout_ms < 0` waits indefinitely). Returns `0` on success, `-2` on
 // timeout, or `-1` on failure.
-bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: int) int: {
+bind raw_send_all_timeout = fn(fd: int, buf: raw.Ptr[u8], length: int, timeout_ms: int) int: {
 	if(fd < 0): func <- -1
 	if(length <= 0): func <- 0
-	if(unsafe is_null(buf)): func <- -1
+	if(unsafe buf.is_null()): func <- -1
 	if(timeout_ms < 0): func <- raw_send_all(fd, buf, length)
 	// Saturate: a huge timeout_ms must not wrap the deadline negative.
 	let start_ms = time.now_nanos() / 1000000
@@ -283,10 +284,10 @@ bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: i
 				func <- -2
 			}
 			if(pr < 0): func <- -1
-			let n = unsafe syscall(
+			let n = unsafe raw.syscall(
 				sys_sendto,
 				fd,
-				int(ptr_addr(ptr_add(buf, sent))),
+				int(buf.add(sent).addr()),
 				length - sent,
 				16448,
 				0,
@@ -324,8 +325,8 @@ bind raw_send_all_timeout = fn(fd: int, buf: ptr[u8], length: int, timeout_ms: i
 // Low-level POSIX socket primitive: receives up to `max_len` bytes from `fd` with optional millisecond timeout (`timeout_ms < 0`
 // waits indefinitely). Returns `> 0` bytes read, `0` on EOF, `-2` on timeout, or `-1` on error.
 // Used internally by [`TcpStream`] and `std/http`; prefer [`TcpStream.recv`] in application code.
-bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
-	if(fd < 0 or max_len <= 0 or unsafe is_null(buf)): func <- -1
+bind raw_recv = fn(fd: int, buf: raw.Ptr[u8], max_len: int, timeout_ms: int) int: {
+	if(fd < 0 or max_len <= 0 or unsafe buf.is_null()): func <- -1
 	if(timeout_ms >= 0): {
 		let pr = _net_poll_read(fd, timeout_ms)
 		if(pr == 0): func <- -2
@@ -334,7 +335,7 @@ bind raw_recv = fn(fd: int, buf: ptr[u8], max_len: int, timeout_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_recvfrom = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 207 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 45 else: comp.compile_error("std/net: unsupported Linux architecture for recvfrom")
 		for(true): {
-			let n = unsafe syscall(sys_recvfrom, fd, int(ptr_addr(buf)), max_len, 0, 0, 0)
+			let n = unsafe raw.syscall(sys_recvfrom, fd, int(buf.addr()), max_len, 0, 0, 0)
 			if(n == -4): next <-
 			if(n < 0): {
 				os.set_last_errno(-n)
@@ -360,21 +361,21 @@ bind raw_tcp_port = fn(fd: int) int: {
 	if(fd < 0): func <- -1
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let sa = alloc_raw[u8](128)
-			fill_bytes(sa, u8(0), 128)
-			let len_slot = alloc_raw[u32](1)
-			ptr_write(len_slot, u32(128))
+			let sa = raw.alloc[u8](128)
+			raw.fill_bytes(sa, u8(0), 128)
+			let len_slot = raw.alloc[u32](1)
+			len_slot.write(u32(128))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_getsockname = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 51 else: comp.compile_error("std/net: unsupported Linux architecture for getsockname")
 				_net_syscall_res(
-					syscall(sys_getsockname, fd, int(ptr_addr(sa)), int(ptr_addr(len_slot)), 0, 0, 0),
+					raw.syscall(sys_getsockname, fd, int(sa.addr()), int(len_slot.addr()), 0, 0, 0),
 				)
 			} else: int(_net_getsockname(i32(fd), sa, len_slot))
 			let port = if(rc == 0 and _sockaddr_is_inet(sa)): {
-				(int(ptr_read(ptr_add(sa, 2))) << 8) | int(ptr_read(ptr_add(sa, 3)))
+				(int(sa.add(2).read()) << 8) | int(sa.add(3).read())
 			} else: -1
-			free_raw(len_slot)
-			free_raw(sa)
+			raw.free(len_slot)
+			raw.free(sa)
 			port
 		}
 	} else: -1
@@ -409,44 +410,44 @@ bind _tcp_listen = fn(host: string, port: int, backlog: int) int: {
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let port_str = "$port"
-		let hints = unsafe alloc_raw[u8](48)
-		unsafe fill_bytes(hints, u8(0), 48)
-		let res_slot = unsafe alloc_raw[ptr[u8]](1)
-		unsafe ptr_write(res_slot, null_ptr[u8]())
+		let hints = unsafe raw.alloc[u8](48)
+		unsafe raw.fill_bytes(hints, u8(0), 48)
+		let res_slot = unsafe raw.alloc[raw.Ptr[u8]](1)
+		unsafe res_slot.write(raw.null[u8]())
 		unsafe {
-			ptr_write(ptr_cast[i32](hints), i32(1))
-			ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
+			hints.cast[i32]().write(i32(1))
+			hints.add(8).cast[i32]().write(i32(1))
 		}
-		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
-		let res0 = unsafe ptr_read(res_slot)
-		unsafe free_raw(res_slot)
-		unsafe free_raw(hints)
-		if(gai_rc != i32(0) or unsafe is_null(res0)): {
-			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+		let gai_rc = unsafe _net_getaddrinfo(raw.c_str(host_z), raw.c_str(port_str), hints, res_slot)
+		let res0 = unsafe res_slot.read()
+		unsafe raw.free(res_slot)
+		unsafe raw.free(hints)
+		if(gai_rc != i32(0) or unsafe res0.is_null()): {
+			if(unsafe not res0.is_null()): unsafe _net_freeaddrinfo(res0)
 			os.set_last_errno(22)
 			func <- -1
 		}
 		let sfd = -1
 		let last_err = 0
-		let opt_slot = unsafe alloc_raw[i32](1)
-		unsafe ptr_write(opt_slot, i32(1))
-		let off_slot = unsafe alloc_raw[i32](1)
-		unsafe ptr_write(off_slot, i32(0))
+		let opt_slot = unsafe raw.alloc[i32](1)
+		unsafe opt_slot.write(i32(1))
+		let off_slot = unsafe raw.alloc[i32](1)
+		unsafe off_slot.write(i32(0))
 		let dual = host == "::"
 		let addr_off = comptime if(comp.TARGET.os == comp.TargetOs.darwin): 32 else: 24
 		let bl = if(backlog > 0): backlog else: 128
 		let rp = res0
 		unsafe {
-			while(not is_null(rp)): {
-				let af = int(ptr_read(ptr_cast[i32](ptr_add(rp, 4))))
-				let stype = int(ptr_read(ptr_cast[i32](ptr_add(rp, 8))))
-				let proto = int(ptr_read(ptr_cast[i32](ptr_add(rp, 12))))
-				let alen = int(ptr_read(ptr_cast[u32](ptr_add(rp, 16))))
-				let addr = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
-				let next_rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			while(not rp.is_null()): {
+				let af = int(rp.add(4).cast[i32]().read())
+				let stype = int(rp.add(8).cast[i32]().read())
+				let proto = int(rp.add(12).cast[i32]().read())
+				let alen = int(rp.add(16).cast[u32]().read())
+				let addr = rp.add(addr_off).cast[raw.Ptr[u8]]().read()
+				let next_rp = rp.add(40).cast[raw.Ptr[u8]]().read()
 				let fd = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 41 else: comp.compile_error("std/net: unsupported Linux architecture for socket")
-					_net_syscall_res(syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
+					_net_syscall_res(raw.syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
 				} else: {
 					let s = int(_net_socket(i32(af), i32(stype), i32(proto)))
 					if(s >= 0): {
@@ -462,26 +463,26 @@ bind _tcp_listen = fn(host: string, port: int, backlog: int) int: {
 						let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 54 else: comp.compile_error("std/net: unsupported Linux architecture for setsockopt")
 						let sys_bind = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 200 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 49 else: comp.compile_error("std/net: unsupported Linux architecture for bind")
 						let sys_listen = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 201 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 50 else: comp.compile_error("std/net: unsupported Linux architecture for listen")
-						let _ = syscall(sys_so, fd, 1, 2, int(ptr_addr(opt_slot)), 4, 0)
+						let _ = raw.syscall(sys_so, fd, 1, 2, int(opt_slot.addr()), 4, 0)
 						// IPPROTO_IPV6, IPV6_V6ONLY
 						if(dual): {
-							let _ = syscall(sys_so, fd, 41, 26, int(ptr_addr(off_slot)), 4, 0)
+							let _ = raw.syscall(sys_so, fd, 41, 26, int(off_slot.addr()), 4, 0)
 						}
 						let brc = _net_syscall_res(
-							syscall(sys_bind, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
+							raw.syscall(sys_bind, fd, int(addr.addr()), alen, 0, 0, 0),
 						)
 						let lrc = if(brc == 0): _net_syscall_res(
-							syscall(sys_listen, fd, bl, 0, 0, 0, 0),
+							raw.syscall(sys_listen, fd, bl, 0, 0, 0, 0),
 						) else: -1
 						if(lrc == 0): {
 							sfd = fd
 							while <-
 						}
 					} else: {
-						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4), ptr_cast[u8](opt_slot), u32(4))
-						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4130), ptr_cast[u8](opt_slot), u32(4))
+						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4), opt_slot.cast[u8](), u32(4))
+						let _ = _net_setsockopt(i32(fd), i32(65535), i32(4130), opt_slot.cast[u8](), u32(4))
 						if(dual): {
-							let _ = _net_setsockopt(i32(fd), i32(41), i32(27), ptr_cast[u8](off_slot), u32(4))
+							let _ = _net_setsockopt(i32(fd), i32(41), i32(27), off_slot.cast[u8](), u32(4))
 						}
 						let brc = _net_bind(i32(fd), addr, u32(alen))
 						let lrc = if(brc == i32(0)): _net_listen(i32(fd), i32(bl)) else: i32(-1)
@@ -496,8 +497,8 @@ bind _tcp_listen = fn(host: string, port: int, backlog: int) int: {
 				}
 				rp = next_rp
 			}
-			free_raw(opt_slot)
-			free_raw(off_slot)
+			raw.free(opt_slot)
+			raw.free(off_slot)
 			_net_freeaddrinfo(res0)
 		}
 		if(sfd < 0): os.set_last_errno(if(last_err != 0): last_err else: 22)
@@ -520,7 +521,7 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_accept4 = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 242 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 288 else: comp.compile_error("std/net: unsupported Linux architecture for accept4")
 		for(true): {
-			let cfd = unsafe syscall(sys_accept4, listener_fd, 0, 0, 524288, 0, 0)
+			let cfd = unsafe raw.syscall(sys_accept4, listener_fd, 0, 0, 524288, 0, 0)
 			if(cfd == -4): next <-
 			if(cfd < 0): {
 				os.set_last_errno(-cfd)
@@ -531,7 +532,7 @@ bind raw_tcp_accept = fn(listener_fd: int, timeout_ms: int) int: {
 		-1
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		for(true): {
-			let cfd = int(unsafe _net_accept(i32(listener_fd), null_ptr[u8](), null_ptr[u32]()))
+			let cfd = int(unsafe _net_accept(i32(listener_fd), raw.null[u8](), raw.null[u32]()))
 			if(cfd < 0): {
 				if(os.last_errno() == 4): next <-
 				func <- -1
@@ -554,17 +555,17 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let port_str = "$port"
-		let hints = unsafe alloc_raw[u8](48)
-		unsafe fill_bytes(hints, u8(0), 48)
-		let res_slot = unsafe alloc_raw[ptr[u8]](1)
-		unsafe ptr_write(res_slot, null_ptr[u8]())
-		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
-		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), port_str.c_str(), hints, res_slot)
-		let res0 = unsafe ptr_read(res_slot)
-		unsafe free_raw(res_slot)
-		unsafe free_raw(hints)
-		if(gai_rc != i32(0) or unsafe is_null(res0)): {
-			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+		let hints = unsafe raw.alloc[u8](48)
+		unsafe raw.fill_bytes(hints, u8(0), 48)
+		let res_slot = unsafe raw.alloc[raw.Ptr[u8]](1)
+		unsafe res_slot.write(raw.null[u8]())
+		unsafe hints.add(8).cast[i32]().write(i32(1))
+		let gai_rc = unsafe _net_getaddrinfo(raw.c_str(host_z), raw.c_str(port_str), hints, res_slot)
+		let res0 = unsafe res_slot.read()
+		unsafe raw.free(res_slot)
+		unsafe raw.free(hints)
+		if(gai_rc != i32(0) or unsafe res0.is_null()): {
+			if(unsafe not res0.is_null()): unsafe _net_freeaddrinfo(res0)
 			os.set_last_errno(2)
 			func <- -1
 		}
@@ -579,21 +580,21 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 		let left = 0
 		let deadline_ms = time.now_nanos() / 1000000 + min(max(timeout_ms, 0), 1 << 40)
 		unsafe {
-			while(not is_null(rp)): {
+			while(not rp.is_null()): {
 				left += 1
-				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+				rp = rp.add(40).cast[raw.Ptr[u8]]().read()
 			}
 			rp = res0
-			while(not is_null(rp)): {
-				let af = int(ptr_read(ptr_cast[i32](ptr_add(rp, 4))))
-				let stype = int(ptr_read(ptr_cast[i32](ptr_add(rp, 8))))
-				let proto = int(ptr_read(ptr_cast[i32](ptr_add(rp, 12))))
-				let alen = int(ptr_read(ptr_cast[u32](ptr_add(rp, 16))))
-				let addr = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
-				let next_rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+			while(not rp.is_null()): {
+				let af = int(rp.add(4).cast[i32]().read())
+				let stype = int(rp.add(8).cast[i32]().read())
+				let proto = int(rp.add(12).cast[i32]().read())
+				let alen = int(rp.add(16).cast[u32]().read())
+				let addr = rp.add(addr_off).cast[raw.Ptr[u8]]().read()
+				let next_rp = rp.add(40).cast[raw.Ptr[u8]]().read()
 				let fd = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 					let sys_sock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 198 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 41 else: comp.compile_error("std/net: unsupported Linux architecture for socket")
-					_net_syscall_res(syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
+					_net_syscall_res(raw.syscall(sys_sock, af, stype | 524288, proto, 0, 0, 0))
 				} else: {
 					let s = int(_net_socket(i32(af), i32(stype), i32(proto)))
 					if(s >= 0): {
@@ -610,7 +611,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 						let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 							let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 42 else: comp.compile_error("std/net: unsupported Linux architecture for connect")
 							_net_syscall_res(
-								syscall(sys_connect, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
+								raw.syscall(sys_connect, fd, int(addr.addr()), alen, 0, 0, 0),
 							)
 						} else: int(_net_connect(i32(fd), addr, u32(alen)))
 						if(rc == 0): {
@@ -645,7 +646,7 @@ bind _raw_tcp_connect = fn(host: string, port: int, timeout_ms: int) int: {
 							let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 								let sys_connect = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 203 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 42 else: comp.compile_error("std/net: unsupported Linux architecture for connect")
 								_net_syscall_res(
-									syscall(sys_connect, fd, int(ptr_addr(addr)), alen, 0, 0, 0),
+									raw.syscall(sys_connect, fd, int(addr.addr()), alen, 0, 0, 0),
 								)
 							} else: int(_net_connect(i32(fd), addr, u32(alen)))
 							if(rc == 0): {
@@ -794,7 +795,7 @@ bind TcpStream.is_open = fn(self) bool: self._fd >= 0
 // with the OS's description.
 bind TcpStream.send = fn(&self, data: string) Result[int]: {
 	if(self._fd < 0): func <- !.err(Error.new("send on closed TcpStream"))
-	let res = unsafe raw_send_all(self._fd, data.c_str(), data.len())
+	let res = unsafe raw_send_all(self._fd, raw.c_str(data), data.len())
 	if(res == 0): !.value(data.len()) else: !.err(os.error_from_errno(os.last_errno(), "failed to send"))
 }
 
@@ -822,17 +823,17 @@ bind TcpStream.recv = fn(&self, max_len: int, timeout_ms: int) RecvResult[string
 	if(self._fd < 0): func <- !.err(Error.new("recv on closed TcpStream"))
 	let limit = _recv_limit(max_len)
 	unsafe {
-		let raw = alloc_raw[u8](limit)
-		let n = raw_recv(self._fd, raw, limit, timeout_ms)
+		let buf = raw.alloc[u8](limit)
+		let n = raw_recv(self._fd, buf, limit, timeout_ms)
 		if(n <= 0): {
 			let code = os.last_errno()
-			free_raw(raw)
+			raw.free(buf)
 			if(n == 0): func <- !.eof(Error.new("connection closed by peer"))
 			if(n == -2): func <- !.timeout(Error.new("no data within $timeout_ms ms"))
 			func <- !.err(os.error_from_errno(code, "failed to receive"))
 		}
-		let out = str_from_raw(raw, n)
-		free_raw(raw)
+		let out = raw.string_from(buf, n)
+		raw.free(buf)
 		!.value(own out)
 	}
 }
@@ -901,7 +902,7 @@ bind TcpStream.shutdown = fn(&self, how: Shutdown) Status: {
 		default both: 2
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_shutdown = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 210 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 48 else: comp.compile_error("std/net: unsupported Linux architecture for shutdown")
-		_net_syscall_res(unsafe syscall(sys_shutdown, self._fd, code, 0, 0, 0, 0))
+		_net_syscall_res(unsafe raw.syscall(sys_shutdown, self._fd, code, 0, 0, 0, 0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		int(unsafe _net_shutdown(i32(self._fd), i32(code)))
 	} else: -1
@@ -923,13 +924,13 @@ bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 	if(self._fd < 0): func <- !.err(Error.new("set_nodelay on closed TcpStream"))
 	let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let opt = alloc_raw[i32](1)
-			ptr_write(opt, if(on): i32(1) else: i32(0))
+			let opt = raw.alloc[i32](1)
+			opt.write(if(on): i32(1) else: i32(0))
 			let r = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_so = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 208 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 54 else: comp.compile_error("std/net: unsupported Linux architecture for setsockopt")
-				_net_syscall_res(syscall(sys_so, self._fd, 6, 1, int(ptr_addr(opt)), 4, 0))
-			} else: int(_net_setsockopt(i32(self._fd), i32(6), i32(1), ptr_cast[u8](opt), u32(4)))
-			free_raw(opt)
+				_net_syscall_res(raw.syscall(sys_so, self._fd, 6, 1, int(opt.addr()), 4, 0))
+			} else: int(_net_setsockopt(i32(self._fd), i32(6), i32(1), opt.cast[u8](), u32(4)))
+			raw.free(opt)
 			r
 		}
 	} else: -1
@@ -938,26 +939,26 @@ bind TcpStream.set_nodelay = fn(&self, on: bool) Status: {
 
 // Formats the IP address in IPv4 or IPv6 socket address `sa` as text (`"127.0.0.1"`, `"::1"`),
 // or returns `none` for other address families.
-bind _sockaddr_ip = fn(sa: ptr[u8]) ?string:
+bind _sockaddr_ip = fn(sa: raw.Ptr[u8]) ?string:
 	unsafe {
-		let b0 = int(ptr_read(sa))
-		let b1 = int(ptr_read(ptr_add(sa, 1)))
-		let fam16 = int(ptr_read(ptr_cast[u16](sa)))
+		let b0 = int(sa.read())
+		let b1 = int(sa.add(1).read())
+		let fam16 = int(sa.cast[u16]().read())
 		let is_v4 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 16 and b1 == 2
 		else: fam16 == 2
 		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): b0 == 28 and b1 == 30
 		else: fam16 == 10
 		if(is_v4): {
-			let ip = int(ptr_read(ptr_add(sa, 4))) << 24 | int(ptr_read(ptr_add(sa, 5))) << 16 | int(
-				ptr_read(ptr_add(sa, 6))
-			) << 8 | int(ptr_read(ptr_add(sa, 7)))
+			let ip = int(sa.add(4).read()) << 24 | int(sa.add(5).read()) << 16 | int(
+				sa.add(6).read()
+			) << 8 | int(sa.add(7).read())
 			func <- _format_ipv4(ip)
 		}
 		if(is_v6): {
 			let groups: [int] = []
 			for(i in 0..8): {
-				let g = int(ptr_read(ptr_add(sa, 8 + i * 2))) << 8 | int(
-					ptr_read(ptr_add(sa, 9 + i * 2))
+				let g = int(sa.add(8 + i * 2).read()) << 8 | int(
+					sa.add(9 + i * 2).read()
 				)
 				groups.push(g)
 			}
@@ -968,17 +969,17 @@ bind _sockaddr_ip = fn(sa: ptr[u8]) ?string:
 
 // The IPv4 address inside an IPv4-mapped IPv6 socket address (`::ffff:a.b.c.d`), which is how an
 // IPv4 peer of a dual-stack socket appears, or `none` for any other address.
-bind _mapped_ipv4 = fn(sa: ptr[u8]) ?string:
+bind _mapped_ipv4 = fn(sa: raw.Ptr[u8]) ?string:
 	unsafe {
-		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(ptr_read(ptr_add(sa, 1))) == 30
-		else: int(ptr_read(ptr_cast[u16](sa))) == 10
+		let is_v6 = comptime if(comp.TARGET.os == comp.TargetOs.darwin): int(sa.add(1).read()) == 30
+		else: int(sa.cast[u16]().read()) == 10
 		if(not is_v6): func <- none
 		for(i in 0..12): {
 			let want = if(i < 10): 0 else: 255
-			if(int(ptr_read(ptr_add(sa, 8 + i))) != want): func <- none
+			if(int(sa.add(8 + i).read()) != want): func <- none
 		}
 		let ip = 0
-		for(i in 20..24): ip = (ip << 8) | int(ptr_read(ptr_add(sa, i)))
+		for(i in 20..24): ip = (ip << 8) | int(sa.add(i).read())
 		_format_ipv4(ip)
 	}
 
@@ -986,28 +987,28 @@ bind _format_sock_addr = fn(fd: int, peer: bool) ?string: {
 	if(fd < 0): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let sa = alloc_raw[u8](128)
-			fill_bytes(sa, u8(0), 128)
-			let len_slot = alloc_raw[u32](1)
-			ptr_write(len_slot, u32(128))
+			let sa = raw.alloc[u8](128)
+			raw.fill_bytes(sa, u8(0), 128)
+			let len_slot = raw.alloc[u32](1)
+			len_slot.write(u32(128))
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_num = if(peer): comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 205 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 52 else: comp.compile_error("std/net: unsupported Linux architecture for getpeername")
 				else: comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 204 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 51 else: comp.compile_error("std/net: unsupported Linux architecture for getsockname")
-				_net_syscall_res(syscall(sys_num, fd, int(ptr_addr(sa)), int(ptr_addr(len_slot)), 0, 0, 0))
+				_net_syscall_res(raw.syscall(sys_num, fd, int(sa.addr()), int(len_slot.addr()), 0, 0, 0))
 			} else: {
 				if(peer): int(_net_getpeername(i32(fd), sa, len_slot))
 				else: int(_net_getsockname(i32(fd), sa, len_slot))
 			}
 			if(rc != 0): {
-				free_raw(len_slot)
-				free_raw(sa)
+				raw.free(len_slot)
+				raw.free(sa)
 				func <- none
 			}
-			let port = (int(ptr_read(ptr_add(sa, 2))) << 8) | int(ptr_read(ptr_add(sa, 3)))
+			let port = (int(sa.add(2).read()) << 8) | int(sa.add(3).read())
 			let ip? = _mapped_ipv4(sa)
 			if(ip? == none): ip? = _sockaddr_ip(sa)
-			free_raw(len_slot)
-			free_raw(sa)
+			raw.free(len_slot)
+			raw.free(sa)
 			let text = ip? ?? func <- none
 			if(text.contains_byte(u8(58))): "[$text]:$port"
 			else: "$text:$port"
@@ -1193,26 +1194,26 @@ define SocketPair struct [
 bind socketpair = fn() Result[SocketPair]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let pair = unsafe {
-			let sv = alloc_raw[i32](2)
+			let sv = raw.alloc[i32](2)
 			let rc = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_sp = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 199 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 53 else: comp.compile_error("std/net: unsupported Linux architecture for socketpair")
-				_net_syscall_res(syscall(sys_sp, 1, 524289, 0, int(ptr_addr(sv)), 0, 0))
+				_net_syscall_res(raw.syscall(sys_sp, 1, 524289, 0, int(sv.addr()), 0, 0))
 			} else: {
 				let r = int(_net_socketpair(i32(1), i32(1), i32(0), sv))
 				if(r == 0): {
-					let _ = _net_fcntl(ptr_read(sv), i32(2), i32(1))
-					let _ = _net_fcntl(ptr_read(ptr_add(sv, 1)), i32(2), i32(1))
+					let _ = _net_fcntl(sv.read(), i32(2), i32(1))
+					let _ = _net_fcntl(sv.add(1).read(), i32(2), i32(1))
 				}
 				r
 			}
 			if(rc != 0): {
 				let code = os.last_errno()
-				free_raw(sv)
+				raw.free(sv)
 				func <- !.err(os.error_from_errno(code, "failed to create a socket pair"))
 			}
-			let f0 = int(ptr_read(sv))
-			let f1 = int(ptr_read(ptr_add(sv, 1)))
-			free_raw(sv)
+			let f0 = int(sv.read())
+			let f1 = int(sv.add(1).read())
+			raw.free(sv)
 			let _ = _darwin_set_nosigpipe(f0)
 			let _ = _darwin_set_nosigpipe(f1)
 			SocketPair[
@@ -1243,19 +1244,19 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 	if(host.len() == 0 or host.contains_byte(u8(0))):
 		func <- !.err(Error.coded("invalid_host", "invalid host name \"$host\""))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
-		let hints = unsafe alloc_raw[u8](48)
-		unsafe fill_bytes(hints, u8(0), 48)
+		let hints = unsafe raw.alloc[u8](48)
+		unsafe raw.fill_bytes(hints, u8(0), 48)
 
 		// AF_UNSPEC with SOCK_STREAM: one entry per address instead of one per socket type.
-		unsafe ptr_write(ptr_cast[i32](ptr_add(hints, 8)), i32(1))
-		let res_slot = unsafe alloc_raw[ptr[u8]](1)
-		unsafe ptr_write(res_slot, null_ptr[u8]())
-		let gai_rc = unsafe _net_getaddrinfo(host_z.c_str(), null_ptr[u8](), hints, res_slot)
-		let res0 = unsafe ptr_read(res_slot)
-		unsafe free_raw(res_slot)
-		unsafe free_raw(hints)
-		if(gai_rc != i32(0) or unsafe is_null(res0)): {
-			if(unsafe not is_null(res0)): unsafe _net_freeaddrinfo(res0)
+		unsafe hints.add(8).cast[i32]().write(i32(1))
+		let res_slot = unsafe raw.alloc[raw.Ptr[u8]](1)
+		unsafe res_slot.write(raw.null[u8]())
+		let gai_rc = unsafe _net_getaddrinfo(raw.c_str(host_z), raw.null[u8](), hints, res_slot)
+		let res0 = unsafe res_slot.read()
+		unsafe raw.free(res_slot)
+		unsafe raw.free(hints)
+		if(gai_rc != i32(0) or unsafe res0.is_null()): {
+			if(unsafe not res0.is_null()): unsafe _net_freeaddrinfo(res0)
 			func <- !.err(
 				Error.coded(
 					"lookup_failed",
@@ -1267,11 +1268,11 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 		let out: [string] = []
 		let rp = res0
 		unsafe {
-			while(not is_null(rp)): {
-				let sa = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, addr_off)))
-				if(not is_null(sa)):
+			while(not rp.is_null()): {
+				let sa = rp.add(addr_off).cast[raw.Ptr[u8]]().read()
+				if(not sa.is_null()):
 					if(_sockaddr_ip(sa) as ip): if(not out.contains(ip)): out.push(ip.copy())
-				rp = ptr_read(ptr_cast[ptr[u8]](ptr_add(rp, 40)))
+				rp = rp.add(40).cast[raw.Ptr[u8]]().read()
 			}
 			_net_freeaddrinfo(res0)
 		}
@@ -1308,7 +1309,7 @@ bind test_net_socketpair_bidirectional = fn(): {
 bind test_net_send_huge_timeout = fn(): {
 	let pair = socketpair(): default panic
 	let msg = "deadline"
-	let rc = unsafe raw_send_all_timeout(pair.first.raw_fd(), msg.c_str(), msg.len(), 9223372036854775807)
+	let rc = unsafe raw_send_all_timeout(pair.first.raw_fd(), raw.c_str(msg), msg.len(), 9223372036854775807)
 	assert(rc == 0, "sent instead of reporting a timeout")
 	let got = pair.second.recv(1024, 1000): default panic
 	assert(got == "deadline", "the peer received the bytes")
@@ -1521,15 +1522,15 @@ bind test_net_connect_safety_and_zero_copy = fn(): {
 
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let tv = alloc_raw[int](2)
-			ptr_write(tv, -1)
-			ptr_write(ptr_add(tv, 1), -1)
-			let l = alloc_raw[u32](1)
-			ptr_write(l, u32(16))
-			assert(_net_getsockopt(i32(client.raw_fd()), i32(65535), i32(4102), ptr_cast[u8](tv), l) == i32(0), "getsockopt SO_RCVTIMEO succeeds")
-			assert(ptr_read(tv) == 0 and ptr_read(ptr_add(tv, 1)) == 0, "connect timeout does not leak into SO_RCVTIMEO")
-			free_raw(l)
-			free_raw(tv)
+			let tv = raw.alloc[int](2)
+			tv.write(-1)
+			tv.add(1).write(-1)
+			let l = raw.alloc[u32](1)
+			l.write(u32(16))
+			assert(_net_getsockopt(i32(client.raw_fd()), i32(65535), i32(4102), tv.cast[u8](), l) == i32(0), "getsockopt SO_RCVTIMEO succeeds")
+			assert(tv.read() == 0 and tv.add(1).read() == 0, "connect timeout does not leak into SO_RCVTIMEO")
+			raw.free(l)
+			raw.free(tv)
 		}
 	}
 

@@ -10,23 +10,25 @@ import (
 func TestConcurrencyLockRelease(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "lock_release", `
+import "std/raw"
+
 define Noisy struct [name: string]
 bind Noisy.drop = fn(&self): println("drop ${self.name}")
 
 @unsafe_guarantee(Lockable)
-define Mutex[T] struct [name: string, p: ptr[T]]
+define Mutex[T] struct [name: string, p: raw.Ptr[T]]
 bind Mutex[T].new = fn(name: string, v: own T) Mutex[T]: unsafe {
-	let p = alloc_raw[T](1)
-	ptr_write(p, own v)
+	let p = raw.alloc[T](1)
+	p.write(own v)
 	Mutex[T][name: name.copy(), p: p]
 }
-bind Mutex[T].acquire = fn(self) ptr[T]: { println("+${self.name}"); self.p }
+bind Mutex[T].acquire = fn(self) raw.Ptr[T]: { println("+${self.name}"); self.p }
 bind Mutex[T].release = fn(self): println("-${self.name}")
-bind Mutex[T].acquire_shared = fn(self) ptr[T]: { println("+${self.name} shared"); self.p }
+bind Mutex[T].acquire_shared = fn(self) raw.Ptr[T]: { println("+${self.name} shared"); self.p }
 bind Mutex[T].release_shared = fn(self): println("-${self.name} shared")
 bind Mutex[T].drop = fn(&self): {
 	println("free ${self.name}")
-	unsafe { bind old = ptr_read(self.p); free_raw(self.p) }
+	unsafe { bind old = self.p.read(); raw.free(self.p) }
 }
 
 bind bump[M] = fn(m: M) int: lock(&v in m): { v.push(0); v.len() }

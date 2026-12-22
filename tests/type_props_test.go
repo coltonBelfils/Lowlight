@@ -6,7 +6,9 @@ import "testing"
 // any run-time work, alone and inside collections, fields and optionals.
 func TestConcurrencyTypePropertySuffixes(t *testing.T) {
 	t.Parallel()
-	runAtomicProgram(t, "type_props", `define Shape interface [area: fn(self) int]
+	runAtomicProgram(t, "type_props", `import "std/raw"
+
+define Shape interface [area: fn(self) int]
 define Sq struct [n: int]
 bind Sq.area = fn(self) int: self.n * self.n
 
@@ -24,7 +26,7 @@ bind send[T: Sendable + Shareable] = fn(x: own T) T: own x
 @guarantee(Sendable, Shareable)
 define Pair[A, B] struct [a: A, b: [B]]
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable)
-define Cell[T] struct [p: ptr[T]]
+define Cell[T] struct [p: raw.Ptr[T]]
 bind inc = fn(x: int) int: x + 1
 bind TOP: cl(int) int + Shareable = inc
 bind one = fn() int: 1

@@ -147,6 +147,7 @@ type GenericFuncTemplate struct {
 	MethodDecl *ast.MethodDecl
 	Mod        *Module
 	Instances  map[string]*FuncInstance
+	Intrinsic  string // the operation of std/raw it names; see raw_names.go
 }
 
 // FuncInstance is a concrete (or monomorphized) Lowlight function or method to be lowered to MIR.
@@ -171,6 +172,7 @@ type FuncInstance struct {
 	RetInferred    bool
 	InferState     int // 0 = unvisited, 1 = inferring, 2 = resolved
 	IsDrop         bool
+	Intrinsic      string // the operation of std/raw it names; see raw_names.go
 	IsMain         bool
 	IsTestMain     bool
 	IsAlwaysInline bool
@@ -289,7 +291,7 @@ type Capture struct {
 	OuterSym *Symbol
 	Moved    bool // true when a Resource variable moved into the closure
 	// Borrowed captures (scoped closures, §7.7) hold a pointer to the outer variable: Type is then
-	// `ptr[Elem]`. Mut is set when the closure changes the outer variable (`&name`), or its own copy
+	// `raw.Ptr[Elem]`. Mut is set when the closure changes the outer variable (`&name`), or its own copy
 	// of one it took (`own name`).
 	Borrowed bool
 	Mut      bool
@@ -323,7 +325,7 @@ const (
 	CallBuiltinFunc                     // `print`, `println`, `eprint`, `eprintln`, `panic`, `assert`, `parse_int`, etc.
 	CallBuiltinMethod                   // built-in method on primitive/string/vec/array/set/map/Arena/enum/struct
 	CallInterfaceMethod                 // dynamic dispatch through interface fat pointer vtable
-	CallIntrinsic                       // `size_of`, `align_of`, `alloc_raw`, `ptr_read`, etc.
+	CallIntrinsic                       // `type.size_of`, `forget`, `raw.alloc`, etc.
 	CallEnumVariant                     // tuple-payload enum variant constructor (`Result.Ok(42)`)
 )
 
@@ -347,7 +349,7 @@ type ExprInfo struct {
 	InterfaceMeth  *types.InterfaceMethod
 	MethodRecv     ast.Expr // receiver expression for UFCS dot-method calls
 	MethodRecvMode types.ParamMode
-	IntrinsicType  types.Type // concrete type argument `T` for `size_of[T]`, `alloc_raw[T]`, `ptr_cast[To]`, etc.
+	IntrinsicType  types.Type // concrete type argument `T` for `size_of[T]`, `raw.alloc[T]`, `p.cast[T]()`, etc.
 	ResolvedCallee ast.Expr   // index-call rewritten callee when `fns[idx](...)` was parsed with TypeArgs
 	ResolvedBase   ast.Expr   // index-base rewritten base when `xs[idx].m` was parsed with BaseTypeArgs
 
@@ -610,6 +612,7 @@ type CheckedProgram struct {
 	GenStructSet         *GenericStructTemplate
 	GenStructMutView     *GenericStructTemplate
 	GenStructRawCell     *GenericStructTemplate
+	GenStructPtr         *GenericStructTemplate // std/raw's declaration of `Ptr[T]`, for its methods
 	GenStructMap         *GenericStructTemplate
 	GenStructRange       *GenericStructTemplate
 	StructArena          *types.Struct // std/core's `@lang("arena")` Arena
@@ -690,6 +693,7 @@ type Analyzer struct {
 	loadingPkgStack []string            // ordered Package.ID stack for cycle chain diagnostics
 	usedTags        map[string]string   // sanitized C/LLVM tag -> Package.ID
 	corePkg         *Package
+	rawPkg          *Package // std/raw; see raw_names.go
 	derivePkg       *Package
 	coreMod         *Module
 	coreTypeNames   map[string]bool // type names std/core declares; see typeTag
@@ -1065,6 +1069,10 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 		}
 	}
 
+	if a.corePkg != nil {
+		a.loadRaw(filepath.Clean(entryDir) == a.rawDir())
+	}
+
 	// Load built-in `std/derive` package for `@derivable` hooks on `std/core` interfaces.
 	if dirExists(deriveDir) && !entryIsCore && !entryIsDerive {
 		a.derivePkg = a.loadPackageDir(deriveDir, "std/derive", "derive", true, false, false, false, diag.Span{})
@@ -1084,6 +1092,7 @@ func runCheckWithOptionsAndAnalyzer(opts CheckOptions, rep *diag.Reporter) (*Che
 			a.coreMod = entryPkg.PrimaryMod
 			prog.CorePkg = entryPkg
 			prog.CoreMod = entryPkg.PrimaryMod
+			a.loadRaw(false)
 			entryMod = entryPkg.PrimaryMod
 			if !entryIsDir {
 				for _, f := range entryPkg.Files {
@@ -1990,6 +1999,22 @@ func declHasTestAttr(d ast.Decl) bool {
 	return false
 }
 
+func isGenericDecl(d ast.Decl) bool {
+	switch n := d.(type) {
+	case *ast.VarDecl:
+		return len(n.TypeParams) > 0
+	case *ast.MethodDecl:
+		return len(n.TypeParams) > 0 || len(n.RecvTypeParams) > 0
+	case *ast.StructDecl:
+		return len(n.TypeParams) > 0
+	case *ast.EnumDecl:
+		return len(n.TypeParams) > 0
+	case *ast.InterfaceDecl:
+		return len(n.TypeParams) > 0
+	}
+	return false
+}
+
 func markASTQualifierRefs(root any, mod *Module) {
 	if root == nil || mod == nil {
 		return
@@ -2048,9 +2073,13 @@ func (a *Analyzer) reportUnusedImports() {
 			continue
 		}
 		// Mark imports referenced inside skipped @test/@test_only decls (in non-test builds)
-		// or pruned top-level `comptime if` branches so they don't produce false positives.
+		// or pruned top-level `comptime if` branches so they don't produce false positives. A generic
+		// declaration that nothing in the program uses hasn't been checked either.
+		if len(mod.UsedImports) == len(mod.ImportSpans) {
+			continue
+		}
 		for _, d := range mod.File.Decls {
-			if ((!a.testMode || !a.Prog.IsEntryPackageMod(mod)) && declHasTestAttr(d)) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
+			if ((!a.testMode || !a.Prog.IsEntryPackageMod(mod)) && declHasTestAttr(d)) || isGenericDecl(d) || func() bool { _, ok := d.(*ast.TopComptimeIfDecl); return ok }() {
 				markASTQualifierRefs(d, mod)
 			}
 		}
@@ -2370,6 +2399,10 @@ func (p *CheckedProgram) GenericMethodKey(recvTy types.Type) string {
 			return GenericMethodKeyForMod(p.GenStructSet.Mod, "Set")
 		}
 		return "Set"
+	case *types.Ptr:
+		if p != nil && p.GenStructPtr != nil {
+			return GenericMethodKeyForMod(p.GenStructPtr.Mod, "Ptr")
+		}
 	case *types.Primitive:
 		return v.String()
 	}

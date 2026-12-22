@@ -5,12 +5,13 @@ import (
 	"testing"
 )
 
-const cellEscapePrelude = `import "std/sync"
+const cellEscapePrelude = `import "std/raw"
+import "std/sync"
 define Cell[T] struct [c: RawCell[T]]
 bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: RawCell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
-define Handle[T] struct [p: ptr[Cell[T]]]
-bind Handle[T].new = fn() Handle[T]: Handle[T][p: unsafe null_ptr[Cell[T]]()]
+define Handle[T] struct [p: raw.Ptr[Cell[T]]]
+bind Handle[T].new = fn() Handle[T]: Handle[T][p: unsafe raw.null[Cell[T]]()]
 bind Handle[T].put = fn(self, v: own T): unsafe { (*self.p).put(own v) }
 bind put_in = fn(c: Cell[[MutView[int]]], v: own MutView[int]): c.put([own v])
 bind later = fn(f: own cl() + Sendable): {}
@@ -98,9 +99,10 @@ func TestOnceAndKeepEscape(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep := checkSrcWithStd(t, "import \"std/process\"\n"+cellEscapePrelude+`
+
 define Holds struct [v: view[int]]
 define Holds2 struct [v: view[[int]]]
-bind cell_view = fn(xs: pin [int]) scoped view[int]: unsafe view_from_ptr(addr_of(xs[0]))
+bind cell_view = fn(xs: pin [int]) scoped view[int]: unsafe raw.view_at(raw.addr_of(xs[0]))
 bind main = fn(): {
 	`+c.body+"\n}\n")
 			if c.want == "" && rep.HasErrors() || !strings.Contains(rep.Format(), c.want) {

@@ -1739,6 +1739,21 @@ func (ex *astExpander) moduleAliasFor(targetMod *Module) string {
 	return ""
 }
 
+// rawAlias returns the qualifier for a std/raw name: none in std/core and std/raw themselves.
+func (ex *astExpander) rawAlias() string {
+	if ex.prog == nil || ex.prog.GenStructPtr == nil {
+		return "raw"
+	}
+	raw := ex.prog.GenStructPtr.Mod
+	if ex.mod != nil && ex.mod.Pkg != nil && (ex.mod.Pkg == raw.Pkg || ex.mod.Pkg.IsCore) {
+		return ""
+	}
+	if alias := ex.moduleAliasFor(raw); alias != "" {
+		return alias
+	}
+	return "raw"
+}
+
 func (ex *astExpander) nominalModAlias(t types.Type) string {
 	if ex == nil || ex.prog == nil {
 		return ""
@@ -1820,7 +1835,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 		if elem == nil {
 			return nil
 		}
-		return &ast.NamedType{Name: "ptr", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
+		return &ast.NamedType{Module: ex.rawAlias(), Name: "Ptr", TypeArgs: []ast.TypeExpr{elem}, Span: expandSynthSpan}
 	case *types.Ref:
 		elem := ex.typeToASTTypeExpr(v.Elem)
 		if elem == nil {

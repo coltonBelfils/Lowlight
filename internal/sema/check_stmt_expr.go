@@ -4331,6 +4331,11 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 
 	case *ast.IdentExpr:
 		sym := fc.lookupVar(v.Name)
+		if sym == nil && fc.a.lookupGenFunc(fc.mod, "", v.Name) != nil {
+			fc.reportGenericValue(v.Name, v.Span)
+			inf.Type = types.TypeInvalid
+			return types.TypeInvalid
+		}
 		if sym == nil {
 			hint, cands := fc.unknownNameHint(v.Name)
 			fc.a.errorWithRename(v.Span, fmt.Sprintf("undeclared identifier %q", v.Name), v.Name, hint, cands)
@@ -4362,6 +4367,7 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 			}
 			fc.a.Rep.Errorf(v.Span, "cannot access test symbol %q from non-test context %q", sym.Name, callerName)
 		}
+		fc.checkRawFuncValue(sym, v.Span)
 		if sym.ExternFn != nil && fc.unsafeDepth == 0 {
 			fc.a.Rep.ErrorWithHint(
 				v.Span,
@@ -4589,7 +4595,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 					fc.a.Rep.ErrorWithHint(
 						u.Span,
 						fmt.Sprintf("cannot dereference non-pointer type %s", sub.String()),
-						fmt.Sprintf("`%s[T]` dereferences automatically on `.field` and method calls; `*p` is only for raw `ptr[T]`", sub.(*types.Ref).Name()),
+						fmt.Sprintf("`%s[T]` dereferences automatically on `.field` and method calls; `*p` is only for raw `raw.Ptr[T]`", sub.(*types.Ref).Name()),
 					)
 				} else {
 					fc.a.Rep.Errorf(u.Span, "cannot dereference non-pointer type %s", sub.String())
@@ -4607,7 +4613,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 		fc.a.Rep.ErrorWithHint(
 			u.Span,
 			"mutable borrow `&expr` is only valid as a function call argument or in `if (&x?)`",
-			"borrowed references cannot be stored in local variables; use `addr_of(x)` inside `unsafe` if you need a raw pointer `ptr[T]`",
+			"borrowed references cannot be stored in local variables; use `raw.addr_of(x)` inside `unsafe` if you need a raw pointer `raw.Ptr[T]`",
 		)
 		sub := fc.checkExpr(u.Operand, true)
 		inf.Type = sub
@@ -5276,6 +5282,7 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 						}
 						fc.a.Rep.Errorf(m.Span, "cannot access test symbol %q from non-test context %q", sym.Name, callerName)
 					}
+					fc.checkRawFuncValue(sym, m.Span)
 					if sym.ExternFn != nil && fc.unsafeDepth == 0 {
 						fc.a.Rep.ErrorWithHint(
 							m.Span,
@@ -5301,7 +5308,11 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 				}
 				// If it's not a value/function symbol, check if it's an enum/type before reporting unknown module export.
 				if _, isType := targetMod.Types[m.Member]; !isType {
-					if _, isGen := targetMod.GenericFuncs[m.Member]; !isGen {
+					if _, isGen := targetMod.GenericFuncs[m.Member]; isGen {
+						fc.reportGenericValue(baseId.Name+"."+m.Member, m.Span)
+						inf.Type = types.TypeInvalid
+						return types.TypeInvalid
+					} else {
 						cands := closestNames(m.Member, fc.a.moduleExportNames(fc.mod, targetMod, false))
 						hint := ""
 						if len(cands) > 0 {
@@ -6371,7 +6382,7 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 			}
 			return
 		}
-		if p.Name == "ptr" && len(p.TypeArgs) == 1 {
+		if p.Name == "Ptr" && len(p.TypeArgs) == 1 {
 			if pt, ok := concrete.(*types.Ptr); ok {
 				matchTypeExprForInference(p.TypeArgs[0], pt.Elem, tpNames, out)
 			}
@@ -6669,7 +6680,7 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 	if fl.Extern && len(caps) > 0 {
 		fc.a.Rep.ErrorWithHint(fl.Span,
 			fmt.Sprintf("an `extern fn` can't capture variables, but this one uses %q from the enclosing scope", caps[0].Name),
-			"C calls it with nothing but its arguments; pass what it needs through them (a `ptr[u8]` user-data argument, for example)")
+			"C calls it with nothing but its arguments; pass what it needs through them (a `raw.Ptr[u8]` user-data argument, for example)")
 	} else if !fl.Closure && len(caps) > 0 {
 		fc.a.Rep.ErrorWithHint(fl.Span,
 			fmt.Sprintf("an `fn` can't capture variables, but this one uses %q from the enclosing scope", caps[0].Name),

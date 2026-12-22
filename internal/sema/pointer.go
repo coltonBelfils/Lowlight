@@ -338,6 +338,6 @@ func (a *Analyzer) checkPointerDecl(at ast.Attribute, t types.Type) {
 	if t == nil || t == types.TypeInvalid || a.pointerType(t) != nil {
 		return
 	}
-	a.Rep.ErrorWithHint(at.Span, fmt.Sprintf("%s promises to be a pointer, but has no method `target: fn(self) ptr[T]`", t),
+	a.Rep.ErrorWithHint(at.Span, fmt.Sprintf("%s promises to be a pointer, but has no method `target: fn(self) raw.Ptr[T]`", t),
 		"`target` returns the address of the value that the pointer stands for")
 }

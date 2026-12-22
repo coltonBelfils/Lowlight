@@ -1,12 +1,14 @@
+import "std/raw"
+
 extern ll_rt_thread_id as _thread_id: fn() int
 
 // Locks `m` once `ready` is true for its value and returns a pointer to the value. Returns null,
 // with `m` unlocked, if `tok` is cancelled first.
-bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool) ptr[T]: unsafe {
+bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool) raw.Ptr[T]: unsafe {
 	let parker = Parker.new()
-	tok.add_waiter(addr_of(parker))
+	tok.add_waiter(raw.addr_of(parker))
 	let p = m.acquire()
-	(*m._waiters.get()).add(addr_of(parker))
+	(*m._waiters.get()).add(raw.addr_of(parker))
 	let ok = ready(*p)
 	while(not ok and not tok.is_cancelled()): {
 		m._unlock()
@@ -14,10 +16,10 @@ bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) b
 		let _ = m.acquire()
 		ok = ready(*p)
 	}
-	(*m._waiters.get()).remove(addr_of(parker))
+	(*m._waiters.get()).remove(raw.addr_of(parker))
 	if(not ok): m._unlock()
-	tok.remove_waiter(addr_of(parker))
-	if(ok): p else: null_ptr[T]()
+	tok.remove_waiter(raw.addr_of(parker))
+	if(ok): p else: raw.null[T]()
 }
 
 define _BarrierState struct [arrived: int, round: int]
@@ -76,7 +78,7 @@ bind Barrier.wait_until = fn(self, tok: CancelToken) ?BarrierWait: {
 		if(not self._arrive(&s)): round = s.round
 	}
 	if(round < 0): func <- BarrierWait[is_leader: true]
-	if(unsafe is_null(_acquire_until(self._state, tok, cl(s: _BarrierState): s.round != round))): {
+	if(unsafe _acquire_until(self._state, tok, cl(s: _BarrierState): s.round != round).is_null()): {
 		// The round may have ended just after the wait did.
 		let left = lock(&s in self._state): {
 			if(s.round == round): { s.arrived -= 1; true } else: false
@@ -114,7 +116,7 @@ bind Latch.wait = fn(self): lock(n in self._left) when(n == 0): {}
 
 // Like [`Latch.wait`], but returns false if `tok` is cancelled first.
 bind Latch.wait_until = fn(self, tok: CancelToken) bool: {
-	if(unsafe is_null(_acquire_until(self._left, tok, cl(n: int): n == 0))): func <- false
+	if(unsafe _acquire_until(self._left, tok, cl(n: int): n == 0).is_null()): func <- false
 	self._left.release()
 	true
 }

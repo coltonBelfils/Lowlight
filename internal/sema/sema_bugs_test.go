@@ -2763,8 +2763,8 @@ func TestCyclicDistinctRejected(t *testing.T) {
 		{"array_tuple", "define A [3: B]\ndefine B +[int, A]", `"A" contains itself by value (infinite size): A -> B -> A`},
 		// LOW-266: a define type may not contain itself even through indirection.
 		{"list", "define Tree [Tree]", `recursive type "Tree" refers to itself (Tree -> Tree)`},
-		{"ptr", "define P ptr[P]", `recursive type "P" refers to itself (P -> P)`},
-		{"ptr_list_mutual", "define G ptr[H]\ndefine H [G]", `recursive type "G" refers to itself (G -> H -> G)`},
+		{"ptr", "import \"std/raw\"\ndefine P raw.Ptr[P]", `recursive type "P" refers to itself (P -> P)`},
+		{"ptr_list_mutual", "import \"std/raw\"\ndefine G raw.Ptr[H]\ndefine H [G]", `recursive type "G" refers to itself (G -> H -> G)`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

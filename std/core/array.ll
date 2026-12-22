@@ -12,7 +12,7 @@
 @unsafe_guarantee(Sendable, Shareable)
 define Array[T] struct [
 	// Raw pointer to the contiguous element buffer.
-	data: ptr[T],
+	data: Ptr[T],
 	// Fixed number of elements in the array.
 	len: int,
 ]
@@ -145,7 +145,7 @@ bind test_core_array = fn(): {
 	assert(not strs.contains("delta"), "string array contains miss")
 	assert(strs.to_string() == "[alpha, beta, gamma]", "string array to_string")
 
-	let empty = Array[int][data: unsafe null_ptr[int](), len: 0]
+	let empty = Array[int][data: unsafe null[int](), len: 0]
 	assert(empty.len() == 0, "empty Array len")
 	assert(empty.is_empty(), "empty Array is_empty")
 	assert(empty.get(0) == none, "empty Array get(0)")

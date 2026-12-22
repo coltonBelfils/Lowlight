@@ -3,6 +3,8 @@
 // Enables cyclic graphs, entity-component tables, and UI node trees in safe Lowlight
 // with O(1) slot reuse and automatic generation checks without garbage collection.
 
+import "std/raw"
+
 // Generational slot identifier referencing a value inside a [`Pool`].
 define Handle[T] struct [
 	// Zero-based backing slot index inside the pool.
@@ -166,9 +168,9 @@ bind Pool[T].set = fn(&self, h: Handle[T], val: own T) bool: {
 bind Pool[T].take = fn(&self, h: Handle[T]) ?T: {
 	if(not self.has(h)): func <- none
 	let out? = unsafe {
-		let p = addr_of(self._slots[h.index].value?)
-		let v? = ptr_read(p)
-		zero_bytes(ptr_cast[u8](p), type.size_of[?T]())
+		let p = raw.addr_of(self._slots[h.index].value?)
+		let v? = p.read()
+		raw.zero_bytes(p.cast[u8](), type.size_of[?T]())
 		v?
 	}
 	self._slots[h.index].alive = false
@@ -462,15 +464,15 @@ bind test_pool_iterators_and_for_loops = fn(): {
 }
 
 define _OwnedBuf struct [
-	raw: ptr[int],
+	raw: raw.Ptr[int],
 	len: int,
 ]
 
 bind _OwnedBuf.new = fn(len: int, start: int) _OwnedBuf: {
-	let p = unsafe alloc_uninit[int](len)
+	let p = unsafe raw.alloc_uninit[int](len)
 	let i = 0
 	for(i < len): {
-		unsafe ptr_write(ptr_add(p, i), start + i)
+		unsafe p.add(i).write(start + i)
 		i += 1
 	}
 	func <- _OwnedBuf[raw: p, len: len]
@@ -480,7 +482,7 @@ bind _OwnedBuf.sum = fn(self) int: {
 	let acc = 0
 	let i = 0
 	for(i < self.len): {
-		acc += unsafe ptr_read(ptr_add(self.raw, i))
+		acc += unsafe self.raw.add(i).read()
 		i += 1
 	}
 	func <- acc
@@ -490,8 +492,8 @@ bind _OwnedBuf.add_offset = fn(&self, delta: int): {
 	let i = 0
 	for(i < self.len): {
 		unsafe {
-			let cur = ptr_read(ptr_add(self.raw, i))
-			ptr_write(ptr_add(self.raw, i), cur + delta)
+			let cur = self.raw.add(i).read()
+			self.raw.add(i).write(cur + delta)
 		}
 		i += 1
 	}
@@ -499,8 +501,8 @@ bind _OwnedBuf.add_offset = fn(&self, delta: int): {
 
 bind _OwnedBuf.drop = fn(&self): {
 	if(self.len > 0): {
-		unsafe free_raw(self.raw)
-		self.raw = unsafe null_ptr[int]()
+		unsafe raw.free(self.raw)
+		self.raw = unsafe raw.null[int]()
 		self.len = 0
 	}
 }

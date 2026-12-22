@@ -10,6 +10,7 @@ func TestStdSyncThreads(t *testing.T) {
 	t.Parallel()
 	runThreaded(t, "locks", `import "std/sync"
 `+syncExterns+`
+
 define Shared struct [
 	total: sync.Mutex[int],
 	pair: sync.RwLock[[int]],
@@ -20,8 +21,8 @@ define Shared struct [
 	stop: sync.CancelSource,
 ]
 
-bind worker = extern fn(arg: ptr[u8]): {
-	let s = unsafe ptr_cast[Shared](arg)
+bind worker = extern fn(arg: raw.Ptr[u8]): {
+	let s = unsafe arg.cast[Shared]()
 	for(i in 0..500): unsafe {
 		lock(&n in (*s).total): n += 1
 		if(i % 8 == 0): lock(&p in (*s).pair): { p[0] += 1; p[1] += 1 }
@@ -31,8 +32,8 @@ bind worker = extern fn(arg: ptr[u8]): {
 }
 
 // Takes the odd turns; main takes the even ones.
-bind ponger = extern fn(arg: ptr[u8]): unsafe {
-	let s = ptr_cast[Shared](arg)
+bind ponger = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let s = arg.cast[Shared]()
 	for(_ in 0..100): lock(&n in (*s).turn) when(n % 2 == 1): n += 1
 	lock(&b in (*s).plain): b = true
 	(*s).cv.notify_one()
@@ -48,17 +49,17 @@ bind main = fn(): unsafe {
 		cv: sync.Condvar.new(),
 		stop: sync.CancelSource.new(),
 	]
-	let arg = ptr_cast[u8](addr_of(shared))
-	let threads: [ptr[u8]] = []
-	for(_ in 0..4): threads.push(thread_start(worker, arg, null_ptr[u8]()))
+	let arg = raw.addr_of(shared).cast[u8]()
+	let threads: [raw.Ptr[u8]] = []
+	for(_ in 0..4): threads.push(thread_start(worker, arg, raw.null[u8]()))
 	lock(n in shared.total) when(n == 2000): println(n)
 	shared.stop.cancel()
 	for(t in threads): thread_join(t)
 	println("${lock(p in shared.pair): p[0] + p[1]} ${shared.torn.load()}")
 
-	let t = thread_start(ponger, arg, null_ptr[u8]())
+	let t = thread_start(ponger, arg, raw.null[u8]())
 	for(_ in 0..100): lock(&n in shared.turn) when(n % 2 == 0): n += 1
-	lock(&b in shared.plain): { while(not b): shared.cv.wait(addr_of(shared.plain)) }
+	lock(&b in shared.plain): { while(not b): shared.cv.wait(raw.addr_of(shared.plain)) }
 	thread_join(t)
 	println(lock(n in shared.turn): n)
 }

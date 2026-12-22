@@ -16,6 +16,7 @@
 // ```
 
 import "std/channel"
+import "std/raw"
 import "std/sync"
 import "std/time"
 
@@ -36,10 +37,10 @@ bind _poll[T] = fn(rx: channel.Receiver[T], keep: scoped cl(own T)) _Poll: {
 
 // Polls channels `0..n` in random order until one has a value. Returns false if `nanos` ran out
 // first; a negative `nanos` waits forever. Returns true without a value if all are closed.
-bind _wait = fn(n: int, nanos: int, poll: scoped cl(int) _Poll, add: scoped cl(ptr[sync.Parker]), remove: scoped cl(ptr[sync.Parker])) bool: {
+bind _wait = fn(n: int, nanos: int, poll: scoped cl(int) _Poll, add: scoped cl(raw.Ptr[sync.Parker]), remove: scoped cl(raw.Ptr[sync.Parker])) bool: {
 	let deadline = if(nanos < 0): -1 else: unsafe _deadline(nanos)
 	let parker = sync.Parker.new()
-	let p = unsafe addr_of(parker)
+	let p = unsafe raw.addr_of(parker)
 	let order = for(i in 0..n) [int]: i
 	let seed = time.now_nanos()
 	let waiting = false
@@ -92,7 +93,7 @@ bind _recv2[A: Sendable, B: Sendable] = fn(a: channel.Receiver[A], b: channel.Re
 		match(i):
 			when 0: _poll(a, cl(v: own A): (&got).push(Select2[A, B].first(own v)))
 			default: _poll(b, cl(v: own B): (&got).push(Select2[A, B].second(own v)))
-	, cl(p: ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p) }, cl(p: ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p) })
+	, cl(p: raw.Ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p) }, cl(p: raw.Ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p) })
 	if(not done): func <- none
 	got.pop() ?? Select2[A, B].closed
 }
@@ -124,7 +125,7 @@ bind _recv3[A: Sendable, B: Sendable, C: Sendable] = fn(a: channel.Receiver[A], 
 			when 0: _poll(a, cl(v: own A): (&got).push(Select3[A, B, C].first(own v)))
 			when 1: _poll(b, cl(v: own B): (&got).push(Select3[A, B, C].second(own v)))
 			default: _poll(c, cl(v: own C): (&got).push(Select3[A, B, C].third(own v)))
-	, cl(p: ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p); c.add_waiter(p) }, cl(p: ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p); c.remove_waiter(p) })
+	, cl(p: raw.Ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p); c.add_waiter(p) }, cl(p: raw.Ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p); c.remove_waiter(p) })
 	if(not done): func <- none
 	got.pop() ?? Select3[A, B, C].closed
 }
@@ -158,7 +159,7 @@ bind _recv4[A: Sendable, B: Sendable, C: Sendable, D: Sendable] = fn(a: channel.
 			when 1: _poll(b, cl(v: own B): (&got).push(Select4[A, B, C, D].second(own v)))
 			when 2: _poll(c, cl(v: own C): (&got).push(Select4[A, B, C, D].third(own v)))
 			default: _poll(d, cl(v: own D): (&got).push(Select4[A, B, C, D].fourth(own v)))
-	, cl(p: ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p); c.add_waiter(p); d.add_waiter(p) }, cl(p: ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p); c.remove_waiter(p); d.remove_waiter(p) })
+	, cl(p: raw.Ptr[sync.Parker]): { a.add_waiter(p); b.add_waiter(p); c.add_waiter(p); d.add_waiter(p) }, cl(p: raw.Ptr[sync.Parker]): { a.remove_waiter(p); b.remove_waiter(p); c.remove_waiter(p); d.remove_waiter(p) })
 	if(not done): func <- none
 	got.pop() ?? Select4[A, B, C, D].closed
 }

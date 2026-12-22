@@ -9,9 +9,9 @@ const lockWhenPrelude = lockPrelude + `
 @unsafe_guarantee(Lockable)
 define Gate[T] struct [m: Mutex[T]]
 bind Gate[T].new = fn(v: own T) Gate[T]: Gate[T][m: Mutex[T].new(own v)]
-bind Gate[T].acquire = fn(self) ptr[T]: self.m.p
+bind Gate[T].acquire = fn(self) raw.Ptr[T]: self.m.p
 bind Gate[T].release = fn(self): {}
-bind Gate[T].acquire_shared = fn(self) ptr[T]: self.m.p
+bind Gate[T].acquire_shared = fn(self) raw.Ptr[T]: self.m.p
 bind Gate[T].release_shared = fn(self): {}
 bind Gate[T].wait = fn(self, timeout_ns: int) bool: timeout_ns < 0
 
@@ -73,7 +73,7 @@ func TestConcurrencyLockWhenOutsideState(t *testing.T) {
 		{"duration", `time.Duration.from_nanos(v).to_nanos() > 0`, ""},
 		{"clock", `time.now_nanos() > v`, "a clock"},
 		{"elapsed", `start.elapsed_nanos() > v`, "a clock"},
-		{"atomic", `unsafe atomic_load(addr_of(flag), Ordering.acquire)`, "an atomic"},
+		{"atomic", `unsafe raw.atomic_load(raw.addr_of(flag), Ordering.acquire)`, "an atomic"},
 		{"Atomic", `ready.load()`, "an atomic"},
 		{"cancel token", `tok.is_cancelled()`, "a cancel token"},
 		{"other lock", `lock(w in other): w > v`, "another lock"},

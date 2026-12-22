@@ -1,11 +1,12 @@
+import "std/raw"
 import "std/time"
 
-extern ll_rt_rwlock_new as _rwlock_new: fn() ptr[u8]
-extern ll_rt_rwlock_free as _rwlock_free: fn(l: ptr[u8])
-extern ll_rt_rwlock_read as _rwlock_read: fn(l: ptr[u8])
-extern ll_rt_rwlock_read_unlock as _rwlock_read_unlock: fn(l: ptr[u8])
-extern ll_rt_rwlock_write as _rwlock_write: fn(l: ptr[u8])
-extern ll_rt_rwlock_write_unlock as _rwlock_write_unlock: fn(l: ptr[u8])
+extern ll_rt_rwlock_new as _rwlock_new: fn() raw.Ptr[u8]
+extern ll_rt_rwlock_free as _rwlock_free: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_read as _rwlock_read: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_read_unlock as _rwlock_read_unlock: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_write as _rwlock_write: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_write_unlock as _rwlock_write_unlock: fn(l: raw.Ptr[u8])
 
 // A value that one thread at a time can use, inside a `lock` block.
 //
@@ -45,7 +46,7 @@ bind Mutex[T].new = fn(value: own T) Mutex[T]: Mutex[T][
 bind Mutex[T].into_inner = fn(own self) T: self._cell.into_inner()
 
 @track_caller
-bind Mutex[T].acquire = fn(self) ptr[T]: {
+bind Mutex[T].acquire = fn(self) raw.Ptr[T]: {
 	_check_not_owner(self._owner)
 	self._lock.lock()
 	self._owner.store_with(unsafe _lock_owner(), Ordering.relaxed)
@@ -64,11 +65,11 @@ bind Mutex[T]._unlock = fn(self): {
 
 bind Mutex[T].wait = fn(self, timeout_ns: int) bool: unsafe {
 	let parker = Parker.new()
-	(*self._waiters.get()).add(addr_of(parker))
+	(*self._waiters.get()).add(raw.addr_of(parker))
 	self._unlock()
 	let woken = parker.park_timeout(timeout_ns)
 	let _ = self.acquire()
-	(*self._waiters.get()).remove(addr_of(parker))
+	(*self._waiters.get()).remove(raw.addr_of(parker))
 	woken
 }
 
@@ -79,7 +80,7 @@ bind _check_not_owner = fn(owner: Atomic[int]): {
 }
 
 @unsafe_guarantee(Sendable, Shareable)
-define _RawRwLock struct [_l: ptr[u8]]
+define _RawRwLock struct [_l: raw.Ptr[u8]]
 
 bind _RawRwLock.drop = fn(&self): unsafe _rwlock_free(self._l)
 
@@ -117,7 +118,7 @@ bind RwLock[T].new = fn(value: own T) RwLock[T]: RwLock[T][
 bind RwLock[T].into_inner = fn(own self) T: self._cell.into_inner()
 
 @track_caller
-bind RwLock[T].acquire = fn(self) ptr[T]: {
+bind RwLock[T].acquire = fn(self) raw.Ptr[T]: {
 	_check_not_owner(self._owner)
 	unsafe _rwlock_write(self._lock._l)
 	self._owner.store_with(unsafe _lock_owner(), Ordering.relaxed)
@@ -135,7 +136,7 @@ bind RwLock[T]._unlock = fn(self): {
 }
 
 @track_caller
-bind RwLock[T].acquire_shared = fn(self) ptr[T]: {
+bind RwLock[T].acquire_shared = fn(self) raw.Ptr[T]: {
 	_check_not_owner(self._owner)
 	unsafe _rwlock_read(self._lock._l)
 	self._cell.get()
@@ -145,11 +146,11 @@ bind RwLock[T].release_shared = fn(self): unsafe _rwlock_read_unlock(self._lock.
 
 bind RwLock[T].wait = fn(self, timeout_ns: int) bool: unsafe {
 	let parker = Parker.new()
-	(*self._waiters.get()).add(addr_of(parker))
+	(*self._waiters.get()).add(raw.addr_of(parker))
 	self._unlock()
 	let woken = parker.park_timeout(timeout_ns)
 	let _ = self.acquire()
-	(*self._waiters.get()).remove(addr_of(parker))
+	(*self._waiters.get()).remove(raw.addr_of(parker))
 	woken
 }
 
@@ -168,20 +169,20 @@ define Condvar struct [
 bind Condvar.new = fn() Condvar: Condvar[_lock: RawLock.new(), _waiters: RawCell[WaitList].new(WaitList.new())]
 
 // Releases `m`, sleeps until notified, and takes `m` again.
-bind Condvar.wait[T] = fn(self, m: ptr[Mutex[T]]): { let _ = self._wait(m, -1) }
+bind Condvar.wait[T] = fn(self, m: raw.Ptr[Mutex[T]]): { let _ = self._wait(m, -1) }
 
 // Like [`Condvar.wait`], for at most `timeout`. Returns false if time ran out.
-bind Condvar.wait_timeout[T] = fn(self, m: ptr[Mutex[T]], timeout: time.Duration) bool: self._wait(m, _nanos(timeout))
+bind Condvar.wait_timeout[T] = fn(self, m: raw.Ptr[Mutex[T]], timeout: time.Duration) bool: self._wait(m, _nanos(timeout))
 
-bind Condvar._wait[T] = fn(self, m: ptr[Mutex[T]], nanos: int) bool: unsafe {
+bind Condvar._wait[T] = fn(self, m: raw.Ptr[Mutex[T]], nanos: int) bool: unsafe {
 	let parker = Parker.new()
 	self._lock.lock()
-	(*self._waiters.get()).add(addr_of(parker))
+	(*self._waiters.get()).add(raw.addr_of(parker))
 	self._lock.unlock()
 	(*m).release()
 	let woken = parker.park_timeout(nanos)
 	self._lock.lock()
-	(*self._waiters.get()).remove(addr_of(parker))
+	(*self._waiters.get()).remove(raw.addr_of(parker))
 	self._lock.unlock()
 	let _ = (*m).acquire()
 	// It may have been notified just after time ran out.
@@ -229,5 +230,5 @@ bind test_lock_timeout = fn(): {
 	let c? = lock(&n in m) when(n == 0) timeout(soon): n
 	assert(a? == none and b? == none and c? == 0)
 	let cv = Condvar.new()
-	lock(n in m): { let _ = n; assert(not unsafe cv.wait_timeout(addr_of(m), soon)) }
+	lock(n in m): { let _ = n; assert(not unsafe cv.wait_timeout(raw.addr_of(m), soon)) }
 }

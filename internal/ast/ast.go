@@ -91,7 +91,7 @@ func (d *ExternHeaderDecl) GetSpan() diag.Span          { return d.Span }
 func (d *ExternHeaderDecl) GetAttributes() []Attribute  { return d.Attributes }
 func (d *ExternHeaderDecl) SetAttributes(a []Attribute) { d.Attributes = a }
 
-// ExternFnDecl: `extern puts: (s: ptr[u8]): i32` or `extern sin as c_sin: (x: float): float`
+// ExternFnDecl: `extern puts: (s: raw.Ptr[u8]): i32` or `extern sin as c_sin: (x: float): float`
 type ExternFnDecl struct {
 	Name       string
 	Alias      string
@@ -307,7 +307,7 @@ type TypeExpr interface {
 	GetSpan() diag.Span
 }
 
-// NamedType: `int`, `Point`, `mod.Point`, `Pair[int, string]`, `ptr[u8]`, `ref[Node]`, `Self`
+// NamedType: `int`, `Point`, `mod.Point`, `Pair[int, string]`, `raw.Ptr[u8]`, `ref[Node]`, `Self`
 type NamedType struct {
 	Module   string // optional module qualifier
 	Name     string

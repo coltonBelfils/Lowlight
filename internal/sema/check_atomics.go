@@ -7,7 +7,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// atomicIntrinsic describes one `atomic_*` intrinsic.
+// atomicIntrinsic describes one of the `atomic_*` functions of std/raw.
 type atomicIntrinsic struct {
 	usage     string   // the call form shown when the argument count is wrong
 	values    []string // the arguments between the pointer and the orderings, for messages
@@ -17,23 +17,23 @@ type atomicIntrinsic struct {
 }
 
 var atomicIntrinsics = map[string]*atomicIntrinsic{
-	"atomic_load":             {usage: "(p, order)", badOrders: []string{"release", "acq_rel"}},
-	"atomic_store":            {usage: "(p, val, order)", values: []string{"value"}, badOrders: []string{"acquire", "acq_rel"}},
-	"atomic_swap":             {usage: "(p, val, order)", values: []string{"value"}},
-	"atomic_add":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
-	"atomic_sub":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
-	"atomic_and":              {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
-	"atomic_or":               {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
-	"atomic_xor":              {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
-	"atomic_min":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
-	"atomic_max":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
-	"atomic_compare_exchange": {usage: "(p, expected, val, success, failure)", values: []string{"expected value", "value"}},
-	"atomic_fence":            {usage: "(order)", badOrders: []string{"relaxed"}},
+	"raw.atomic_load":             {usage: "(p, order)", badOrders: []string{"release", "acq_rel"}},
+	"raw.atomic_store":            {usage: "(p, val, order)", values: []string{"value"}, badOrders: []string{"acquire", "acq_rel"}},
+	"raw.atomic_swap":             {usage: "(p, val, order)", values: []string{"value"}},
+	"raw.atomic_add":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
+	"raw.atomic_sub":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
+	"raw.atomic_and":              {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
+	"raw.atomic_or":               {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
+	"raw.atomic_xor":              {usage: "(p, val, order)", values: []string{"value"}, noPtr: true},
+	"raw.atomic_min":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
+	"raw.atomic_max":              {usage: "(p, val, order)", values: []string{"value"}, noBool: true, noPtr: true},
+	"raw.atomic_compare_exchange": {usage: "(p, expected, val, success, failure)", values: []string{"expected value", "value"}},
+	"raw.atomic_fence":            {usage: "(order)", badOrders: []string{"relaxed"}},
 }
 
 // allows reports whether the operation works on elem, and describes what it does work on.
 func (op *atomicIntrinsic) allows(elem types.Type) (bool, string) {
-	want := "integers, `bool` and `ptr[T]`"
+	want := "integers, `bool` and `raw.Ptr[T]`"
 	if op.noBool {
 		want = "integers"
 	} else if op.noPtr {
@@ -57,13 +57,13 @@ func (fc *funcChecker) checkAtomicCall(name string, op *atomicIntrinsic, call *a
 	inf.Type = types.TypeInvalid
 	fc.warnLockCond("an atomic", call.Span)
 	if fc.unsafeDepth == 0 {
-		fc.a.Rep.Errorf(call.Span, "low-level memory intrinsic `%s` requires `unsafe`", name)
+		fc.a.Rep.Errorf(call.Span, "`%s` requires `unsafe`", name)
 	}
 	if len(call.TypeArgs) > 0 {
 		fc.a.Rep.Errorf(call.Span, "`%s` takes no type arguments", name)
 		return types.TypeInvalid
 	}
-	isFence, isCAS := name == "atomic_fence", name == "atomic_compare_exchange"
+	isFence, isCAS := name == "raw.atomic_fence", name == "raw.atomic_compare_exchange"
 	want := len(op.values) + 2
 	if isFence {
 		want = 1
@@ -85,7 +85,7 @@ func (fc *funcChecker) checkAtomicCall(name string, op *atomicIntrinsic, call *a
 		pt, ok := pty.(*types.Ptr)
 		if !ok {
 			if pty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`%s` requires `ptr[T]`, got %s", name, pty.String())
+				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`%s` requires `raw.Ptr[T]`, got %s", name, pty.String())
 			}
 			return types.TypeInvalid
 		}
@@ -101,7 +101,7 @@ func (fc *funcChecker) checkAtomicCall(name string, op *atomicIntrinsic, call *a
 			fc.verifyAssignable(vty, pt.Elem, arg, arg.GetSpan(), name+" "+what)
 		}
 		inf.IntrinsicType = pt.Elem
-		if name != "atomic_store" {
+		if name != "raw.atomic_store" {
 			res = pt.Elem
 		}
 		orders = call.Args[1+len(op.values):]
@@ -110,7 +110,7 @@ func (fc *funcChecker) checkAtomicCall(name string, op *atomicIntrinsic, call *a
 	fc.checkAtomicOrder(orders[0], "`"+name+"`", op.badOrders)
 	if isCAS {
 		// Nothing is stored on failure, so its ordering is that of a load.
-		fc.checkAtomicOrder(orders[1], "`"+name+"` failure", atomicIntrinsics["atomic_load"].badOrders)
+		fc.checkAtomicOrder(orders[1], "`"+name+"` failure", atomicIntrinsics["raw.atomic_load"].badOrders)
 	}
 	inf.CallKind = CallIntrinsic
 	inf.BuiltinName = name

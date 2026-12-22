@@ -324,7 +324,7 @@ Tables for looking things up. Each row links to its full definition.
 | Distinct type | `define UserId int` | [§3.10](#310-distinct-types) |
 | Generic | `define Stack[T] struct [items: [T]]` · `bind first[T] = fn(xs: [T]) ?T: xs.get(0)` | [§8](#8-generics) |
 | Import | `import "std/fs"` · `import "std/math" as m` | [§4.6](#46-packages-and-imports) |
-| Foreign function | `extern "stdio.h"` · `extern puts: (s: ptr[u8]) i32` | [§10.4](#104-foreign-functions) |
+| Foreign function | `extern "stdio.h"` · `extern puts: fn(s: raw.Ptr[u8]) i32` | [§10.4](#104-foreign-functions) |
 | Tuple unpacking | `let x, y = unpack +[1, 2]` | [§4.2](#42-bind-const-and-let) |
 
 ## Types
@@ -346,7 +346,7 @@ Tables for looking things up. Each row links to its full definition.
 | `cl(A, B) R` · `cl(A)` | Closure returning `R` · returning nothing | resource | [§3.12](#312-functions-and-closures) |
 | `extern fn(A, B) R` | C function pointer | plain | [§10.5](#105-c-function-pointers) |
 | `Arena` · `ref[T]` | Region allocator · reference into it | resource · plain | [§3.13](#313-arenas) |
-| `ptr[T]` | Raw pointer | plain | [§3.14](#314-raw-pointers) |
+| `raw.Ptr[T]` | Raw pointer, from `std/raw` | plain | [§3.14](#314-raw-pointers) |
 | `void` · `never` | No value (return types only) · does not return | | [§3.15](#315-void-and-never) |
 
 ## Naming rules
@@ -482,6 +482,7 @@ Always in scope; no import needed. Full list in [§12.3](#123-universe-functions
 | Package | Provides |
 |---|---|
 | `std/core` | The prelude: interfaces, collections, `Result`, `Status`, `Error` (always imported) ([§12](#12-the-prelude)) |
+| `std/raw` | Raw pointers and memory, atomics, C strings and functions, system calls ([§10](#10-unsafe-code-and-foreign-functions)) |
 | `std/derive` | Generic `@derivable` implementations (`Equatable`, `Comparable`, `Hashable`, `Copyable`, `Printable`) |
 | `std/chars` | Character classification and conversion |
 | `std/strings` | String searching, splitting, joining, padding |
@@ -730,7 +731,7 @@ bind main = fn(): {
 
 Every type belongs to exactly one of two categories.
 
-**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `ptr[T]`, `ref[T]`, `view[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)), `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
+**Plain types** have a fixed size, own no heap memory or system resource, and have no destructor. Copying one copies its bits; both copies are independent. Plain types are: the numeric types, `bool`, `char`, pure tag enums, `raw.Ptr[T]`, `ref[T]`, `view[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)), `Range[T]`, and structs, fixed arrays, tuples, tagged enums, and distinct types all of whose parts are plain. Every plain type satisfies `Copyable`.
 
 **Resource types** own something that must be released: heap memory (`string`, `[T]`, `#[T]`, `#[K: V]`), an arena, a closure environment, an interface box, or an operating-system resource. A struct, array, tuple, enum, or distinct type that contains a resource is a resource, and so is any type with a `Drop` implementation. A resource has exactly one owner. Assigning or passing it **moves** it, and when its owner's scope ends without moving it, it is destroyed ([§7.5](#75-destruction)).
 
@@ -1017,7 +1018,7 @@ The compiler guarantees that no `ref[T]` outlives its arena ([§7.6](#76-anchors
 
 ### 3.14 Raw pointers
 
-`ptr[T]` is an unmanaged address, a plain value used for foreign-function interfaces and low-level memory work. Creating, reading through, writing through, and offsetting a pointer all require `unsafe` ([§10](#10-unsafe-code-and-foreign-functions)).
+`raw.Ptr[T]`, from the package `std/raw`, is an unmanaged address: a plain value used for foreign-function interfaces and low-level memory work. Creating, reading through, writing through, and offsetting a pointer all require `unsafe` ([§10](#10-unsafe-code-and-foreign-functions)).
 
 ### 3.15 Void and never
 
@@ -1097,7 +1098,7 @@ Target  = ( Name | "_" ) [ ":" Type ] ;
   - A `const` variable/constant is evaluated at compile time during semantic checking (inside a bounded interpreter: default `1_000_000` steps, max call depth `1024`, max heap budget `64 MB`, configurable per declaration with `@comptime_limit(steps: N, memory: M)` or `@comptime_limit(N)`). A local `const` inside a function may reference outer `const`s, compile-time locals in the same `comptime` context, and `const` functions, and fails with an error if it depends on a runtime local.
   - A `const` function or method may be called in **both** compile-time contexts (`const` initializers, `comptime` blocks/expressions, other `const` functions) and runtime `bind` code. Calling host I/O (`print`, `println`, `read_line`), `args()`, `exit()`, `extern` C functions, or user `unsafe` blocks inside a `const` function is an error. (Built-in `std/` `unsafe` pointer/memory intrinsics run on the compiler's bounds- and lifetime-checked simulated heap.)
   - **Conditional generics & `@derive`.** Generic `const` functions/methods (`const Box[T].show = ...`) and `@derive(...)` methods are **conditionally `const`**: an instantiation `Box[Point].show` is compile-time callable when every operation it invokes on its type arguments is `const`; otherwise that specific instantiation becomes runtime-only without breaking compilation. Calling a downgraded instantiation in a `const`/`comptime` context fails with the diagnostic chain to the underlying non-`const` dependency.
-  - Inline **`comptime expr` / `comptime { ... }`**: forces evaluation of `expr` or the block at compile time and splices the validated result into runtime code. A `comptime` value that crosses into runtime must satisfy **crossing rules**: Plain values, `string`, `Range`, `[T]`, tuples/structs/enums built from crossable fields (without custom `Drop`), `none` optionals, and non-closure `const` `fn` pointers may cross; `Map`, `Set`, `Arena`, `ref[T]`, `ptr[T]`, `cl` closures, `@comptime_only` functions, and `@comptime_only` types cannot cross and must either stay in `@comptime_only` helpers or be projected into crossable values (`List`, arrays, tuples, plain structs). Static `[T]` and `string` values backed into `.rodata` are immutable read-only slices (`cap == 0`) with copy-on-write behavior on safe `List`/`string` mutation APIs.
+  - Inline **`comptime expr` / `comptime { ... }`**: forces evaluation of `expr` or the block at compile time and splices the validated result into runtime code. A `comptime` value that crosses into runtime must satisfy **crossing rules**: Plain values, `string`, `Range`, `[T]`, tuples/structs/enums built from crossable fields (without custom `Drop`), `none` optionals, and non-closure `const` `fn` pointers may cross; `Map`, `Set`, `Arena`, `ref[T]`, `raw.Ptr[T]`, `cl` closures, `@comptime_only` functions, and `@comptime_only` types cannot cross and must either stay in `@comptime_only` helpers or be projected into crossable values (`List`, arrays, tuples, plain structs). Static `[T]` and `string` values backed into `.rodata` are immutable read-only slices (`cap == 0`) with copy-on-write behavior on safe `List`/`string` mutation APIs.
   - **Target introspection & top-level `comptime if` pruning.** `comp.TARGET` is an `@comptime_only` constant of type `comp.Target` (with enums `comp.TargetOs`, `comp.TargetArch`, `comp.Endian` and fields `os`, `arch`, `endian`, `is_unix`, `ptr_size`, `ptr_bits`, `triple`) describing the active `--target`. Top-level `comptime if(cond): { ... }` evaluates `cond` before type/signature resolution and keeps only declarations from the selected branch (`import` is forbidden in any top-level `comptime if` branch so package dependencies stay target-independent). Single-file `comptime if(comp.TARGET...)` is preferred over file-suffix target filtering ([§4.6](#46-packages-and-imports)). Untaken target branches can be checked across all canonical targets with `lowlight check --all-targets`, and expanded source can be inspected with `lowlight expand`.
   - **Compile-time file embedding.** `comp.embed_str(path)` (`string`, UTF-8 validated) and `comp.embed_bytes(path)` (`[u8]`) are `@comptime_only` built-ins that read static asset files at compile time and embed them in `.rodata` (`cap == 0`). Paths resolve relative to the declaring `.ll` file and are strictly confined to the declaring package/project root sandbox (rejecting empty paths, NUL bytes, absolute paths, `..`/backslash traversal escapes, symlinks escaping the sandbox, non-regular files, directories, and third-party dependency access outside that dependency's own package directory).
   - **Top-level `comptime assert`.** `comptime assert(cond)` or `comptime assert(cond, message)` at top level checks `cond` at compile time, after constants are resolved, and is a compile error if it is false. It generates no code: `comptime assert(type.size_of[Header]() == 16, "Header layout changed")`.
@@ -1263,7 +1264,7 @@ An attribute is `@name` or `@name(args)` written before a declaration (or a stru
 | `@derivable(m: fn_path, ...)` | interface | attach generic compile-time derivation function(s) to an interface so structs/enums/results can `@derive` it ([§12.2](#122-deriving-methods)) |
 | `@comptime_only` | `const` decl, type | restrict a `const` function/constant or type (`struct`, `enum`, `interface`, distinct) strictly to compile time; rejected in runtime code, runtime signatures, and non-`@comptime_only` crossing values |
 | `@comptime_limit(steps: N, memory: M, unroll: U)` | `const` decl | set the compile-time step, memory byte, and/or loop-unroll budget for evaluating that `const` function or constant (defaults: `1_000_000` steps, `64 MB` heap; `@comptime_limit(N)` sets steps) |
-| `@lang("hook")` | prelude declaration | binds a declaration to a language feature ([§12.1](#121-core-interfaces)); reserved for `std/core` |
+| `@lang("hook")` | prelude declaration | binds a declaration to a language feature ([§12.1](#121-core-interfaces)); reserved for `std/core` and `std/raw` |
 
 An attribute on a kind of declaration it does not apply to is an error.
 
@@ -1381,7 +1382,7 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 | `m[k]` | map `#[K: V]` | a copy of the value, via `m.must_get(k)`; **traps** when `k` is absent; assignment `m[k] = v` inserts or replaces |
 | `c[i]` | a type implementing `Indexable[T]` | a copy of the element, via `c.must_get(i)`; assignment `c[i] = v` calls `c.must_set(i, v)` (`IndexAssignable[T]`) |
 | `c[k]` | a type implementing `KeyIndexable[K, V]` | a copy of the value, via `c.must_get(k)`; assignment `c[k] = v` calls `c.insert(k, v)` (`KeyIndexAssignable[K, V]`) |
-| `p[i]` | `ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
+| `p[i]` | `raw.Ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
 | `xs[lo..hi]`, `xs[lo..=hi]` | list, array, string | the elements from `lo` up to `hi`; **traps** unless `0 <= lo <= hi <= len` |
 | `xs[..hi]`, `xs[lo..]` | list, array, string | a missing bound is `0` or `len` |
 
@@ -2043,7 +2044,7 @@ bind Node.make = fn(arena: pin &Arena, name: string) scoped ref[Node]:
 
 Values tied to a `pin` parameter cannot be returned without `scoped`, and values lent from any other parameter cannot be returned at all. A function that returns a borrowing type without `scoped`, such as `bind id = fn(v: View) View: v`, may only return values that are not tethered inside it; at each call, its result is tethered to whatever its arguments were tethered to.
 
-A borrowing value made directly in `unsafe` code from a raw pointer (`ptr[T]`) is not tethered to anything: the code that makes it takes responsibility for the pointer staying valid, as with `@unsafe_guarantee`. Standard library code uses this for values that live for the rest of the program, for example the read-only reference that `process.keep` returns. Safe code can only get a tethered borrowing value from a `scoped` result. There is no marker at the call site: a `pin &` argument is written `&arena`, and receivers are borrowed automatically as usual.
+A borrowing value made directly in `unsafe` code from a raw pointer (`raw.Ptr[T]`) is not tethered to anything: the code that makes it takes responsibility for the pointer staying valid, as with `@unsafe_guarantee`. Standard library code uses this for values that live for the rest of the program, for example the read-only reference that `process.keep` returns. Safe code can only get a tethered borrowing value from a `scoped` result. There is no marker at the call site: a `pin &` argument is written `&arena`, and receivers are borrowed automatically as usual.
 
 `scoped` on a closure parameter (`f: scoped cl()`) lets the argument borrow the caller's variables ([§7.7](#77-closures-and-captures)). Inside the function, a scoped parameter is tethered to the call: it can be called and passed to other `scoped` parameters, but not stored (outside `unsafe`), returned or captured. On a `pin` method or a function with a `pin` parameter, the closure's borrows are held until the end of the anchor's block, as `Scope.spawn` needs: see "Scoped closures and anchors" in [§7.7](#77-closures-and-captures).
 
@@ -2098,7 +2099,7 @@ Rules:
    })
    ```
 
-   `unsafe` code that hides a closure behind a type without one (such as `ptr[u8]`) must make sure calling it can't re-enter a running closure.
+   `unsafe` code that hides a closure behind a type without one (such as `raw.Ptr[u8]`) must make sure calling it can't re-enter a running closure.
 
 8. A `scoped` closure whose type has `+ Sendable` but not `+ Shareable` may change what it captures, so two threads must never run it at once:
    - One call can't get the same closure twice if it may send one of them to another thread: `join(f, f)` and `mix(f, cl(): f())` are errors.
@@ -2290,6 +2291,7 @@ The location reported is where the panic was raised. Inside a function marked `@
 
 > **At a glance**
 > - `unsafe expr` or `unsafe { ... }` allows raw-pointer operations, raw allocation, and calls to `extern` functions.
+> - Pointers, raw allocation, atomics, and the helpers for C strings are in the package `std/raw`.
 > - Inside `unsafe`, ownership, borrowing, and destruction rules still apply; only the listed operations are added, and values tied to an anchor may be stored.
 > - `extern "header.h"` and `extern name: fn(params) Ret` declare foreign functions.
 
@@ -2298,11 +2300,13 @@ The location reported is where the panic was raised. Inside a function marked `@
 `unsafe` is a prefix operator that applies to one expression, often a block:
 
 ```lowlight
+import "std/raw"
+
 bind main = fn(): {
 	let x = 5
 	let y = unsafe {
-		let p = addr_of(x)
-		ptr_read(p) + 1
+		let p = raw.addr_of(x)
+		p.read() + 1
 	}
 	println(y)
 }
@@ -2311,13 +2315,8 @@ bind main = fn(): {
 The following operations are **unsafe**: each is an error unless it appears inside an `unsafe` expression.
 
 - dereferencing a pointer, `*p`, `*p = v`, and indexing one, `p[i]`;
-- the pointer intrinsics: `null_ptr`, `is_null`, `addr_of`, `ptr_add`, `ptr_read`, `ptr_write`, `ptr_cast`, `ptr_addr`, `ref_from_ptr`, `view_from_ptr`;
-- `syscall` ([§10.6](#106-system-calls));
-- the raw memory intrinsics: `alloc_raw`, `alloc_uninit`, `realloc_raw`, `free_raw`, `copy_bytes`, `zero_bytes`, `fill_bytes`;
-- the atomic intrinsics, `atomic_*` ([§10.3](#103-memory-intrinsics-and-rodata-invariant));
-- calling an `extern` function, or an `extern fn` value;
-- `fn_from_ptr`;
-- `s.c_str()`, which exposes a string's bytes as a `ptr[u8]`.
+- every method of `raw.Ptr[T]`, and every function of `std/raw` that is marked unsafe below ([§10.2](#102-raw-pointers), [§10.3](#103-raw-memory));
+- calling an `extern` function, or an `extern fn` value.
 
 One check is relaxed rather than an operation added: inside `unsafe`, storing a value tied to an anchor (a `ref[T]`, a `scoped` result or a `scoped` closure parameter) into a longer-lived place is allowed ([§7.7](#77-closures-and-captures)).
 
@@ -2325,46 +2324,55 @@ In unsafe code the programmer, not the compiler, guarantees that pointers are va
 
 ### 10.2 Raw pointers
 
-`ptr[T]` is a plain address. The intrinsics, with their types:
+The package `std/raw` holds everything that works with memory directly. None of its names are visible without `import "std/raw"`, so a program that doesn't import it can use names like `Ptr`, `alloc`, and `free` for its own declarations. `std/core` is built on `std/raw`, and the two are compiled as one unit; `std/raw` can't import any other package.
 
-| Intrinsic | Type | Meaning |
+`raw.Ptr[T]` is a plain address, or null. It says nothing about who owns the value at the address or whether it is still there.
+
+| Operation | Type | Meaning |
 |---|---|---|
-| `null_ptr[T]()` | `ptr[T]` | the null pointer |
-| `is_null(p)` | `bool` | tests for null |
-| `addr_of(place)` | `ptr[T]` | the address of a variable, field, or element |
-| `ptr_add(p, n)` | `ptr[T]` | `p` offset by `n` elements |
-| `ptr_read(p)` · `*p` | `T` | reads the value at `p` (a bitwise copy) |
-| `ptr_write(p, v)` · `*p = v` | | writes `v` (moved) to `p` without destroying the old contents |
-| `ptr_cast[U](p)` | `ptr[U]` | reinterprets a pointer, or an integer address, as `ptr[U]` |
-| `ptr_addr(p)` | `u64` | the numeric address |
-| `fn_from_ptr[extern fn(...) R](p)` | `extern fn(...) R` | the C function at address `p` (a `ptr[T]` or an integer), callable; `ptr_cast` and `ptr_addr` also accept an `extern fn`, for the reverse |
-| `view_from_ptr(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `RawCell` or other heap memory rather than at a field |
-| `ref_from_ptr(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
+| `*p` | `T` | the value at `p`, which can be read, changed, and assigned |
+| `p[i]` | `T` | the same as `*p.add(i)` |
+| `p.add(n)` | `raw.Ptr[T]` | the address `n` elements further on, or back if `n` is negative |
+| `p.read()` | `T` | moves the value out; the memory counts as empty afterwards |
+| `p.write(v)` | | moves `v` into memory that holds no value yet, destroying nothing |
+| `p.cast[U]()` | `raw.Ptr[U]` | the same address as a pointer to a `U` |
+| `p.addr()` | `u64` | the address as a number |
+| `p.is_null()` | `bool` | whether `p` is null |
+| `p == q` | `bool` | whether the addresses are the same (not unsafe) |
+| `raw.null[T]()` | `raw.Ptr[T]` | the null pointer |
+| `raw.from_addr[T](n)` | `raw.Ptr[T]` | a pointer to the address `n`, a `u64` |
+| `raw.addr_of(place)` | `raw.Ptr[T]` | the address of a variable, field, or element |
+| `raw.ref_at(p)` | `ref[T]` | a `ref[T]` to the value at `p`, for an allocator such as `Arena` that owns the memory; nothing checks that the memory outlives the reference |
+| `raw.view_at(p)` | `view[T]` | a read-only `view[T]` of the value at `p`; nothing checks that the memory outlives the view. `self` and other read-only parameters may be copies, so point into a `RawCell` or other heap memory rather than at a field |
 
-### 10.3 Memory intrinsics and `.rodata` invariant
+A type argument can be left out where the expected type or an argument gives it: `let p: raw.Ptr[int] = unsafe raw.alloc(3)`.
 
-| Intrinsic | Unsafe | Meaning |
+A pointer to a value of the program is good for as long as the value stays where it is: moving the value, or growing the list it is in, leaves the pointer behind.
+
+### 10.3 Raw memory
+
+| Function | Unsafe | Meaning |
 |---|---|---|
 | `type.size_of[T]()` · `type.align_of[T]()` | no | size and alignment of `T` in bytes, as `const` compile-time values (`int`) |
 | `type.is_plain[T]()` | no | whether `T` is plain (`bool`) |
-| `alloc_raw[T](n)` · `alloc_uninit[T](n)` | yes | allocate room for `n` values of `T`, zeroed or uninitialized |
-| `realloc_raw(p, n)` | yes | resize an allocation to `n` elements |
-| `free_raw(p)` | yes | release an allocation (does not destroy its contents) |
-| `copy_bytes(dst, src, n)` · `zero_bytes(dst, n)` · `fill_bytes(dst, b, n)` | yes | byte operations on `ptr[u8]` |
+| `raw.alloc[T](n)` · `raw.alloc_uninit[T](n)` | yes | allocate room for `n` values of `T`, zeroed or uninitialized; a negative `n` or too large a size panics |
+| `raw.realloc(p, n)` | yes | resize an allocation to `n` elements, and give its new address |
+| `raw.free(p)` | yes | release an allocation (does not destroy its contents) |
+| `raw.copy_bytes(to, from, n)` · `raw.zero_bytes(to, n)` · `raw.fill_bytes(to, b, n)` | yes | byte operations on `raw.Ptr[u8]` |
 
-Memory from `alloc_raw` is not tracked by ownership: it must be released with `free_raw`, and values written into it are not destroyed automatically. Compile-time constant strings and `[T]` literals backed into static `.rodata` have `cap == 0`; mutating them through `unsafe` raw pointers (`ptr_write`) without going through safe copy-on-write methods causes undefined behavior / a hardware memory fault.
+Memory from `raw.alloc` is not tracked by ownership: it must be released with `raw.free`, and values written into it are not destroyed automatically. Compile-time constant strings and `[T]` literals are stored in static read-only memory and have `cap == 0`; changing them through a raw pointer, without going through the methods that copy them first, is undefined behavior or a hardware memory fault.
 
-**Atomic intrinsics.** These operate on the `T` at `p: ptr[T]`, where `T` is an integer type, `bool`, or a `ptr[U]`. `p` must be aligned for `T`. All are unsafe.
+**Atomic functions.** These operate on the `T` at `p: raw.Ptr[T]`, where `T` is an integer type, `bool`, or a `raw.Ptr[U]`. `p` must be aligned for `T`. All are unsafe.
 
-| Intrinsic | Type | Meaning |
+| Function | Type | Meaning |
 |---|---|---|
-| `atomic_load(p, order)` | `T` | reads the value at `p` |
-| `atomic_store(p, v, order)` | | writes `v` to `p` |
-| `atomic_swap(p, v, order)` | `T` | writes `v` and gives the old value |
-| `atomic_add` · `atomic_sub` · `atomic_min` · `atomic_max` `(p, v, order)` | `T` | update an integer and give the old value; `add` and `sub` wrap on overflow |
-| `atomic_and` · `atomic_or` · `atomic_xor` `(p, v, order)` | `T` | update an integer or `bool` and give the old value |
-| `atomic_compare_exchange(p, expected, v, success, failure)` | `T` | writes `v` if the value at `p` equals `expected`, and gives the value that was there; it never fails when they are equal |
-| `atomic_fence(order)` | | orders the memory operations around it |
+| `raw.atomic_load(p, order)` | `T` | reads the value at `p` |
+| `raw.atomic_store(p, v, order)` | | writes `v` to `p` |
+| `raw.atomic_swap(p, v, order)` | `T` | writes `v` and gives the old value |
+| `raw.atomic_add` · `raw.atomic_sub` · `raw.atomic_min` · `raw.atomic_max` `(p, v, order)` | `T` | update an integer and give the old value; `add` and `sub` wrap on overflow |
+| `raw.atomic_and` · `raw.atomic_or` · `raw.atomic_xor` `(p, v, order)` | `T` | update an integer or `bool` and give the old value |
+| `raw.atomic_compare_exchange(p, expected, v, success, failure)` | `T` | writes `v` if the value at `p` equals `expected`, and gives the value that was there; it never fails when they are equal |
+| `raw.atomic_fence(order)` | | orders the memory operations around it |
 
 Each ordering must be written as a variant of the prelude enum `Ordering` ([§21.6](#216-atomics-and-memory-orderings)), such as `Ordering.acquire` or `_.acquire`. A load, and the `failure` ordering, cannot be `release` or `acq_rel`; a store cannot be `acquire` or `acq_rel`; a fence cannot be `relaxed`.
 
@@ -2377,64 +2385,70 @@ ExternName = Name | StringLit | Keyword ;
 ```
 
 ```lowlight
+import "std/raw"
+
 extern "stdio.h"
-extern puts: fn(s: ptr[u8]) i32
+extern puts: fn(s: raw.Ptr[u8]) i32
 
 bind main = fn(): {
 	let msg = "hello from C"
-	let _ = unsafe puts(msg.c_str())
+	let _ = unsafe puts(raw.c_str(msg))
 }
 ```
 
 - `extern "header.h"` names a header (or another target-specific binding unit) that provides foreign declarations.
 - `extern name: fn(params) Ret` declares a function with the platform's C calling convention. `as alias` gives it a different local name, which is required when the foreign name is a Lowlight keyword (`extern "match" as c_match: ...`).
-- Parameter and return types should be plain types with a C representation: numbers, `bool`, `char`, `ptr[T]`, `extern fn` types, and plain structs.
+- Parameter and return types should be plain types with a C representation: numbers, `bool`, `char`, `raw.Ptr[T]`, `extern fn` types, and plain structs. A parameter can also be a mutable borrow, `x: &T`, which C sees as a `T*`: `extern time: fn(at: &int) int` is called as `time(&seconds)`, and needs no pointer or import.
 - Every call is unsafe.
-- The declaration is the only signature that matters: it may differ from a C header's prototype of the same function (`extern write: fn(fd: i32, buf: ptr[u8], n: int) int` against `<unistd.h>`'s `const void*` and `size_t`), as long as the two agree at the machine level.
+- The declaration is the only signature that matters: it may differ from a C header's prototype of the same function (`extern write: fn(fd: i32, buf: raw.Ptr[u8], n: int) int` against `<unistd.h>`'s `const void*` and `size_t`), as long as the two agree at the machine level.
 - A `@test_only` extern is declared only in test builds.
+- `std/raw` has functions for C strings: `raw.c_str(s)` gives the address of the bytes of a string, which end with a zero byte, for as long as the string is there and isn't changed (unsafe); `raw.string_at(p)` copies a C string into a `string`, and `raw.string_from(p, n)` the `n` bytes at `p`; `raw.strlen(p)` and `raw.compare_bytes(a, b, n)` do what C's `strlen` and `memcmp` do.
 - Foreign functions are outside Lowlight's guarantees. They must not unwind through Lowlight frames, and pointers they keep must not outlive the memory they point to.
 
 ### 10.5 C function pointers
 
 `extern fn(ParamTypes) ReturnType` is the type of a C function pointer: a plain, 8-byte value called with the platform's C calling convention and nothing but its arguments. Its parameter and return types must have a C representation (§10.4).
 
-- **Callbacks into Lowlight.** `extern fn(params) Ret: body` is a function C can call, such as a `qsort` comparator or a signal handler. Like an `fn`, it can't capture variables; pass what it needs through its arguments (C APIs usually take a `ptr[u8]` user-data argument for this). Written at the top level (`bind cmp = extern fn(...)`), it is an ordinary function that Lowlight code can also call directly.
-- **Pointers from C.** `fn_from_ptr[extern fn(...) R](p)` makes the C function at address `p` (from `dlsym`, or a C struct field) callable. `ptr_cast[u8](f)` and `ptr_addr(f)` go the other way.
+- **Callbacks into Lowlight.** `extern fn(params) Ret: body` is a function C can call, such as a `qsort` comparator or a signal handler. Like an `fn`, it can't capture variables; pass what it needs through its arguments (C APIs usually take a `raw.Ptr[u8]` user-data argument for this). Written at the top level (`bind cmp = extern fn(...)`), it is an ordinary function that Lowlight code can also call directly.
+- **Pointers from C.** `raw.fn_at[extern fn(...) R](p)` makes the C function at address `p` (a `raw.Ptr[u8]`, from `dlsym` or a C struct field) callable. `raw.fn_addr(f)` goes the other way and gives the address of an `extern fn` as a `u64`. Both are unsafe.
 - Calling an `extern fn` value is unsafe: it may be any C function. Calling a top-level `extern fn` by its name is not.
 - An `extern fn` never converts to or from `fn` or `cl`.
 - A panic inside a callback C is running ends the program; it never unwinds through the C frames. That holds under `lowlight test` too: the panic ends the test run instead of failing just the current test. (Calling the same function directly from Lowlight is an ordinary call, so a panic there fails only its test.)
 
 ```lowlight
-extern qsort: fn(base: ptr[u8], n: int, size: int, cmp: extern fn(ptr[u8], ptr[u8]) i32)
+import "std/raw"
 
-bind ascending = extern fn(a: ptr[u8], b: ptr[u8]) i32: {
-	let x = unsafe ptr_read(ptr_cast[int](a))
-	let y = unsafe ptr_read(ptr_cast[int](b))
+extern qsort: fn(base: raw.Ptr[u8], n: int, size: int, cmp: extern fn(raw.Ptr[u8], raw.Ptr[u8]) i32)
+
+bind ascending = extern fn(a: raw.Ptr[u8], b: raw.Ptr[u8]) i32: {
+	let x = unsafe a.cast[int]().read()
+	let y = unsafe b.cast[int]().read()
 	i32(x.cmp(y))
 }
 
-bind main = fn(): {
-	let data = unsafe alloc_raw[int](3)
-	for(i, v in [3, 1, 2]): unsafe ptr_write(ptr_add(data, i), v)
-	unsafe qsort(ptr_cast[u8](data), 3, type.size_of[int](), ascending)
-	println(for(i in 0..3) [int]: unsafe ptr_read(ptr_add(data, i)))
-	unsafe free_raw(data)
+bind main = fn(): unsafe {
+	let data = raw.alloc[int](3)
+	for(i, v in [3, 1, 2]): data.add(i).write(v)
+	qsort(data.cast[u8](), 3, type.size_of[int](), ascending)
+	println(for(i in 0..3) [int]: data[i])
+	raw.free(data)
 }
 ```
 
 ### 10.6 System calls
 
-`syscall(number, a1, ..., a6) int` makes system call `number` with up to six `int` arguments, using the target's system call instruction (`svc` on arm64, `syscall` on x86-64), and returns the result. A failure returns `-errno` on every platform (macOS's convention of a carry flag and a positive errno is converted). It is unsafe.
+`raw.syscall(number, a1, ..., a6) int` makes system call `number` with up to six `int` arguments, using the target's system call instruction (`svc` on arm64, `syscall` on x86-64), and returns the result. A failure returns `-errno` on every platform (macOS's convention of a carry flag and a positive errno is converted). It is unsafe.
 
 Call numbers differ by operating system and architecture. Linux keeps its numbers stable; macOS does not promise to, so portable code on macOS calls the C library through `extern` instead.
 
 ```lowlight
 import "std/os"
+import "std/raw"
 
 bind main = fn(): {
 	let msg = "hello\n"
 	// write(1, msg, len): call number 4 on macOS, 1 on x86-64 Linux, 64 on arm64 Linux.
-	let n = unsafe syscall(4, 1, int(ptr_addr(msg.c_str())), msg.len())
+	let n = unsafe raw.syscall(4, 1, int(raw.c_str(msg).addr()), msg.len())
 	if(n < 0): println("write failed: ${os.errno_name(-n)}")
 }
 ```
@@ -2570,7 +2584,7 @@ These are built into the language and need no import.
 | `abs(x)` | `fn(int) int` | absolute value (for floats, `math.abs_float` in `std/math`) |
 | `min(a, b)` · `max(a, b)` | numeric `fn(T, T) T` | the smaller or larger of two numbers of the same type |
 | `caller_location()`, `caller_file()`, `caller_line()`, `caller_col()` | | the caller's source location ([§11.2](#112-caller-locations)) |
-| `type.size_of[T]()`, `type.align_of[T]()`, `type.is_plain[T]()` | | `const` type layout queries ([§10.3](#103-memory-intrinsics-and-rodata-invariant)) |
+| `type.size_of[T]()`, `type.align_of[T]()`, `type.is_plain[T]()` | | `const` type layout queries ([§10.3](#103-raw-memory)) |
 | `comp.TARGET` | `comp.Target` | `@comptime_only` active compilation target descriptor ([§4.2](#42-bind-const-and-let)) |
 | `comp.compile_error(msg)`, `comp.log(val)` | | `@comptime_only` compile-time diagnostic abort and `note:` diagnostic emitter |
 | `comp.embed_str(path)`, `comp.embed_bytes(path)` | | `@comptime_only` declaring-file-relative, sandbox-confined static file embedding (`string`, `[u8]`) |
@@ -2587,10 +2601,8 @@ The prelude adds these ordinary functions:
 | `clamp[T: Comparable + Copyable](val, low, high)` | `T` |
 | `format_float_prec(v, prec)` | `string` |
 | `str_utf8_next(s, off, &next_off)` | `char` |
-| `str_from_raw(data, len)` · `str_from_cstr(s)` | `string` |
-| `raw_strlen(s)` · `raw_memcmp(a, b, n)` | `int` · `i32` |
 
-The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`, or `0o` prefix for integers; a fraction, exponent, `inf`, or `nan` for floats). They return `none` for anything else, including surrounding whitespace (call `s.trim()` first to accept it) and values out of range: an integer outside `int`, or a finite decimal too large for a `float` (`"1e400"`). Decimals too small to represent round to a signed zero. `parse_float` is correctly rounded. `clamp` bounds `val` to `[low, high]`. `format_float_prec` formats a `float` to `prec` fractional digits. `str_utf8_next` decodes one UTF-8 scalar from `s` at byte offset `off` and writes the next byte offset into `next_off` (yielding `\u{FFFD}` on invalid sequences). `str_from_raw`, `str_from_cstr`, `raw_strlen`, and `raw_memcmp` convert and inspect raw byte pointers (`ptr[u8]`) without calling into libc.
+The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`, or `0o` prefix for integers; a fraction, exponent, `inf`, or `nan` for floats). They return `none` for anything else, including surrounding whitespace (call `s.trim()` first to accept it) and values out of range: an integer outside `int`, or a finite decimal too large for a `float` (`"1e400"`). Decimals too small to represent round to a signed zero. `parse_float` is correctly rounded. `clamp` bounds `val` to `[low, high]`. `format_float_prec` formats a `float` to `prec` fractional digits. `str_utf8_next` decodes one UTF-8 scalar from `s` at byte offset `off` and writes the next byte offset into `next_off` (yielding `\u{FFFD}` on invalid sequences).
 
 ### 12.4 Methods on primitive types
 
@@ -2619,7 +2631,6 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 | `push(t)` · `push_char(c)` · `push_byte(b)` · `clear()` | | modify a mutable string in place; appends grow the buffer by doubling, so building a string with `push` is linear in its length |
 | `string.with_capacity(n)` · `reserve(n)` · `cap()` | `string` · · `int` | preallocate room for `n` (more) bytes; the bytes it can hold without reallocating (`0` for literals) |
 | `eq`, `cmp`, `hash`, `copy`, `to_string` | | byte-wise comparison and hashing |
-| `c_str()` | `ptr[u8]` | NUL-terminated bytes for C (unsafe) |
 
 `std/strings`, `std/strconv`, and `std/strfmt` add many more ([§13](#13-the-standard-library)).
 
@@ -2720,6 +2731,7 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | Package | Contents |
 |---|---|
 | `std/core` | the prelude ([§12](#12-the-prelude)), imported automatically |
+| `std/raw` | direct access to memory: `Ptr[T]`, allocation, atomics, C strings and functions, and system calls ([§10.2](#102-raw-pointers)). Compiled together with `std/core`, which is built on it, but its names need the import like those of any other package |
 | `std/derive` | generic `@derivable` trait implementations for `Equatable`, `Comparable`, `Hashable`, `Copyable`, and `Printable` (opt-in via `@derive(...)`) |
 | `std/chars` | character classification (`is_ascii`, `is_ascii_upper`, `is_control`, `is_punctuation`, ...), case conversion (`to_ascii_upper`), digits (`to_digit(radix)`, `from_digit`), `len_utf8` |
 | `std/strings` | `last_index_of`, `count`, `capitalize`, `repeat`, `reverse`, padding (`pad_left_char`, `center_char`), `split_whitespace`, `lines`, `join`, `chars_list`, `bytes_list`, `is_whitespace`, `is_ascii`; `ByteBuffer` for reading and writing little- and big-endian integers |
@@ -3056,7 +3068,7 @@ This chapter describes the representation used by the reference compiler. It is 
 | set, map | open-addressing hash tables: a bucket index array plus an insertion-ordered entry array (so iteration follows insertion order) |
 | distinct type | the base type's representation |
 | `ref[T]` | a non-null pointer into an arena |
-| `ptr[T]` | a raw C pointer |
+| `raw.Ptr[T]` | a raw C pointer |
 
 ### 18.2 Optionals
 
@@ -3213,7 +3225,7 @@ Lowlight's concurrency model is layered:
 Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model:
 
 - Safe code cannot data-race; this is enforced statically by the `Sendable` and `Shareable` rules ([§21.3](#213-sendable-and-shareable)).
-- Data races are possible only through `unsafe` code (`ptr[T]` or misuse of `RawCell[T]`), and any data race is undefined behavior.
+- Data races are possible only through `unsafe` code (`raw.Ptr[T]` or misuse of `RawCell[T]`), and any data race is undefined behavior.
 - Atomic operations ([§21.6](#216-atomics-and-memory-orderings)) synchronize as their `Ordering` specifies; `seq_cst` operations take part in a single total order.
 - The following establish *happens-before* edges, so non-atomic writes before the first operation are visible after the second:
   - releasing a lock (`Lockable.release` / `SharedLockable.release_shared`) and the next acquisition of the same lock (`acquire` / `acquire_shared`);
@@ -3235,7 +3247,7 @@ Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model
 - `fn` function types (which capture nothing) are `Sendable` and `Shareable`.
 - Composite types (structs, enums, result declarations, tuples, fixed arrays, distinct types, `List`, `Set`, `Map`, `?T`, `Result[T]`) derive `Sendable` / `Shareable` structurally when all of their parts have the property.
 - A type parameter `T` has a property only through its bound (`[T: Sendable]`).
-- `ptr[T]` is **neither** `Sendable` nor `Shareable`. Any type with a `ptr[T]` field (including standard library containers) must explicitly opt in with `@unsafe_guarantee(...)`.
+- `raw.Ptr[T]` is **neither** `Sendable` nor `Shareable`. Any type with a `raw.Ptr[T]` field (including standard library containers) must explicitly opt in with `@unsafe_guarantee(...)`.
 - `ref[T]` is **neither** `Sendable` nor `Shareable` (it is confined to its creating thread).
 - `Arena` is `Sendable` only (not `Shareable`).
 - `RawCell[T]` is **neither** `Plain` nor `Shareable`, and is `Sendable` when `T` is; real interior-mutability types wrap it and assert `@unsafe_guarantee(Shareable ...)` when their synchronization makes that safe.
@@ -3243,7 +3255,7 @@ Lowlight uses a sequentially-consistent data-race-free (**SC-DRF**) memory model
   - it is `Sendable` (may run on another thread) when every capture moved or copied in is `Sendable`, every capture borrowed read-only is `Shareable`, and every capture borrowed with `&` is `Sendable`. A `&` borrow gives the task exclusive access, so it could swap the value out, which moves it to another thread;
   - it is `Shareable` (may be called by several threads at once) when every capture is `Shareable` and none is borrowed with `&`.
 - `cl` types and interface value types have only the properties written in their `+` suffix ([§3.17](#317-type-properties)).
-- Top-level `bind` constants must be `Shareable`, because any thread may read them. This makes a top-level constant holding a `ptr[T]` or `ref[T]` an error unless it is wrapped in a type that asserts `Shareable`.
+- Top-level `bind` constants must be `Shareable`, because any thread may read them. This makes a top-level constant holding a `raw.Ptr[T]` or `ref[T]` an error unless it is wrapped in a type that asserts `Shareable`.
 - `view[T]` is `Sendable` and `Shareable` when `T` is `Shareable`.
 - `Mutex[T]` is `Sendable` and `Shareable` when `T` is `Sendable`. `RwLock[T]` is `Sendable` when `T` is, and `Shareable` when `T` is both, since several readers see the value at once.
 
@@ -3278,7 +3290,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 ### 21.5 Interior mutability, RawCell, and lock blocks
 
 - **`RawCell[T]`.** `RawCell[T]` is a non-`Plain` (move-only resource) primitive and is the **only** legal way to mutate memory reached through a read-only borrow; safe code cannot do it at all, and `unsafe` code that mutates through a read-only borrow outside `RawCell[T]` has undefined behavior. Because `RawCell[T]` is not `Plain` and suppresses LLVM `readonly`/`noalias` parameter attributes on any read-only parameter transitively containing it, compiler optimizations remain sound.
-- **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. A type that `lock ... when` can wait on also implements `Waitable[T]` (`wait: fn(self, timeout_ns: int) bool`), which releases the exclusively held lock, sleeps until another thread releases it exclusively or the time runs out, and takes it again. These hook methods may only be called by `lock` expressions and inside the implementing type's own package.
+- **`Lockable[T]` and `SharedLockable[T]`.** `Lockable[T]` (`acquire: fn(self) raw.Ptr[T]`, `release: fn(self)`) and optional `SharedLockable[T]` (`acquire_shared`, `release_shared`) are prelude interfaces requiring `@unsafe_guarantee(Lockable)` on the implementing type. A type that `lock ... when` can wait on also implements `Waitable[T]` (`wait: fn(self, timeout_ns: int) bool`), which releases the exclusively held lock, sleeps until another thread releases it exclusively or the time runs out, and takes it again. These hook methods may only be called by `lock` expressions and inside the implementing type's own package.
 - **`lock` blocks.** `lock(&v in m): body` acquires an exclusive lock and binds `v` as `&T` for the block; `lock(v in rw): body` acquires a shared read lock when `rw` implements `SharedLockable[T]` (or an exclusive read-only lock otherwise). The compiler guarantees `release` runs exactly once on every exit path (including `<-` unwinds). `v` is a branch-scoped borrow that cannot be returned, stored, captured, or moved. Same-thread double locking is a compile error when visible within one function. Otherwise debug builds panic ([Appendix D](#appendix-d-runtime-traps)) and release builds do not check. The value of the `lock` expression is the value of its body.
 - **Condition waits.** `lock(&v in m) when(cond): body` waits until `cond` is true, then runs `body` with the lock held. There is no notify call: releasing an exclusive lock wakes the waiters, and each one re-acquires the lock and evaluates its own `cond` on its own thread, sleeping again if it is false. Releasing a shared lock wakes no one. The lock is held exclusively even for `lock(v in rw) when(cond)`, and its type must implement `Waitable[T]`; interface values cannot be waited on.
   - `cond` runs at least once and may run many times. It can read `v` but not change it, and it cannot move outer variables.
@@ -3288,15 +3300,15 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 
 ### 21.6 Atomics and memory orderings
 
-- **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `ptr[T]`. It is built on `RawCell[T]` and is both `Sendable` and `Shareable`.
-- **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `bit_and`, `bit_or`, `bit_xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. The `unsafe` `atomic_*` intrinsics ([§10.3](#103-memory-intrinsics-and-rodata-invariant)) do the same operations through a raw `ptr[T]`.
+- **`Atomic[T]`.** `Atomic[T]` supports integer types, `bool`, and `raw.Ptr[T]`. It is built on `RawCell[T]` and is both `Sendable` and `Shareable`.
+- **Operations and orderings.** Plain operations (`load`, `store`, `swap`, `compare_exchange`, and fetch `add`, `sub`, `bit_and`, `bit_or`, `bit_xor`, `min`, `max`) use sequential consistency (`seq_cst`) by default. Explicit-ordering variants (`*_with(..., ord)`, plus `compare_exchange_with` taking separate success and failure orderings, and `fence(ord)`) accept `Ordering` (`relaxed`, `acquire`, `release`, `acq_rel`, `seq_cst`; there is no `consume`). Because a wrong ordering is a logic bug rather than memory unsafety, explicit orderings are safe to call. The `unsafe` functions `raw.atomic_*` ([§10.3](#103-raw-memory)) do the same operations through a `raw.Ptr[T]`.
 
 ### 21.7 Channels, select, synchronization, and thread-locals
 
 - **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none`. (`for(x in rx)`, which will end there too, waits for user-defined iteration.) If every receiver is gone, `send` fails and hands the value back. A channel can't carry a value that holds a borrow, not even between tasks of one scope ([§7.6](#76-anchors-and-references)). `send` and `recv` also have `try_` and `_timeout` forms.
 - **`select`.** `select.recv2`, `recv3`, and `recv4` wait on that many channels and return an enum to `match` on, with `try_` and `_timeout` forms. When several channels are ready, one is picked at random. There is no `select` syntax.
 - **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` returns a `scoped view[T]` (optional for `OnceCell[T]`, which may be empty). `OnceCell[T]` also has `get_or_init`, and `set`, which hands the value back if the cell already has one.
-- **Thread-locals.** Safe code has no ambient thread-local globals; `ThreadLocal[T]`, whose `get` returns a raw `ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
+- **Thread-locals.** Safe code has no ambient thread-local globals; `ThreadLocal[T]`, whose `get` returns a raw `raw.Ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
 
 ### 21.8 Parallelism, cancellation, networking, and panics
 

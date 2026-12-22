@@ -2152,7 +2152,9 @@ func TestLSPCodeGenerationAndRefactorings(t *testing.T) {
 	genPath := filepath.Join(wsDir, "codegen.ll")
 	uri := lsp.PathToURI(genPath)
 
-	src := `define Rect struct [
+	src := `import "std/raw"
+
+define Rect struct [
 	w: float,
 	h: float,
 ]
@@ -2168,7 +2170,7 @@ let bad_global = 10
 
 bind use_all = fn(flag: bool) int: {
 	let r = Rect[]
-	let p = null_ptr[u8]()
+	let p = raw.null[u8]()
 	make_code()
 	let sum = 1 + 2 * 3
 	if(flag): {

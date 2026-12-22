@@ -5,6 +5,8 @@ import "testing"
 func TestEnumShorthand(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "enum_shorthand", `
+import "std/raw"
+
 @derive(Equatable, Hashable, Printable)
 define Color enum [red, green, blue]
 
@@ -64,8 +66,8 @@ bind main = fn(): {
 		default: println("blue")
 	let n = 1
 	unsafe {
-		atomic_store(addr_of(n), 5, _.release)
-		println("${atomic_load(addr_of(n), _.acquire)}")
+		raw.atomic_store(raw.addr_of(n), 5, _.release)
+		println("${raw.atomic_load(raw.addr_of(n), _.acquire)}")
 	}
 }
 `, `Color.red Color.green 3

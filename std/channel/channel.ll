@@ -1,5 +1,6 @@
 // std/channel — Channels that pass values between threads ([`bounded`], [`unbounded`]).
 
+import "std/raw"
 import "std/sync"
 import "std/time"
 
@@ -96,15 +97,15 @@ define TrySendResult[T] result [
 
 // The sending end of a channel. Destroying the last one closes the channel.
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable)
-define Sender[T] struct [_chan: ptr[_Chan[T]]]
+define Sender[T] struct [_chan: raw.Ptr[_Chan[T]]]
 
 // The receiving end of a channel. With several receivers, each value goes to one of them.
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable)
-define Receiver[T] struct [_chan: ptr[_Chan[T]]]
+define Receiver[T] struct [_chan: raw.Ptr[_Chan[T]]]
 
 bind _new[T] = fn(capacity: int) +[Sender[T], Receiver[T]]: unsafe {
-	let c = alloc_raw[_Chan[T]](1)
-	ptr_write(c, _Chan[T][
+	let c = raw.alloc[_Chan[T]](1)
+	c.write(_Chan[T][
 		refs: sync.Atomic[int].new(2),
 		capacity: capacity,
 		lock: sync.RawLock.new(),
@@ -145,10 +146,10 @@ bind bounded[T: Sendable] = fn(capacity: int) +[Sender[T], Receiver[T]]: {
 // are received, it grows until memory runs out; prefer [`bounded`].
 bind unbounded[T: Sendable] = fn() +[Sender[T], Receiver[T]]: _new[T](-1)
 
-bind _release[T] = fn(c: ptr[_Chan[T]]): unsafe {
+bind _release[T] = fn(c: raw.Ptr[_Chan[T]]): unsafe {
 	if((*c).refs.sub_with(1, Ordering.acq_rel) == 1): {
-		{ let _ = ptr_read(c) }
-		free_raw(c)
+		{ let _ = c.read() }
+		raw.free(c)
 	}
 }
 
@@ -177,7 +178,7 @@ bind Sender[T].drop = fn(&self): unsafe {
 // # Errors
 // [`SendResult.closed`] with the value if every receiver is gone.
 bind Sender[T].send = fn(self, value: own T) SendResult[T]: {
-	self._send(own value, -1, unsafe null_ptr[sync.CancelToken]()):
+	self._send(own value, -1, unsafe raw.null[sync.CancelToken]()):
 		when full(own v): func <- !.closed(own v)
 		default closed(own v): func <- !.closed(own v)
 	!.value
@@ -188,25 +189,25 @@ bind Sender[T].send = fn(self, value: own T) SendResult[T]: {
 //
 // # Errors
 // [`TrySendResult.full`] or [`TrySendResult.closed`], with the value.
-bind Sender[T].try_send = fn(self, value: own T) TrySendResult[T]: self._send(own value, 0, unsafe null_ptr[sync.CancelToken]())
+bind Sender[T].try_send = fn(self, value: own T) TrySendResult[T]: self._send(own value, 0, unsafe raw.null[sync.CancelToken]())
 
 // Like [`Sender.send`], but gives up after `timeout`.
 //
 // # Errors
 // [`TrySendResult.full`] or [`TrySendResult.closed`], with the value.
 bind Sender[T].send_timeout = fn(self, value: own T, timeout: time.Duration) TrySendResult[T]:
-	self._send(own value, max(0, timeout.nanos), unsafe null_ptr[sync.CancelToken]())
+	self._send(own value, max(0, timeout.nanos), unsafe raw.null[sync.CancelToken]())
 
 // Like [`Sender.send`], but gives up when `tok` is cancelled.
 //
 // # Errors
 // [`TrySendResult.full`] or [`TrySendResult.closed`], with the value.
-bind Sender[T].send_until = fn(self, value: own T, tok: sync.CancelToken) TrySendResult[T]: self._send(own value, -1, unsafe addr_of(tok))
+bind Sender[T].send_until = fn(self, value: own T, tok: sync.CancelToken) TrySendResult[T]: self._send(own value, -1, unsafe raw.addr_of(tok))
 
 // Reports whether a wait should end: time is up (`nanos` is 0 or more and `deadline` passed) or
 // `tok`, unless null, is cancelled.
-bind _expired = fn(nanos: int, deadline: int, tok: ptr[sync.CancelToken]) bool: unsafe {
-	if(not is_null(tok) and (*tok).is_cancelled()): func <- true
+bind _expired = fn(nanos: int, deadline: int, tok: raw.Ptr[sync.CancelToken]) bool: unsafe {
+	if(not tok.is_null() and (*tok).is_cancelled()): func <- true
 	nanos == 0 or (nanos > 0 and _time_left(deadline) <= 0)
 }
 
@@ -216,7 +217,7 @@ bind _park = fn(p: sync.Parker, nanos: int, deadline: int): {
 }
 
 // Gives up after `nanos` (never, if negative), or when `tok` is cancelled, unless it is null.
-bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: ptr[sync.CancelToken]) TrySendResult[T]: unsafe {
+bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: raw.Ptr[sync.CancelToken]) TrySendResult[T]: unsafe {
 	let c = self._chan
 	let s = (*c).state.get()
 	(*c).lock.lock()
@@ -239,8 +240,8 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: ptr[sync.CancelTo
 
 	let deadline = if(nanos < 0): -1 else: _deadline(nanos)
 	let parker = sync.Parker.new()
-	let p = addr_of(parker)
-	if(not is_null(tok)): {
+	let p = raw.addr_of(parker)
+	if(not tok.is_null()): {
 		(*c).lock.unlock()
 		(*tok).add_waiter(p)
 		(*c).lock.lock()
@@ -278,7 +279,7 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: ptr[sync.CancelTo
 		held.push(v? ?? panic("value lost"))
 	}
 	(*c).lock.unlock()
-	if(not is_null(tok)): (*tok).remove_waiter(p)
+	if(not tok.is_null()): (*tok).remove_waiter(p)
 	if(sent): func <- !.value
 	let back = held.must_swap_remove(0)
 	if(gone): !.closed(own back) else: !.full(own back)
@@ -306,10 +307,10 @@ bind Receiver[T].drop = fn(&self): unsafe {
 		(*s).send_waiters.wake_all()
 		// In a rendezvous channel they still belong to their senders.
 		if((*c).capacity != 0): {
-			front = ptr_read(addr_of((*s).front))
-			back = ptr_read(addr_of((*s).back))
-			ptr_write(addr_of((*s).front), [])
-			ptr_write(addr_of((*s).back), [])
+			front = raw.addr_of((*s).front).read()
+			back = raw.addr_of((*s).back).read()
+			raw.addr_of((*s).front).write([])
+			raw.addr_of((*s).back).write([])
 		}
 	}
 	(*c).lock.unlock()
@@ -329,7 +330,7 @@ bind Receiver[T].drop = fn(&self): unsafe {
 // }
 // ```
 bind Receiver[T].recv = fn(self) ?T: {
-	let v = self._recv(-1, unsafe null_ptr[sync.CancelToken]()): default: func <- none
+	let v = self._recv(-1, unsafe raw.null[sync.CancelToken]()): default: func <- none
 	v
 }
 
@@ -337,29 +338,29 @@ bind Receiver[T].recv = fn(self) ?T: {
 //
 // # Errors
 // [`RecvResult.empty`] or [`RecvResult.closed`].
-bind Receiver[T].try_recv = fn(self) RecvResult[T]: self._recv(0, unsafe null_ptr[sync.CancelToken]())
+bind Receiver[T].try_recv = fn(self) RecvResult[T]: self._recv(0, unsafe raw.null[sync.CancelToken]())
 
 // Like [`Receiver.recv`], but gives up after `timeout`.
 //
 // # Errors
 // [`RecvResult.empty`] or [`RecvResult.closed`].
-bind Receiver[T].recv_timeout = fn(self, timeout: time.Duration) RecvResult[T]: self._recv(max(0, timeout.nanos), unsafe null_ptr[sync.CancelToken]())
+bind Receiver[T].recv_timeout = fn(self, timeout: time.Duration) RecvResult[T]: self._recv(max(0, timeout.nanos), unsafe raw.null[sync.CancelToken]())
 
 // Like [`Receiver.recv`], but gives up when `tok` is cancelled.
 //
 // # Errors
 // [`RecvResult.empty`] or [`RecvResult.closed`].
-bind Receiver[T].recv_until = fn(self, tok: sync.CancelToken) RecvResult[T]: self._recv(-1, unsafe addr_of(tok))
+bind Receiver[T].recv_until = fn(self, tok: sync.CancelToken) RecvResult[T]: self._recv(-1, unsafe raw.addr_of(tok))
 
-bind Receiver[T]._recv = fn(self, nanos: int, tok: ptr[sync.CancelToken]) RecvResult[T]: unsafe {
+bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) RecvResult[T]: unsafe {
 	let c = self._chan
 	let s = (*c).state.get()
 	(*c).lock.lock()
 	if((*s).len() == 0 and (*s).senders > 0 and nanos != 0): {
 		let deadline = if(nanos < 0): -1 else: _deadline(nanos)
 		let parker = sync.Parker.new()
-		let p = addr_of(parker)
-		if(not is_null(tok)): {
+		let p = raw.addr_of(parker)
+		if(not tok.is_null()): {
 			(*c).lock.unlock()
 			(*tok).add_waiter(p)
 			(*c).lock.lock()
@@ -374,7 +375,7 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: ptr[sync.CancelToken]) RecvRe
 		}
 		(*s).receiving -= 1
 		(*s).recv_waiters.remove(p)
-		if(not is_null(tok)): (*tok).remove_waiter(p)
+		if(not tok.is_null()): (*tok).remove_waiter(p)
 	}
 	let v? = (*s).pop()
 	let open = (*s).senders > 0
@@ -388,7 +389,7 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: ptr[sync.CancelToken]) RecvRe
 // Adds `p` to the parkers woken when a value arrives or the channel closes, or moves it to the end
 // if it is there. A wake-up takes it off again. For library code, under the rules of
 // [`sync.WaitList`].
-bind Receiver[T].add_waiter = fn(self, p: ptr[sync.Parker]): unsafe {
+bind Receiver[T].add_waiter = fn(self, p: raw.Ptr[sync.Parker]): unsafe {
 	let s = (*self._chan).state.get()
 	(*self._chan).lock.lock()
 	(*s).recv_waiters.remove(p)
@@ -397,7 +398,7 @@ bind Receiver[T].add_waiter = fn(self, p: ptr[sync.Parker]): unsafe {
 }
 
 // Removes `p`. If it was woken but a value is still there, another waiting receiver is woken instead.
-bind Receiver[T].remove_waiter = fn(self, p: ptr[sync.Parker]): unsafe {
+bind Receiver[T].remove_waiter = fn(self, p: raw.Ptr[sync.Parker]): unsafe {
 	let s = (*self._chan).state.get()
 	(*self._chan).lock.lock()
 	(*s).recv_waiters.remove(p)

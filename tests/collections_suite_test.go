@@ -535,9 +535,11 @@ bind main = fn(): {
 
 	// 2. @lang("vector") is unknown struct lang item
 	srcLangVec := `
+import "std/raw"
+
 @lang("vector")
 define MyVec[T] struct [
-    data: ptr[T],
+    data: raw.Ptr[T],
 ]
 bind main = fn(): {}
 `

@@ -1,27 +1,28 @@
 // std/thread — Operating-system threads ([`spawn`]) and scopes of tasks that may borrow local
 // variables ([`Scope`], [`TryScope`]).
 
+import "std/raw"
 import "std/sync"
 
-extern ll_rt_thread_start as _thread_start: fn(entry: extern fn(ptr[u8]), arg: ptr[u8], name: ptr[u8]) ptr[u8]
-extern ll_rt_thread_join as _thread_join: fn(t: ptr[u8])
-extern ll_rt_thread_detach as _thread_detach: fn(t: ptr[u8])
+extern ll_rt_thread_start as _thread_start: fn(entry: extern fn(raw.Ptr[u8]), arg: raw.Ptr[u8], name: raw.Ptr[u8]) raw.Ptr[u8]
+extern ll_rt_thread_join as _thread_join: fn(t: raw.Ptr[u8])
+extern ll_rt_thread_detach as _thread_detach: fn(t: raw.Ptr[u8])
 
 // Starts a thread that runs `run` and then destroys it.
 @track_caller
-bind _start = fn(run: own cl(), name: string) ptr[u8]: unsafe {
-	let arg = alloc_raw[cl()](1)
-	ptr_write(arg, own run)
-	let handle = _thread_start(_entry, ptr_cast[u8](arg), name.c_str())
-	if(is_null(handle)): panic("cannot start a thread: the system refused")
+bind _start = fn(run: own cl(), name: string) raw.Ptr[u8]: unsafe {
+	let arg = raw.alloc[cl()](1)
+	arg.write(own run)
+	let handle = _thread_start(_entry, arg.cast[u8](), raw.c_str(name))
+	if(handle.is_null()): panic("cannot start a thread: the system refused")
 	handle
 }
 
-bind _entry = extern fn(arg: ptr[u8]): unsafe {
-	let p = ptr_cast[cl()](arg)
+bind _entry = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let p = arg.cast[cl()]()
 	{
-		let run = ptr_read(p)
-		free_raw(p)
+		let run = p.read()
+		raw.free(p)
 		run()
 	}
 	_drop_locals()
@@ -31,27 +32,27 @@ bind _entry = extern fn(arg: ptr[u8]): unsafe {
 define _Slot[T] struct [
 	refs: sync.Atomic[int],
 	// Null until the thread is done, after it was joined, and always when T is `void`.
-	value: ptr[T],
+	value: raw.Ptr[T],
 ]
 
-bind _release_slot[T] = fn(slot: ptr[_Slot[T]]): unsafe {
+bind _release_slot[T] = fn(slot: raw.Ptr[_Slot[T]]): unsafe {
 	if((*slot).refs.sub_with(1, Ordering.acq_rel) != 1): func <-
 	comptime if(comp.type_name[T]() != "void"): {
-		if(not is_null((*slot).value)): {
-			{ let _ = ptr_read((*slot).value) }
-			free_raw((*slot).value)
+		if(not (*slot).value.is_null()): {
+			{ let _ = (*slot).value.read() }
+			raw.free((*slot).value)
 		}
 	}
-	{ let _ = ptr_read(slot) }
-	free_raw(slot)
+	{ let _ = slot.read() }
+	raw.free(slot)
 }
 
 // A running thread that will produce a `T`. Destroying the handle lets the thread run on by itself.
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable)
 define Thread[T] struct [
 	// Null once joined.
-	_handle: ptr[u8],
-	_slot: ptr[_Slot[T]],
+	_handle: raw.Ptr[u8],
+	_slot: raw.Ptr[_Slot[T]],
 ]
 
 // Starts a thread that runs `f`. Join it to get the result.
@@ -72,13 +73,13 @@ bind spawn[T: Sendable] = fn(f: own cl() T + Sendable) Thread[T]: spawn_named(""
 // Like [`spawn`], with a name that panic messages show.
 @track_caller
 bind spawn_named[T: Sendable] = fn(name: string, f: own cl() T + Sendable) Thread[T]: unsafe {
-	let slot = alloc_raw[_Slot[T]](1)
-	ptr_write(slot, _Slot[T][refs: sync.Atomic[int].new(2), value: null_ptr[T]()])
+	let slot = raw.alloc[_Slot[T]](1)
+	slot.write(_Slot[T][refs: sync.Atomic[int].new(2), value: raw.null[T]()])
 	let handle = _start(cl(): unsafe {
 		comptime if(comp.type_name[T]() == "void"): f()
 		else: {
-			let p = alloc_raw[T](1)
-			ptr_write(p, f())
+			let p = raw.alloc[T](1)
+			p.write(f())
 			(*slot).value = p
 		}
 		_release_slot(slot)
@@ -90,13 +91,13 @@ bind spawn_named[T: Sendable] = fn(name: string, f: own cl() T + Sendable) Threa
 bind Thread[T].join = fn(own self) T: unsafe {
 	let t = own self
 	_thread_join(t._handle)
-	t._handle = null_ptr[u8]()
+	t._handle = raw.null[u8]()
 	comptime if(comp.type_name[T]() == "void"): _release_slot(t._slot)
 	else: {
 		let p = (*t._slot).value
-		let value = ptr_read(p)
-		free_raw(p)
-		(*t._slot).value = null_ptr[T]()
+		let value = p.read()
+		raw.free(p)
+		(*t._slot).value = raw.null[T]()
 		_release_slot(t._slot)
 		value
 	}
@@ -106,7 +107,7 @@ bind Thread[T].join = fn(own self) T: unsafe {
 bind Thread[T].detach = fn(own self): {}
 
 bind Thread[T].drop = fn(&self): {
-	if(unsafe is_null(self._handle)): func <-
+	if(unsafe self._handle.is_null()): func <-
 	unsafe _thread_detach(self._handle)
 	_release_slot(self._slot)
 }
@@ -115,7 +116,7 @@ define _Task struct [
 	run: cl(sync.CancelToken),
 	token: sync.CancelToken,
 	done: sync.Atomic[bool],
-	handle: ptr[u8],
+	handle: raw.Ptr[u8],
 ]
 
 // Runs tasks on their own threads and waits for all of them when it is destroyed, so tasks may
@@ -135,7 +136,7 @@ define _Task struct [
 // ```
 define Scope struct [
 	_source: sync.CancelSource,
-	_tasks: [ptr[_Task]],
+	_tasks: [raw.Ptr[_Task]],
 	// Finished tasks are joined once this many have piled up.
 	_sweep_at: int,
 ]
@@ -157,8 +158,8 @@ bind Scope._spawn = fn(&self, task: own cl(sync.CancelToken)): unsafe {
 		self._join(true)
 		self._sweep_at = max(16, self._tasks.len() * 2)
 	}
-	let t = alloc_raw[_Task](1)
-	ptr_write(t, _Task[run: own task, token: self.token(), done: sync.Atomic[bool].new(false), handle: null_ptr[u8]()])
+	let t = raw.alloc[_Task](1)
+	t.write(_Task[run: own task, token: self.token(), done: sync.Atomic[bool].new(false), handle: raw.null[u8]()])
 	(*t).handle = _start(cl(): unsafe {
 		(*t).run((*t).token)
 		(*t).done.store(true)
@@ -176,15 +177,15 @@ bind Scope.token = fn(self) sync.CancelToken: self._source.token()
 bind Scope.wait = fn(pin &self): self._join(false)
 
 bind Scope._join = fn(&self, only_done: bool): unsafe {
-	let left: [ptr[_Task]] = []
+	let left: [raw.Ptr[_Task]] = []
 	for(t in self._tasks): {
 		if(only_done and not (*t).done.load()): {
 			left.push(t)
 			next <-
 		}
 		_thread_join((*t).handle)
-		{ let _ = ptr_read(t) }
-		free_raw(t)
+		{ let _ = t.read() }
+		raw.free(t)
 	}
 	self._tasks = own left
 }
@@ -216,8 +217,8 @@ bind TryScope.child_of = fn(parent: sync.CancelToken) TryScope:
 // Starts a thread that runs `task`. Panics if the system refuses to start another thread.
 @track_caller
 bind TryScope.spawn = fn(pin &self, task: scoped own cl(sync.CancelToken) Status + Sendable): unsafe {
-	let failure = addr_of(self._failure)
-	let source = addr_of(self._scope._source)
+	let failure = raw.addr_of(self._failure)
+	let source = raw.addr_of(self._scope._source)
 	let run: cl(sync.CancelToken) Status = own task
 	self._scope._spawn(cl(tok: sync.CancelToken): unsafe {
 		run(tok): default err(own e): {

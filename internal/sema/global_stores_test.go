@@ -60,10 +60,11 @@ bind use_wrapped = fn(a: &App, m: own cl(own cl())): { a.use(cl(n: own cl()): m(
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			src := strings.ReplaceAll(`
+import "std/raw"
 import "std/sync"
 import "std/channel"
 define C struct [c: RawCell[[int]]]
-bind C.view = fn(pin self) scoped V: unsafe view_from_ptr(self.c.get())
+bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
 bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])
 bind JOBS = sync.Mutex[[cl() + Sendable]].new([])
@@ -117,7 +118,7 @@ bind count = fn(v: V): { let l = [v]; lock(&g in LENS): { for(x in l): g.push(x.
 bind add = fn(l: &[V], v: V): l.push(v)
 bind id = fn(v: V) V: v
 bind enqueue = fn(j: own cl() + Sendable): lock(&g in JOBS): g.push(own j)
-bind forever = fn() V: unsafe view_from_ptr(null_ptr[[int]]())
+bind forever = fn() V: unsafe raw.view_at(raw.null[[int]]())
 bind local = fn(v: V): { let l: [V] = []; add(&l, v); l.push(v); println(l.len()) }
 bind main = fn(): {
 	let s = C[c: RawCell[[int]].new([1])]
@@ -231,10 +232,11 @@ match(1):
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			src := strings.ReplaceAll(strings.ReplaceAll(`
+import "std/raw"
 import "std/sync"
 import "std/channel"
 define C struct [c: RawCell[[int]]]
-bind C.view = fn(pin self) scoped view[[int]]: unsafe view_from_ptr(self.c.get())
+bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
 define W scoped struct [v: view[[int]]]
 bind G = sync.Mutex[[view[[int]]]].new([])
 bind LENS = sync.Mutex[[int]].new([])

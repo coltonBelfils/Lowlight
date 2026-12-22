@@ -1,3 +1,4 @@
+import "std/raw"
 import "std/time"
 
 // What tokens and their source share, counted by the handles to it.
@@ -8,14 +9,14 @@ define _CancelState struct [
 	// but never while taking the child's lock.
 	lock: RawLock,
 	waiters: WaitList,
-	children: [ptr[_CancelState]],
+	children: [raw.Ptr[_CancelState]],
 	// A counted handle, or null.
-	parent: ptr[_CancelState],
+	parent: raw.Ptr[_CancelState],
 ]
 
-bind _new_state = fn(parent: ptr[_CancelState]) ptr[_CancelState]: unsafe {
-	let s = alloc_raw[_CancelState](1)
-	ptr_write(s, _CancelState[
+bind _new_state = fn(parent: raw.Ptr[_CancelState]) raw.Ptr[_CancelState]: unsafe {
+	let s = raw.alloc[_CancelState](1)
+	s.write(_CancelState[
 		refs: Atomic[int].new(1),
 		cancelled: Atomic[bool].new(false),
 		lock: RawLock.new(),
@@ -23,7 +24,7 @@ bind _new_state = fn(parent: ptr[_CancelState]) ptr[_CancelState]: unsafe {
 		children: [],
 		parent: parent,
 	])
-	if(not is_null(parent)): {
+	if(not parent.is_null()): {
 		let _ = (*parent).refs.add_with(1, Ordering.relaxed)
 		(*parent).lock.lock()
 		(*parent).children.push(s)
@@ -33,29 +34,29 @@ bind _new_state = fn(parent: ptr[_CancelState]) ptr[_CancelState]: unsafe {
 	s
 }
 
-bind _release_state = fn(state: ptr[_CancelState]): unsafe {
+bind _release_state = fn(state: raw.Ptr[_CancelState]): unsafe {
 	let s = state
-	while(not is_null(s)): {
+	while(not s.is_null()): {
 		if((*s).refs.sub_with(1, Ordering.acq_rel) != 1): func <-
 		let parent = (*s).parent
-		if(not is_null(parent)): {
+		if(not parent.is_null()): {
 			(*parent).lock.lock()
 			for(i in 0..(*parent).children.len()): {
-				if(ptr_addr((*parent).children[i]) == ptr_addr(s)): {
+				if((*parent).children[i].addr() == s.addr()): {
 					let _ = (*parent).children.swap_remove(i)
 					for <-
 				}
 			}
 			(*parent).lock.unlock()
 		}
-		{ let _ = ptr_read(s) }
-		free_raw(s)
+		{ let _ = s.read() }
+		raw.free(s)
 		s = parent
 	}
 }
 
 // Takes a handle to `s` unless its last one is already gone.
-bind _try_retain = fn(s: ptr[_CancelState]) bool: unsafe {
+bind _try_retain = fn(s: raw.Ptr[_CancelState]) bool: unsafe {
 	let n = (*s).refs.load_with(Ordering.relaxed)
 	while(n > 0): {
 		let seen = (*s).refs.compare_exchange_with(n, n + 1, Ordering.acquire, Ordering.relaxed): default mismatch(m): {
@@ -67,7 +68,7 @@ bind _try_retain = fn(s: ptr[_CancelState]) bool: unsafe {
 	false
 }
 
-bind _cancel_all = fn(root: ptr[_CancelState]): unsafe {
+bind _cancel_all = fn(root: raw.Ptr[_CancelState]): unsafe {
 	let _ = (*root).refs.add_with(1, Ordering.relaxed)
 	let todo = [root]
 	while(not todo.is_empty()): {
@@ -88,7 +89,7 @@ bind _cancel_all = fn(root: ptr[_CancelState]): unsafe {
 //
 // Get one from a `thread.Scope`, which passes it to each task, or from a [`CancelSource`].
 @unsafe_guarantee(Sendable, Shareable)
-define CancelToken struct [_state: ptr[_CancelState]]
+define CancelToken struct [_state: raw.Ptr[_CancelState]]
 
 // Reports whether the work was asked to stop.
 bind CancelToken.is_cancelled = fn(self) bool: unsafe (*self._state).cancelled.load()
@@ -108,22 +109,22 @@ bind CancelToken.wait = fn(self): { let _ = self._wait(-1) }
 // Returns false if cancelled before `nanos` nanoseconds passed.
 bind CancelToken._wait = fn(self, nanos: int) bool: unsafe {
 	let parker = Parker.new()
-	self.add_waiter(addr_of(parker))
+	self.add_waiter(raw.addr_of(parker))
 	let woken = self.is_cancelled() or parker.park_timeout(nanos)
-	self.remove_waiter(addr_of(parker))
+	self.remove_waiter(raw.addr_of(parker))
 	not woken
 }
 
 // Adds `p` to the parkers woken by cancelling. Check [`CancelToken.is_cancelled`] after adding and
 // before parking. For library code, under the rules of [`WaitList`].
-bind CancelToken.add_waiter = fn(self, p: ptr[Parker]): unsafe {
+bind CancelToken.add_waiter = fn(self, p: raw.Ptr[Parker]): unsafe {
 	(*self._state).lock.lock()
 	(*self._state).waiters.add(p)
 	(*self._state).lock.unlock()
 }
 
 // Removes `p` again.
-bind CancelToken.remove_waiter = fn(self, p: ptr[Parker]): unsafe {
+bind CancelToken.remove_waiter = fn(self, p: raw.Ptr[Parker]): unsafe {
 	(*self._state).lock.lock()
 	(*self._state).waiters.remove(p)
 	(*self._state).lock.unlock()
@@ -144,7 +145,7 @@ bind CancelToken.drop = fn(&self): _release_state(self._state)
 define CancelSource struct [_token: CancelToken]
 
 // Creates a source whose token is not cancelled yet.
-bind CancelSource.new = fn() CancelSource: CancelSource[_token: CancelToken[_state: _new_state(unsafe null_ptr[_CancelState]())]]
+bind CancelSource.new = fn() CancelSource: CancelSource[_token: CancelToken[_state: _new_state(unsafe raw.null[_CancelState]())]]
 
 // Creates a source that is also cancelled when `parent` is.
 bind CancelSource.child_of = fn(parent: CancelToken) CancelSource: CancelSource[_token: CancelToken[_state: _new_state(parent._state)]]

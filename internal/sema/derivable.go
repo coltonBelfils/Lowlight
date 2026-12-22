@@ -725,11 +725,13 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 			Span: span,
 		}
 	case *types.Ptr:
-		return &ast.NamedType{
-			Name:     "ptr",
+		te := &ast.NamedType{
+			Name:     "Ptr",
 			TypeArgs: []ast.TypeExpr{a.typeExprFromInterfaceType(v.Elem, selfTE, span)},
 			Span:     span,
 		}
+		a.synthGenericStructs[te] = a.Prog.GenStructPtr
+		return te
 	case *types.Ref:
 		return &ast.NamedType{
 			Name:     v.Name(),

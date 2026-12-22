@@ -106,7 +106,7 @@ define Collectable[T] interface [
 define Lockable[T] interface [
 	// Waits until no other thread holds the lock, takes it, and returns the guarded value, which
 	// must stay at that address until [`release`].
-	acquire: fn(self) ptr[T],
+	acquire: fn(self) Ptr[T],
 	// Releases the lock. Everything written while holding it is visible to the next holder.
 	release: fn(self),
 ]
@@ -117,7 +117,7 @@ define Lockable[T] interface [
 @lang("shared_lockable")
 define SharedLockable[T] interface [
 	// Waits until no thread holds the lock exclusively, takes it shared, and returns the guarded value.
-	acquire_shared: fn(self) ptr[T],
+	acquire_shared: fn(self) Ptr[T],
 	// Releases the shared lock.
 	release_shared: fn(self),
 ]

@@ -220,8 +220,10 @@ bind main = fn(): {
 		{
 			name: "unsafe pointer op outside unsafe block",
 			src: `
+import "std/raw"
+
 bind main = fn(): {
-    let p = null_ptr[u8]()
+    let p = raw.null[u8]()
 }
 `,
 			want: "unsafe",

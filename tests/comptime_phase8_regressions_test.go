@@ -14,6 +14,7 @@ func TestPhase8RegressionsDualBackend(t *testing.T) {
 	src := `
 import "std/json"
 import "std/math"
+import "std/raw"
 
 // C1 & H2: @packed struct containing Result, Enum, Optional, Tuple, and Resource payloads
 @derive(Copyable)
@@ -73,7 +74,7 @@ bind BoxInt.must_get = fn(&self, idx: int) int: {
 
 // H1: Short-circuit and/or with custom-Drop temporary on RHS
 define DropProbe struct [
-	counter: ptr[int],
+	counter: raw.Ptr[int],
 	armed: bool,
 ]
 
@@ -81,7 +82,7 @@ bind DropProbe.drop = fn(&self): {
 	if(self.armed): unsafe { *self.counter = *self.counter + 1 }
 }
 
-bind make_probe = fn(c: ptr[int]) DropProbe: DropProbe[counter: c, armed: true]
+bind make_probe = fn(c: raw.Ptr[int]) DropProbe: DropProbe[counter: c, armed: true]
 
 bind DropProbe.check = fn(self) bool: self.armed
 
@@ -202,7 +203,7 @@ bind main = fn(): {
 
 	// H1: Short-circuit and/or must not drop unconstructed RHS custom-Drop temps
 	let drops = 0
-	let cptr = unsafe addr_of(drops)
+	let cptr = unsafe raw.addr_of(drops)
 	let r1 = false and make_probe(cptr).check()
 	assert(not r1 and drops == 0, "H1 false and rhs must not run drop")
 	let r2 = true or make_probe(cptr).check()

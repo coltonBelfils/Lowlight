@@ -301,7 +301,7 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 			}
 		}
 
-		// 1a. Check Intrinsics (`size_of`, `alloc_raw`, `ptr_read`, etc.) if not shadowed
+		// 1a. Check Intrinsics (`forget`, `sys_argc`, etc.) if not shadowed
 		if fc.lookupVar(id.Name) == nil {
 			if handled, retTy := fc.tryCheckIntrinsicCall(id.Name, call); handled {
 				return retTy
@@ -340,6 +340,9 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 				return fc.checkExternFnCall(sym, call, inf)
 			}
 			if sym.FuncInst != nil {
+				if op := sym.FuncInst.Intrinsic; op != "" {
+					return fc.checkRawCall(op, call, expected)
+				}
 				fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 				inf.CallKind = CallDirectFunc
 				fc.recordTargetFunc(inf, sym.FuncInst, call.Span)
@@ -386,6 +389,13 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 		}
 	}
 	return fc.checkClosureValueCall(call)
+}
+
+// reportGenericValue reports a generic function used as a value: which function it is depends on its
+// type arguments, and only a call has those.
+func (fc *funcChecker) reportGenericValue(name string, span diag.Span) {
+	fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("generic function `%s` can't be used as a value", name),
+		"call it from a function that says which types it is for, such as `fn(x: int) int: "+name+"(x)`")
 }
 
 func (fc *funcChecker) typeArgsToIndexExpr(typeArgs []ast.TypeExpr) (ast.Expr, diag.Span, bool) {
@@ -593,6 +603,9 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 			}
 			if sym, ok := targetMod.Symbols[mem.Member]; ok {
 				if sym.FuncInst != nil {
+					if op := sym.FuncInst.Intrinsic; op != "" {
+						return fc.checkRawCall(op, call, expected)
+					}
 					fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 					inf.CallKind = CallDirectFunc
 					fc.recordTargetFunc(inf, sym.FuncInst, call.Span)
@@ -955,6 +968,13 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	// 3b. User-defined or Generic Method (`bind Point.length`, `bind Pair[A, B].swap`, `bind UserID.to_string`)
 	var mTypeArgs []types.Type
 	gtmpl := fc.a.lookupGenericMethodTemplate(actualRecvTy, mem.Member)
+	if gtmpl != nil && gtmpl.Intrinsic != "" {
+		ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+		if isOptChain {
+			fc.clearPendingOptChainErr(mBase)
+		}
+		return ret
+	}
 	if len(call.TypeArgs) > 0 {
 		if gtmpl != nil && gtmpl.MethodDecl != nil && len(gtmpl.MethodDecl.TypeParams) > 0 {
 			resolved, ok := fc.a.resolveGenericArgs(fc.mod, gtmpl.Mod, gtmpl.MethodDecl.TypeParams, call.TypeArgs, fc.subst, call.Span, "method", mem.Member)
@@ -1455,6 +1475,9 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 		fc.a.Rep.Errorf(call.Span, "cannot access unexported generic function %q from package %q", decl.Name, genFn.Mod.Path)
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
+	}
+	if genFn.Intrinsic != "" {
+		return fc.checkRawCall(genFn.Intrinsic, call, expected)
 	}
 	var targs []types.Type
 
@@ -2797,6 +2820,17 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isO
 		}
 	}
 
+	// The operations of `raw.Ptr[T]`, which std/raw declares.
+	if ptr, isPtr := recvTy.(*types.Ptr); isPtr {
+		if m := fc.a.lookupGenericMethodTemplate(ptr, mem.Member); m != nil && m.Intrinsic != "" {
+			ret := fc.checkPtrMethod(m.Intrinsic, ptr, mem, call)
+			if isOptChain && m.Intrinsic == "ptr.write" {
+				fc.a.Rep.ErrorWithHint(call.Span, "cannot write through an optional pointer with `?.`", "check it first: `if(p? as q): unsafe q.write(...)`")
+			}
+			return wrapRet(ret)
+		}
+	}
+
 	// `comp` descriptor predicates (`FieldInfo`, `VariantInfo`, `ElemInfo`)
 	if stRecv, isSt := recvTy.(*types.Struct); isSt {
 		switch {
@@ -2861,13 +2895,6 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isO
 			})
 			inf.BuiltinName = "string.byte_at"
 			return wrapRet(types.TypeU8)
-		case "c_str":
-			if fc.unsafeDepth == 0 {
-				fc.a.Rep.Errorf(call.Span, "`string.c_str()` returns raw `ptr[u8]` and requires `unsafe`")
-			}
-			fc.checkSignatureArgs(nil, call.Args, nil, call.Span)
-			inf.BuiltinName = "string.c_str"
-			return wrapRet(&types.Ptr{Elem: types.TypeU8})
 		}
 	}
 
@@ -3508,9 +3535,6 @@ func (fc *funcChecker) checkTypeNamespaceCall(mem *ast.MemberExpr, call *ast.Cal
 }
 
 func (fc *funcChecker) tryCheckIntrinsicCall(name string, call *ast.CallExpr) (bool, types.Type) {
-	if op := atomicIntrinsics[name]; op != nil {
-		return true, fc.checkAtomicCall(name, op, call)
-	}
 	inf := fc.a.infoFor(call)
 
 	requireUnsafe := func() {
@@ -3554,315 +3578,6 @@ func (fc *funcChecker) tryCheckIntrinsicCall(name string, call *ast.CallExpr) (b
 		inf.Type = types.TypeBool
 		return true, types.TypeBool
 
-	case "alloc_raw":
-		requireUnsafe()
-		ty := requireOneTypeArg()
-		fc.checkSignatureArgs([]types.FuncParam{{Name: "count", Mode: types.ModeRead, Type: types.TypeInt}}, call.Args, nil, call.Span)
-		res := &types.Ptr{Elem: ty}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "alloc_raw"
-		inf.IntrinsicType = ty
-		inf.Type = res
-		return true, res
-
-	case "alloc_uninit":
-		requireUnsafe()
-		ty := requireOneTypeArg()
-		fc.checkSignatureArgs([]types.FuncParam{{Name: "count", Mode: types.ModeRead, Type: types.TypeInt}}, call.Args, nil, call.Span)
-		res := &types.Ptr{Elem: ty}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "alloc_uninit"
-		inf.IntrinsicType = ty
-		inf.Type = res
-		return true, res
-
-	case "realloc_raw":
-		requireUnsafe()
-		if len(call.Args) != 2 {
-			fc.a.Rep.Errorf(call.Span, "`realloc_raw(p, count)` expects 2 arguments")
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		cty := fc.checkExprExpect(call.Args[1], types.TypeInt, true)
-		fc.verifyAssignable(cty, types.TypeInt, call.Args[1], call.Args[1].GetSpan(), "realloc_raw count")
-		ptrTy, ok := pty.(*types.Ptr)
-		if !ok && pty != types.TypeInvalid {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`realloc_raw` requires `ptr[T]`, got %s", pty.String())
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "realloc_raw"
-		if ptrTy != nil {
-			inf.IntrinsicType = ptrTy.Elem
-		}
-		inf.Type = pty
-		return true, pty
-
-	case "free_raw":
-		requireUnsafe()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`free_raw(p)` expects 1 `ptr[T]` argument")
-			inf.Type = types.TypeVoid
-			return true, types.TypeVoid
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		if _, ok := pty.(*types.Ptr); !ok && pty != types.TypeInvalid {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`free_raw` requires `ptr[T]`, got %s", pty.String())
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "free_raw"
-		inf.Type = types.TypeVoid
-		return true, types.TypeVoid
-
-	case "null_ptr":
-		requireUnsafe()
-		ty := requireOneTypeArg()
-		fc.checkSignatureArgs(nil, call.Args, nil, call.Span)
-		res := &types.Ptr{Elem: ty}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "null_ptr"
-		inf.IntrinsicType = ty
-		inf.Type = res
-		return true, res
-
-	case "is_null":
-		requireUnsafe()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`is_null(p)` expects 1 `ptr[T]` argument")
-			inf.Type = types.TypeBool
-			return true, types.TypeBool
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		if _, ok := pty.(*types.Ptr); !ok && pty != types.TypeInvalid {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`is_null` requires `ptr[T]`, got %s", pty.String())
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "is_null"
-		inf.Type = types.TypeBool
-		return true, types.TypeBool
-
-	case "addr_of":
-		requireUnsafe()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`addr_of(place)` expects 1 lvalue argument")
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		aty := fc.checkExpr(call.Args[0], true)
-		_, isLval, _, _ := fc.analyzePlace(call.Args[0])
-		if !isLval {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`addr_of` requires an addressable variable, field, or element")
-		} else if lent := fc.lentCopy(call.Args[0]); lent != nil {
-			fc.a.Rep.ErrorWithHint(call.Args[0].GetSpan(), fmt.Sprintf("cannot take the address of %s, which is only lent", fc.loanName(lent)),
-				"a lent value is read through a copy of its bits; take the address where the value is stored")
-		} else {
-			fc.checkUnalignedPackedFieldAddr(call.Args[0], "take `addr_of` of")
-		}
-		res := &types.Ptr{Elem: aty}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "addr_of"
-		inf.IntrinsicType = aty
-		inf.Type = res
-		return true, res
-
-	case "ptr_add":
-		requireUnsafe()
-		if len(call.Args) != 2 {
-			fc.a.Rep.Errorf(call.Span, "`ptr_add(p, offset)` expects 2 arguments")
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		oty := fc.checkExprExpect(call.Args[1], types.TypeInt, true)
-		fc.verifyAssignable(oty, types.TypeInt, call.Args[1], call.Args[1].GetSpan(), "ptr_add offset")
-		if _, ok := pty.(*types.Ptr); !ok && pty != types.TypeInvalid {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`ptr_add` requires `ptr[T]`, got %s", pty.String())
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "ptr_add"
-		inf.Type = pty
-		return true, pty
-
-	case "ptr_read":
-		requireUnsafe()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`ptr_read(p)` expects 1 `ptr[T]` argument")
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		pt, ok := pty.(*types.Ptr)
-		if !ok {
-			if pty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`ptr_read` requires `ptr[T]`, got %s", pty.String())
-			}
-			inf.Type = types.TypeInvalid
-			return true, types.TypeInvalid
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "ptr_read"
-		inf.IntrinsicType = pt.Elem
-		inf.Type = pt.Elem
-		return true, pt.Elem
-
-	case "ptr_write":
-		requireUnsafe()
-		if len(call.Args) != 2 {
-			fc.a.Rep.Errorf(call.Span, "`ptr_write(p, val)` expects 2 arguments")
-			inf.Type = types.TypeVoid
-			return true, types.TypeVoid
-		}
-		pty := fc.checkExpr(call.Args[0], true)
-		pt, ok := pty.(*types.Ptr)
-		if !ok {
-			if pty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`ptr_write` requires `ptr[T]`, got %s", pty.String())
-			}
-			_ = fc.checkExpr(call.Args[1], true)
-			inf.Type = types.TypeVoid
-			return true, types.TypeVoid
-		}
-		vty := fc.checkExprExpect(call.Args[1], pt.Elem, true)
-		fc.verifyAssignable(vty, pt.Elem, call.Args[1], call.Args[1].GetSpan(), "ptr_write value")
-		fc.consumeValue(call.Args[1], pt.Elem, true)
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "ptr_write"
-		inf.IntrinsicType = pt.Elem
-		inf.Type = types.TypeVoid
-		return true, types.TypeVoid
-
-	case "ptr_cast":
-		requireUnsafe()
-		toTy := requireOneTypeArg()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`ptr_cast[To](x)` expects 1 argument")
-		} else {
-			aty := fc.checkExpr(call.Args[0], true)
-			_, isP := aty.(*types.Ptr)
-			if ft, ok := aty.(*types.Func); ok && ft.Extern {
-				isP = true // an `extern fn` is a C function pointer
-			}
-			prim := types.UnderlyingPrimitive(aty)
-			if !isP && (prim == nil || !prim.IsInteger()) && aty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`ptr_cast` source must be `ptr[From]`, an `extern fn`, or an integer address, got %s", aty.String())
-			}
-		}
-		res := &types.Ptr{Elem: toTy}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "ptr_cast"
-		inf.IntrinsicType = toTy
-		inf.Type = res
-		return true, res
-
-	case "fn_from_ptr":
-		// `fn_from_ptr[extern fn(...) R](p)`: the C function at address `p` (from `dlsym`, or a C
-		// struct field) as a callable `extern fn`.
-		requireUnsafe()
-		toTy := requireOneTypeArg()
-		ft, ok := toTy.(*types.Func)
-		if toTy != types.TypeInvalid && (!ok || !ft.Extern) {
-			fc.a.Rep.Errorf(call.Span, "`fn_from_ptr[T](p)` needs an `extern fn(...)` type for `T`, got %s", toTy.String())
-			toTy = types.TypeInvalid
-		}
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`fn_from_ptr[T](p)` expects 1 argument")
-		} else {
-			aty := fc.checkExpr(call.Args[0], true)
-			_, isP := aty.(*types.Ptr)
-			prim := types.UnderlyingPrimitive(aty)
-			if !isP && (prim == nil || !prim.IsInteger()) && aty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`fn_from_ptr` takes a `ptr[T]` or an integer address, got %s", aty.String())
-			}
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "fn_from_ptr"
-		inf.Type = toTy
-		return true, toTy
-
-	case "ref_from_ptr", "view_from_ptr":
-		// `ref_from_ptr(p)`: the `ref[T]` for the value at `p`. For std/core's `Arena`, which hands
-		// out references to the memory it owns. `view_from_ptr(p)` gives a read-only `view[T]`.
-		name := fc.a.resolvedCallee(call).(*ast.IdentExpr).Name
-		requireUnsafe()
-		var elem types.Type = types.TypeInvalid
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`%s(p)` expects 1 `ptr[T]` argument", name)
-		} else {
-			pty := fc.checkExpr(call.Args[0], true)
-			if p, ok := pty.(*types.Ptr); ok {
-				elem = p.Elem
-			} else if pty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`%s` requires `ptr[T]`, got %s", name, pty.String())
-			}
-		}
-		res := types.Type(types.TypeInvalid)
-		if elem != types.TypeInvalid {
-			res = &types.Ref{Elem: elem, ReadOnly: name == "view_from_ptr"}
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = name
-		inf.Type = res
-		return true, res
-
-	case "ptr_addr":
-		requireUnsafe()
-		if len(call.Args) != 1 {
-			fc.a.Rep.Errorf(call.Span, "`ptr_addr(p)` expects 1 `ptr[T]` argument")
-		} else {
-			pty := fc.checkExpr(call.Args[0], true)
-			_, isP := pty.(*types.Ptr)
-			if ft, ok := pty.(*types.Func); ok && ft.Extern {
-				isP = true
-			}
-			if !isP && pty != types.TypeInvalid {
-				fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`ptr_addr` requires `ptr[T]` or an `extern fn`, got %s", pty.String())
-			}
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "ptr_addr"
-		inf.Type = types.TypeU64
-		return true, types.TypeU64
-
-	case "copy_bytes":
-		requireUnsafe()
-		u8p := &types.Ptr{Elem: types.TypeU8}
-		fc.checkSignatureArgs([]types.FuncParam{
-			{Name: "dst", Mode: types.ModeRead, Type: u8p},
-			{Name: "src", Mode: types.ModeRead, Type: u8p},
-			{Name: "count", Mode: types.ModeRead, Type: types.TypeInt},
-		}, call.Args, nil, call.Span)
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "copy_bytes"
-		inf.Type = types.TypeVoid
-		return true, types.TypeVoid
-
-	case "zero_bytes":
-		requireUnsafe()
-		u8p := &types.Ptr{Elem: types.TypeU8}
-		fc.checkSignatureArgs([]types.FuncParam{
-			{Name: "dst", Mode: types.ModeRead, Type: u8p},
-			{Name: "count", Mode: types.ModeRead, Type: types.TypeInt},
-		}, call.Args, nil, call.Span)
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "zero_bytes"
-		inf.Type = types.TypeVoid
-		return true, types.TypeVoid
-
-	case "fill_bytes":
-		requireUnsafe()
-		u8p := &types.Ptr{Elem: types.TypeU8}
-		fc.checkSignatureArgs([]types.FuncParam{
-			{Name: "dst", Mode: types.ModeRead, Type: u8p},
-			{Name: "val", Mode: types.ModeRead, Type: types.TypeU8},
-			{Name: "count", Mode: types.ModeRead, Type: types.TypeInt},
-		}, call.Args, nil, call.Span)
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = "fill_bytes"
-		inf.Type = types.TypeVoid
-		return true, types.TypeVoid
-
 	case "forget":
 		requireUnsafe()
 		if len(call.Args) != 1 {
@@ -3894,21 +3609,6 @@ func (fc *funcChecker) tryCheckIntrinsicCall(name string, call *ast.CallExpr) (b
 		return sysIntrinsic([]types.FuncParam{
 			{Name: "idx", Mode: types.ModeRead, Type: types.TypeInt},
 		}, u8p)
-	case "syscall":
-		// `syscall(number, a1, ..., a6)`: the target's system call instruction. Returns the result,
-		// or `-errno` on failure on every platform.
-		requireUnsafe()
-		if len(call.Args) < 1 || len(call.Args) > 7 {
-			fc.a.Rep.Errorf(call.Span, "`syscall(number, a1, ..., a6)` takes a number and up to 6 arguments, got %d", len(call.Args))
-		}
-		for _, arg := range call.Args {
-			at := fc.checkExprExpect(arg, types.TypeInt, true)
-			fc.verifyAssignable(at, types.TypeInt, arg, arg.GetSpan(), "`syscall` argument")
-		}
-		inf.CallKind = CallIntrinsic
-		inf.BuiltinName = name
-		inf.Type = types.TypeInt
-		return true, types.TypeInt
 	case "sys_tls_client_handshake":
 		return sysIntrinsic([]types.FuncParam{
 			{Name: "fd", Mode: types.ModeRead, Type: types.TypeInt},
@@ -3943,7 +3643,6 @@ func (fc *funcChecker) tryCheckIntrinsicCall(name string, call *ast.CallExpr) (b
 		}, u8p)
 	}
 
-	_ = strings.TrimSpace
 	return false, nil
 }
 

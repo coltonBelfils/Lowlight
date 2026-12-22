@@ -189,12 +189,14 @@ func TestStringPushLengthOverflowGuard(t *testing.T) {
 	}
 }
 
-// LOW-390: @inline/@noinline reach the LLVM function header, and dereferencing a ptr[bool]
+// LOW-390: @inline/@noinline reach the LLVM function header, and dereferencing a raw.Ptr[bool]
 // loads a byte and tests it against 0 (like every other bool load), so a C-written bool
 // holding 2 reads as true rather than an out-of-range i1.
 func TestLLVMInlineAttrsAndBoolDeref(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 @inline
 const add1 = fn(x: int) int: x + 1
 
@@ -203,7 +205,7 @@ const add2 = fn(x: int) int: x + 2
 
 bind main = fn(): {
 	let x = u8(2)
-	let p = unsafe ptr_cast[bool](addr_of(x))
+	let p = unsafe raw.addr_of(x).cast[bool]()
 	let c = unsafe *p
 	println("${add1(1)} ${add2(1)} ${c}")
 }
@@ -227,18 +229,18 @@ bind main = fn(): {
 	}
 }
 
-// LOW-379: alloc_raw/alloc_uninit/realloc_raw with a negative count or an overflowing
+// LOW-379: raw.alloc, raw.alloc_uninit and raw.realloc with a negative count or an overflowing
 // count * sizeof(T) panic instead of allocating a 1-byte or wrapped buffer.
 func TestRawAllocRejectsNegativeAndOverflowingSizes(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, body, want string }{
-		{"alloc_negative", "let p = unsafe alloc_raw[int](-1)\n\tunsafe free_raw(p)", "allocation count is negative"},
-		{"alloc_overflow", "let p = unsafe alloc_raw[int](2305843009213693952)\n\tunsafe free_raw(p)", "allocation size overflow"},
-		{"uninit_overflow", "let p = unsafe alloc_uninit[i32](4611686018427387904)\n\tunsafe free_raw(p)", "allocation size overflow"},
-		{"realloc_negative", "let p = unsafe alloc_raw[int](2)\n\tlet q = unsafe realloc_raw(p, -3)\n\tunsafe free_raw(q)", "allocation count is negative"},
+		{"alloc_negative", "let p = unsafe raw.alloc[int](-1)\n\tunsafe raw.free(p)", "allocation count is negative"},
+		{"alloc_overflow", "let p = unsafe raw.alloc[int](2305843009213693952)\n\tunsafe raw.free(p)", "allocation size overflow"},
+		{"uninit_overflow", "let p = unsafe raw.alloc_uninit[i32](4611686018427387904)\n\tunsafe raw.free(p)", "allocation size overflow"},
+		{"realloc_negative", "let p = unsafe raw.alloc[int](2)\n\tlet q = unsafe raw.realloc(p, -3)\n\tunsafe raw.free(q)", "allocation count is negative"},
 	}
 	for _, tc := range cases {
-		src := "bind main = fn(): {\n\t" + tc.body + "\n}\n"
+		src := "import \"std/raw\"\n\nbind main = fn(): {\n\t" + tc.body + "\n}\n"
 		for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
 			rc, _, stderr := runPanicking(t, tc.name, src, backend)
 			if rc != 1 || !strings.Contains(stderr, tc.want) {
@@ -246,7 +248,7 @@ func TestRawAllocRejectsNegativeAndOverflowingSizes(t *testing.T) {
 			}
 		}
 	}
-	got := strings.TrimSpace(runBothBackends(t, "alloc_ok", "bind main = fn(): {\n\tlet p = unsafe alloc_raw[int](0)\n\tlet q = unsafe realloc_raw(p, 4)\n\tunsafe free_raw(q)\n\tprintln(\"ok\")\n}\n"))
+	got := strings.TrimSpace(runBothBackends(t, "alloc_ok", "import \"std/raw\"\n\nbind main = fn(): {\n\tlet p = unsafe raw.alloc[int](0)\n\tlet q = unsafe raw.realloc(p, 4)\n\tunsafe raw.free(q)\n\tprintln(\"ok\")\n}\n"))
 	if got != "ok" {
 		t.Fatalf("got %q", got)
 	}

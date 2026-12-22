@@ -21,7 +21,7 @@
 @unsafe_guarantee(Sendable, Shareable)
 define List[T] struct [
 	// Raw pointer to the heap-allocated element storage (null when capacity is 0).
-	data: ptr[T],
+	data: Ptr[T],
 	// Number of initialized elements currently stored.
 	len: int,
 	// Allocated slot capacity in elements.
@@ -31,7 +31,7 @@ define List[T] struct [
 // Constructs an empty [`List`] with zero allocated capacity.
 const List[T].new = fn() List[T]:
 	List[T][
-		data: unsafe null_ptr[T](),
+		data: unsafe null[T](),
 		len: 0,
 		cap: 0,
 	]
@@ -41,7 +41,7 @@ const List[T].new = fn() List[T]:
 // - `cap`: Number of element slots to allocate immediately when positive.
 const List[T].with_capacity = fn(cap: int) List[T]: {
 	if(cap <= 0): func <- List[T].new()
-	let p = unsafe alloc_raw[T](cap)
+	let p = unsafe alloc[T](cap)
 	List[T][
 		data: p,
 		len: 0,
@@ -58,13 +58,13 @@ const List[T].filled = fn(len: int, val: T) List[T]: {
 	let p = unsafe alloc_uninit[T](len)
 	if(type.is_plain[T]() and type.size_of[T]() == 1): {
 		unsafe {
-			let b = ptr_read(ptr_cast[u8](addr_of(val)))
-			fill_bytes(ptr_cast[u8](p), b, len)
+			let b = addr_of(val).cast[u8]().read()
+			fill_bytes(p.cast[u8](), b, len)
 		}
 	} else: {
 		let i = 0
 		for(i < len): {
-			unsafe ptr_write(ptr_add(p, i), val.copy())
+			unsafe p.add(i).write(val.copy())
 			i += 1
 		}
 	}
@@ -97,15 +97,15 @@ const List[T].reserve = fn(&self, min_cap: int): {
 		if(ncap >= 4611686018427387904): ncap = need else: ncap *= 2
 	}
 	let nd = unsafe {
-		if(self.cap <= 0): alloc_uninit[T](ncap) else: realloc_raw(self.data, ncap)
+		if(self.cap <= 0): alloc_uninit[T](ncap) else: realloc(self.data, ncap)
 	}
 	if(self.cap <= 0 and self.len > 0): {
 		comptime if(type.is_plain[T]()): {
-			unsafe copy_bytes(ptr_cast[u8](nd), ptr_cast[u8](self.data), self.len * type.size_of[T]())
+			unsafe copy_bytes(nd.cast[u8](), self.data.cast[u8](), self.len * type.size_of[T]())
 		} else comptime if(comp.implements[T, Copyable]()): {
 			let i = 0
 			for(i < self.len): {
-				unsafe ptr_write(ptr_add(nd, i), self.data[i].copy())
+				unsafe nd.add(i).write(self.data[i].copy())
 				i += 1
 			}
 		} else: {
@@ -117,7 +117,7 @@ const List[T].reserve = fn(&self, min_cap: int): {
 }
 
 // Ensures the backing buffer is heap-allocated and writable before mutating static/borrowed data.
-const List[T]._data_mut = fn(&self) ptr[T]: {
+const List[T]._data_mut = fn(&self) Ptr[T]: {
 	if(self.cap <= 0 and self.len > 0): self.reserve(self.len)
 	self.data
 }
@@ -128,7 +128,7 @@ const List[T]._data_mut = fn(&self) ptr[T]: {
 // Takes ownership of `item`.
 const List[T].push = fn(&self, item: own T): {
 	if(self.len + 1 > self.cap): self.reserve(self.len + 1)
-	unsafe ptr_write(ptr_add(self.data, self.len), own item)
+	unsafe self.data.add(self.len).write(own item)
 	self.len += 1
 }
 
@@ -138,7 +138,7 @@ const List[T].pop = fn(&self) ?T: {
 	let data = comptime if(type.is_plain[T]()): self.data else: self._data_mut()
 	self.len -= 1
 	unsafe {
-		let val = ptr_read(ptr_add(data, self.len))
+		let val = data.add(self.len).read()
 		val
 	}
 }
@@ -187,8 +187,8 @@ const List[T].must_set = fn(&self, idx: int, val: own T): {
 const List[T]._set_at = fn(&self, idx: int, val: own T): {
 	let data = self._data_mut()
 	unsafe {
-		let _ = ptr_read(ptr_add(data, idx))
-		ptr_write(ptr_add(data, idx), own val)
+		let _ = data.add(idx).read()
+		data.add(idx).write(own val)
 	}
 }
 
@@ -199,12 +199,12 @@ const List[T]._insert_at = fn(&self, idx: int, item: own T): {
 	let tail = self.len - idx
 	if(tail > 0): {
 		unsafe copy_bytes(
-			ptr_cast[u8](ptr_add(self.data, idx + 1)),
-			ptr_cast[u8](ptr_add(self.data, idx)),
+			self.data.add(idx + 1).cast[u8](),
+			self.data.add(idx).cast[u8](),
 			tail * type.size_of[T](),
 		)
 	}
-	unsafe ptr_write(ptr_add(self.data, idx), own item)
+	unsafe self.data.add(idx).write(own item)
 	self.len += 1
 }
 
@@ -236,12 +236,12 @@ const List[T].must_insert = fn(&self, idx: int, item: own T): {
 const List[T]._remove_at = fn(&self, idx: int) T: {
 	let data = self._data_mut()
 	unsafe {
-		let out = ptr_read(ptr_add(data, idx))
+		let out = data.add(idx).read()
 		let tail = self.len - idx - 1
 		if(tail > 0): {
 			copy_bytes(
-				ptr_cast[u8](ptr_add(data, idx)),
-				ptr_cast[u8](ptr_add(data, idx + 1)),
+				data.add(idx).cast[u8](),
+				data.add(idx + 1).cast[u8](),
 				tail * type.size_of[T](),
 			)
 		}
@@ -271,11 +271,11 @@ const List[T].must_remove = fn(&self, idx: int) T: {
 const List[T]._swap_remove_at = fn(&self, idx: int) T: {
 	let data = self._data_mut()
 	unsafe {
-		let out = ptr_read(ptr_add(data, idx))
+		let out = data.add(idx).read()
 		self.len -= 1
 		if(idx < self.len): {
-			let last = ptr_read(ptr_add(data, self.len))
-			ptr_write(ptr_add(data, idx), own last)
+			let last = data.add(self.len).read()
+			data.add(idx).write(own last)
 		}
 		out
 	}
@@ -310,7 +310,7 @@ const List[T].resize = fn(&self, new_len: int, val: T): {
 			let i = self.len - 1
 			for(i >= target): {
 				unsafe {
-					let _ = ptr_read(ptr_add(self.data, i))
+					let _ = self.data.add(i).read()
 				}
 				i -= 1
 			}
@@ -323,13 +323,13 @@ const List[T].resize = fn(&self, new_len: int, val: T): {
 	let count = target - self.len
 	if(type.is_plain[T]() and type.size_of[T]() == 1): {
 		unsafe {
-			let b = ptr_read(ptr_cast[u8](addr_of(val)))
-			fill_bytes(ptr_cast[u8](ptr_add(self.data, self.len)), b, count)
+			let b = addr_of(val).cast[u8]().read()
+			fill_bytes(self.data.add(self.len).cast[u8](), b, count)
 		}
 	} else: {
 		let i = self.len
 		for(i < target): {
-			unsafe ptr_write(ptr_add(self.data, i), val.copy())
+			unsafe self.data.add(i).write(val.copy())
 			i += 1
 		}
 	}
@@ -376,10 +376,10 @@ const List[T].swap = fn(&self, i: int, j: int): {
 	if(i == j): func <-
 	let data = self._data_mut()
 	unsafe {
-		let a = ptr_read(ptr_add(data, i))
-		let b = ptr_read(ptr_add(data, j))
-		ptr_write(ptr_add(data, i), own b)
-		ptr_write(ptr_add(data, j), own a)
+		let a = data.add(i).read()
+		let b = data.add(j).read()
+		data.add(i).write(own b)
+		data.add(j).write(own a)
 	}
 }
 
@@ -394,7 +394,7 @@ const List[T].truncate = fn(&self, new_len: int): {
 			let i = self.len - 1
 			while(i >= keep): {
 				unsafe {
-					let _ = ptr_read(ptr_add(self.data, i))
+					let _ = self.data.add(i).read()
 				}
 				i -= 1
 			}
@@ -414,8 +414,8 @@ const List[T].extend = fn(&self, other: own List[T]): {
 	self.reserve(self.len + src.len)
 	if(src.cap > 0): {
 		unsafe copy_bytes(
-			ptr_cast[u8](ptr_add(self.data, self.len)),
-			ptr_cast[u8](src.data),
+			self.data.add(self.len).cast[u8](),
+			src.data.cast[u8](),
 			src.len * type.size_of[T](),
 		)
 		self.len += src.len
@@ -425,15 +425,15 @@ const List[T].extend = fn(&self, other: own List[T]): {
 	}
 	comptime if(type.is_plain[T]()): {
 		unsafe copy_bytes(
-			ptr_cast[u8](ptr_add(self.data, self.len)),
-			ptr_cast[u8](src.data),
+			self.data.add(self.len).cast[u8](),
+			src.data.cast[u8](),
 			src.len * type.size_of[T](),
 		)
 		self.len += src.len
 	} else comptime if(comp.implements[T, Copyable]()): {
 		let i = 0
 		for(i < src.len): {
-			unsafe ptr_write(ptr_add(self.data, self.len + i), src.data[i].copy())
+			unsafe self.data.add(self.len + i).write(src.data[i].copy())
 			i += 1
 		}
 		self.len += src.len
@@ -449,7 +449,7 @@ const List[T].clear = fn(&self): {
 			let i = self.len - 1
 			for(i >= 0): {
 				unsafe {
-					let _ = ptr_read(ptr_add(self.data, i))
+					let _ = self.data.add(i).read()
 				}
 				i -= 1
 			}
@@ -463,11 +463,11 @@ const List[T].copy = fn(self) List[T]: {
 	if(self.len <= 0): func <- List[T].new()
 	let p = unsafe alloc_uninit[T](self.len)
 	if(type.is_plain[T]()): {
-		unsafe copy_bytes(ptr_cast[u8](p), ptr_cast[u8](self.data), self.len * type.size_of[T]())
+		unsafe copy_bytes(p.cast[u8](), self.data.cast[u8](), self.len * type.size_of[T]())
 	} else: {
 		let i = 0
 		for(i < self.len): {
-			unsafe ptr_write(ptr_add(p, i), self.data[i].copy())
+			unsafe p.add(i).write(self.data[i].copy())
 			i += 1
 		}
 	}
@@ -497,7 +497,7 @@ const List[T].add_assign = fn(&self, other: List[T]): self.extend(other.copy())
 @track_caller
 const List[T]._slice_view = fn(self, lo: int, hi: int) List[T]: {
 	if(lo < 0 or hi < lo or hi > self.len): panic("vector slice bounds out of range")
-	let data = if(lo == 0): self.data else: unsafe ptr_add(self.data, lo)
+	let data = if(lo == 0): self.data else: unsafe self.data.add(lo)
 	List[T][
 		data: data,
 		len: hi - lo,
@@ -559,14 +559,14 @@ const List[T].drop = fn(&self): {
 			let i = self.len - 1
 			for(i >= 0): {
 				unsafe {
-					let _ = ptr_read(ptr_add(self.data, i))
+					let _ = self.data.add(i).read()
 				}
 				i -= 1
 			}
 		}
-		unsafe free_raw(self.data)
+		unsafe free(self.data)
 	}
-	self.data = unsafe null_ptr[T]()
+	self.data = unsafe null[T]()
 	self.len = 0
 	self.cap = 0
 }

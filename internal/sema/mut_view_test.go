@@ -57,7 +57,7 @@ bind exchange[T] = fn(a: &T, b: &T): {}
 		{"later collection in task", `let crew = Crew.new(); let xs = [1, 2]; let l, r = unpack xs.split_at_mut(1); crew.spawn(cl(): println(eat(own l) + r.len()))`, "destroyed before"},
 		{"move element out", `let xs = ["a", "b"]; let l, r = unpack xs.split_at_mut(1); let s = l[0]; println("${s} ${r.len()}")`, "cannot move"},
 		{"private fields", split + `l._len = 100; println(r.len())`, "unexported"},
-		{"construct", `let v = MutView[int][_data: unsafe null_ptr[int](), _len: 9]; println(v.len())`, "unexported"},
+		{"construct", `let v = MutView[int][_data: unsafe raw.null[int](), _len: 9]; println(v.len())`, "unexported"},
 		{"closure elements", `let fs = [cl(): println("a")]; let l, r = unpack fs.split_at_mut(1); println(l.len() + r.len())`, "borrowing type"},
 		{"ref elements", `let a = Arena.new(); let rs = [a.alloc(1)]; let it = rs.chunks_mut(1); let c? = it.next()`, "borrowing type"},
 	} {

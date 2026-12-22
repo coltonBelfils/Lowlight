@@ -53,11 +53,13 @@ func TestTLSVerify(t *testing.T) {
 	t.Parallel()
 	tlsCfg := generateSelfSignedTLSConfig(t)
 	src := `
+import "std/raw"
+
 bind main = fn(): {
 	let avail = unsafe sys_tls_available()
 	assert(avail == 1, "libssl should be available on test host")
-	let sess = unsafe sys_tls_client_handshake(3, "localhost".c_str())
-	assert(unsafe is_null(sess), "untrusted self-signed certificate must be rejected by SSL_VERIFY_PEER")
+	let sess = unsafe sys_tls_client_handshake(3, raw.c_str("localhost"))
+	assert(unsafe sess.is_null(), "untrusted self-signed certificate must be rejected by SSL_VERIFY_PEER")
 	println("rejected")
 }
 `

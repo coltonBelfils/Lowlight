@@ -1,3 +1,5 @@
+import "std/raw"
+
 // A key and its value, as [`BTreeMap`] returns them.
 @derive(Equatable, Copyable, Printable)
 define Entry[K, V] struct [
@@ -430,8 +432,8 @@ bind BTreeMap[K, V].to_string = fn(self) string: {
 // Inserts the key and value of `entry`, moving them out of it (satisfies [`Collectable`], for
 // comprehensions).
 bind BTreeMap[K, V].push = fn(&self, entry: own Entry[K, V]): {
-	let key = unsafe ptr_read(addr_of(entry.key))
-	let val = unsafe ptr_read(addr_of(entry.value))
+	let key = unsafe raw.addr_of(entry.key).read()
+	let val = unsafe raw.addr_of(entry.value).read()
 	unsafe forget(own entry)
 	self.insert(own key, own val)
 }

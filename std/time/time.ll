@@ -3,38 +3,39 @@
 // Provides [`Duration`], [`Instant`], [`sleep_ms`], and UTC/local [`DateTime`] supporting
 // both C/POSIX `strftime` (`%Y-%m-%d`) and Go reference layout formats (`2006-01-02`).
 
+import "std/raw"
 import "std/strconv"
 import "std/strfmt"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-	extern clock_gettime as _time_clock_gettime: fn(clk_id: i32, ts: ptr[u8]) i32
-	extern nanosleep as _time_nanosleep: fn(req: ptr[u8], rem: ptr[u8]) i32
-	extern localtime_r as _time_localtime_r: fn(t: ptr[int], tm: ptr[u8]) ptr[u8]
-	extern __error as _time_errno_ptr: fn() ptr[i32]
+	extern clock_gettime as _time_clock_gettime: fn(clk_id: i32, ts: raw.Ptr[u8]) i32
+	extern nanosleep as _time_nanosleep: fn(req: raw.Ptr[u8], rem: raw.Ptr[u8]) i32
+	extern localtime_r as _time_localtime_r: fn(t: raw.Ptr[int], tm: raw.Ptr[u8]) raw.Ptr[u8]
+	extern __error as _time_errno_ptr: fn() raw.Ptr[i32]
 } else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-	extern localtime_r as _time_localtime_r: fn(t: ptr[int], tm: ptr[u8]) ptr[u8]
+	extern localtime_r as _time_localtime_r: fn(t: raw.Ptr[int], tm: raw.Ptr[u8]) raw.Ptr[u8]
 }
 
 bind _clock_nanos = fn(linux_clk: int, darwin_clk: int) int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_clock_gettime = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 113 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 228 else: comp.compile_error("std/time: unsupported Linux architecture for clock_gettime")
 		unsafe {
-			let ts = alloc_raw[int](2)
-			ptr_write(ts, 0)
-			ptr_write(ptr_add(ts, 1), 0)
-			let _ = syscall(sys_clock_gettime, linux_clk, int(ptr_addr(ts)), 0, 0, 0, 0)
-			let ns = ptr_read(ts) * 1000000000 + ptr_read(ptr_add(ts, 1))
-			free_raw(ts)
+			let ts = raw.alloc[int](2)
+			ts.write(0)
+			ts.add(1).write(0)
+			let _ = raw.syscall(sys_clock_gettime, linux_clk, int(ts.addr()), 0, 0, 0, 0)
+			let ns = ts.read() * 1000000000 + ts.add(1).read()
+			raw.free(ts)
 			ns
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let ts = alloc_raw[int](2)
-			ptr_write(ts, 0)
-			ptr_write(ptr_add(ts, 1), 0)
-			let _ = _time_clock_gettime(i32(darwin_clk), ptr_cast[u8](ts))
-			let ns = ptr_read(ts) * 1000000000 + ptr_read(ptr_add(ts, 1))
-			free_raw(ts)
+			let ts = raw.alloc[int](2)
+			ts.write(0)
+			ts.add(1).write(0)
+			let _ = _time_clock_gettime(i32(darwin_clk), ts.cast[u8]())
+			let ns = ts.read() * 1000000000 + ts.add(1).read()
+			raw.free(ts)
 			ns
 		}
 	} else: {
@@ -55,20 +56,20 @@ define _LocalTzInfo struct [
 bind _query_local_tz = fn(epoch_sec: int) _LocalTzInfo: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		unsafe {
-			let sec_slot = alloc_raw[int](1)
-			ptr_write(sec_slot, epoch_sec)
-			let tm_buf = alloc_raw[u8](64)
-			fill_bytes(tm_buf, u8(0), 64)
+			let sec_slot = raw.alloc[int](1)
+			sec_slot.write(epoch_sec)
+			let tm_buf = raw.alloc[u8](64)
+			raw.fill_bytes(tm_buf, u8(0), 64)
 			let tm_p = _time_localtime_r(sec_slot, tm_buf)
 			let off = 0
 			let zone = ""
-			if(not is_null(tm_p)): {
-				off = ptr_read(ptr_cast[int](ptr_add(tm_buf, 40)))
-				let z_cstr = ptr_read(ptr_cast[ptr[u8]](ptr_add(tm_buf, 48)))
-				zone = str_from_cstr(z_cstr)
+			if(not tm_p.is_null()): {
+				off = tm_buf.add(40).cast[int]().read()
+				let z_cstr = tm_buf.add(48).cast[raw.Ptr[u8]]().read()
+				zone = raw.string_at(z_cstr)
 			}
-			free_raw(tm_buf)
-			free_raw(sec_slot)
+			raw.free(tm_buf)
+			raw.free(sec_slot)
 			_LocalTzInfo[offset: off, name: own zone]
 		}
 	} else: {
@@ -201,39 +202,39 @@ bind sleep_ms = fn(ms: int): {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_nanosleep = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 101 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 35 else: comp.compile_error("std/time: unsupported Linux architecture for nanosleep")
 		unsafe {
-			let req = alloc_raw[int](2)
-			let rem = alloc_raw[int](2)
-			ptr_write(req, sec)
-			ptr_write(ptr_add(req, 1), nsec)
+			let req = raw.alloc[int](2)
+			let rem = raw.alloc[int](2)
+			req.write(sec)
+			req.add(1).write(nsec)
 			for(true): {
-				ptr_write(rem, 0)
-				ptr_write(ptr_add(rem, 1), 0)
-				let rc = syscall(sys_nanosleep, int(ptr_addr(req)), int(ptr_addr(rem)), 0, 0, 0, 0)
+				rem.write(0)
+				rem.add(1).write(0)
+				let rc = raw.syscall(sys_nanosleep, int(req.addr()), int(rem.addr()), 0, 0, 0, 0)
 				if(rc != -4): for <-
-				ptr_write(req, ptr_read(rem))
-				ptr_write(ptr_add(req, 1), ptr_read(ptr_add(rem, 1)))
+				req.write(rem.read())
+				req.add(1).write(rem.add(1).read())
 			}
-			free_raw(rem)
-			free_raw(req)
+			raw.free(rem)
+			raw.free(req)
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let req = alloc_raw[int](2)
-			let rem = alloc_raw[int](2)
-			ptr_write(req, sec)
-			ptr_write(ptr_add(req, 1), nsec)
+			let req = raw.alloc[int](2)
+			let rem = raw.alloc[int](2)
+			req.write(sec)
+			req.add(1).write(nsec)
 			for(true): {
-				ptr_write(rem, 0)
-				ptr_write(ptr_add(rem, 1), 0)
-				let rc = _time_nanosleep(ptr_cast[u8](req), ptr_cast[u8](rem))
+				rem.write(0)
+				rem.add(1).write(0)
+				let rc = _time_nanosleep(req.cast[u8](), rem.cast[u8]())
 				if(rc == i32(0)): for <-
 				let err_ptr = _time_errno_ptr()
-				if(is_null(err_ptr) or int(ptr_read(err_ptr)) != 4): for <-
-				ptr_write(req, ptr_read(rem))
-				ptr_write(ptr_add(req, 1), ptr_read(ptr_add(rem, 1)))
+				if(err_ptr.is_null() or int(err_ptr.read()) != 4): for <-
+				req.write(rem.read())
+				req.add(1).write(rem.add(1).read())
 			}
-			free_raw(rem)
-			free_raw(req)
+			raw.free(rem)
+			raw.free(req)
 		}
 	} else: {
 		let _ = sec + nsec

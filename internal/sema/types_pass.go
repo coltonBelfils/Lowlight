@@ -1166,6 +1166,10 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 						if a.Prog.GenStructMutView != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"mut_view\")")
 						}
+					case "ptr":
+						if a.Prog.GenStructPtr != nil {
+							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"ptr\")")
+						}
 					case "raw_cell":
 						if a.Prog.GenStructRawCell != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"raw_cell\")")
@@ -1252,6 +1256,8 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 					a.Prog.GenStructArray = tmpl
 				case "mut_view":
 					a.Prog.GenStructMutView = tmpl
+				case "ptr":
+					a.Prog.GenStructPtr = tmpl
 				case "raw_cell":
 					a.Prog.GenStructRawCell = tmpl
 				case "set":
@@ -2499,18 +2505,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			return types.TypeInvalid
 		}
 
-		// Built-in `ptr[T]` and `ref[T]`
-		if v.Module == "" && v.Name == "ptr" {
-			if len(v.TypeArgs) != 1 {
-				a.Rep.Errorf(v.Span, "`ptr[T]` requires exactly 1 type argument")
-				return types.TypeInvalid
-			}
-			el := a.resolveValueType(mod, v.TypeArgs[0], subst, allowSelf)
-			if el == types.TypeInvalid {
-				return types.TypeInvalid
-			}
-			return &types.Ptr{Elem: el}
-		}
+		// Built-in `ref[T]` and `view[T]`
 		if v.Module == "" && (v.Name == "ref" || v.Name == "view") {
 			if len(v.TypeArgs) != 1 {
 				a.Rep.Errorf(v.Span, "`%s[T]` requires exactly 1 type argument", v.Name)
@@ -2557,7 +2552,9 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		}
 
 		// Synthesized generic struct/enum templates from cross-package `@derivable` signatures
-		if genSt := a.synthGenericStructs[v]; genSt != nil {
+		if genSt := a.synthGenericStructs[v]; genSt != nil && genSt == a.Prog.GenStructPtr {
+			return a.resolvePtrType(mod, v, subst, allowSelf)
+		} else if genSt != nil {
 			targs, ok := a.resolveGenericArgs(mod, genSt.Mod, genSt.Decl.TypeParams, v.TypeArgs, subst, v.Span, "generic struct", genSt.Decl.Name)
 			if !ok {
 				return types.TypeInvalid
@@ -2582,6 +2579,9 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 
 		// Generic struct instantiation `Pair[int, string]` or `Matrix[3, 4]`
 		if genSt := a.lookupGenStructInModule(mod, v.Module, v.Name); genSt != nil {
+			if genSt == a.Prog.GenStructPtr {
+				return a.resolvePtrType(mod, v, subst, allowSelf)
+			}
 			targs, ok := a.resolveGenericArgs(mod, genSt.Mod, genSt.Decl.TypeParams, v.TypeArgs, subst, v.Span, "generic struct", v.Name)
 			if !ok {
 				return types.TypeInvalid
@@ -2624,7 +2624,11 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		}
 
 		if len(v.TypeArgs) > 0 {
-			a.Rep.Errorf(v.Span, "type %s is not generic", v.Name)
+			if a.lookupTypeInModule(mod, v.Module, v.Name) == nil {
+				a.reportUnknownType(mod, v)
+			} else {
+				a.Rep.Errorf(v.Span, "type %s is not generic", v.Name)
+			}
 			return types.TypeInvalid
 		}
 
@@ -2640,7 +2644,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 
 		found := a.lookupTypeInModule(mod, v.Module, v.Name)
 		if found == nil {
-			a.Rep.Errorf(v.Span, "unknown type %q", v.Name)
+			a.reportUnknownType(mod, v)
 			return types.TypeInvalid
 		}
 		if ifc, isIfc := found.(*types.Interface); isIfc && ifc.UsesSelf && !allowSelfIface {
@@ -4076,7 +4080,8 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 			}
 
 		case *ast.VarDecl:
-			if langAttr := ast.FindAttribute(decl.Attributes, "lang"); langAttr != nil {
+			rawOp := a.rawOp(mod, decl.Attributes, rawFuncOps)
+			if langAttr := ast.FindAttribute(decl.Attributes, "lang"); langAttr != nil && !a.inRaw(mod) {
 				if len(langAttr.Args) == 0 {
 					a.Rep.Errorf(langAttr.Span, "@lang attribute requires a string argument (e.g. @lang(\"panic\"))")
 				} else {
@@ -4111,6 +4116,7 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 					VarDecl:   decl,
 					Mod:       mod,
 					Instances: make(map[string]*FuncInstance),
+					Intrinsic: rawOp,
 				}
 				continue
 			}
@@ -4124,6 +4130,7 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 				fi.DeclSpan = decl.Span
 				fi.Doc = decl.Doc
 				fi.IsConst = decl.IsConst
+				fi.Intrinsic = rawOp
 				a.checkAttributes(decl.Attributes, fi, decl.Span, "function")
 				if mod.IsTestFile && !fi.IsTest && decl.Name != "test_main" {
 					fi.IsTestOnly = true
@@ -4261,6 +4268,7 @@ func (a *Analyzer) registerMethodDecl(mod *Module, decl *ast.MethodDecl) {
 			MethodDecl: decl,
 			Mod:        mod,
 			Instances:  make(map[string]*FuncInstance),
+			Intrinsic:  a.rawOp(mod, decl.Attributes, ptrMethodOps),
 		}
 		return
 	}
@@ -4786,6 +4794,8 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 		subst[decl.RecvTypeParams[0]] = vec.Elem
 	} else if arr, isArr := recvTy.(*types.StackArray); isArr && len(decl.RecvTypeParams) >= 1 {
 		subst[decl.RecvTypeParams[len(decl.RecvTypeParams)-1]] = arr.Elem
+	} else if ptr, isPtr := recvTy.(*types.Ptr); isPtr && len(decl.RecvTypeParams) == 1 {
+		subst[decl.RecvTypeParams[0]] = ptr.Elem
 	} else if en, isEn := recvTy.(*types.Enum); isEn && len(decl.RecvTypeParams) == len(en.TypeArgs) {
 		for i, rp := range decl.RecvTypeParams {
 			subst[rp] = en.TypeArgs[i]
@@ -5641,7 +5651,7 @@ func (a *Analyzer) checkCSignature(ft *types.Func, span diag.Span) {
 		if p.Type != types.TypeInvalid && !cRepresentable(p.Type) {
 			a.Rep.ErrorWithHint(span,
 				fmt.Sprintf("an `extern fn` can't take %s: C has no equivalent type", p.Type.String()),
-				"use numbers, `bool`, `char`, `ptr[T]`, `extern fn` types, or plain structs of those")
+				"use numbers, `bool`, `char`, `raw.Ptr[T]`, `extern fn` types, or plain structs of those")
 		}
 	}
 	a.checkCReturn(ft.Ret, span)
@@ -5651,7 +5661,7 @@ func (a *Analyzer) checkCReturn(ret types.Type, span diag.Span) {
 	if ret != nil && ret != types.TypeVoid && ret != types.TypeInvalid && !cRepresentable(ret) {
 		a.Rep.ErrorWithHint(span,
 			fmt.Sprintf("an `extern fn` can't return %s: C has no equivalent type", ret.String()),
-			"return a number, `bool`, `char`, `ptr[T]`, or a plain struct")
+			"return a number, `bool`, `char`, `raw.Ptr[T]`, or a plain struct")
 	}
 }
 

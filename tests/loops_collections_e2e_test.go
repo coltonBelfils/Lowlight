@@ -414,15 +414,17 @@ bind main = fn(): {
 func TestPtrFieldAccess(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 define Node struct [
     id: int,
     val: string,
 ]
 
 bind main = fn(): {
-    let p = unsafe alloc_raw[Node](1)
+    let p = unsafe raw.alloc[Node](1)
     unsafe {
-        ptr_write(p, Node[id: 42, val: "hello"])
+        p.write(Node[id: 42, val: "hello"])
         assert(p[0].id == 42)
         p[0].id = 100
         assert(p[0].id == 100)
@@ -432,7 +434,7 @@ bind main = fn(): {
         let hello = "hello"
         assert(hello.hash() != 0)
         assert(p[0].val == "hello")
-        free_raw(p)
+        raw.free(p)
     }
 }
 `

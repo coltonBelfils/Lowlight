@@ -3271,7 +3271,7 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 
 // validateCrossesToRuntime enforces that compile-time values crossing into runtime code or
 // non-@comptime_only `const` globals are Plain, string, List[T], or composites built from them
-// (boxed ?T is allowed only when `none`; Map, Set, Arena, ref[T], ptr[T], cl, and custom Drop
+// (boxed ?T is allowed only when `none`; Map, Set, Arena, ref[T], raw.Ptr[T], cl, and custom Drop
 // structs are rejected).
 func (a *Analyzer) validateCrossesToRuntime(val *ctVal, ty types.Type) string {
 	return a.validateCrossVal(val, ty, make(map[types.Type]bool), make(map[*ctVal]bool), 0)
@@ -8548,28 +8548,34 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		return nil, abortSig(call.Span, "raw memory/system intrinsic `%s` is forbidden at compile time", inf.BuiltinName)
 	}
 	switch inf.BuiltinName {
-	case "null_ptr":
+	case "raw.null":
 		return &ctVal{
 			kind:   ctPointer,
 			ty:     inf.Type,
 			ptrVal: &ctPtr{elemTy: inf.IntrinsicType, elemSize: s.simElemSize(inf.IntrinsicType)},
 		}, okSig()
 
-	case "is_null":
-		pv, sig := s.evalExpr(call.Args[0])
+	case "raw.from_addr":
+		av, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		isNull := pv == nil || pv.kind != ctPointer || pv.ptrVal == nil || (pv.ptrVal.alloc == nil && pv.ptrVal.place == nil)
-		return newCtBool(isNull), okSig()
+		if av.asUint64() != 0 {
+			return nil, abortSig(call.Span, "`raw.from_addr` can only make a null pointer at compile time")
+		}
+		return &ctVal{
+			kind:   ctPointer,
+			ty:     inf.Type,
+			ptrVal: &ctPtr{elemTy: inf.IntrinsicType, elemSize: s.simElemSize(inf.IntrinsicType), castTy: inf.IntrinsicType},
+		}, okSig()
 
-	case "alloc_raw", "alloc_uninit":
+	case "raw.alloc", "raw.alloc_uninit":
 		cv, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
 		}
 		cnt := cv.asInt64()
-		al, sig := s.newHeapAlloc(inf.IntrinsicType, cnt, inf.BuiltinName == "alloc_raw", call.Span)
+		al, sig := s.newHeapAlloc(inf.IntrinsicType, cnt, inf.BuiltinName == "raw.alloc", call.Span)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -8579,7 +8585,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			ptrVal: &ctPtr{alloc: al, elemTy: inf.IntrinsicType, elemSize: al.elemSize},
 		}, okSig()
 
-	case "realloc_raw":
+	case "raw.realloc":
 		pv, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8590,7 +8596,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		cnt := cv.asInt64()
 		if cnt < 0 {
-			return nil, abortSig(call.Span, "`realloc_raw` negative count (%d) at compile time", cnt)
+			return nil, abortSig(call.Span, "`raw.realloc` negative count (%d) at compile time", cnt)
 		}
 		var elemTy types.Type = inf.IntrinsicType
 		if elemTy == nil && pv != nil && pv.ptrVal != nil {
@@ -8609,13 +8615,13 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		op := pv.ptrVal
 		if op.alloc == nil || op.byteOff != 0 {
-			return nil, abortSig(call.Span, "`realloc_raw` requires a base heap pointer at compile time")
+			return nil, abortSig(call.Span, "`raw.realloc` requires a base heap pointer at compile time")
 		}
 		if op.alloc.freed {
-			return nil, abortSig(call.Span, "`realloc_raw` use-after-free at compile time")
+			return nil, abortSig(call.Span, "`raw.realloc` use-after-free at compile time")
 		}
 		if op.alloc.readOnly {
-			return nil, abortSig(call.Span, "`realloc_raw` on read-only compile-time buffer")
+			return nil, abortSig(call.Span, "`raw.realloc` on read-only compile-time buffer")
 		}
 		al, sig := s.newHeapAlloc(op.alloc.elemTy, cnt, false, call.Span)
 		if sig.kind != sigNone {
@@ -8643,7 +8649,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			ptrVal: &ctPtr{alloc: al, elemTy: op.elemTy, elemSize: op.elemSize, castTy: op.castTy},
 		}, okSig()
 
-	case "free_raw":
+	case "raw.free":
 		pv, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8653,20 +8659,20 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		p := pv.ptrVal
 		if p.alloc == nil || p.byteOff != 0 {
-			return nil, abortSig(call.Span, "`free_raw` on non-base or stack pointer at compile time")
+			return nil, abortSig(call.Span, "`raw.free` on non-base or stack pointer at compile time")
 		}
 		if p.alloc.readOnly {
-			return nil, abortSig(call.Span, "`free_raw` on read-only compile-time buffer")
+			return nil, abortSig(call.Span, "`raw.free` on read-only compile-time buffer")
 		}
 		if p.alloc.freed {
-			return nil, abortSig(call.Span, "double free in `free_raw` at compile time")
+			return nil, abortSig(call.Span, "double free in `raw.free` at compile time")
 		}
 		p.alloc.freed = true
 		s.freeMem(p.alloc.chargedBytes)
 		p.alloc.chargedBytes = 0
 		return newCtVoid(), okSig()
 
-	case "addr_of":
+	case "raw.addr_of":
 		pl, sig := s.evalPlace(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8700,116 +8706,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			},
 		}, okSig()
 
-	case "ptr_add":
-		pv, sig := s.evalExpr(call.Args[0])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		ov, sig := s.evalExpr(call.Args[1])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		off := ov.asInt64()
-		if pv == nil || pv.kind != ctPointer || pv.ptrVal == nil || (pv.ptrVal.alloc == nil && pv.ptrVal.place == nil) {
-			if off == 0 {
-				return pv, okSig()
-			}
-			return nil, abortSig(call.Span, "null pointer arithmetic in `ptr_add` at compile time")
-		}
-		p := pv.ptrVal
-		if p.frameAlive != nil && !*p.frameAlive {
-			return nil, abortSig(call.Span, "`ptr_add` use-after-return on stack pointer at compile time")
-		}
-		if p.alloc == nil {
-			if off == 0 {
-				return pv, okSig()
-			}
-			return nil, abortSig(call.Span, "pointer arithmetic on non-heap address in `ptr_add` at compile time")
-		}
-		if p.alloc.freed {
-			return nil, abortSig(call.Span, "`ptr_add` on freed pointer at compile time")
-		}
-		delta, okMul := mulInt64Checked(off, p.elemSize)
-		if !okMul {
-			return nil, abortSig(call.Span, "`ptr_add` byte offset overflow (%d * %d)", off, p.elemSize)
-		}
-		newOff, okAdd := addInt64Checked(p.byteOff, delta)
-		if !okAdd {
-			return nil, abortSig(call.Span, "`ptr_add` byte offset overflow")
-		}
-		cp := *p
-		cp.byteOff = newOff
-		if off != 0 {
-			cp.place = nil
-		}
-		return &ctVal{kind: ctPointer, ty: inf.Type, ptrVal: &cp}, okSig()
-
-	case "ptr_read":
-		pv, sig := s.evalExpr(call.Args[0])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		if pv == nil || pv.kind != ctPointer {
-			return nil, abortSig(call.Span, "`ptr_read` requires a pointer at compile time")
-		}
-		dp, sig := s.ptrDerefPlace(pv.ptrVal, call.Span)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		val, sig := dp.get()
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		return val.clone(), okSig()
-
-	case "ptr_write":
-		pv, sig := s.evalExpr(call.Args[0])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		nv, sig := s.evalExpr(call.Args[1])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		if pv == nil || pv.kind != ctPointer {
-			return nil, abortSig(call.Span, "`ptr_write` requires a pointer at compile time")
-		}
-		dp, sig := s.ptrDerefPlace(pv.ptrVal, call.Span)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		return newCtVoid(), dp.set(nv.clone())
-
-	case "ptr_cast":
-		srcV, sig := s.evalExpr(call.Args[0])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		toTy := inf.IntrinsicType
-		if srcV != nil && srcV.kind == ctPointer && srcV.ptrVal != nil {
-			cp := *srcV.ptrVal
-			cp.elemTy = toTy
-			cp.elemSize = s.simElemSize(toTy)
-			cp.castTy = toTy
-			return &ctVal{kind: ctPointer, ty: inf.Type, ptrVal: &cp}, okSig()
-		}
-		if srcV != nil && srcV.kind == ctInt && srcV.u == 0 {
-			return &ctVal{
-				kind:   ctPointer,
-				ty:     inf.Type,
-				ptrVal: &ctPtr{elemTy: toTy, elemSize: s.simElemSize(toTy), castTy: toTy},
-			}, okSig()
-		}
-		return nil, abortSig(call.Span, "unsupported `ptr_cast` source at compile time")
-
-	case "ptr_addr":
-		pv, sig := s.evalExpr(call.Args[0])
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		return newCtInt(pv.ptrAddr(), types.TypeU64), okSig()
-
-	case "copy_bytes":
+	case "raw.copy_bytes":
 		dstV, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8824,7 +8721,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		cnt := cntV.asInt64()
 		if cnt < 0 {
-			return nil, abortSig(call.Span, "`copy_bytes` negative byte count %d", cnt)
+			return nil, abortSig(call.Span, "`raw.copy_bytes` negative byte count %d", cnt)
 		}
 		if cnt == 0 {
 			return newCtVoid(), okSig()
@@ -8833,25 +8730,25 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			return nil, sig
 		}
 		if dstV == nil || dstV.ptrVal == nil || srcV == nil || srcV.ptrVal == nil {
-			return nil, abortSig(call.Span, "`copy_bytes` null pointer at compile time")
+			return nil, abortSig(call.Span, "`raw.copy_bytes` null pointer at compile time")
 		}
 		dp, sp := dstV.ptrVal, srcV.ptrVal
 		if (dp.frameAlive != nil && !*dp.frameAlive) || (sp.frameAlive != nil && !*sp.frameAlive) {
-			return nil, abortSig(call.Span, "`copy_bytes` use-after-return at compile time")
+			return nil, abortSig(call.Span, "`raw.copy_bytes` use-after-return at compile time")
 		}
 		if dp.alloc == nil || sp.alloc == nil {
-			return nil, abortSig(call.Span, "`copy_bytes` requires allocated buffer pointers at compile time")
+			return nil, abortSig(call.Span, "`raw.copy_bytes` requires allocated buffer pointers at compile time")
 		}
 		if dp.alloc.freed || sp.alloc.freed {
-			return nil, abortSig(call.Span, "`copy_bytes` use-after-free at compile time")
+			return nil, abortSig(call.Span, "`raw.copy_bytes` use-after-free at compile time")
 		}
 		if dp.alloc.readOnly {
-			return nil, abortSig(call.Span, "`copy_bytes` into read-only buffer at compile time")
+			return nil, abortSig(call.Span, "`raw.copy_bytes` into read-only buffer at compile time")
 		}
 		if dp.alloc.isBytes && sp.alloc.isBytes {
 			if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff ||
 				sp.byteOff < 0 || sp.byteOff > int64(len(sp.alloc.bytes)) || cnt > int64(len(sp.alloc.bytes))-sp.byteOff {
-				return nil, abortSig(call.Span, "`copy_bytes` out of bounds (%d bytes)", cnt)
+				return nil, abortSig(call.Span, "`raw.copy_bytes` out of bounds (%d bytes)", cnt)
 			}
 			copy(dp.alloc.bytes[dp.byteOff:dp.byteOff+cnt], sp.alloc.bytes[sp.byteOff:sp.byteOff+cnt])
 			return newCtVoid(), okSig()
@@ -8859,14 +8756,14 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		if !dp.alloc.isBytes && !sp.alloc.isBytes && dp.alloc.elemSize == sp.alloc.elemSize && dp.alloc.elemSize > 0 {
 			es := dp.alloc.elemSize
 			if dp.byteOff < 0 || sp.byteOff < 0 || dp.byteOff%es != 0 || sp.byteOff%es != 0 || cnt%es != 0 {
-				return nil, abortSig(call.Span, "`copy_bytes` unaligned structured copy at compile time")
+				return nil, abortSig(call.Span, "`raw.copy_bytes` unaligned structured copy at compile time")
 			}
 			dIdx := dp.byteOff / es
 			sIdx := sp.byteOff / es
 			nEl := cnt / es
 			if dIdx < 0 || dIdx > int64(len(dp.alloc.cells)) || nEl > int64(len(dp.alloc.cells))-dIdx ||
 				sIdx < 0 || sIdx > int64(len(sp.alloc.cells)) || nEl > int64(len(sp.alloc.cells))-sIdx {
-				return nil, abortSig(call.Span, "`copy_bytes` structured copy out of bounds")
+				return nil, abortSig(call.Span, "`raw.copy_bytes` structured copy out of bounds")
 			}
 			tmp := make([]*ctVal, nEl)
 			for i := int64(0); i < nEl; i++ {
@@ -8879,9 +8776,9 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			}
 			return newCtVoid(), okSig()
 		}
-		return nil, abortSig(call.Span, "`copy_bytes` incompatible buffer element kinds at compile time")
+		return nil, abortSig(call.Span, "`raw.copy_bytes` incompatible buffer element kinds at compile time")
 
-	case "zero_bytes":
+	case "raw.zero_bytes":
 		dstV, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8892,7 +8789,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		cnt := cntV.asInt64()
 		if cnt < 0 {
-			return nil, abortSig(call.Span, "`zero_bytes` negative byte count %d", cnt)
+			return nil, abortSig(call.Span, "`raw.zero_bytes` negative byte count %d", cnt)
 		}
 		if cnt == 0 {
 			return newCtVoid(), okSig()
@@ -8901,22 +8798,22 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			return nil, sig
 		}
 		if dstV == nil || dstV.ptrVal == nil {
-			return nil, abortSig(call.Span, "`zero_bytes` null pointer at compile time")
+			return nil, abortSig(call.Span, "`raw.zero_bytes` null pointer at compile time")
 		}
 		dp := dstV.ptrVal
 		if dp.frameAlive != nil && !*dp.frameAlive {
-			return nil, abortSig(call.Span, "`zero_bytes` use-after-return at compile time")
+			return nil, abortSig(call.Span, "`raw.zero_bytes` use-after-return at compile time")
 		}
 		if dp.alloc != nil {
 			if dp.alloc.freed {
-				return nil, abortSig(call.Span, "`zero_bytes` use-after-free at compile time")
+				return nil, abortSig(call.Span, "`raw.zero_bytes` use-after-free at compile time")
 			}
 			if dp.alloc.readOnly {
-				return nil, abortSig(call.Span, "`zero_bytes` on read-only buffer at compile time")
+				return nil, abortSig(call.Span, "`raw.zero_bytes` on read-only buffer at compile time")
 			}
 			if dp.alloc.isBytes {
 				if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff {
-					return nil, abortSig(call.Span, "`zero_bytes` out of bounds (%d bytes)", cnt)
+					return nil, abortSig(call.Span, "`raw.zero_bytes` out of bounds (%d bytes)", cnt)
 				}
 				clear(dp.alloc.bytes[dp.byteOff : dp.byteOff+cnt])
 				return newCtVoid(), okSig()
@@ -8926,14 +8823,14 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 				dIdx := dp.byteOff / es
 				nEl := cnt / es
 				if dIdx < 0 || dIdx > int64(len(dp.alloc.cells)) || nEl > int64(len(dp.alloc.cells))-dIdx {
-					return nil, abortSig(call.Span, "`zero_bytes` structured zero out of bounds")
+					return nil, abortSig(call.Span, "`raw.zero_bytes` structured zero out of bounds")
 				}
 				for i := int64(0); i < nEl; i++ {
 					dp.alloc.cells[dIdx+i] = s.zeroCtVal(dp.alloc.elemTy)
 				}
 				return newCtVoid(), okSig()
 			}
-			return nil, abortSig(call.Span, "`zero_bytes` unaligned structured range at compile time")
+			return nil, abortSig(call.Span, "`raw.zero_bytes` unaligned structured range at compile time")
 		}
 		if dp.place != nil && dp.byteOff == 0 {
 			cur, gsig := dp.place.get()
@@ -8944,9 +8841,9 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 				return newCtVoid(), dp.place.set(s.zeroCtVal(cur.ty))
 			}
 		}
-		return nil, abortSig(call.Span, "`zero_bytes` unsupported target at compile time")
+		return nil, abortSig(call.Span, "`raw.zero_bytes` unsupported target at compile time")
 
-	case "fill_bytes":
+	case "raw.fill_bytes":
 		dstV, sig := s.evalExpr(call.Args[0])
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8961,7 +8858,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 		}
 		cnt := cntV.asInt64()
 		if cnt < 0 {
-			return nil, abortSig(call.Span, "`fill_bytes` negative byte count %d", cnt)
+			return nil, abortSig(call.Span, "`raw.fill_bytes` negative byte count %d", cnt)
 		}
 		if cnt == 0 {
 			return newCtVoid(), okSig()
@@ -8970,22 +8867,22 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 			return nil, sig
 		}
 		if dstV == nil || dstV.ptrVal == nil || dstV.ptrVal.alloc == nil {
-			return nil, abortSig(call.Span, "`fill_bytes` requires allocated buffer pointer at compile time")
+			return nil, abortSig(call.Span, "`raw.fill_bytes` requires allocated buffer pointer at compile time")
 		}
 		dp := dstV.ptrVal
 		if dp.frameAlive != nil && !*dp.frameAlive {
-			return nil, abortSig(call.Span, "`fill_bytes` use-after-return at compile time")
+			return nil, abortSig(call.Span, "`raw.fill_bytes` use-after-return at compile time")
 		}
 		if dp.alloc.freed {
-			return nil, abortSig(call.Span, "`fill_bytes` use-after-free at compile time")
+			return nil, abortSig(call.Span, "`raw.fill_bytes` use-after-free at compile time")
 		}
 		if dp.alloc.readOnly {
-			return nil, abortSig(call.Span, "`fill_bytes` on read-only buffer at compile time")
+			return nil, abortSig(call.Span, "`raw.fill_bytes` on read-only buffer at compile time")
 		}
 		bv := byte(valV.asUint64())
 		if dp.alloc.isBytes {
 			if dp.byteOff < 0 || dp.byteOff > int64(len(dp.alloc.bytes)) || cnt > int64(len(dp.alloc.bytes))-dp.byteOff {
-				return nil, abortSig(call.Span, "`fill_bytes` out of bounds (%d bytes)", cnt)
+				return nil, abortSig(call.Span, "`raw.fill_bytes` out of bounds (%d bytes)", cnt)
 			}
 			for i := dp.byteOff; i < dp.byteOff+cnt; i++ {
 				dp.alloc.bytes[i] = bv
@@ -9002,7 +8899,7 @@ func (s *ctState) evalIntrinsicCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, 
 				return newCtVoid(), okSig()
 			}
 		}
-		return nil, abortSig(call.Span, "`fill_bytes` non-zero fill on structured buffer at compile time")
+		return nil, abortSig(call.Span, "`raw.fill_bytes` non-zero fill on structured buffer at compile time")
 
 	case "forget":
 		if _, sig := s.evalCallArg(call.Args[0], types.ModeOwn); sig.kind != sigNone {
@@ -9843,6 +9740,10 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 
 	var res *ctVal
 	switch inf.BuiltinName {
+	case "ptr.add", "ptr.cast", "ptr.addr", "ptr.is_null", "ptr.read", "ptr.write":
+		if res, sig = s.evalPtrMethod(call, inf, rv); sig.kind != sigNone {
+			return nil, sig
+		}
 	case "any.copy":
 		if closureCopyPanics(rv) {
 			return nil, abortSig(call.Span, "%s", CopyChangingClosureMsg)

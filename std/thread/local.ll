@@ -1,32 +1,33 @@
+import "std/raw"
 import "std/sync"
 
-extern ll_rt_thread_locals as _thread_locals: fn() ptr[ptr[u8]]
+extern ll_rt_thread_locals as _thread_locals: fn() raw.Ptr[raw.Ptr[u8]]
 extern ll_rt_note_kept as _note_kept: fn()
 
 // One thread's value of one [`ThreadLocal`].
 define _Local struct [
 	id: int,
-	value: ptr[u8],
-	destroy: fn(ptr[u8]),
-	next: ptr[_Local],
+	value: raw.Ptr[u8],
+	destroy: fn(raw.Ptr[u8]),
+	next: raw.Ptr[_Local],
 ]
 
 // Ids are never reused, so a value left by a destroyed [`ThreadLocal`] can't be taken for another's.
 bind _next_id = sync.Atomic[int].new(1)
 
-bind _locals = fn() ptr[ptr[_Local]]: unsafe ptr_cast[ptr[_Local]](_thread_locals())
+bind _locals = fn() raw.Ptr[raw.Ptr[_Local]]: unsafe _thread_locals().cast[raw.Ptr[_Local]]()
 
 // Destroys the first of `at`, a link of the calling thread's list.
-bind _drop_local = fn(at: ptr[ptr[_Local]]): unsafe {
+bind _drop_local = fn(at: raw.Ptr[raw.Ptr[_Local]]): unsafe {
 	let l = *at
 	*at = (*l).next
 	let destroy = (*l).destroy
 	destroy((*l).value)
-	free_raw(l)
+	raw.free(l)
 }
 
 // Destroys all of the calling thread's values, newest first, including any their destructors make.
-bind _drop_locals = fn(): unsafe { while(not is_null(*_locals())): _drop_local(_locals()) }
+bind _drop_locals = fn(): unsafe { while(not (*_locals()).is_null()): _drop_local(_locals()) }
 
 // A value that each thread has its own copy of, for library and FFI code such as allocator caches.
 // Application code should use a local variable in the thread's closure, or pass the value along.
@@ -52,21 +53,21 @@ bind ThreadLocal[T].new = fn(init: own cl() T + Shareable) ThreadLocal[T]: Threa
 
 // Returns a pointer to the calling thread's value. Use it only on this thread, and not after the
 // value is destroyed.
-bind ThreadLocal[T].get = fn(self) ptr[T]: unsafe {
+bind ThreadLocal[T].get = fn(self) raw.Ptr[T]: unsafe {
 	let l = *_locals()
-	while(not is_null(l)): {
-		if((*l).id == self._id): func <- ptr_cast[T]((*l).value)
+	while(not l.is_null()): {
+		if((*l).id == self._id): func <- (*l).value.cast[T]()
 		l = (*l).next
 	}
-	let value = alloc_raw[T](1)
-	ptr_write(value, self._init())
-	let fresh = alloc_raw[_Local](1)
-	ptr_write(fresh, _Local[
+	let value = raw.alloc[T](1)
+	value.write(self._init())
+	let fresh = raw.alloc[_Local](1)
+	fresh.write(_Local[
 		id: self._id,
-		value: ptr_cast[u8](value),
-		destroy: fn(p: ptr[u8]): unsafe {
-			{ let _ = ptr_read(ptr_cast[T](p)) }
-			free_raw(p)
+		value: value.cast[u8](),
+		destroy: fn(p: raw.Ptr[u8]): unsafe {
+			{ let _ = p.cast[T]().read() }
+			raw.free(p)
 		},
 		next: *_locals(),
 	])
@@ -77,12 +78,12 @@ bind ThreadLocal[T].get = fn(self) ptr[T]: unsafe {
 
 bind ThreadLocal[T].drop = fn(&self): unsafe {
 	let at = _locals()
-	while(not is_null(*at)): {
+	while(not (*at).is_null()): {
 		if((**at).id == self._id): {
 			_drop_local(at)
 			func <-
 		}
-		at = addr_of((**at).next)
+		at = raw.addr_of((**at).next)
 	}
 }
 

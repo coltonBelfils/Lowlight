@@ -126,7 +126,7 @@ func (*ExprLitString) Type() types.Type {
 	return types.TypeString
 }
 
-// ExprLitCString represents a null-terminated raw byte string literal (ptr[u8] / const char*).
+// ExprLitCString represents a null-terminated raw byte string literal (raw.Ptr[u8] / const char*).
 type ExprLitCString struct {
 	Val string
 	Typ types.Type
@@ -541,7 +541,7 @@ const (
 	OrderSeqCst
 )
 
-// ExprAtomic is one atomic operation on the `Elem` (an integer, `bool` or `ptr[T]`) at `Ptr`.
+// ExprAtomic is one atomic operation on the `Elem` (an integer, `bool` or `raw.Ptr[T]`) at `Ptr`.
 // Every operation but a store and a fence gives the value that was there before it; a
 // compare-exchange stored `Val` if that equals `Expected`. Integer arithmetic wraps.
 //

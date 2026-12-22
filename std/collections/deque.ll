@@ -1,6 +1,8 @@
 // std/collections — Collections beyond the prelude's `[T]`, `#[T]`, and `#[K: V]`: [`Deque`],
 // [`Queue`], [`BitSet`], [`PriorityQueue`], [`StringInterner`], and [`BTreeMap`].
 
+import "std/raw"
+
 // A double-ended queue: a growable ring buffer with O(1) pushes and pops at both ends.
 //
 // # Example
@@ -12,7 +14,7 @@
 // ```
 @unsafe_guarantee(Sendable, Shareable)
 define Deque[T] struct [
-	_data: ptr[T],
+	_data: raw.Ptr[T],
 	_cap: int,
 	// Slot of the front element.
 	_head: int,
@@ -20,12 +22,12 @@ define Deque[T] struct [
 ]
 
 // Constructs an empty [`Deque`] without allocating.
-bind Deque[T].new = fn() Deque[T]: Deque[T][_data: unsafe null_ptr[T](), _cap: 0, _head: 0, _len: 0]
+bind Deque[T].new = fn() Deque[T]: Deque[T][_data: unsafe raw.null[T](), _cap: 0, _head: 0, _len: 0]
 
 // Constructs an empty [`Deque`] with room for `cap` elements before it grows.
 bind Deque[T].with_capacity = fn(cap: int) Deque[T]: {
 	if(cap <= 0): func <- Deque[T].new()
-	Deque[T][_data: unsafe alloc_raw[T](cap), _cap: cap, _head: 0, _len: 0]
+	Deque[T][_data: unsafe raw.alloc[T](cap), _cap: cap, _head: 0, _len: 0]
 }
 
 // Returns the number of elements.
@@ -46,10 +48,10 @@ bind Deque[T]._grow = fn(&self): {
 // Moves the elements to the start of a new buffer with room for `ncap >= len` elements.
 bind Deque[T]._realloc = fn(&self, ncap: int): {
 	unsafe {
-		let nd = alloc_raw[T](ncap)
+		let nd = raw.alloc[T](ncap)
 		for(i in 0..self._len):
-			ptr_write(ptr_add(nd, i), ptr_read(ptr_add(self._data, self._slot(i))))
-		if(self._cap > 0): free_raw(self._data)
+			nd.add(i).write(self._data.add(self._slot(i)).read())
+		if(self._cap > 0): raw.free(self._data)
 		self._data = nd
 	}
 	self._cap = ncap
@@ -65,7 +67,7 @@ bind Deque[T].reserve = fn(&self, min_cap: int): if(min_cap > self._cap): self._
 // Adds `item` at the back.
 bind Deque[T].push_back = fn(&self, item: own T): {
 	if(self._len == self._cap): self._grow()
-	unsafe ptr_write(ptr_add(self._data, self._slot(self._len)), own item)
+	unsafe self._data.add(self._slot(self._len)).write(own item)
 	self._len += 1
 }
 
@@ -73,14 +75,14 @@ bind Deque[T].push_back = fn(&self, item: own T): {
 bind Deque[T].push_front = fn(&self, item: own T): {
 	if(self._len == self._cap): self._grow()
 	self._head = if(self._head == 0): self._cap - 1 else: self._head - 1
-	unsafe ptr_write(ptr_add(self._data, self._head), own item)
+	unsafe self._data.add(self._head).write(own item)
 	self._len += 1
 }
 
 // Removes and returns the front element, or `none` if the deque is empty.
 bind Deque[T].pop_front = fn(&self) ?T: {
 	if(self._len == 0): func <- none
-	let out = unsafe ptr_read(ptr_add(self._data, self._head))
+	let out = unsafe self._data.add(self._head).read()
 	self._head = (self._head + 1) % self._cap
 	self._len -= 1
 	out
@@ -90,7 +92,7 @@ bind Deque[T].pop_front = fn(&self) ?T: {
 bind Deque[T].pop_back = fn(&self) ?T: {
 	if(self._len == 0): func <- none
 	self._len -= 1
-	unsafe ptr_read(ptr_add(self._data, self._slot(self._len)))
+	unsafe self._data.add(self._slot(self._len)).read()
 }
 
 // Returns a copy of the element at position `i` (the front is `0`), or `none` if `i` is out of
@@ -141,7 +143,7 @@ bind Deque[T].back = fn(self) ?T: self.get(self._len - 1)
 bind Deque[T].clear = fn(&self): {
 	for(i in 0..self._len):
 		unsafe {
-			let _ = ptr_read(ptr_add(self._data, self._slot(i)))
+			let _ = self._data.add(self._slot(i)).read()
 		}
 	self._head = 0
 	self._len = 0
@@ -180,7 +182,7 @@ bind Deque[T].push = fn(&self, item: own T): self.push_back(own item)
 // Drops every element and frees the buffer.
 bind Deque[T].drop = fn(&self): {
 	self.clear()
-	if(self._cap > 0): unsafe free_raw(self._data)
+	if(self._cap > 0): unsafe raw.free(self._data)
 	self._cap = 0
 }
 

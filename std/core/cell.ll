@@ -15,30 +15,30 @@
 // ```
 @lang("raw_cell")
 @unsafe_guarantee(Sendable when T: Sendable)
-define RawCell[T] struct [_p: ptr[T]]
+define RawCell[T] struct [_p: Ptr[T]]
 
 // Moves `value` into a new cell.
 bind RawCell[T].new = fn(value: own T) RawCell[T]: unsafe {
-	let p = alloc_raw[T](1)
-	ptr_write(p, own value)
+	let p = alloc[T](1)
+	p.write(own value)
 	RawCell[T][_p: p]
 }
 
 // Returns a pointer to the value, valid until the cell is destroyed or emptied by [`into_inner`].
-bind RawCell[T].get = fn(self) ptr[T]: self._p
+bind RawCell[T].get = fn(self) Ptr[T]: self._p
 
 // Destroys the cell and returns its value.
 bind RawCell[T].into_inner = fn(own self) T: unsafe {
 	let cell = own self
-	let value = ptr_read(cell._p)
-	free_raw(cell._p)
-	cell._p = null_ptr[T]()
+	let value = cell._p.read()
+	free(cell._p)
+	cell._p = null[T]()
 	value
 }
 
 bind RawCell[T].drop = fn(&self): unsafe {
-	if(not is_null(self._p)): {
-		let _ = ptr_read(self._p)
-		free_raw(self._p)
+	if(not self._p.is_null()): {
+		let _ = self._p.read()
+		free(self._p)
 	}
 }

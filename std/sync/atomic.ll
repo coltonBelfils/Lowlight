@@ -3,6 +3,8 @@
 // Reach for the highest-level tool that fits: a `thread.Scope` and channels first, then [`Mutex`],
 // and [`Atomic`] for single counters and flags.
 
+import "std/raw"
+
 // What [`Atomic.compare_exchange`] did: `value` holds the old value if it was replaced, and
 // `mismatch` the value found instead of the expected one.
 define ExchangeResult[T] result [
@@ -10,7 +12,7 @@ define ExchangeResult[T] result [
 	mismatch: T,
 ]
 
-// A number, `bool`, or `ptr[U]` that threads can read and change at the same time without a lock.
+// A number, `bool`, or `raw.Ptr[U]` that threads can read and change at the same time without a lock.
 //
 // Every operation is indivisible, and the plain ones are sequentially consistent: all threads agree
 // on their order. The `_with` forms take an [`Ordering`]; a wrong one is a bug, but never unsafe.
@@ -24,7 +26,7 @@ define ExchangeResult[T] result [
 @unsafe_guarantee(Sendable, Shareable)
 define Atomic[T] struct [_cell: RawCell[T]]
 
-// Creates an atomic holding `value`. [`T`] must be an integer type, `bool`, or a `ptr[U]`.
+// Creates an atomic holding `value`. [`T`] must be an integer type, `bool`, or a `raw.Ptr[U]`.
 bind Atomic[T].new = fn(value: T) Atomic[T]: {
 	let a = Atomic[T][_cell: RawCell[T].new(value)]
 	let _ = a.load()
@@ -32,7 +34,7 @@ bind Atomic[T].new = fn(value: T) Atomic[T]: {
 }
 
 // Returns the current value.
-bind Atomic[T].load = fn(self) T: unsafe atomic_load(self._cell.get(), Ordering.seq_cst)
+bind Atomic[T].load = fn(self) T: unsafe raw.atomic_load(self._cell.get(), Ordering.seq_cst)
 
 // Like [`Atomic.load`], with an explicit ordering.
 //
@@ -41,13 +43,13 @@ bind Atomic[T].load = fn(self) T: unsafe atomic_load(self._cell.get(), Ordering.
 @track_caller
 bind Atomic[T].load_with = fn(self, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_load(self._cell.get(), Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_load(self._cell.get(), Ordering.acquire)
-		when Ordering.seq_cst: unsafe atomic_load(self._cell.get(), Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_load(self._cell.get(), Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_load(self._cell.get(), Ordering.acquire)
+		when Ordering.seq_cst: unsafe raw.atomic_load(self._cell.get(), Ordering.seq_cst)
 		default: panic("Atomic.load_with: can't use `Ordering.$order`")
 
 // Replaces the value.
-bind Atomic[T].store = fn(self, value: T): unsafe atomic_store(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].store = fn(self, value: T): unsafe raw.atomic_store(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.store`], with an explicit ordering.
 //
@@ -56,106 +58,106 @@ bind Atomic[T].store = fn(self, value: T): unsafe atomic_store(self._cell.get(),
 @track_caller
 bind Atomic[T].store_with = fn(self, value: T, order: Ordering):
 	match(order):
-		when Ordering.relaxed: unsafe atomic_store(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.release: unsafe atomic_store(self._cell.get(), value, Ordering.release)
-		when Ordering.seq_cst: unsafe atomic_store(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_store(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.release: unsafe raw.atomic_store(self._cell.get(), value, Ordering.release)
+		when Ordering.seq_cst: unsafe raw.atomic_store(self._cell.get(), value, Ordering.seq_cst)
 		default: panic("Atomic.store_with: can't use `Ordering.$order`")
 
 // Replaces the value and returns the old one.
-bind Atomic[T].swap = fn(self, value: T) T: unsafe atomic_swap(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].swap = fn(self, value: T) T: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.swap`], with an explicit ordering.
 bind Atomic[T].swap_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_swap(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_swap(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_swap(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_swap(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_swap(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.seq_cst)
 
 // Adds `value`, wrapping on overflow, and returns the old value. Integers only.
-bind Atomic[T].add = fn(self, value: T) T: unsafe atomic_add(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].add = fn(self, value: T) T: unsafe raw.atomic_add(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.add`], with an explicit ordering.
 bind Atomic[T].add_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_add(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_add(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_add(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_add(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_add(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_add(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_add(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_add(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_add(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_add(self._cell.get(), value, Ordering.seq_cst)
 
 // Subtracts `value`, wrapping on overflow, and returns the old value. Integers only.
-bind Atomic[T].sub = fn(self, value: T) T: unsafe atomic_sub(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].sub = fn(self, value: T) T: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.sub`], with an explicit ordering.
 bind Atomic[T].sub_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_sub(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_sub(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_sub(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_sub(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_sub(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_sub(self._cell.get(), value, Ordering.seq_cst)
 
 // Combines the value with `value` using `&` and returns the old value. Integers and `bool` only.
-bind Atomic[T].bit_and = fn(self, value: T) T: unsafe atomic_and(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].bit_and = fn(self, value: T) T: unsafe raw.atomic_and(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.bit_and`], with an explicit ordering.
 bind Atomic[T].bit_and_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_and(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_and(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_and(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_and(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_and(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_and(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_and(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_and(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_and(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_and(self._cell.get(), value, Ordering.seq_cst)
 
 // Combines the value with `value` using `|` and returns the old value. Integers and `bool` only.
-bind Atomic[T].bit_or = fn(self, value: T) T: unsafe atomic_or(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].bit_or = fn(self, value: T) T: unsafe raw.atomic_or(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.bit_or`], with an explicit ordering.
 bind Atomic[T].bit_or_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_or(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_or(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_or(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_or(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_or(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_or(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_or(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_or(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_or(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_or(self._cell.get(), value, Ordering.seq_cst)
 
 // Combines the value with `value` using `^` and returns the old value. Integers and `bool` only.
-bind Atomic[T].bit_xor = fn(self, value: T) T: unsafe atomic_xor(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].bit_xor = fn(self, value: T) T: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.bit_xor`], with an explicit ordering.
 bind Atomic[T].bit_xor_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_xor(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_xor(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_xor(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_xor(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_xor(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_xor(self._cell.get(), value, Ordering.seq_cst)
 
 // Keeps the smaller of the value and `value`, and returns the old value. Integers only.
-bind Atomic[T].min = fn(self, value: T) T: unsafe atomic_min(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].min = fn(self, value: T) T: unsafe raw.atomic_min(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.min`], with an explicit ordering.
 bind Atomic[T].min_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_min(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_min(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_min(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_min(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_min(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_min(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_min(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_min(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_min(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_min(self._cell.get(), value, Ordering.seq_cst)
 
 // Keeps the larger of the value and `value`, and returns the old value. Integers only.
-bind Atomic[T].max = fn(self, value: T) T: unsafe atomic_max(self._cell.get(), value, Ordering.seq_cst)
+bind Atomic[T].max = fn(self, value: T) T: unsafe raw.atomic_max(self._cell.get(), value, Ordering.seq_cst)
 
 // Like [`Atomic.max`], with an explicit ordering.
 bind Atomic[T].max_with = fn(self, value: T, order: Ordering) T:
 	match(order):
-		when Ordering.relaxed: unsafe atomic_max(self._cell.get(), value, Ordering.relaxed)
-		when Ordering.acquire: unsafe atomic_max(self._cell.get(), value, Ordering.acquire)
-		when Ordering.release: unsafe atomic_max(self._cell.get(), value, Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_max(self._cell.get(), value, Ordering.acq_rel)
-		default: unsafe atomic_max(self._cell.get(), value, Ordering.seq_cst)
+		when Ordering.relaxed: unsafe raw.atomic_max(self._cell.get(), value, Ordering.relaxed)
+		when Ordering.acquire: unsafe raw.atomic_max(self._cell.get(), value, Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_max(self._cell.get(), value, Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_max(self._cell.get(), value, Ordering.acq_rel)
+		default: unsafe raw.atomic_max(self._cell.get(), value, Ordering.seq_cst)
 
 // Replaces the value with `value` if it equals `expected`. It never fails when they are equal.
 //
@@ -166,7 +168,7 @@ bind Atomic[T].max_with = fn(self, value: T, order: Ordering) T:
 // assert(old == 0)
 // ```
 bind Atomic[T].compare_exchange = fn(self, expected: T, value: T) ExchangeResult[T]: {
-	let seen = unsafe atomic_compare_exchange(self._cell.get(), expected, value, Ordering.seq_cst, Ordering.seq_cst)
+	let seen = unsafe raw.atomic_compare_exchange(self._cell.get(), expected, value, Ordering.seq_cst, Ordering.seq_cst)
 	_exchanged(seen, expected)
 }
 
@@ -179,23 +181,23 @@ bind Atomic[T].compare_exchange_with = fn(self, expected: T, value: T, success: 
 	let p = self._cell.get()
 	let seen = match(failure):
 		when Ordering.relaxed: match(success):
-			when Ordering.relaxed: unsafe atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.relaxed)
-			when Ordering.acquire: unsafe atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.relaxed)
-			when Ordering.release: unsafe atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.relaxed)
-			when Ordering.acq_rel: unsafe atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.relaxed)
-			default: unsafe atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.relaxed)
+			when Ordering.relaxed: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.relaxed)
+			when Ordering.acquire: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.relaxed)
+			when Ordering.release: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.relaxed)
+			when Ordering.acq_rel: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.relaxed)
+			default: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.relaxed)
 		when Ordering.acquire: match(success):
-			when Ordering.relaxed: unsafe atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.acquire)
-			when Ordering.acquire: unsafe atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.acquire)
-			when Ordering.release: unsafe atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.acquire)
-			when Ordering.acq_rel: unsafe atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.acquire)
-			default: unsafe atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.acquire)
+			when Ordering.relaxed: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.acquire)
+			when Ordering.acquire: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.acquire)
+			when Ordering.release: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.acquire)
+			when Ordering.acq_rel: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.acquire)
+			default: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.acquire)
 		when Ordering.seq_cst: match(success):
-			when Ordering.relaxed: unsafe atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.seq_cst)
-			when Ordering.acquire: unsafe atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.seq_cst)
-			when Ordering.release: unsafe atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.seq_cst)
-			when Ordering.acq_rel: unsafe atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.seq_cst)
-			default: unsafe atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.seq_cst)
+			when Ordering.relaxed: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.relaxed, Ordering.seq_cst)
+			when Ordering.acquire: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acquire, Ordering.seq_cst)
+			when Ordering.release: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.seq_cst)
+			when Ordering.acq_rel: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.seq_cst)
+			default: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.seq_cst)
 		default: panic("Atomic.compare_exchange_with: failure can't use `Ordering.$failure`")
 	_exchanged(seen, expected)
 }
@@ -210,10 +212,10 @@ bind _exchanged[T] = fn(seen: T, expected: T) ExchangeResult[T]:
 @track_caller
 bind fence = fn(order: Ordering):
 	match(order):
-		when Ordering.acquire: unsafe atomic_fence(Ordering.acquire)
-		when Ordering.release: unsafe atomic_fence(Ordering.release)
-		when Ordering.acq_rel: unsafe atomic_fence(Ordering.acq_rel)
-		when Ordering.seq_cst: unsafe atomic_fence(Ordering.seq_cst)
+		when Ordering.acquire: unsafe raw.atomic_fence(Ordering.acquire)
+		when Ordering.release: unsafe raw.atomic_fence(Ordering.release)
+		when Ordering.acq_rel: unsafe raw.atomic_fence(Ordering.acq_rel)
+		when Ordering.seq_cst: unsafe raw.atomic_fence(Ordering.seq_cst)
 		default: panic("sync.fence can't use `Ordering.$order`")
 
 @test("Atomic integers, bools and pointers")
@@ -235,8 +237,8 @@ bind test_atomic_ops = fn(): {
 	let flag = Atomic[bool].new(false)
 	assert(not flag.bit_or(true) and flag.load())
 
-	let p = Atomic[ptr[u8]].new(unsafe null_ptr[u8]())
-	assert(unsafe is_null(p.load()))
+	let p = Atomic[raw.Ptr[u8]].new(unsafe raw.null[u8]())
+	assert(unsafe p.load().is_null())
 }
 
 @test("Atomic operations with explicit orderings")

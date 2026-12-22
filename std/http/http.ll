@@ -6,6 +6,7 @@
 
 import "std/net"
 import "std/os"
+import "std/raw"
 import "std/time"
 
 // ============================================================================
@@ -1099,7 +1100,7 @@ bind ServeMux.serve_http = fn(self, req: Request, res: &ResponseWriter): {
 // without either runs until the connection closes.
 define _MessageReader struct [
 	fd: int,
-	tls: ptr[u8],
+	tls: raw.Ptr[u8],
 	buf: string,
 	eof: bool,
 	// Whether any bytes have arrived, and whether a read failed other than by timing out.
@@ -1108,9 +1109,9 @@ define _MessageReader struct [
 ]
 
 bind _MessageReader.plain = fn(fd: int) _MessageReader:
-	_MessageReader[fd: fd, tls: unsafe null_ptr[u8](), buf: "", eof: false]
+	_MessageReader[fd: fd, tls: unsafe raw.null[u8](), buf: "", eof: false]
 
-bind _MessageReader.over_tls = fn(session: ptr[u8]) _MessageReader:
+bind _MessageReader.over_tls = fn(session: raw.Ptr[u8]) _MessageReader:
 	_MessageReader[fd: -1, tls: session, buf: "", eof: false]
 
 // Reads more bytes into `buf`, returning how many arrived (`0` at end of stream).
@@ -1118,11 +1119,11 @@ bind _MessageReader.fill = fn(&self, timeout_ms: int) Result[int]: {
 	if(self.eof): func <- !.value(0)
 	let chunk_size = 8192
 	let n = unsafe {
-		let chunk = alloc_raw[u8](chunk_size)
-		let got = if(is_null(self.tls)): net.raw_recv(self.fd, chunk, chunk_size, timeout_ms)
+		let chunk = raw.alloc[u8](chunk_size)
+		let got = if(self.tls.is_null()): net.raw_recv(self.fd, chunk, chunk_size, timeout_ms)
 		else: sys_tls_recv(self.tls, chunk, chunk_size, timeout_ms)
 		if(got > 0): self.buf.push_bytes(chunk, got)
-		free_raw(chunk)
+		raw.free(chunk)
 		got
 	}
 	if(n == -2): func <- !.err(Error.coded("timeout", "timeout waiting for HTTP data"))
@@ -1406,29 +1407,29 @@ bind _read_http_message = fn(fd: int, timeout_ms: int) Result[string]: {
 // _TlsSession wraps an active TLS session and ensures proper cleanup via Drop.
 @unsafe_guarantee(Sendable)
 define _TlsSession struct [
-	_raw: ptr[u8]
+	_raw: raw.Ptr[u8]
 ]
 
 bind _TlsSession.drop = fn(&self):
 	unsafe {
-		if(self._raw != null_ptr[u8]()): {
+		if(self._raw != raw.null[u8]()): {
 			sys_tls_close(self._raw)
-			self._raw = null_ptr[u8]()
+			self._raw = raw.null[u8]()
 		}
 	}
 
 bind _TlsSession.close = fn(&self):
 	unsafe {
-		if(self._raw != null_ptr[u8]()): {
+		if(self._raw != raw.null[u8]()): {
 			sys_tls_close(self._raw)
-			self._raw = null_ptr[u8]()
+			self._raw = raw.null[u8]()
 		}
 	}
 
 bind _TlsSession.send = fn(&self, data: string) Result[int]: {
-	let is_null = unsafe (self._raw == null_ptr[u8]())
-	if(is_null): func <- !.err(Error.new("send on closed TLS session"))
-	let res = unsafe sys_tls_send_all(self._raw, data.c_str(), data.len())
+	let closed = unsafe self._raw.is_null()
+	if(closed): func <- !.err(Error.new("send on closed TLS session"))
+	let res = unsafe sys_tls_send_all(self._raw, raw.c_str(data), data.len())
 	if(res == 0): !.value(data.len()) else: !.err(Error.new("failed to send data over TLS"))
 }
 
@@ -1445,7 +1446,7 @@ define _Conn struct [
 ]
 
 bind _Conn.closed = fn() _Conn:
-	_Conn[origin: "", stream?: none, tls: _TlsSession[_raw: unsafe null_ptr[u8]()]]
+	_Conn[origin: "", stream?: none, tls: _TlsSession[_raw: unsafe raw.null[u8]()]]
 
 // Says goodbye over TLS before the socket closes.
 bind _Conn.drop = fn(&self): self.tls.close()
@@ -1461,13 +1462,13 @@ bind _Conn.usable_for = fn(&self, origin: string) bool: {
 }
 
 bind _Conn.send = fn(&self, data: string) Result[int]: {
-	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- self.tls.send(data)
+	if(unsafe (self.tls._raw != raw.null[u8]())): func <- self.tls.send(data)
 	if(&self.stream? as s): s.send(data)
 	else: !.err(Error.new("send on closed connection"))
 }
 
 bind _Conn.reader = fn(self) _MessageReader: {
-	if(unsafe (self.tls._raw != null_ptr[u8]())): func <- _MessageReader.over_tls(self.tls._raw)
+	if(unsafe (self.tls._raw != raw.null[u8]())): func <- _MessageReader.over_tls(self.tls._raw)
 	if(self.stream? as s): _MessageReader.plain(s.raw_fd())
 	else: _MessageReader.plain(-1)
 }
@@ -1707,7 +1708,7 @@ bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 		when refused(own e): func <- !.unreachable(e.wrap("connection failed"))
 		when timeout(own e): func <- !.timeout(e.wrap("connection failed"))
 		default err(own e): func <- !.err(e.wrap("connection failed"))
-	let raw_sess = unsafe null_ptr[u8]()
+	let raw_sess = unsafe raw.null[u8]()
 	if(is_tls): {
 		let avail = unsafe sys_tls_available()
 		if(avail == 0): func <- !.err(
@@ -1715,9 +1716,9 @@ bind _client_round_trip = fn(client: &Client, req: Request) RequestResult: {
 				"HTTPS requires libssl (OpenSSL 1.1 / 3.0), which could not be loaded dynamically"
 			)
 		)
-		raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), host.c_str())
-		let is_null = unsafe (raw_sess == null_ptr[u8]())
-		if(is_null): func <- !.err(
+		raw_sess = unsafe sys_tls_client_handshake(stream.raw_fd(), raw.c_str(host))
+		let failed = unsafe raw_sess.is_null()
+		if(failed): func <- !.err(
 			Error.new("TLS handshake failed connecting to $host:$port")
 		)
 	}
@@ -1965,14 +1966,14 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 			default err(own e): {
 				if(e.has_code("malformed")): {
 					let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-					let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
+					let _ = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(bad), bad.len(), self.write_timeout_ms)
 				}
 				while <-
 			}
 		let req = Request.parse(raw_req):
 			default err(own e): {
 				let bad = "HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\nConnection: close\r\n\r\n400 Bad Request"
-				let _ = unsafe net.raw_send_all_timeout(conn_fd, bad.c_str(), bad.len(), self.write_timeout_ms)
+				let _ = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(bad), bad.len(), self.write_timeout_ms)
 				while <-
 			}
 		req.remote_addr = remote.copy()
@@ -1985,7 +1986,7 @@ bind Server.serve_conn = fn(&self, conn_fd: int, handler: cl(Request, &ResponseW
 		let close = client_closes or reader.buf.trim().is_empty()
 		if(close): resp.set_header("Connection", "close")
 		let wire = resp.format()
-		let sent = unsafe net.raw_send_all_timeout(conn_fd, wire.c_str(), wire.len(), self.write_timeout_ms)
+		let sent = unsafe net.raw_send_all_timeout(conn_fd, raw.c_str(wire), wire.len(), self.write_timeout_ms)
 		served = true
 		if(close or sent != 0): while <-
 	}
@@ -2529,7 +2530,7 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 	@test_only
 	extern _exit as _http_test_exit: fn(code: i32)
 	@test_only
-	extern waitpid as _http_test_waitpid: fn(pid: i32, status: ptr[i32], options: i32) i32
+	extern waitpid as _http_test_waitpid: fn(pid: i32, status: raw.Ptr[i32], options: i32) i32
 }
 
 // Runs a server in a child process and calls `use` with its port. The server takes one connection
@@ -2555,7 +2556,7 @@ bind _with_keep_alive_server = fn(conns: [int], use: cl(int)):
 		l.close()
 		use(port)
 		let st = i32(0)
-		let _ = unsafe _http_test_waitpid(pid, addr_of(st), i32(0))
+		let _ = unsafe _http_test_waitpid(pid, raw.addr_of(st), i32(0))
 		assert(st == i32(0), "the server saw exactly the connections it expected")
 	}
 

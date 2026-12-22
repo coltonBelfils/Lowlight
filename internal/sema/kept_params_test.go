@@ -62,10 +62,12 @@ func TestKeptParams(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			src := strings.ReplaceAll(`
+import "std/raw"
+
 define N struct [x: int]
 define C struct [c: RawCell[[int]]]
 bind C.new = fn() C: C[c: RawCell[[int]].new([1])]
-bind C.view = fn(pin self) scoped V: unsafe view_from_ptr(self.c.get())
+bind C.view = fn(pin self) scoped V: unsafe raw.view_at(self.c.get())
 define Cell[T] struct [c: RawCell[T]]
 bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: RawCell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }

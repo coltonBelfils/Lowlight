@@ -18,13 +18,14 @@ import (
 func TestUserExternOfHeaderFunctionBuildsStrict(t *testing.T) {
 	t.Parallel()
 	src := `import "std/fs"
+import "std/raw"
 
-extern write: fn(fd: i32, buf: ptr[u8], n: int) int
+extern write: fn(fd: i32, buf: raw.Ptr[u8], n: int) int
 extern getpid: fn() i32
 
 bind main = fn(): {
 	let msg = "via write\n"
-	let n = unsafe write(i32(1), msg.c_str(), msg.len())
+	let n = unsafe write(i32(1), raw.c_str(msg), msg.len())
 	println("wrote $n ${unsafe getpid() > i32(0)} ${fs.exists("/")}")
 }
 `
@@ -34,18 +35,20 @@ bind main = fn(): {
 	}
 }
 
-// `syscall` makes raw system calls, and reports failure as `-errno` (macOS's carry-flag convention
+// `raw.syscall` makes raw system calls, and reports failure as `-errno` (macOS's carry-flag convention
 // is normalized to Linux's). Call numbers are the macOS ones, so this runs only there.
 func TestSyscallBuiltin(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS != "darwin" {
 		t.Skip("uses macOS system call numbers")
 	}
-	src := `bind main = fn(): {
+	src := `import "std/raw"
+
+bind main = fn(): {
 	let msg = "raw write\n"
-	let n = unsafe syscall(4, 1, int(ptr_addr(msg.c_str())), msg.len())
-	let pid = unsafe syscall(20)
-	let bad = unsafe syscall(4, -1, 0, 0)
+	let n = unsafe raw.syscall(4, 1, int(raw.c_str(msg).addr()), msg.len())
+	let pid = unsafe raw.syscall(20)
+	let bad = unsafe raw.syscall(4, -1, 0, 0)
 	println("n=$n pid=${pid > 0} bad=$bad")
 }
 `
@@ -56,41 +59,43 @@ func TestSyscallBuiltin(t *testing.T) {
 }
 
 // `extern fn` values: a Lowlight function C calls back (top-level and inline), a C function
-// pointer from `dlsym` made callable with `fn_from_ptr`, and its address back with `ptr_addr`.
+// pointer from `dlsym` made callable with `raw.fn_at`, and its address back with `raw.fn_addr`.
 func TestExternFnCallbacksAndPointers(t *testing.T) {
 	t.Parallel()
-	rtldDefault := "0"
+	rtldDefault := "u64(0)"
 	if runtime.GOOS == "darwin" {
-		rtldDefault = "-2"
+		rtldDefault = "~u64(1)"
 	}
-	src := `extern qsort: fn(base: ptr[u8], n: int, size: int, cmp: extern fn(ptr[u8], ptr[u8]) i32)
-extern dlsym: fn(handle: ptr[u8], name: ptr[u8]) ptr[u8]
+	src := `import "std/raw"
 
-bind ascending = extern fn(a: ptr[u8], b: ptr[u8]) i32: {
-	let x = unsafe ptr_read(ptr_cast[int](a))
-	let y = unsafe ptr_read(ptr_cast[int](b))
+extern qsort: fn(base: raw.Ptr[u8], n: int, size: int, cmp: extern fn(raw.Ptr[u8], raw.Ptr[u8]) i32)
+extern dlsym: fn(handle: raw.Ptr[u8], name: raw.Ptr[u8]) raw.Ptr[u8]
+
+bind ascending = extern fn(a: raw.Ptr[u8], b: raw.Ptr[u8]) i32: {
+	let x = unsafe a.cast[int]().read()
+	let y = unsafe b.cast[int]().read()
 	i32(x.cmp(y))
 }
 
-bind sorted = fn(data: ptr[int], cmp: extern fn(ptr[u8], ptr[u8]) i32) [int]: {
-	unsafe qsort(ptr_cast[u8](data), 5, 8, cmp)
-	for(i in 0..5) [int]: unsafe ptr_read(ptr_add(data, i))
+bind sorted = fn(data: raw.Ptr[int], cmp: extern fn(raw.Ptr[u8], raw.Ptr[u8]) i32) [int]: {
+	unsafe qsort(data.cast[u8](), 5, 8, cmp)
+	for(i in 0..5) [int]: unsafe data.add(i).read()
 }
 
 bind main = fn(): {
-	let data = unsafe alloc_raw[int](5)
-	for(i, v in [5, 3, 9, 1, 7]): unsafe ptr_write(ptr_add(data, i), v)
+	let data = unsafe raw.alloc[int](5)
+	for(i, v in [5, 3, 9, 1, 7]): unsafe data.add(i).write(v)
 	println(sorted(data, ascending))
-	println(sorted(data, extern fn(a: ptr[u8], b: ptr[u8]) i32: {
-		let x = unsafe ptr_read(ptr_cast[int](a))
-		let y = unsafe ptr_read(ptr_cast[int](b))
+	println(sorted(data, extern fn(a: raw.Ptr[u8], b: raw.Ptr[u8]) i32: {
+		let x = unsafe a.cast[int]().read()
+		let y = unsafe b.cast[int]().read()
 		i32(y.cmp(x))
 	}))
-	unsafe free_raw(data)
-	let sym = unsafe dlsym(ptr_cast[u8](` + rtldDefault + `), "labs".c_str())
-	let c_labs = unsafe fn_from_ptr[extern fn(int) int](sym)
+	unsafe raw.free(data)
+	let sym = unsafe dlsym(raw.from_addr[u8](` + rtldDefault + `), raw.c_str("labs"))
+	let c_labs = unsafe raw.fn_at[extern fn(int) int](sym)
 	println(unsafe c_labs(-42))
-	println(unsafe (ptr_addr(c_labs) == ptr_addr(sym)))
+	println(unsafe (raw.fn_addr(c_labs) == sym.addr()))
 }
 `
 	out := runInlineStrict(t, "extern_fn", src, false)
@@ -100,7 +105,7 @@ bind main = fn(): {
 }
 
 // The rules for `extern fn`: it can't capture, calling a value is unsafe, its signature must have
-// a C representation, it never becomes a closure, and `fn_from_ptr` needs an `extern fn` type.
+// a C representation, it never becomes a closure, and `raw.fn_at` needs an `extern fn` type.
 func TestExternFnDiagnostics(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ name, src, want string }{
@@ -108,7 +113,7 @@ func TestExternFnDiagnostics(t *testing.T) {
 		{"unsafe_call", "bind twice = extern fn(x: int) int: x * 2\nbind main = fn(): {\n\tlet f = twice\n\tprintln(f(3))\n}\n", "calling an `extern fn` value requires `unsafe`"},
 		{"c_type", "bind f = extern fn(s: string) int: s.len()\nbind main = fn(): {}\n", "an `extern fn` can't take string"},
 		{"to_closure", "bind twice = extern fn(x: int) int: x * 2\nbind main = fn(): {\n\tlet c = cl(twice)\n}\n", "an `extern fn` can't become a closure"},
-		{"from_ptr_type", "bind main = fn(): {\n\tlet f = unsafe fn_from_ptr[fn(int) int](null_ptr[u8]())\n}\n", "needs an `extern fn(...)` type"},
+		{"from_ptr_type", "import \"std/raw\"\n\nbind main = fn(): {\n\tlet f = unsafe raw.fn_at[fn(int) int](raw.null[u8]())\n}\n", "needs an `extern fn(...)` type"},
 	}
 	for _, tc := range cases {
 		_, _, err := driver.Check(driver.Options{
@@ -133,7 +138,7 @@ func TestExternFnDiagnostics(t *testing.T) {
 
 // `lowlight fmt` keeps `extern fn` types and literals.
 func TestExternFnFormats(t *testing.T) {
-	src := "extern qsort: fn(base: ptr[u8], n: int, size: int, cmp: extern fn(ptr[u8], ptr[u8]) i32)\n\nbind cmp = extern fn(a: ptr[u8], b: ptr[u8]) i32: i32(0)\n"
+	src := "extern qsort: fn(base: raw.Ptr[u8], n: int, size: int, cmp: extern fn(raw.Ptr[u8], raw.Ptr[u8]) i32)\n\nbind cmp = extern fn(a: raw.Ptr[u8], b: raw.Ptr[u8]) i32: i32(0)\n"
 	out, err := format.Format("x.ll", src, format.Options{})
 	if err != nil || out != src {
 		t.Fatalf("format changed extern fn:\n%s\nerr: %v", out, err)
@@ -145,24 +150,26 @@ func TestExternFnFormats(t *testing.T) {
 // C frames. A panic in a direct call of the same function still fails only its own test.
 func TestPanicInsideCCallbackStopsTestRun(t *testing.T) {
 	t.Parallel()
-	src := `extern qsort: fn(base: ptr[u8], n: int, size: int, cmp: extern fn(ptr[u8], ptr[u8]) i32)
+	src := `import "std/raw"
 
-bind exploding = extern fn(a: ptr[u8], b: ptr[u8]) i32: {
+extern qsort: fn(base: raw.Ptr[u8], n: int, size: int, cmp: extern fn(raw.Ptr[u8], raw.Ptr[u8]) i32)
+
+bind exploding = extern fn(a: raw.Ptr[u8], b: raw.Ptr[u8]) i32: {
 	panic("boom inside qsort")
 }
 
 @test("a panic in a direct call fails just this test")
 bind test_a_direct = fn(): {
 	let x = 1
-	let p = unsafe ptr_cast[u8](addr_of(x))
+	let p = unsafe raw.addr_of(x).cast[u8]()
 	let _ = exploding(p, p)
 }
 
 @test("a panic inside a C callback stops the run")
 bind test_b_callback = fn(): {
-	let data = unsafe alloc_raw[int](2)
-	unsafe qsort(ptr_cast[u8](data), 2, 8, exploding)
-	unsafe free_raw(data)
+	let data = unsafe raw.alloc[int](2)
+	unsafe qsort(data.cast[u8](), 2, 8, exploding)
+	unsafe raw.free(data)
 }
 `
 	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
@@ -180,7 +187,7 @@ bind test_b_callback = fn(): {
 		for _, want := range []string{
 			"--- FAIL: a panic in a direct call fails just this test",
 			"=== RUN   a panic inside a C callback stops the run",
-			"lowlight panic at cb_test.ll:4:2: boom inside qsort",
+			"lowlight panic at cb_test.ll:6:2: boom inside qsort",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("[%s] output is missing %q:\n%s", backend, want, out)

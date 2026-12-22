@@ -126,14 +126,16 @@ func TestTLSServerCtxChain(t *testing.T) {
 	certPath, keyPath, clientCfg := writeTestServerChain(t)
 
 	src := fmt.Sprintf(`
+import "std/raw"
+
 bind main = fn(): {
 	let avail = unsafe sys_tls_available()
 	assert(avail == 1, "libssl should be available on test host")
-	let ctx = unsafe sys_tls_server_ctx_new(%q.c_str(), %q.c_str())
-	let ctx_null = unsafe is_null(ctx)
+	let ctx = unsafe sys_tls_server_ctx_new(raw.c_str(%q), raw.c_str(%q))
+	let ctx_null = unsafe ctx.is_null()
 	assert(ctx_null == false, "server ctx should load the chain and key")
 	let sess = unsafe sys_tls_server_handshake(ctx, 3)
-	let sess_null = unsafe is_null(sess)
+	let sess_null = unsafe sess.is_null()
 	assert(sess_null == false, "server handshake should succeed")
 	unsafe sys_tls_close(sess)
 	unsafe sys_tls_server_ctx_free(ctx)
@@ -201,34 +203,36 @@ func TestTLSRecvTimeoutAndEOF(t *testing.T) {
 	certPath, keyPath, clientCfg := writeTestServerChain(t)
 
 	src := fmt.Sprintf(`
+import "std/raw"
+
 bind main = fn(): {
-	let ctx = unsafe sys_tls_server_ctx_new(%q.c_str(), %q.c_str())
-	let ctx_null = unsafe is_null(ctx)
+	let ctx = unsafe sys_tls_server_ctx_new(raw.c_str(%q), raw.c_str(%q))
+	let ctx_null = unsafe ctx.is_null()
 	assert(ctx_null == false, "server ctx")
 	let sess = unsafe sys_tls_server_handshake(ctx, 3)
-	let sess_null = unsafe is_null(sess)
+	let sess_null = unsafe sess.is_null()
 	assert(sess_null == false, "handshake")
 	let r1 = unsafe {
-		let buf = alloc_raw[u8](64)
+		let buf = raw.alloc[u8](64)
 		let n = sys_tls_recv(sess, buf, 64, 200)
-		free_raw(buf)
+		raw.free(buf)
 		n
 	}
 	println("idle=$r1")
 	let r2 = unsafe {
-		let buf = alloc_raw[u8](64)
+		let buf = raw.alloc[u8](64)
 		let n = sys_tls_recv(sess, buf, 64, 10000)
-		free_raw(buf)
+		raw.free(buf)
 		n
 	}
 	println("data=$r2")
 	let reply = "pong"
-	let s = unsafe sys_tls_send_all(sess, reply.c_str(), reply.len())
+	let s = unsafe sys_tls_send_all(sess, raw.c_str(reply), reply.len())
 	println("send=$s")
 	let r3 = unsafe {
-		let buf = alloc_raw[u8](64)
+		let buf = raw.alloc[u8](64)
 		let n = sys_tls_recv(sess, buf, 64, 10000)
-		free_raw(buf)
+		raw.free(buf)
 		n
 	}
 	println("eof=$r3")

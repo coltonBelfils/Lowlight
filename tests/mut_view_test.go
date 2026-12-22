@@ -90,16 +90,16 @@ empty`))
 func TestMutViewThreads(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "mut_view_threads", syncExterns+`
-bind work = extern fn(arg: ptr[u8]): {
-	let v = unsafe ptr_cast[MutView[int]](arg)
+bind work = extern fn(arg: raw.Ptr[u8]): {
+	let v = unsafe arg.cast[MutView[int]]()
 	for(i in 0..1000): unsafe { for(&x in *v): x += i }
 }
 bind main = fn(): {
 	let xs = List[int].filled(64, 1)
 	{
 		let l, r = unpack xs.split_at_mut(32)
-		let t = unsafe thread_start(work, ptr_cast[u8](addr_of(l)), null_ptr[u8]())
-		work(unsafe ptr_cast[u8](addr_of(r)))
+		let t = unsafe thread_start(work, raw.addr_of(l).cast[u8](), raw.null[u8]())
+		work(unsafe raw.addr_of(r).cast[u8]())
 		unsafe thread_join(t)
 	}
 	let sum = 0

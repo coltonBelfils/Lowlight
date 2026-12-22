@@ -377,7 +377,7 @@ func (fc *funcChecker) resolveLock(le *ast.LockExpr, t types.Type) (elem types.T
 	switch {
 	case exclusive == nil && shared == nil || isIfc && !fc.a.isLockInterface(ifc):
 		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot lock a value of type %s: it does not implement `Lockable[T]`", t),
-			"a lock type has `acquire: fn(self) ptr[T]` and `release: fn(self)` methods and is marked `@unsafe_guarantee(Lockable)`")
+			"a lock type has `acquire: fn(self) raw.Ptr[T]` and `release: fn(self)` methods and is marked `@unsafe_guarantee(Lockable)`")
 	case !isIfc && !claimsLockable(t):
 		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot lock a value of type %s: the type does not promise that its methods lock", t),
 			"if they do, add `@unsafe_guarantee(Lockable)` to the type")

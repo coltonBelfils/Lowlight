@@ -15,41 +15,43 @@ import (
 
 // syncExterns declares the thread runtime the way std does.
 const syncExterns = `
-extern ll_rt_thread_start as thread_start: fn(entry: extern fn(ptr[u8]), arg: ptr[u8], name: ptr[u8]) ptr[u8]
-extern ll_rt_thread_join as thread_join: fn(t: ptr[u8])
-extern ll_rt_thread_detach as thread_detach: fn(t: ptr[u8])
+import "std/raw"
+
+extern ll_rt_thread_start as thread_start: fn(entry: extern fn(raw.Ptr[u8]), arg: raw.Ptr[u8], name: raw.Ptr[u8]) raw.Ptr[u8]
+extern ll_rt_thread_join as thread_join: fn(t: raw.Ptr[u8])
+extern ll_rt_thread_detach as thread_detach: fn(t: raw.Ptr[u8])
 extern ll_rt_thread_yield as thread_yield: fn()
 extern ll_rt_thread_id as thread_id: fn() int
-extern ll_rt_mutex_new as mutex_new: fn() ptr[u8]
-extern ll_rt_mutex_free as mutex_free: fn(m: ptr[u8])
-extern ll_rt_mutex_lock as mutex_lock: fn(m: ptr[u8])
-extern ll_rt_mutex_try_lock as mutex_try_lock: fn(m: ptr[u8]) i32
-extern ll_rt_mutex_unlock as mutex_unlock: fn(m: ptr[u8])
-extern ll_rt_rwlock_new as rwlock_new: fn() ptr[u8]
-extern ll_rt_rwlock_free as rwlock_free: fn(l: ptr[u8])
-extern ll_rt_rwlock_read as rwlock_read: fn(l: ptr[u8])
-extern ll_rt_rwlock_try_read as rwlock_try_read: fn(l: ptr[u8]) i32
-extern ll_rt_rwlock_read_unlock as rwlock_read_unlock: fn(l: ptr[u8])
-extern ll_rt_rwlock_write as rwlock_write: fn(l: ptr[u8])
-extern ll_rt_rwlock_try_write as rwlock_try_write: fn(l: ptr[u8]) i32
-extern ll_rt_rwlock_write_unlock as rwlock_write_unlock: fn(l: ptr[u8])
-extern ll_rt_cond_new as cond_new: fn() ptr[u8]
-extern ll_rt_cond_free as cond_free: fn(c: ptr[u8])
-extern ll_rt_cond_wait as cond_wait: fn(c: ptr[u8], m: ptr[u8])
-extern ll_rt_cond_wait_timeout as cond_wait_timeout: fn(c: ptr[u8], m: ptr[u8], nanos: int) i32
-extern ll_rt_cond_notify_one as cond_notify_one: fn(c: ptr[u8])
-extern ll_rt_cond_notify_all as cond_notify_all: fn(c: ptr[u8])
+extern ll_rt_mutex_new as mutex_new: fn() raw.Ptr[u8]
+extern ll_rt_mutex_free as mutex_free: fn(m: raw.Ptr[u8])
+extern ll_rt_mutex_lock as mutex_lock: fn(m: raw.Ptr[u8])
+extern ll_rt_mutex_try_lock as mutex_try_lock: fn(m: raw.Ptr[u8]) i32
+extern ll_rt_mutex_unlock as mutex_unlock: fn(m: raw.Ptr[u8])
+extern ll_rt_rwlock_new as rwlock_new: fn() raw.Ptr[u8]
+extern ll_rt_rwlock_free as rwlock_free: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_read as rwlock_read: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_try_read as rwlock_try_read: fn(l: raw.Ptr[u8]) i32
+extern ll_rt_rwlock_read_unlock as rwlock_read_unlock: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_write as rwlock_write: fn(l: raw.Ptr[u8])
+extern ll_rt_rwlock_try_write as rwlock_try_write: fn(l: raw.Ptr[u8]) i32
+extern ll_rt_rwlock_write_unlock as rwlock_write_unlock: fn(l: raw.Ptr[u8])
+extern ll_rt_cond_new as cond_new: fn() raw.Ptr[u8]
+extern ll_rt_cond_free as cond_free: fn(c: raw.Ptr[u8])
+extern ll_rt_cond_wait as cond_wait: fn(c: raw.Ptr[u8], m: raw.Ptr[u8])
+extern ll_rt_cond_wait_timeout as cond_wait_timeout: fn(c: raw.Ptr[u8], m: raw.Ptr[u8], nanos: int) i32
+extern ll_rt_cond_notify_one as cond_notify_one: fn(c: raw.Ptr[u8])
+extern ll_rt_cond_notify_all as cond_notify_all: fn(c: raw.Ptr[u8])
 `
 
 // syncProgram uses every primitive. Plain fields are protected only by the locks, so a lock that
 // does not exclude loses updates or, under ThreadSanitizer, reports a race.
 const syncProgram = syncExterns + `
 define Shared struct [
-	m: ptr[u8], rw: ptr[u8], c: ptr[u8], total: int, pair_a: int, pair_b: int, torn: int, turn: int, done: int, id: int,
+	m: raw.Ptr[u8], rw: raw.Ptr[u8], c: raw.Ptr[u8], total: int, pair_a: int, pair_b: int, torn: int, turn: int, done: int, id: int,
 ]
 
-bind adder = extern fn(arg: ptr[u8]): unsafe {
-	let s = ptr_cast[Shared](arg)
+bind adder = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let s = arg.cast[Shared]()
 	for(i in 0..2000): {
 		// Allocating on every thread checks the leak counter too.
 		let text = "n${i}"
@@ -65,15 +67,15 @@ bind adder = extern fn(arg: ptr[u8]): unsafe {
 			rwlock_read((*s).rw)
 			let same = (*s).pair_a == (*s).pair_b
 			rwlock_read_unlock((*s).rw)
-			if(not same): { let _ = atomic_add(addr_of((*s).torn), 1, Ordering.relaxed) }
+			if(not same): { let _ = raw.atomic_add(raw.addr_of((*s).torn), 1, Ordering.relaxed) }
 		}
 	}
 	let _ = sys_tls_available()
 }
 
 // Takes the odd turns; main takes the even ones.
-bind ponger = extern fn(arg: ptr[u8]): unsafe {
-	let s = ptr_cast[Shared](arg)
+bind ponger = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let s = arg.cast[Shared]()
 	(*s).id = thread_id()
 	mutex_lock((*s).m)
 	while((*s).turn < 200): {
@@ -85,26 +87,26 @@ bind ponger = extern fn(arg: ptr[u8]): unsafe {
 	mutex_unlock((*s).m)
 }
 
-bind holder_probe = extern fn(arg: ptr[u8]): unsafe {
-	let s = ptr_cast[Shared](arg)
+bind holder_probe = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let s = arg.cast[Shared]()
 	(*s).total = int(mutex_try_lock((*s).m)) * 100 + int(rwlock_try_read((*s).rw)) * 10 + int(rwlock_try_write((*s).rw))
 	if((*s).total % 100 >= 10): rwlock_read_unlock((*s).rw)
 }
 
-bind quick = extern fn(arg: ptr[u8]): unsafe {
-	let _ = atomic_add(addr_of((*ptr_cast[Shared](arg)).done), 1, Ordering.release)
+bind quick = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let _ = raw.atomic_add(raw.addr_of((*arg.cast[Shared]()).done), 1, Ordering.release)
 }
 
 bind main = fn(): unsafe {
-	let s = alloc_raw[Shared](1)
-	ptr_write(s, Shared[m: mutex_new(), rw: rwlock_new(), c: cond_new(), total: 0, pair_a: 0, pair_b: 0, torn: 0, turn: 0, done: 0, id: 0])
-	let arg = ptr_cast[u8](s)
-	let threads = alloc_raw[ptr[u8]](4)
-	for(i in 0..4): ptr_write(ptr_add(threads, i), thread_start(adder, arg, null_ptr[u8]()))
-	for(i in 0..4): thread_join(*ptr_add(threads, i))
+	let s = raw.alloc[Shared](1)
+	s.write(Shared[m: mutex_new(), rw: rwlock_new(), c: cond_new(), total: 0, pair_a: 0, pair_b: 0, torn: 0, turn: 0, done: 0, id: 0])
+	let arg = s.cast[u8]()
+	let threads = raw.alloc[raw.Ptr[u8]](4)
+	for(i in 0..4): threads.add(i).write(thread_start(adder, arg, raw.null[u8]()))
+	for(i in 0..4): thread_join(*threads.add(i))
 	println("${(*s).total} ${(*s).pair_a} ${(*s).pair_b} ${(*s).torn}")
 
-	let t = thread_start(ponger, arg, "ponger".c_str())
+	let t = thread_start(ponger, arg, raw.c_str("ponger"))
 	mutex_lock((*s).m)
 	while((*s).turn < 200): {
 		if((*s).turn % 2 == 0): {
@@ -119,11 +121,11 @@ bind main = fn(): unsafe {
 	// Held by main: the other thread gets neither the mutex nor the write lock, but can read.
 	mutex_lock((*s).m)
 	rwlock_read((*s).rw)
-	thread_join(thread_start(holder_probe, arg, null_ptr[u8]()))
+	thread_join(thread_start(holder_probe, arg, raw.null[u8]()))
 	rwlock_read_unlock((*s).rw)
 	print("${(*s).total} ")
 	rwlock_write((*s).rw)
-	thread_join(thread_start(holder_probe, arg, null_ptr[u8]()))
+	thread_join(thread_start(holder_probe, arg, raw.null[u8]()))
 	rwlock_write_unlock((*s).rw)
 	println("${(*s).total}")
 
@@ -134,15 +136,15 @@ bind main = fn(): unsafe {
 	mutex_unlock((*s).m)
 	rwlock_write_unlock((*s).rw)
 
-	for(i in 0..50): thread_detach(thread_start(quick, arg, null_ptr[u8]()))
-	while(atomic_load(addr_of((*s).done), Ordering.acquire) < 50): thread_yield()
+	for(i in 0..50): thread_detach(thread_start(quick, arg, raw.null[u8]()))
+	while(raw.atomic_load(raw.addr_of((*s).done), Ordering.acquire) < 50): thread_yield()
 	println("${(*s).done}")
 
-	free_raw(threads)
+	raw.free(threads)
 	mutex_free((*s).m)
 	rwlock_free((*s).rw)
 	cond_free((*s).c)
-	free_raw(s)
+	raw.free(s)
 }
 `
 
@@ -264,18 +266,18 @@ func runSync(t *testing.T, src string, wantCode int, check func(t *testing.T, st
 func TestRuntimeSyncOnePanicMessage(t *testing.T) {
 	t.Parallel()
 	runSync(t, `
-bind boom = extern fn(arg: ptr[u8]): unsafe {
-	let go = ptr_cast[int](arg)
-	let _ = atomic_add(go, 1, Ordering.seq_cst)
-	while(atomic_load(go, Ordering.seq_cst) < 8): thread_yield()
+bind boom = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let go = arg.cast[int]()
+	let _ = raw.atomic_add(go, 1, Ordering.seq_cst)
+	while(raw.atomic_load(go, Ordering.seq_cst) < 8): thread_yield()
 	panic("boom")
 }
 
 bind main = fn(): unsafe {
 	print("before")
-	let go = alloc_raw[int](1)
-	let last = null_ptr[u8]()
-	for(_ in 0..8): last = thread_start(boom, ptr_cast[u8](go), "worker".c_str())
+	let go = raw.alloc[int](1)
+	let last = raw.null[u8]()
+	for(_ in 0..8): last = thread_start(boom, go.cast[u8](), raw.c_str("worker"))
 	thread_join(last)
 	while(true): thread_yield()
 }
@@ -290,14 +292,14 @@ bind main = fn(): unsafe {
 func TestRuntimeSyncPanicThreadNames(t *testing.T) {
 	t.Parallel()
 	runSync(t, `
-bind trap = extern fn(arg: ptr[u8]): {
+bind trap = extern fn(arg: raw.Ptr[u8]): {
 	let xs = [1, 2]
-	println("${xs[unsafe *ptr_cast[int](arg)]}")
+	println("${xs[unsafe *arg.cast[int]()]}")
 }
 
 bind main = fn(): unsafe {
 	let i = 5
-	thread_join(thread_start(trap, ptr_cast[u8](addr_of(i)), null_ptr[u8]()))
+	thread_join(thread_start(trap, raw.addr_of(i).cast[u8](), raw.null[u8]()))
 }
 `, 1, func(t *testing.T, _, stderr string) {
 		if !strings.HasPrefix(stderr, "lowlight panic in thread 'thread-1' at ") || !strings.Contains(stderr, "index 5 out of bounds for length 2") {
@@ -305,10 +307,10 @@ bind main = fn(): unsafe {
 		}
 	})
 	runSync(t, `
-bind idle = extern fn(arg: ptr[u8]): {}
+bind idle = extern fn(arg: raw.Ptr[u8]): {}
 
 bind main = fn(): unsafe {
-	thread_join(thread_start(idle, null_ptr[u8](), null_ptr[u8]()))
+	thread_join(thread_start(idle, raw.null[u8](), raw.null[u8]()))
 	panic("late")
 }
 `, 1, func(t *testing.T, _, stderr string) {
@@ -328,12 +330,12 @@ bind Noisy.drop = fn(&self): println("dropped ${self.tag}")
 bind make_noisy = fn() Noisy: Noisy[tag: "top".copy()]
 bind top = make_noisy()
 
-bind forever = extern fn(arg: ptr[u8]): while(true): unsafe thread_yield()
-bind brief = extern fn(arg: ptr[u8]): {}
+bind forever = extern fn(arg: raw.Ptr[u8]): while(true): unsafe thread_yield()
+bind brief = extern fn(arg: raw.Ptr[u8]): {}
 
 bind main = fn() int: unsafe {
 	println("end ${top.tag}")
-	let t = thread_start(WHICH, null_ptr[u8](), null_ptr[u8]())
+	let t = thread_start(WHICH, raw.null[u8](), raw.null[u8]())
 	FINISH(t)
 	RC
 }
@@ -358,11 +360,11 @@ func TestRuntimeSyncThreadStack(t *testing.T) {
 	t.Parallel()
 	const src = `
 bind deep = fn(n: int) int: if(n == 0): 0 else: deep(n - 1) + n % 3
-bind recurse = extern fn(arg: ptr[u8]): println("${deep(unsafe *ptr_cast[int](arg)) > 0}")
+bind recurse = extern fn(arg: raw.Ptr[u8]): println("${deep(unsafe *arg.cast[int]()) > 0}")
 
 bind main = fn(): unsafe {
 	let n = DEPTH
-	thread_join(thread_start(recurse, ptr_cast[u8](addr_of(n)), null_ptr[u8]()))
+	thread_join(thread_start(recurse, raw.addr_of(n).cast[u8](), raw.null[u8]()))
 }
 `
 	runSync(t, strings.Replace(src, "DEPTH", "20000", 1), 0, func(t *testing.T, stdout, _ string) {
@@ -381,13 +383,13 @@ bind main = fn(): unsafe {
 func TestRuntimeSyncWholeLines(t *testing.T) {
 	t.Parallel()
 	runSync(t, `
-bind talk = extern fn(arg: ptr[u8]): for(_ in 0..2000): println("abcdefgh")
+bind talk = extern fn(arg: raw.Ptr[u8]): for(_ in 0..2000): println("abcdefgh")
 
 bind main = fn(): unsafe {
-	let threads = alloc_raw[ptr[u8]](4)
-	for(i in 0..4): ptr_write(ptr_add(threads, i), thread_start(talk, null_ptr[u8](), null_ptr[u8]()))
-	for(i in 0..4): thread_join(*ptr_add(threads, i))
-	free_raw(threads)
+	let threads = raw.alloc[raw.Ptr[u8]](4)
+	for(i in 0..4): threads.add(i).write(thread_start(talk, raw.null[u8](), raw.null[u8]()))
+	for(i in 0..4): thread_join(*threads.add(i))
+	raw.free(threads)
 }
 `, 0, func(t *testing.T, stdout, _ string) {
 		if stdout != strings.Repeat("abcdefgh\n", 8000) {
@@ -400,13 +402,13 @@ bind main = fn(): unsafe {
 func TestRuntimeSyncWorkerPanicEndsTestRun(t *testing.T) {
 	t.Parallel()
 	src := syncExterns + `
-bind boom = extern fn(arg: ptr[u8]): panic("boom")
+bind boom = extern fn(arg: raw.Ptr[u8]): panic("boom")
 
 @test("own panic")
 bind test_a = fn(): panic("mine")
 
 @test("worker panic")
-bind test_b = fn(): unsafe thread_join(thread_start(boom, null_ptr[u8](), "worker".c_str()))
+bind test_b = fn(): unsafe thread_join(thread_start(boom, raw.null[u8](), raw.c_str("worker")))
 
 @test("never reached")
 bind test_c = fn(): {}

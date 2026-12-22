@@ -59,7 +59,9 @@ bind main = fn(): {
 	println(v)
 }
 `,
-	"shapes.ll": `define Rect struct [
+	"shapes.ll": `import "std/raw"
+
+define Rect struct [
 	w: float,
 	h: float,
 ]
@@ -96,7 +98,7 @@ bind find = fn(k: string) Lookup:
 
 bind use_all = fn(flag: bool, items: [int]) int: {
 	let r = Rect[]
-	let p = null_ptr[u8]()
+	let p = raw.null[u8]()
 	make_code()
 	let sum = 1 + 2 * 3
 	let total = items.len() + sum

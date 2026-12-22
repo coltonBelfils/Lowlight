@@ -24,7 +24,7 @@
 @lang("mut_view")
 @unsafe_guarantee(Sendable, Shareable)
 define MutView[T] scoped struct [
-	_data: ptr[T],
+	_data: Ptr[T],
 	_len: int,
 ]
 
@@ -35,7 +35,7 @@ bind MutView[T].len = fn(self) int: self._len
 bind MutView[T].is_empty = fn(self) bool: self._len == 0
 
 // Returns a pointer to the first element, for `unsafe` code.
-bind MutView[T].as_ptr = fn(self) ptr[T]: self._data
+bind MutView[T].as_ptr = fn(self) Ptr[T]: self._data
 
 // Returns a copy of the element at `idx`, or `none` if out of bounds.
 bind MutView[T].get = fn(self, idx: int) ?T: {
@@ -64,10 +64,10 @@ bind MutView[T].swap = fn(&self, i: int, j: int): {
 	if(j < 0 or j >= self._len): panic("MutView.swap: index $j out of bounds for length ${self._len}")
 	if(i == j): func <-
 	unsafe {
-		let a = ptr_read(ptr_add(self._data, i))
-		let b = ptr_read(ptr_add(self._data, j))
-		ptr_write(ptr_add(self._data, i), own b)
-		ptr_write(ptr_add(self._data, j), own a)
+		let a = self._data.add(i).read()
+		let b = self._data.add(j).read()
+		self._data.add(i).write(own b)
+		self._data.add(j).write(own a)
 	}
 }
 
@@ -141,13 +141,13 @@ bind Array[T].chunks_mut = fn(&self, size: int) scoped MutChunks[T]: {
 	MutChunks[T][_data: self.data, _len: self.len, _size: size]
 }
 
-bind _split_views[T] = fn(data: ptr[T], len: int, mid: int) +[MutView[T], MutView[T]]:
-	+[MutView[T][_data: data, _len: mid], MutView[T][_data: unsafe ptr_add(data, mid), _len: len - mid]]
+bind _split_views[T] = fn(data: Ptr[T], len: int, mid: int) +[MutView[T], MutView[T]]:
+	+[MutView[T][_data: data, _len: mid], MutView[T][_data: unsafe data.add(mid), _len: len - mid]]
 
 // The [`Iterator`] of views returned by `chunks_mut`.
 @unsafe_guarantee(Sendable, Shareable)
 define MutChunks[T] scoped struct [
-	_data: ptr[T],
+	_data: Ptr[T],
 	_len: int,
 	_size: int,
 ]
@@ -157,7 +157,7 @@ bind MutChunks[T].next = fn(&self) ?MutView[T]: {
 	if(self._len == 0): func <- none
 	let n = if(self._size < self._len): self._size else: self._len
 	let view = MutView[T][_data: self._data, _len: n]
-	self._data = unsafe ptr_add(self._data, n)
+	self._data = unsafe self._data.add(n)
 	self._len -= n
 	view
 }

@@ -8,9 +8,9 @@ import (
 // A mutex with a condition variable, built the way std will build it.
 const whenMutex = syncExterns + `
 @unsafe_guarantee(Lockable, Sendable when T: Sendable, Shareable when T: Sendable)
-define Mutex[T] struct [m: ptr[u8], c: ptr[u8], cell: RawCell[T]]
+define Mutex[T] struct [m: raw.Ptr[u8], c: raw.Ptr[u8], cell: RawCell[T]]
 bind Mutex[T].new = fn(v: own T) Mutex[T]: unsafe { Mutex[T][m: mutex_new(), c: cond_new(), cell: RawCell[T].new(own v)] }
-bind Mutex[T].acquire = fn(self) ptr[T]: { unsafe { mutex_lock(self.m) }; self.cell.get() }
+bind Mutex[T].acquire = fn(self) raw.Ptr[T]: { unsafe { mutex_lock(self.m) }; self.cell.get() }
 bind Mutex[T].release = fn(self): unsafe { cond_notify_all(self.c); mutex_unlock(self.m) }
 bind Mutex[T].wait = fn(self, timeout_ns: int) bool: unsafe {
 	if(timeout_ns < 0): { cond_wait(self.c, self.m); func <- true }
@@ -24,14 +24,14 @@ func TestConcurrencyLockWhenThreads(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "lock_when_threads", `import "std/time"
 `+whenMutex+`
-bind produce = extern fn(arg: ptr[u8]): {
-	let q = unsafe ptr_cast[Mutex[[string]]](arg)
+bind produce = extern fn(arg: raw.Ptr[u8]): {
+	let q = unsafe arg.cast[Mutex[[string]]]()
 	for(i in 0..500): unsafe { lock(&v in *q) when(v.len() == 0): v.push("n${i}") }
 }
 
 bind main = fn(): {
 	let q = Mutex[[string]].new([])
-	let t = unsafe thread_start(produce, ptr_cast[u8](addr_of(q)), null_ptr[u8]())
+	let t = unsafe thread_start(produce, raw.addr_of(q).cast[u8](), raw.null[u8]())
 	let total = 0
 	let last = ""
 	for(i in 0..500): {
@@ -55,9 +55,9 @@ func TestConcurrencyLockWhenTimeout(t *testing.T) {
 	runAtomicProgram(t, "lock_when_timeout", `import "std/time"
 `+whenMutex+`
 define Noisy struct [n: Mutex[int], stop: int]
-bind churn = extern fn(arg: ptr[u8]): unsafe {
-	let s = ptr_cast[Noisy](arg)
-	while(atomic_load(addr_of((*s).stop), Ordering.acquire) == 0): {
+bind churn = extern fn(arg: raw.Ptr[u8]): unsafe {
+	let s = arg.cast[Noisy]()
+	while(raw.atomic_load(raw.addr_of((*s).stop), Ordering.acquire) == 0): {
 		lock(&v in (*s).n): v += 2
 		thread_yield()
 	}
@@ -65,8 +65,8 @@ bind churn = extern fn(arg: ptr[u8]): unsafe {
 
 // Logs each call; waiting takes no time and succeeds for "wakes" calls.
 @unsafe_guarantee(Lockable)
-define Fake struct [p: ptr[int], wakes: ptr[int]]
-bind Fake.acquire = fn(self) ptr[int]: { println("+"); self.p }
+define Fake struct [p: raw.Ptr[int], wakes: raw.Ptr[int]]
+bind Fake.acquire = fn(self) raw.Ptr[int]: { println("+"); self.p }
 bind Fake.release = fn(self): println("-")
 bind Fake.wait = fn(self, timeout_ns: int) bool: unsafe {
 	*self.p += 1
@@ -94,15 +94,15 @@ bind main = fn(): {
 	println((lock(&v in m) when(any_of(v, cl(s: string): s.len() < v.len())) timeout(zero): v.len()) ?? 0)
 
 	let s = Noisy[n: Mutex[int].new(0), stop: 0]
-	let t = unsafe thread_start(churn, ptr_cast[u8](addr_of(s)), null_ptr[u8]())
+	let t = unsafe thread_start(churn, raw.addr_of(s).cast[u8](), raw.null[u8]())
 	bind start = time.Instant.now()
 	println((lock(v in s.n) when(v % 2 == 1) timeout(time.Duration.from_millis(30.0)): "odd") ?? "gave up")
 	println(start.elapsed_millis() >= 29.0)
-	unsafe { atomic_store(addr_of(s.stop), 1, Ordering.release); thread_join(t) }
+	unsafe { raw.atomic_store(raw.addr_of(s.stop), 1, Ordering.release); thread_join(t) }
 
 	let n = 0
 	let wakes = 2
-	let f = unsafe Fake[p: addr_of(n), wakes: addr_of(wakes)]
+	let f = unsafe Fake[p: raw.addr_of(n), wakes: raw.addr_of(wakes)]
 	println((lock(v in f) when(v == 3) timeout(long()): "last check ${v}") ?? "none")
 	wakes = 1
 	println((lock(v in f) when(v == 9) timeout(long()): "got") ?? "none")

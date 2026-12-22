@@ -6,6 +6,8 @@ import "testing"
 func TestViewType(t *testing.T) {
 	t.Parallel()
 	runAtomicProgram(t, "view_type", `
+import "std/raw"
+
 define R struct [n: int]
 bind R.drop = fn(&self): print("-${self.n} ")
 @derive(Copyable)
@@ -17,7 +19,7 @@ bind Sq.area = fn(self) int: self.s * self.s
 define E enum [a, b: string]
 define H[T] struct [v: RawCell[T]]
 bind H[T].new = fn(v: own T) H[T]: H[T][v: RawCell[T].new(own v)]
-bind H[T].get = fn(pin self) scoped view[T]: unsafe view_from_ptr(self.v.get())
+bind H[T].get = fn(pin self) scoped view[T]: unsafe raw.view_at(self.v.get())
 bind first = fn(v: view[[string]]) int: v[0].len()
 define W struct [v: view[P], n: int]
 define D (view[P])

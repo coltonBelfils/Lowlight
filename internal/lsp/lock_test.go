@@ -8,11 +8,12 @@ import (
 )
 
 func TestLSPConcurrencyLock(t *testing.T) {
-	src := `import "std/time"
+	src := `import "std/raw"
+import "std/time"
 
 @unsafe_guarantee(Lockable)
-define Mutex struct [p: ptr[int]]
-bind Mutex.acquire = fn(self) ptr[int]: self.p
+define Mutex struct [p: raw.Ptr[int]]
+bind Mutex.acquire = fn(self) raw.Ptr[int]: self.p
 bind Mutex.release = fn(self): {}
 bind Mutex.wait = fn(self, timeout_ns: int) bool: timeout_ns < 0
 
@@ -23,7 +24,7 @@ bind bump = fn(m: Mutex): {
 	}
 }
 
-bind main = fn(): bump(Mutex[p: unsafe null_ptr[int]()])
+bind main = fn(): bump(Mutex[p: unsafe raw.null[int]()])
 `
 	rh := newResultHarness(t, src)
 	if diags := rh.h.waitDiagnostics(rh.uri); len(diags) != 0 {

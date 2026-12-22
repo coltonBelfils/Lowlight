@@ -1,3 +1,5 @@
+import "std/raw"
+
 extern ll_rt_note_kept as _note_kept: fn()
 
 // What [`OnceCell.set`] returns.
@@ -31,7 +33,7 @@ bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][_once: Once.new(), _value: 
 // Returns the value, or `none` if there is none yet. Never waits.
 bind OnceCell[T].get = fn(self) scoped ?view[T]: {
 	if(not self._once.is_done()): func <- none
-	unsafe view_from_ptr(self._first())
+	unsafe raw.view_at(self._first())
 }
 
 // Returns the value, first storing what `init` returns if the cell is empty. If other threads call
@@ -40,7 +42,7 @@ bind OnceCell[T].get = fn(self) scoped ?view[T]: {
 @track_caller
 bind OnceCell[T].get_or_init = fn(self, init: scoped cl() T) scoped view[T]: {
 	self._once.call(cl(): unsafe self._store(init()))
-	unsafe view_from_ptr(self._first())
+	unsafe raw.view_at(self._first())
 }
 
 // Stores `value` if the cell is empty. Waits if another thread is storing one.
@@ -66,7 +68,7 @@ bind OnceCell[T]._store = fn(self, value: own T): unsafe {
 	_note_kept()
 }
 
-bind OnceCell[T]._first = fn(self) ptr[T]: unsafe addr_of((*self._value.get())[0])
+bind OnceCell[T]._first = fn(self) raw.Ptr[T]: unsafe raw.addr_of((*self._value.get())[0])
 
 // A value computed the first time it is used, by any number of threads.
 //

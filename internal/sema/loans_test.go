@@ -28,7 +28,7 @@ bind Dir.all = fn(self) scoped [User]: self.users
 bind Dir.with = fn(&self, u: User): { self.users.clear(); println(u.name) }
 bind two = fn(a: string, n: int): println(a)
 bind two_mut = fn(a: User, b: &Dir): b.users.clear()
-bind User.vtags = fn(pin self) scoped view[[Tag]]: unsafe view_from_ptr(addr_of(self.tags))
+bind User.vtags = fn(pin self) scoped view[[Tag]]: unsafe raw.view_at(raw.addr_of(self.tags))
 bind User.scan = fn(self) scoped W: W[u: self.tags.len()]
 bind h = fn(u: pin User) scoped view[[Tag]]: u.vtags()
 define W scoped struct [ u: int, ]
@@ -49,7 +49,7 @@ func TestLoanUses(t *testing.T) {
 		{`let with a slice copies`, `let v = d.owner_of().tags[0..]; d.touch(); println(v.len())`, ``},
 		{`slice of a temporary copies`, `let v = mk().owner_of().tags[0..]; println(v.len())`, ``},
 		{`inside a scoped closure`, `srun(cl(): println(d.owner_of().name)); d.touch()`, ``},
-		{`addr_of`, `let p = unsafe addr_of(d.owner_of()); println(1)`, "cannot take the address of `d.owner_of()`, which is only lent"},
+		{`addr_of`, `let p = unsafe raw.addr_of(d.owner_of()); println(1)`, "cannot take the address of `d.owner_of()`, which is only lent"},
 		{`result of a closure`, `let f = cl(x: Dir) User: x.owner_of()`, "`x.owner_of()` is lent, not given"},
 		{`inferred result of a closure`, `let f = cl(x: Dir): x.total(); println(f(d))`, "`x.total()` is lent, not given"},
 		{`two loans`, `show(d.owner_of(), d.owner_of().age)`, ``},

@@ -6,17 +6,18 @@ import (
 )
 
 const propsPrelude = `
+import "std/raw"
 define Shape interface [area: fn(&self) int]
-define Raw struct [p: ptr[int]]
+define Raw struct [p: raw.Ptr[int]]
 bind Raw.area = fn(&self) int: 1
 define Wrap struct [inner: [Raw]]
 define Tree struct [kids: [Tree], name: string]
-define RawTree struct [kids: [RawTree], raw: ptr[int]]
+define RawTree struct [kids: [RawTree], raw: raw.Ptr[int]]
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable + Shareable)
-define Guard[T] struct [p: ptr[T]]
+define Guard[T] struct [p: raw.Ptr[T]]
 @unsafe_guarantee(Sendable)
-define Moves struct [p: ptr[int]]
-bind nil = fn() ptr[int]: unsafe null_ptr[int]()
+define Moves struct [p: raw.Ptr[int]]
+bind nil = fn() raw.Ptr[int]: unsafe raw.null[int]()
 bind run = fn(f: scoped cl() + Sendable): f()
 bind many = fn(f: scoped cl() + Shareable): f()
 bind local = fn(f: scoped cl()): f()
@@ -31,7 +32,7 @@ func TestConcurrencyTypeProperties(t *testing.T) {
 	cases := []struct{ name, decls, body, want string }{
 		// Structural derivation.
 		{"composites", "", "send([1]); share(#[\"a\": [1]]); send(+[1, \"a\"]); share(Tree[kids: [], name: \"\"]); send(noop); share(0..3)", ""},
-		{"ptr field", "", "send(Wrap[inner: []])", "ptr[int] is never Sendable (field `p` of Raw in field `inner` of Wrap)"},
+		{"ptr field", "", "send(Wrap[inner: []])", "raw.Ptr[int] is never Sendable (field `p` of Raw in field `inner` of Wrap)"},
 		{"recursive with ptr", "", "share(RawTree[kids: [], raw: nil()])", "type RawTree is not Shareable"},
 		{"arena sendable", "", "send(Arena.new())", ""},
 		{"arena not shareable", "", "share(Arena.new())", "type Arena is not Shareable"},
@@ -42,14 +43,14 @@ func TestConcurrencyTypeProperties(t *testing.T) {
 		{"claim", "", "send(Moves[p: nil()])", ""},
 		{"claim is per property", "", "share(Moves[p: nil()])", "type Moves is not Shareable"},
 		{"condition holds", "", "share(Guard[int][p: nil()])", ""},
-		{"condition fails", "", "send(Guard[Raw][p: unsafe null_ptr[Raw]()])", "is not Sendable"},
-		{"condition needs both", "", "share(Guard[Moves][p: unsafe null_ptr[Moves]()])", "is not Shareable"},
-		{"condition needs one", "", "send(Guard[Moves][p: unsafe null_ptr[Moves]()])", ""},
+		{"condition fails", "", "send(Guard[Raw][p: unsafe raw.null[Raw]()])", "is not Sendable"},
+		{"condition needs both", "", "share(Guard[Moves][p: unsafe raw.null[Moves]()])", "is not Shareable"},
+		{"condition needs one", "", "send(Guard[Moves][p: unsafe raw.null[Moves]()])", ""},
 		{"guarantee", "@guarantee(Plain, Sendable, Shareable)\ndefine P struct [x: int]", "", ""},
-		{"guarantee broken", "@guarantee(Sendable)\ndefine P struct [x: ptr[int]]", "", "P is not Sendable, as `@guarantee` promises"},
+		{"guarantee broken", "@guarantee(Sendable)\ndefine P struct [x: raw.Ptr[int]]", "", "P is not Sendable, as `@guarantee` promises"},
 		{"guarantee plain broken", "@guarantee(Plain)\ndefine P struct [x: string]", "", "P is not Plain, as `@guarantee` promises"},
 		{"guarantee generic", "@guarantee(Sendable)\ndefine P[T] struct [x: [T], y?: ?T]", "", ""},
-		{"guarantee generic broken", "@guarantee(Sendable)\ndefine P[T] struct [x: T, y: ptr[T]]", "", "P[T] is not Sendable"},
+		{"guarantee generic broken", "@guarantee(Sendable)\ndefine P[T] struct [x: T, y: raw.Ptr[T]]", "", "P[T] is not Sendable"},
 		{"guarantee generic enum", "@guarantee(Sendable)\ndefine P[T] enum [a: T, b: cl()]", "", "cl() has no `+ Sendable`"},
 		{"unsafe plain", "@unsafe_guarantee(Plain)\ndefine P struct [x: int]", "", "`@unsafe_guarantee(Plain)` is not allowed"},
 		{"unknown property", "@guarantee(Fast)\ndefine P struct [x: int]", "", "`@guarantee` accepts"},
@@ -68,7 +69,7 @@ func TestConcurrencyTypeProperties(t *testing.T) {
 		{"list is invariant", "bind f = fn(x: [cl()]): {}", "let xs: [cl() + Sendable] = []\n\tf(xs)", "type mismatch"},
 
 		// Top-level constants.
-		{"top ptr", "bind P: ptr[int] = unsafe null_ptr[int]()", "", "top-level `bind` \"P\" must be Shareable"},
+		{"top ptr", "bind P: raw.Ptr[int] = unsafe raw.null[int]()", "", "top-level `bind` \"P\" must be Shareable"},
 		{"top closure", "bind H: cl() = noop", "", "write the type as `cl() + Shareable`"},
 		{"top shareable closure", "bind H: cl() + Shareable = noop", "", ""},
 	}
@@ -86,7 +87,7 @@ func TestConcurrencyClosureParameterCaptures(t *testing.T) {
 		{"change needs sendable only", "", "let m = Moves[p: nil()]\n\trun(cl(): { &m = Moves[p: nil()] })", ""},
 		{"change not sendable", "", "let m = Raw[p: nil()]\n\trun(cl(): { &m = Raw[p: nil()] })", "Raw is not Sendable"},
 		{"shareable can't change", "", "let n = 0\n\tmany(cl(): { &n += 1 })", "can't be Shareable: it changes captured variable \"n\""},
-		{"copied plain", "", "let p = nil()\n\trun(cl(): { let _ = p })", "it copies \"p\", and ptr[int] is not Sendable"},
+		{"copied plain", "", "let p = nil()\n\trun(cl(): { let _ = p })", "it copies \"p\", and raw.Ptr[int] is not Sendable"},
 		{"moved", "", "let w = Wrap[inner: []]\n\tkeep(cl(): println(w.inner.len()))", "it moves \"w\", and Wrap is not Sendable"},
 		{"nested capture", "", "let w = Wrap[inner: []]\n\trun(cl(): local(cl(): println(w.inner.len())))", "it borrows \"w\", and Wrap is not Shareable"},
 		{"captured closure", "bind f = fn(g: scoped cl()): run(cl(): g())", "", "cl() is not Shareable"},

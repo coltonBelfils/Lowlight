@@ -14,7 +14,7 @@ const _float_bits = fn(v: float) u64: v.to_bits()
 const _bits_to_float = fn(bits: u64) float:
 	unsafe {
 		let bp = addr_of(bits)
-		let fp = ptr_cast[float](bp)
+		let fp = bp.cast[float]()
 		*fp
 	}
 
@@ -433,50 +433,6 @@ const format_float_prec = fn(v: float, prec: int) string: {
 const float.to_exp = fn(self, precision: int) string: _format_exp_f64(self, precision)
 
 // -----------------------------------------------------------------------------
-// Low-Level String & Memory Operations
-// -----------------------------------------------------------------------------
-
-// Copies `len` bytes from raw pointer `data` into a new owned [`string`], returning `""` if null or `len <= 0`.
-const str_from_raw = fn(data: ptr[u8], len: int) string: {
-	if(len <= 0 or unsafe is_null(data)): func <- ""
-	let out = ""
-	out.push_bytes(data, len)
-	out
-}
-
-// Computes the byte length of null-terminated C string `s`, or `0` if `s` is null.
-const raw_strlen = fn(s: ptr[u8]) int: {
-	if(unsafe is_null(s)): func <- 0
-	let n = 0
-	unsafe {
-		for(*ptr_add(s, n) != u8(0)): n += 1
-	}
-	n
-}
-
-// Lexicographically compares the first `n` bytes at `a` and `b`, returning `-1`, `0`, or `1`.
-const raw_memcmp = fn(a: ptr[u8], b: ptr[u8], n: int) i32: {
-	let i = 0
-	unsafe {
-		for(i < n): {
-			let ba = *ptr_add(a, i)
-			let bb = *ptr_add(b, i)
-			if(ba < bb): func <- i32(-1)
-			if(ba > bb): func <- i32(1)
-			i += 1
-		}
-	}
-	i32(0)
-}
-
-// Converts null-terminated C string pointer `s` into a newly owned [`string`] (empty if null).
-const str_from_cstr = fn(s: ptr[u8]) string: {
-	if(unsafe is_null(s)): func <- ""
-	let n = raw_strlen(s)
-	str_from_raw(s, n)
-}
-
-// -----------------------------------------------------------------------------
 // Core Math & File I/O Universe Primitives
 // -----------------------------------------------------------------------------
 
@@ -519,14 +475,14 @@ const _format_loc = fn(file: string, line: int, col: int) string: {
 }
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-	extern "fopen" as _core_fopen: fn(path: ptr[u8], mode: ptr[u8]) ptr[u8]
-	extern "fclose" as _core_fclose: fn(fp: ptr[u8]) i32
-	extern "fread" as _core_fread: fn(buf: ptr[u8], size: int, count: int, fp: ptr[u8]) int
-	extern "fwrite" as _core_fwrite: fn(buf: ptr[u8], size: int, count: int, fp: ptr[u8]) int
-	extern "ferror" as _core_ferror: fn(fp: ptr[u8]) i32
-	extern "clearerr" as _core_clearerr: fn(fp: ptr[u8])
-	extern "fileno" as _core_fileno: fn(fp: ptr[u8]) i32
-	extern "__error" as _core_errno_ptr: fn() ptr[i32]
+	extern "fopen" as _core_fopen: fn(path: Ptr[u8], mode: Ptr[u8]) Ptr[u8]
+	extern "fclose" as _core_fclose: fn(fp: Ptr[u8]) i32
+	extern "fread" as _core_fread: fn(buf: Ptr[u8], size: int, count: int, fp: Ptr[u8]) int
+	extern "fwrite" as _core_fwrite: fn(buf: Ptr[u8], size: int, count: int, fp: Ptr[u8]) int
+	extern "ferror" as _core_ferror: fn(fp: Ptr[u8]) i32
+	extern "clearerr" as _core_clearerr: fn(fp: Ptr[u8])
+	extern "fileno" as _core_fileno: fn(fp: Ptr[u8]) i32
+	extern "__error" as _core_errno_ptr: fn() Ptr[i32]
 	extern ll_rt_fcntl as _core_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
 }
 
@@ -539,19 +495,19 @@ bind _core_read_file = fn(path: string) ?string: {
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/core: unsupported Linux architecture for close")
 		unsafe {
 			// O_RDONLY | O_CLOEXEC (524288)
-			let fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524288, 0, 0, 0)
+			let fd = syscall(sys_openat, -100, int(c_str(path_z).addr()), 524288, 0, 0, 0)
 			while(fd == -4): {
-				fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524288, 0, 0, 0)
+				fd = syscall(sys_openat, -100, int(c_str(path_z).addr()), 524288, 0, 0, 0)
 			}
 			if(fd < 0): func <- none
 			let chunk_size = 8192
-			let buf = alloc_raw[u8](chunk_size)
+			let buf = alloc[u8](chunk_size)
 			let out = ""
 			let failed = false
 			for(true): {
-				let n = syscall(sys_read, fd, int(ptr_addr(buf)), chunk_size, 0, 0, 0)
+				let n = syscall(sys_read, fd, int(buf.addr()), chunk_size, 0, 0, 0)
 			while(n == -4): {
-				n = syscall(sys_read, fd, int(ptr_addr(buf)), chunk_size, 0, 0, 0)
+				n = syscall(sys_read, fd, int(buf.addr()), chunk_size, 0, 0, 0)
 			}
 				if(n == -4): next <-
 				if(n == 0): for <-
@@ -562,22 +518,22 @@ bind _core_read_file = fn(path: string) ?string: {
 				out.push_bytes(buf, n)
 			}
 			let close_rc = syscall(sys_close, fd, 0, 0, 0, 0, 0)
-			free_raw(buf)
+			free(buf)
 			if(failed or close_rc < 0): func <- none
 			out
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let fp = _core_fopen(path_z.c_str(), "rb".c_str())
-			if(fp != null_ptr[u8]()): {
+			let fp = _core_fopen(c_str(path_z), c_str("rb"))
+			if(fp != null[u8]()): {
 				let cfd = _core_fileno(fp)
 				if(cfd >= i32(0)): {
 					let _ = _core_fcntl(cfd, i32(2), i32(1))
 				}
 			}
-			if(is_null(fp)): func <- none
+			if(fp.is_null()): func <- none
 			let chunk_size = 8192
-			let buf = alloc_raw[u8](chunk_size)
+			let buf = alloc[u8](chunk_size)
 			let out = ""
 			for(true): {
 				let n = _core_fread(buf, 1, chunk_size, fp)
@@ -586,7 +542,7 @@ bind _core_read_file = fn(path: string) ?string: {
 			}
 			let had_err = _core_ferror(fp) != i32(0)
 			let close_rc = _core_fclose(fp)
-			free_raw(buf)
+			free(buf)
 			if(had_err or close_rc != i32(0)): func <- none
 			out
 		}
@@ -609,19 +565,19 @@ bind _core_write_file = fn(path: string, content: string) bool: {
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/core: unsupported Linux architecture for close")
 		unsafe {
 			// O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC (577 | 524288 = 524865)
-			let fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524865, 420, 0, 0)
+			let fd = syscall(sys_openat, -100, int(c_str(path_z).addr()), 524865, 420, 0, 0)
 			while(fd == -4): {
-				fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), 524865, 420, 0, 0)
+				fd = syscall(sys_openat, -100, int(c_str(path_z).addr()), 524865, 420, 0, 0)
 			}
 			if(fd < 0): func <- false
 			let total = content.len()
-			let p = content.c_str()
+			let p = c_str(content)
 			let off = 0
 			let ok = true
 			for(off < total): {
-				let n = syscall(sys_write, fd, int(ptr_addr(ptr_add(p, off))), total - off, 0, 0, 0)
+				let n = syscall(sys_write, fd, int(p.add(off).addr()), total - off, 0, 0, 0)
 				while(n == -4): {
-					n = syscall(sys_write, fd, int(ptr_addr(ptr_add(p, off))), total - off, 0, 0, 0)
+					n = syscall(sys_write, fd, int(p.add(off).addr()), total - off, 0, 0, 0)
 				}
 				if(n == -4): next <-
 				if(n <= 0): {
@@ -635,16 +591,16 @@ bind _core_write_file = fn(path: string, content: string) bool: {
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let fp = _core_fopen(path_z.c_str(), "wb".c_str())
-			if(fp != null_ptr[u8]()): {
+			let fp = _core_fopen(c_str(path_z), c_str("wb"))
+			if(fp != null[u8]()): {
 				let cfd = _core_fileno(fp)
 				if(cfd >= i32(0)): {
 					let _ = _core_fcntl(cfd, i32(2), i32(1))
 				}
 			}
-			if(is_null(fp)): func <- false
+			if(fp.is_null()): func <- false
 			let n = content.len()
-			let wr = if(n > 0): _core_fwrite(content.c_str(), 1, n, fp) else: 0
+			let wr = if(n > 0): _core_fwrite(c_str(content), 1, n, fp) else: 0
 			let rc = _core_fclose(fp)
 			wr == n and rc == i32(0)
 		}
@@ -666,7 +622,7 @@ bind core_cli_args = fn() [string]: {
 	let i = 0
 	for(i < count): {
 		let raw = unsafe sys_argv(i)
-		out.push(str_from_cstr(raw))
+		out.push(string_at(raw))
 		i += 1
 	}
 	out
@@ -1018,7 +974,7 @@ const string.is_empty = fn(self) bool: self.len() == 0
 
 // The in-memory layout of a `string`.
 define _StringRaw struct [
-	data: ptr[u8],
+	data: Ptr[u8],
 	len: int,
 	cap: int,
 ]
@@ -1033,10 +989,10 @@ const _string_grow = fn(s: _StringRaw, needed: int) _StringRaw: unsafe {
 	while(ncap < needed): {
 		if(ncap >= 4611686018427387904): ncap = needed else: ncap *= 2
 	}
-	if(s.cap > 0): func <- _StringRaw[data: realloc_raw(s.data, ncap), len: s.len, cap: ncap]
+	if(s.cap > 0): func <- _StringRaw[data: realloc(s.data, ncap), len: s.len, cap: ncap]
 	let buf = alloc_uninit[u8](ncap)
 	if(s.len > 0): copy_bytes(buf, s.data, s.len)
-	ptr_write(ptr_add(buf, s.len), u8(0))
+	buf.add(s.len).write(u8(0))
 	_StringRaw[data: buf, len: s.len, cap: ncap]
 }
 
@@ -1047,42 +1003,42 @@ const _string_grow = fn(s: _StringRaw, needed: int) _StringRaw: unsafe {
 const string.push = fn(&self, suffix: string): unsafe {
 	let n = suffix.len()
 	if(n == 0): func <-
-	let r = ptr_cast[_StringRaw](addr_of(self))
-	let src = (*ptr_cast[_StringRaw](addr_of(suffix))).data
+	let r = addr_of(self).cast[_StringRaw]()
+	let src = (*addr_of(suffix).cast[_StringRaw]()).data
 	let len = (*r).len
 	if((*r).cap < len + n + 1): *r = _string_push_grow(*r, src, n)
-	else: copy_bytes(ptr_add((*r).data, len), src, n)
+	else: copy_bytes((*r).data.add(len), src, n)
 	(*r).len = len + n
-	ptr_write(ptr_add((*r).data, len + n), u8(0))
+	(*r).data.add(len + n).write(u8(0))
 }
 
 // The slow path of `string.push`: returns `s` grown, with `n` bytes from `src` copied after its
 // text. `len` is left for the caller to update. `src` may point into the buffer being grown
 // (`s.push(s)`, or a slice of `s`), so such bytes are copied out before the buffer moves.
-const _string_push_grow = fn(s: _StringRaw, src: ptr[u8], n: int) _StringRaw: unsafe {
-	let start = ptr_addr(s.data)
-	let at = ptr_addr(src)
+const _string_push_grow = fn(s: _StringRaw, src: Ptr[u8], n: int) _StringRaw: unsafe {
+	let start = s.data.addr()
+	let at = src.addr()
 	if(s.cap > 0 and at >= start and at < start + u64(s.cap)): {
 		let tmp = alloc_uninit[u8](n)
 		copy_bytes(tmp, src, n)
 		let g = _string_grow(s, s.len + n + 1)
-		copy_bytes(ptr_add(g.data, s.len), tmp, n)
-		free_raw(tmp)
+		copy_bytes(g.data.add(s.len), tmp, n)
+		free(tmp)
 		func <- g
 	}
 	let g = _string_grow(s, s.len + n + 1)
-	copy_bytes(ptr_add(g.data, s.len), src, n)
+	copy_bytes(g.data.add(s.len), src, n)
 	g
 }
 
 // Appends one raw byte in place.
 const string.push_byte = fn(&self, b: u8): unsafe {
-	let r = ptr_cast[_StringRaw](addr_of(self))
+	let r = addr_of(self).cast[_StringRaw]()
 	let len = (*r).len
 	if((*r).cap < len + 2): *r = _string_grow(*r, len + 2)
 	let data = (*r).data
-	ptr_write(ptr_add(data, len), b)
-	ptr_write(ptr_add(data, len + 1), u8(0))
+	data.add(len).write(b)
+	data.add(len + 1).write(u8(0))
 	(*r).len = len + 1
 }
 
@@ -1090,15 +1046,15 @@ const string.push_byte = fn(&self, b: u8): unsafe {
 //
 // # Panics
 // If the new length would not fit in an `int`.
-const string.push_bytes = fn(&self, bytes: ptr[u8], count: int): unsafe {
+const string.push_bytes = fn(&self, bytes: Ptr[u8], count: int): unsafe {
 	if(count <= 0): func <-
-	let r = ptr_cast[_StringRaw](addr_of(self))
+	let r = addr_of(self).cast[_StringRaw]()
 	let len = (*r).len
 	if(count > 9223372036854775806 - len): panic("string length overflow")
 	if((*r).cap < len + count + 1): *r = _string_push_grow(*r, bytes, count)
-	else: copy_bytes(ptr_add((*r).data, len), bytes, count)
+	else: copy_bytes((*r).data.add(len), bytes, count)
 	(*r).len = len + count
-	ptr_write(ptr_add((*r).data, len + count), u8(0))
+	(*r).data.add(len + count).write(u8(0))
 }
 
 // Appends `ch`, encoded as UTF-8 (one to four bytes).
@@ -1109,35 +1065,35 @@ const string.push_char = fn(&self, ch: char): unsafe {
 		func <-
 	}
 	// One capacity check for the whole sequence keeps this small enough to inline.
-	let r = ptr_cast[_StringRaw](addr_of(self))
+	let r = addr_of(self).cast[_StringRaw]()
 	let len = (*r).len
 	let n = if(c < 0x800): 2 else if(c < 0x10000): 3 else: 4
 	if((*r).cap < len + n + 1): *r = _string_grow(*r, len + n + 1)
-	let d = ptr_add((*r).data, len)
-	if(n == 2): ptr_write(d, u8(0xC0 | (c >> 6)))
+	let d = (*r).data.add(len)
+	if(n == 2): d.write(u8(0xC0 | (c >> 6)))
 	else if(n == 3): {
-		ptr_write(d, u8(0xE0 | (c >> 12)))
-		ptr_write(ptr_add(d, 1), u8(0x80 | ((c >> 6) & 0x3F)))
+		d.write(u8(0xE0 | (c >> 12)))
+		d.add(1).write(u8(0x80 | ((c >> 6) & 0x3F)))
 	} else: {
-		ptr_write(d, u8(0xF0 | (c >> 18)))
-		ptr_write(ptr_add(d, 1), u8(0x80 | ((c >> 12) & 0x3F)))
-		ptr_write(ptr_add(d, 2), u8(0x80 | ((c >> 6) & 0x3F)))
+		d.write(u8(0xF0 | (c >> 18)))
+		d.add(1).write(u8(0x80 | ((c >> 12) & 0x3F)))
+		d.add(2).write(u8(0x80 | ((c >> 6) & 0x3F)))
 	}
-	ptr_write(ptr_add(d, n - 1), u8(0x80 | (c & 0x3F)))
-	ptr_write(ptr_add(d, n), u8(0))
+	d.add(n - 1).write(u8(0x80 | (c & 0x3F)))
+	d.add(n).write(u8(0))
 	(*r).len = len + n
 }
 
 // Removes all text, keeping the allocated capacity for reuse.
 const string.clear = fn(&self): unsafe {
-	let r = ptr_cast[_StringRaw](addr_of(self))
+	let r = addr_of(self).cast[_StringRaw]()
 	if((*r).cap > 0): {
 		(*r).len = 0
-		ptr_write((*r).data, u8(0))
+		(*r).data.write(u8(0))
 	} else: {
 		// A borrowed view owns nothing: just become the empty literal.
 		let empty = ""
-		(*r).data = (*ptr_cast[_StringRaw](addr_of(empty))).data
+		(*r).data = (*addr_of(empty).cast[_StringRaw]()).data
 		(*r).len = 0
 	}
 }
@@ -1148,7 +1104,7 @@ const string.clear = fn(&self): unsafe {
 // # Panics
 // If the needed capacity would not fit in an `int`.
 const string.reserve = fn(&self, additional: int): unsafe {
-	let r = ptr_cast[_StringRaw](addr_of(self))
+	let r = addr_of(self).cast[_StringRaw]()
 	let extra = if(additional > 0): additional else: 0
 	if(extra > 9223372036854775806 - (*r).len): panic("string capacity overflow")
 	let needed = (*r).len + extra + 1
@@ -1158,7 +1114,7 @@ const string.reserve = fn(&self, additional: int): unsafe {
 // Returns how many bytes the string can hold without reallocating: `0` for literals and views,
 // which own no buffer.
 const string.cap = fn(self) int: unsafe {
-	let c = (*ptr_cast[_StringRaw](addr_of(self))).cap
+	let c = (*addr_of(self).cast[_StringRaw]()).cap
 	if(c > 0): c - 1 else: 0
 }
 
@@ -1173,28 +1129,28 @@ const string.with_capacity = fn(capacity: int) string: {
 // an owned buffer; copying an empty string gives the empty literal, which allocates nothing.
 @inline
 const string.copy = fn(self) string: unsafe {
-	let r = *ptr_cast[_StringRaw](addr_of(self))
+	let r = *addr_of(self).cast[_StringRaw]()
 	if(r.len <= 0): func <- ""
 	let buf = alloc_uninit[u8](r.len + 1)
 	copy_bytes(buf, r.data, r.len)
-	ptr_write(ptr_add(buf, r.len), u8(0))
+	buf.add(r.len).write(u8(0))
 	let out = _StringRaw[data: buf, len: r.len, cap: r.len + 1]
-	ptr_read(ptr_cast[string](addr_of(out)))
+	addr_of(out).cast[string]().read()
 }
 
 // Returns a new string holding `self` followed by `other` (`a + b`, satisfies [`Addable`]).
 @inline
 const string.add = fn(self, other: string) string: unsafe {
-	let a = *ptr_cast[_StringRaw](addr_of(self))
-	let b = *ptr_cast[_StringRaw](addr_of(other))
+	let a = *addr_of(self).cast[_StringRaw]()
+	let b = *addr_of(other).cast[_StringRaw]()
 	let total = a.len + b.len
 	if(total == 0): func <- ""
 	let buf = alloc_uninit[u8](total + 1)
 	if(a.len > 0): copy_bytes(buf, a.data, a.len)
-	if(b.len > 0): copy_bytes(ptr_add(buf, a.len), b.data, b.len)
-	ptr_write(ptr_add(buf, total), u8(0))
+	if(b.len > 0): copy_bytes(buf.add(a.len), b.data, b.len)
+	buf.add(total).write(u8(0))
 	let out = _StringRaw[data: buf, len: total, cap: total + 1]
-	ptr_read(ptr_cast[string](addr_of(out)))
+	addr_of(out).cast[string]().read()
 }
 
 // Appends `other` in place (`a += b`, satisfies [`AddAssignable`]).
@@ -1206,26 +1162,26 @@ const string.add_assign = fn(&self, other: string): self.push(other)
 @inline
 @track_caller
 const string._slice_view = fn(self, lo: int, hi: int) string: unsafe {
-	let r = *ptr_cast[_StringRaw](addr_of(self))
+	let r = *addr_of(self).cast[_StringRaw]()
 	if(lo < 0 or hi < lo or hi > r.len): panic("string slice bounds out of range")
-	let data = if(lo == 0): r.data else: ptr_add(r.data, lo)
+	let data = if(lo == 0): r.data else: r.data.add(lo)
 	let out = _StringRaw[data: data, len: hi - lo, cap: 0]
-	ptr_read(ptr_cast[string](addr_of(out)))
+	addr_of(out).cast[string]().read()
 }
 
 // Returns an owned copy of bytes `lo` up to `hi` of the string.
 @inline
 @track_caller
 const string._slice = fn(self, lo: int, hi: int) string: unsafe {
-	let r = *ptr_cast[_StringRaw](addr_of(self))
+	let r = *addr_of(self).cast[_StringRaw]()
 	if(lo < 0 or hi < lo or hi > r.len): panic("string slice bounds out of range")
 	let n = hi - lo
 	if(n == 0): func <- ""
 	let buf = alloc_uninit[u8](n + 1)
-	copy_bytes(buf, ptr_add(r.data, lo), n)
-	ptr_write(ptr_add(buf, n), u8(0))
+	copy_bytes(buf, r.data.add(lo), n)
+	buf.add(n).write(u8(0))
 	let out = _StringRaw[data: buf, len: n, cap: n + 1]
-	ptr_read(ptr_cast[string](addr_of(out)))
+	addr_of(out).cast[string]().read()
 }
 
 // Returns the string with a NUL byte right after its last byte, so `c_str()` of the result can
@@ -1234,11 +1190,11 @@ const string._slice = fn(self, lo: int, hi: int) string: unsafe {
 // needs the copy, since the byte after it is the rest of `s`. Keep the result alive while C uses
 // the pointer.
 const string._nul_terminated = fn(self) string: unsafe {
-	let r = *ptr_cast[_StringRaw](addr_of(self))
+	let r = *addr_of(self).cast[_StringRaw]()
 	if(r.len == 0): func <- ""
-	if(r.cap > 0 or ptr_read(ptr_add(r.data, r.len)) == u8(0)): {
+	if(r.cap > 0 or r.data.add(r.len).read() == u8(0)): {
 		let out = _StringRaw[data: r.data, len: r.len, cap: 0]
-		func <- ptr_read(ptr_cast[string](addr_of(out)))
+		func <- addr_of(out).cast[string]().read()
 	}
 	self._slice(0, r.len)
 }

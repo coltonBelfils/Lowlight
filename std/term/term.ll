@@ -6,16 +6,17 @@
 // (`is_tty`, `is_fd_tty`, `TermSize`, `term_size`, `term_size_fd`, `term_width`, `term_height`).
 
 import "std/env"
+import "std/raw"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern isatty as _term_isatty: fn(fd: i32) i32
-	extern ll_rt_ioctl_ptr as _term_ioctl_ptr: fn(fd: i32, req: u64, arg: ptr[u8]) i32
-	extern pipe as _term_pipe: fn(fds: ptr[i32]) i32
+	extern ll_rt_ioctl_ptr as _term_ioctl_ptr: fn(fd: i32, req: u64, arg: raw.Ptr[u8]) i32
+	extern pipe as _term_pipe: fn(fds: raw.Ptr[i32]) i32
 	extern close as _term_close: fn(fd: i32) i32
 } else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
-	extern GetStdHandle as _term_get_std_handle: fn(std_handle: i32) ptr[u8]
-	extern GetConsoleMode as _term_get_console_mode: fn(handle: ptr[u8], mode: ptr[u32]) i32
-	extern GetConsoleScreenBufferInfo as _term_get_console_screen_buffer_info: fn(handle: ptr[u8], info: ptr[u8]) i32
+	extern GetStdHandle as _term_get_std_handle: fn(std_handle: i32) raw.Ptr[u8]
+	extern GetConsoleMode as _term_get_console_mode: fn(handle: raw.Ptr[u8], mode: raw.Ptr[u32]) i32
+	extern GetConsoleScreenBufferInfo as _term_get_console_screen_buffer_info: fn(handle: raw.Ptr[u8], info: raw.Ptr[u8]) i32
 }
 
 // Terminal window dimensions in character cells.
@@ -39,10 +40,10 @@ bind is_fd_tty = fn(fd: int) bool: {
 		let std_id = if(fd == 0): i32(-10) else if(fd == 1): i32(-11) else if(fd == 2): i32(-12) else: i32(0)
 		if(std_id == i32(0)): func <- false
 		let h = unsafe _term_get_std_handle(std_id)
-		if(unsafe is_null(h) or int(unsafe ptr_addr(h)) == -1): func <- false
-		let mode = unsafe alloc_raw[u32](1)
+		if(unsafe h.is_null() or int(unsafe h.addr()) == -1): func <- false
+		let mode = unsafe raw.alloc[u32](1)
 		let ok = unsafe _term_get_console_mode(h, mode) != i32(0)
-		unsafe free_raw(mode)
+		unsafe raw.free(mode)
 		func <- ok
 	} else: {
 		func <- false
@@ -61,31 +62,31 @@ bind term_size_fd = fn(fd: int) ?TermSize: {
 	if(fd < 0): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let req = comptime if(comp.TARGET.os == comp.TargetOs.darwin): u64(0x40087468) else: u64(0x5413)
-		let ws = unsafe alloc_raw[u16](4)
-		for(i in 0..4): unsafe ptr_write(ptr_add(ws, i), u16(0))
-		let rc = unsafe _term_ioctl_ptr(i32(fd), req, unsafe ptr_cast[u8](ws))
-		let rows = int(unsafe ptr_read(ws))
-		let cols = int(unsafe ptr_read(ptr_add(ws, 1)))
-		unsafe free_raw(ws)
+		let ws = unsafe raw.alloc[u16](4)
+		for(i in 0..4): unsafe ws.add(i).write(u16(0))
+		let rc = unsafe _term_ioctl_ptr(i32(fd), req, unsafe ws.cast[u8]())
+		let rows = int(unsafe ws.read())
+		let cols = int(unsafe ws.add(1).read())
+		unsafe raw.free(ws)
 		if(rc != i32(0) or cols <= 0 or rows <= 0): func <- none
 		func <- TermSize[width: cols, height: rows]
 	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
 		let std_id = if(fd == 0): i32(-10) else if(fd == 1): i32(-11) else if(fd == 2): i32(-12) else: i32(0)
 		if(std_id == i32(0)): func <- none
 		let h = unsafe _term_get_std_handle(std_id)
-		if(unsafe is_null(h) or int(unsafe ptr_addr(h)) == -1): func <- none
-		let info = unsafe alloc_raw[u8](22)
-		for(i in 0..22): unsafe ptr_write(ptr_add(info, i), u8(0))
+		if(unsafe h.is_null() or int(unsafe h.addr()) == -1): func <- none
+		let info = unsafe raw.alloc[u8](22)
+		for(i in 0..22): unsafe info.add(i).write(u8(0))
 		let ok = unsafe _term_get_console_screen_buffer_info(h, info) != i32(0)
 		if(not ok): {
-			unsafe free_raw(info)
+			unsafe raw.free(info)
 			func <- none
 		}
-		let left = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 10))))
-		let top = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 12))))
-		let right = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 14))))
-		let bottom = int(unsafe ptr_read(unsafe ptr_cast[i16](ptr_add(info, 16))))
-		unsafe free_raw(info)
+		let left = int(unsafe (unsafe info.add(10).cast[i16]()).read())
+		let top = int(unsafe (unsafe info.add(12).cast[i16]()).read())
+		let right = int(unsafe (unsafe info.add(14).cast[i16]()).read())
+		let bottom = int(unsafe (unsafe info.add(16).cast[i16]()).read())
+		unsafe raw.free(info)
 		let w = right - left + 1
 		let h_rows = bottom - top + 1
 		if(w <= 0 or h_rows <= 0): func <- none
@@ -259,18 +260,18 @@ bind test_term_tty_and_size = fn(): {
 	assert(term_size_fd(-1) == none, "negative fd has no terminal dimensions")
 
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let fds = unsafe alloc_raw[i32](2)
+		let fds = unsafe raw.alloc[i32](2)
 		let rc = unsafe _term_pipe(fds)
 		assert(rc == i32(0), "pipe allocation succeeds")
-		let rfd = int(unsafe ptr_read(fds))
-		let wfd = int(unsafe ptr_read(ptr_add(fds, 1)))
+		let rfd = int(unsafe fds.read())
+		let wfd = int(unsafe fds.add(1).read())
 		assert(not is_fd_tty(rfd), "pipe read fd is not a tty")
 		assert(not is_fd_tty(wfd), "pipe write fd is not a tty")
 		assert(term_size_fd(rfd) == none, "pipe read fd returns none for term_size_fd")
 		assert(term_size_fd(wfd) == none, "pipe write fd returns none for term_size_fd")
 		let _ = unsafe _term_close(i32(rfd))
 		let _ = unsafe _term_close(i32(wfd))
-		unsafe free_raw(fds)
+		unsafe raw.free(fds)
 	}
 
 	let sz? = term_size()

@@ -6,6 +6,8 @@
 // - [`BufReader`] and [`BufWriter`] put a buffer in front of another stream, so many small reads
 //   or writes become a few large ones. [`LineReader`] reads a stream one line at a time.
 
+import "std/raw"
+
 // The default buffer size of [`BufReader`] and [`BufWriter`] (8 KiB).
 const DEFAULT_BUF_SIZE = 8192
 
@@ -511,19 +513,19 @@ bind test_io_line_reader = fn(): {
 // A writer that counts the bytes it receives into memory the test owns, so the count survives
 // the writer being dropped.
 define _CountingSink struct [
-	count: ptr[int]
+	count: raw.Ptr[int]
 ]
 
 bind _CountingSink.write = fn(&self, data: [u8]) Result[int]: {
-	unsafe ptr_write(self.count, ptr_read(self.count) + data.len())
+	unsafe self.count.write(self.count.read() + data.len())
 	!.value(data.len())
 }
 
 @test_only
-bind _write_then_drop = fn(count: ptr[int]): {
+bind _write_then_drop = fn(count: raw.Ptr[int]): {
 	let w = BufWriter[_CountingSink].new(_CountingSink[count: count])
 	let _ = w.write(_bytes("dropped"))
-	assert(unsafe ptr_read(count) == 0, "still buffered before drop")
+	assert(unsafe count.read() == 0, "still buffered before drop")
 }
 
 @test("io BufWriter batches writes, flushes on demand and on drop, and reports errors")
@@ -548,11 +550,11 @@ bind test_io_buf_writer = fn(): {
 		"large writes go straight through",
 	)
 
-	let count = unsafe alloc_raw[int](1)
-	unsafe ptr_write(count, 0)
+	let count = unsafe raw.alloc[int](1)
+	unsafe count.write(0)
 	_write_then_drop(count)
-	assert(unsafe ptr_read(count) == 7, "drop flushes")
-	unsafe free_raw(count)
+	assert(unsafe count.read() == 7, "drop flushes")
+	unsafe raw.free(count)
 
 	let slow = BufWriter[_TestWriter].with_capacity(_TestWriter[got: [], step: 3, cap: 2], 8)
 	assert((slow.write(_bytes("abcd")) ?? -1) == 4 and slow.buffered() == 4, "buffered")

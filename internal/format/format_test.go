@@ -56,7 +56,7 @@ bind clamp = fn(x: int) int: {
     }
 }
 
-bind ptr_read = fn(p: ptr[int]) int: {
+bind ptr_read = fn(p: raw.Ptr[int]) int: {
     unsafe {
         *p
     }
@@ -92,7 +92,7 @@ bind clamp = fn(x: int) int:
 	else if(x > 10): 10
 	else: x
 
-bind ptr_read = fn(p: ptr[int]) int: unsafe *p
+bind ptr_read = fn(p: raw.Ptr[int]) int: unsafe *p
 
 bind sum_loop = fn(n: int) int: {
 	let total = 0
@@ -656,7 +656,7 @@ const demo = fn(v: [int]) int: {
 	sliced + picked + matched + y + m.data.len()
 }
 
-extern "opendir\$INODE64" as os_opendir: fn(path: ptr[u8]) ptr[u8]
+extern "opendir\$INODE64" as os_opendir: fn(path: raw.Ptr[u8]) raw.Ptr[u8]
 
 bind mixed_if = fn(flag: bool) int: {
 	let a = if(flag): {

@@ -49,7 +49,7 @@ func TestFuncLitBinaryOperandKeepsParens(t *testing.T) {
 // LOW-418: a labeled unsafe block keeps its braces and its `unsafe foo:` order; `foo: unsafe x`
 // does not parse.
 func TestLabeledUnsafeBlockKeepsBraces(t *testing.T) {
-	src := "bind f = fn(p: ptr[int]) int: {\n\tlet v = unsafe foo: { *p }\n\tv\n}\n"
+	src := "bind f = fn(p: raw.Ptr[int]) int: {\n\tlet v = unsafe foo: { *p }\n\tv\n}\n"
 	got := mustFormat(t, src, format.DefaultOptions())
 	if !strings.Contains(got, "let v = unsafe foo: { *p }") && !strings.Contains(got, "let v = unsafe foo: {\n") {
 		t.Fatalf("labeled unsafe block not preserved:\n%s", got)

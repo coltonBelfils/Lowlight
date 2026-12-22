@@ -29,11 +29,11 @@ define _SetEntry[T: Hashable] struct [
 @unsafe_guarantee(Sendable, Shareable)
 define Set[T: Hashable] struct [
 	// Bucket index table mapping hashes to entry indices (`-1` empty, `-2` tombstone).
-	buckets: ptr[int],
+	buckets: Ptr[int],
 	// Allocated bucket table size (power of two).
 	buck_cap: int,
 	// Dense entry array holding element keys and cached hashes.
-	entries: ptr[_SetEntry[T]],
+	entries: Ptr[_SetEntry[T]],
 	// Allocated capacity of `entries`.
 	ent_cap: int,
 	// High-water mark of used/tombstoned slots in `entries`.
@@ -45,9 +45,9 @@ define Set[T: Hashable] struct [
 // Constructs an empty [`Set`] with zero heap allocation.
 const Set[T].new = fn() Set[T]:
 	Set[T][
-		buckets: unsafe null_ptr[int](),
+		buckets: unsafe null[int](),
 		buck_cap: 0,
-		entries: unsafe null_ptr[_SetEntry[T]](),
+		entries: unsafe null[_SetEntry[T]](),
 		ent_cap: 0,
 		ent_len: 0,
 		len: 0,
@@ -63,7 +63,7 @@ const Set[T].with_capacity = fn(cap: int) Set[T]: {
 	if(cap > 288230376151711744): panic("capacity $cap is too large")
 	let bcap = 8
 	for(bcap < cap * 2): bcap *= 2
-	let b = unsafe alloc_raw[int](bcap)
+	let b = unsafe alloc[int](bcap)
 	let i = 0
 	for(i < bcap): {
 		unsafe {
@@ -71,7 +71,7 @@ const Set[T].with_capacity = fn(cap: int) Set[T]: {
 		}
 		i += 1
 	}
-	let e = unsafe alloc_raw[_SetEntry[T]](cap)
+	let e = unsafe alloc[_SetEntry[T]](cap)
 	Set[T][
 		buckets: b,
 		buck_cap: bcap,
@@ -90,7 +90,7 @@ const Set[T].is_empty = fn(self) bool: self.len == 0
 
 // Internal probe lookup returning the entry index of `needle` with hash `h`, or `-1`.
 const Set[T]._find_entry = fn(self, needle: T, h: u64) int: {
-	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- -1
+	if(self.buck_cap == 0 or unsafe self.buckets.is_null()): func <- -1
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(true): {
@@ -125,8 +125,8 @@ const Set[T]._rehash = fn(&self, new_bcap: int): {
 				if(self.entries[r].alive): {
 					if(w != r):
 						copy_bytes(
-							ptr_cast[u8](ptr_add(self.entries, w)),
-							ptr_cast[u8](ptr_add(self.entries, r)),
+							self.entries.add(w).cast[u8](),
+							self.entries.add(r).cast[u8](),
 							type.size_of[_SetEntry[T]](),
 						)
 					w += 1
@@ -136,14 +136,14 @@ const Set[T]._rehash = fn(&self, new_bcap: int): {
 		}
 		if(w < self.ent_len): {
 			unsafe zero_bytes(
-				ptr_cast[u8](ptr_add(self.entries, w)),
+				self.entries.add(w).cast[u8](),
 				(self.ent_len - w) * type.size_of[_SetEntry[T]](),
 			)
 		}
 		self.ent_len = w
 	}
-	let in_place = new_bcap == self.buck_cap and not unsafe is_null(self.buckets)
-	let nb = if(in_place): self.buckets else: unsafe alloc_raw[int](new_bcap)
+	let in_place = new_bcap == self.buck_cap and not unsafe self.buckets.is_null()
+	let nb = if(in_place): self.buckets else: unsafe alloc[int](new_bcap)
 	let bi = 0
 	for(bi < new_bcap): {
 		unsafe {
@@ -165,7 +165,7 @@ const Set[T]._rehash = fn(&self, new_bcap: int): {
 	}
 	if(not in_place): {
 		unsafe {
-			if(not is_null(self.buckets)): free_raw(self.buckets)
+			if(not self.buckets.is_null()): free(self.buckets)
 		}
 		self.buckets = nb
 		self.buck_cap = new_bcap
@@ -192,11 +192,11 @@ const Set[T].insert = fn(&self, val: own T) bool: {
 		let ncap = if(old_cap > 0): old_cap * 2 else: 8
 		let ne = unsafe {
 			if(old_cap == 0): {
-				alloc_raw[_SetEntry[T]](ncap)
+				alloc[_SetEntry[T]](ncap)
 			} else: {
-				let p = realloc_raw(self.entries, ncap)
+				let p = realloc(self.entries, ncap)
 				zero_bytes(
-					ptr_cast[u8](ptr_add(p, old_cap)),
+					p.add(old_cap).cast[u8](),
 					(ncap - old_cap) * type.size_of[_SetEntry[T]](),
 				)
 				p
@@ -207,8 +207,8 @@ const Set[T].insert = fn(&self, val: own T) bool: {
 	}
 	let idx = self.ent_len
 	self.ent_len += 1
-	// `ptr_write` fills the empty slot without dropping its old bytes as a value.
-	unsafe ptr_write(ptr_add(self.entries, idx), _SetEntry[T][alive: true, hash: h, key: own val])
+	// `Ptr.write` fills the empty slot without dropping its old bytes as a value.
+	unsafe self.entries.add(idx).write(_SetEntry[T][alive: true, hash: h, key: own val])
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(unsafe self.buckets[slot] >= 0): slot = slot + 1 & mask
@@ -226,7 +226,7 @@ const Set[T].push = fn(&self, item: own T): {
 
 // Removes and drops `val` if present, returning `true`, or returns `false` if absent.
 const Set[T].remove = fn(&self, val: T) bool: {
-	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- false
+	if(self.buck_cap == 0 or unsafe self.buckets.is_null()): func <- false
 	let h = val.hash()
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
@@ -236,8 +236,8 @@ const Set[T].remove = fn(&self, val: T) bool: {
 		if(idx >= 0):
 			unsafe {
 				if(self.entries[idx].alive and self.entries[idx].hash == h and self.entries[idx].key == val): {
-					let _ = ptr_read(ptr_add(self.entries, idx))
-					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[_SetEntry[T]]())
+					let _ = self.entries.add(idx).read()
+					zero_bytes(self.entries.add(idx).cast[u8](), type.size_of[_SetEntry[T]]())
 					self.buckets[slot] = -2
 					self.len -= 1
 					func <- true
@@ -250,19 +250,19 @@ const Set[T].remove = fn(&self, val: T) bool: {
 
 // Drops all stored elements and resets the set to empty while retaining allocated capacity.
 const Set[T].clear = fn(&self): {
-	if(not unsafe is_null(self.entries)): {
+	if(not unsafe self.entries.is_null()): {
 		let i = 0
 		for(i < self.ent_len): {
 			unsafe {
 				if(self.entries[i].alive): {
-					let _ = ptr_read(ptr_add(self.entries, i))
+					let _ = self.entries.add(i).read()
 				}
-				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[_SetEntry[T]]())
+				zero_bytes(self.entries.add(i).cast[u8](), type.size_of[_SetEntry[T]]())
 			}
 			i += 1
 		}
 	}
-	if(self.buck_cap > 0 and unsafe not is_null(self.buckets)): {
+	if(self.buck_cap > 0 and unsafe not self.buckets.is_null()): {
 		let i = 0
 		for(i < self.buck_cap): {
 			unsafe {
@@ -446,21 +446,21 @@ const Set[T].iter = fn(self) Iterator[T]: {
 
 // Drops all remaining live elements and frees the entry and bucket tables.
 const Set[T].drop = fn(&self): {
-	if(not unsafe is_null(self.entries)): {
+	if(not unsafe self.entries.is_null()): {
 		let i = 0
 		for(i < self.ent_len): {
 			unsafe {
 				if(self.entries[i].alive): {
-					let _ = ptr_read(ptr_add(self.entries, i))
+					let _ = self.entries.add(i).read()
 				}
 			}
 			i += 1
 		}
-		unsafe free_raw(self.entries)
+		unsafe free(self.entries)
 	}
-	if(not unsafe is_null(self.buckets)): unsafe free_raw(self.buckets)
-	self.entries = unsafe null_ptr[_SetEntry[T]]()
-	self.buckets = unsafe null_ptr[int]()
+	if(not unsafe self.buckets.is_null()): unsafe free(self.buckets)
+	self.entries = unsafe null[_SetEntry[T]]()
+	self.buckets = unsafe null[int]()
 	self.buck_cap = 0
 	self.ent_cap = 0
 	self.ent_len = 0
@@ -471,9 +471,9 @@ const Set[T].drop = fn(&self): {
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
 
-@test("Set[T] realloc_raw growth, compaction, and clear with Resource elements")
+@test("Set[T] realloc growth, compaction, and clear with Resource elements")
 bind test_set_realloc_and_slot_zeroing = fn(): {
-	// Churn dirty heap blocks filled with 0xFF before Set grows via realloc_raw.
+	// Churn dirty heap blocks filled with 0xFF before Set grows via realloc.
 	for(c in 0..8): {
 		let dirty = List[u8].filled(512, u8(255))
 		assert(dirty[0] == u8(255), "dirty block populated")

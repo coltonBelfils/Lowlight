@@ -23,24 +23,25 @@ import "std/env"
 import "std/fs"
 import "std/io"
 import "std/os"
+import "std/raw"
 import "std/sync"
 import "std/thread"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern fork as _proc_fork: fn() i32
-	extern execve as _proc_execve: fn(path: ptr[u8], argv: ptr[ptr[u8]], envp: ptr[ptr[u8]]) i32
+	extern execve as _proc_execve: fn(path: raw.Ptr[u8], argv: raw.Ptr[raw.Ptr[u8]], envp: raw.Ptr[raw.Ptr[u8]]) i32
 	extern _exit as _proc_exit: fn(code: i32)
-	extern chdir as _proc_chdir: fn(path: ptr[u8]) i32
-	extern pipe as _proc_pipe: fn(fds: ptr[i32]) i32
-	extern read as _proc_read: fn(fd: i32, buf: ptr[u8], count: int) int
-	extern write as _proc_write: fn(fd: i32, buf: ptr[u8], count: int) int
+	extern chdir as _proc_chdir: fn(path: raw.Ptr[u8]) i32
+	extern pipe as _proc_pipe: fn(fds: raw.Ptr[i32]) i32
+	extern read as _proc_read: fn(fd: i32, buf: raw.Ptr[u8], count: int) int
+	extern write as _proc_write: fn(fd: i32, buf: raw.Ptr[u8], count: int) int
 	extern close as _proc_close: fn(fd: i32) i32
-	extern waitpid as _proc_waitpid: fn(pid: i32, status: ptr[i32], options: i32) i32
-	extern access as _proc_access: fn(path: ptr[u8], mode: i32) i32
+	extern waitpid as _proc_waitpid: fn(pid: i32, status: raw.Ptr[i32], options: i32) i32
+	extern access as _proc_access: fn(path: raw.Ptr[u8], mode: i32) i32
 	extern dup2 as _proc_dup2: fn(from: i32, to: i32) i32
 	extern kill as _proc_kill: fn(pid: i32, sig: i32) i32
-	extern poll as _proc_poll: fn(fds: ptr[_PollFd], count: int, timeout_ms: i32) i32
-	extern signal as _proc_signal: fn(sig: i32, handler: extern fn(i32)) ptr[u8]
+	extern poll as _proc_poll: fn(fds: raw.Ptr[_PollFd], count: int, timeout_ms: i32) i32
+	extern signal as _proc_signal: fn(sig: i32, handler: extern fn(i32)) raw.Ptr[u8]
 	@test_only
 	extern raise as _proc_raise: fn(sig: i32) i32
 	extern ll_rt_fcntl as _proc_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
@@ -94,7 +95,7 @@ bind keep[T: Sendable + Shareable] = fn(value: own T) view[T]: {
 	let at = cell.get()
 	unsafe _hold(cl(): _touch(cell))
 	unsafe _note_kept()
-	unsafe view_from_ptr(at)
+	unsafe raw.view_at(at)
 }
 
 // -----------------------------------------------------------------------------
@@ -110,14 +111,14 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 		unsafe {
 			let code = os.last_errno()
 			let byte = u8(sig)
-			let _ = _proc_write(i32(_signal_fd.load()), addr_of(byte), 1)
+			let _ = _proc_write(i32(_signal_fd.load()), raw.addr_of(byte), 1)
 			os.set_last_errno(code)
 		}
 
 	// Makes SIGINT and SIGTERM end the process again.
 	bind _default_signals = fn():
 		unsafe {
-			let default_action = fn_from_ptr[extern fn(i32)](null_ptr[u8]())
+			let default_action = raw.fn_at[extern fn(i32)](raw.null[u8]())
 			let _ = _proc_signal(i32(2), default_action)
 			let _ = _proc_signal(i32(15), default_action)
 		}
@@ -141,7 +142,7 @@ bind _Watcher.start = fn() _Watcher: {
 			"signals",
 			cl() bool: {
 				let sig = u8(0)
-				while(unsafe _proc_read(from, addr_of(sig), 1) < 0): {}
+				while(unsafe _proc_read(from, raw.addr_of(sig), 1) < 0): {}
 				if(sig != u8(0)): {
 					_default_signals()
 					source.cancel()
@@ -163,7 +164,7 @@ bind _Watcher.drop = fn(&self):
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		_default_signals()
 		let stop = u8(0)
-		let _ = unsafe _proc_write(self.pipe[1], addr_of(stop), 1)
+		let _ = unsafe _proc_write(self.pipe[1], raw.addr_of(stop), 1)
 		while(not self.threads.is_empty()): {
 			let t = self.threads.pop() ?? panic("no watcher")
 			let _ = t.join()
@@ -336,7 +337,7 @@ bind _resolve_program = fn(program: string, path_var: string) ?string: {
 		for(dir in path_var.split(":")): {
 			let base = if(dir.len() == 0): "." else: dir.copy()
 			let candidate = base + "/" + program
-			if(unsafe _proc_access(candidate.c_str(), i32(1)) == i32(0) and fs.is_file(candidate)):
+			if(unsafe _proc_access(raw.c_str(candidate), i32(1)) == i32(0) and fs.is_file(candidate)):
 				func <- own candidate
 		}
 	} else: {
@@ -346,12 +347,12 @@ bind _resolve_program = fn(program: string, path_var: string) ?string: {
 }
 
 // Builds a NUL-terminated array of C string pointers into `strs`, which must outlive it. Free
-// the result with `free_raw`.
-bind _c_string_array = fn(strs: [string]) ptr[ptr[u8]]:
+// the result with `raw.free`.
+bind _c_string_array = fn(strs: [string]) raw.Ptr[raw.Ptr[u8]]:
 	unsafe {
-		let arr = alloc_raw[ptr[u8]](strs.len() + 1)
-		for(i, s in strs): ptr_write(ptr_add(arr, i), s.c_str())
-		ptr_write(ptr_add(arr, strs.len()), null_ptr[u8]())
+		let arr = raw.alloc[raw.Ptr[u8]](strs.len() + 1)
+		for(i, s in strs): arr.add(i).write(raw.c_str(s))
+		arr.add(strs.len()).write(raw.null[u8]())
 		arr
 	}
 
@@ -363,10 +364,10 @@ bind _cloexec_pipe = fn() ?[i32]:
 		let dupfd_cloexec = comptime if(comp.TARGET.os == comp.TargetOs.darwin): i32(67)
 		else: i32(1030)
 		unsafe {
-			let fds = alloc_raw[i32](2)
+			let fds = raw.alloc[i32](2)
 			let made = _proc_pipe(fds) == i32(0)
-			let ends = if(made): [ptr_read(fds), ptr_read(ptr_add(fds, 1))] else: []
-			free_raw(fds)
+			let ends = if(made): [fds.read(), fds.add(1).read()] else: []
+			raw.free(fds)
 			if(not made): func <- none
 			for(i in 0..2): {
 				if(ends[i] > i32(2)): {
@@ -400,7 +401,7 @@ bind _close_fd = fn(fd: i32):
 bind _wait_pid = fn(pid: int) int:
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let st = i32(0)
-		while(unsafe _proc_waitpid(i32(pid), addr_of(st), i32(0)) < i32(0)): {
+		while(unsafe _proc_waitpid(i32(pid), raw.addr_of(st), i32(0)) < i32(0)): {
 			let code = os.last_errno()
 			if(code != 4): func <- -code
 		}
@@ -482,31 +483,31 @@ bind Command.spawn = fn(self) Result[Child]: {
 		unsafe {
 			let argv_arr = _c_string_array(argv_c)
 			let envp_arr = _c_string_array(env_c)
-			let errbuf = alloc_raw[i32](1)
-			ptr_write(errbuf, i32(0))
+			let errbuf = raw.alloc[i32](1)
+			errbuf.write(i32(0))
 			let pid = _proc_fork()
 			if(pid == i32(0)): {
 				// Child: only async-signal-safe calls from here on. dup2 clears close-on-exec.
 				if(reset_sigpipe): {
-					let _ = _proc_signal(i32(13), fn_from_ptr[extern fn(i32)](null_ptr[u8]()))
+					let _ = _proc_signal(i32(13), raw.fn_at[extern fn(i32)](raw.null[u8]()))
 				}
 				let ready = (in_r < i32(0) or _proc_dup2(in_r, i32(0)) >= i32(0)) and (out_w < i32(
 					0
 				) or _proc_dup2(out_w, i32(1)) >= i32(0)) and (errs_w < i32(
 					0
 				) or _proc_dup2(errs_w, i32(2)) >= i32(0)) and (not has_cwd or _proc_chdir(
-					cwd_c.c_str()
+					raw.c_str(cwd_c)
 				) == i32(0))
 				if(ready): {
-					let _ = _proc_execve(path_c.c_str(), argv_arr, envp_arr)
+					let _ = _proc_execve(raw.c_str(path_c), argv_arr, envp_arr)
 				}
-				ptr_write(errbuf, i32(os.last_errno()))
-				let _ = _proc_write(report_w, ptr_cast[u8](errbuf), 4)
+				errbuf.write(i32(os.last_errno()))
+				let _ = _proc_write(report_w, errbuf.cast[u8](), 4)
 				_proc_exit(i32(127))
 			}
 			let fork_errno = os.last_errno()
-			free_raw(argv_arr)
-			free_raw(envp_arr)
+			raw.free(argv_arr)
+			raw.free(envp_arr)
 			_close_fd(report_w)
 			_close_fd(out_w)
 			_close_fd(errs_w)
@@ -514,12 +515,12 @@ bind Command.spawn = fn(self) Result[Child]: {
 			let n = 0
 			if(pid > i32(0)):
 				for(true): {
-					n = _proc_read(report[0], ptr_cast[u8](errbuf), 4)
+					n = _proc_read(report[0], errbuf.cast[u8](), 4)
 					if(n < 0 and os.last_errno() == 4): next <-
 					for <-
 				}
-			let child_errno = int(ptr_read(errbuf))
-			free_raw(errbuf)
+			let child_errno = int(errbuf.read())
+			raw.free(errbuf)
 			_close_fd(report[0])
 			if(pid < i32(0) or n == 4): {
 				_close_fd(out[0])
@@ -612,15 +613,12 @@ bind Child.wait_with_output = fn(&self) Result[Output]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
 		unsafe {
 			let size = 32768
-			let buf = alloc_raw[u8](size)
-			let polls = alloc_raw[_PollFd](2)
+			let buf = raw.alloc[u8](size)
+			let polls = raw.alloc[_PollFd](2)
 			while(read_errno == 0 and (self._out >= i32(0) or self._err >= i32(0))): {
 				// A negative descriptor is skipped by poll.
-				ptr_write(polls, _PollFd[fd: self._out, events: i16(1), revents: i16(0)])
-				ptr_write(
-					ptr_add(polls, 1),
-					_PollFd[fd: self._err, events: i16(1), revents: i16(0)],
-				)
+				polls.write(_PollFd[fd: self._out, events: i16(1), revents: i16(0)])
+				polls.add(1).write(_PollFd[fd: self._err, events: i16(1), revents: i16(0)])
 				if(_proc_poll(polls, 2, i32(-1)) < i32(0)): {
 					let code = os.last_errno()
 					if(code != 4): read_errno = code
@@ -641,8 +639,8 @@ bind Child.wait_with_output = fn(&self) Result[Output]: {
 					}
 				}
 			}
-			free_raw(polls)
-			free_raw(buf)
+			raw.free(polls)
+			raw.free(buf)
 		}
 	self._close_streams()
 	if(self._status? == none): {
@@ -706,7 +704,7 @@ bind ChildStdin.write = fn(&self, data: [u8]) Result[int]: {
 		unsafe {
 			let off = 0
 			while(off < data.len()): {
-				let n = _proc_write(self._fd, ptr_add(data.data, off), data.len() - off)
+				let n = _proc_write(self._fd, data.data.add(off), data.len() - off)
 				if(n < 0): {
 					let code = os.last_errno()
 					if(code == 4): next <-
@@ -756,7 +754,7 @@ bind _ignore_sigpipe = fn():
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		if(_sigpipe_ignored.load() != 0): func <-
 		unsafe {
-			let _ = _proc_signal(i32(13), fn_from_ptr[extern fn(i32)](1))
+			let _ = _proc_signal(i32(13), raw.fn_at[extern fn(i32)](raw.from_addr[u8](1)))
 		}
 		_sigpipe_ignored.store(1)
 	}

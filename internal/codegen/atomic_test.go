@@ -13,7 +13,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// atomicFunc is `fn(p: ptr[elem], a: elem, b: elem)` whose body is one atomic operation.
+// atomicFunc is `fn(p: raw.Ptr[elem], a: elem, b: elem)` whose body is one atomic operation.
 func atomicFunc(name string, elem types.Type, op ir.AtomicOp, order, fail ir.AtomicOrder) *ir.Function {
 	p := &ir.Local{CName: "p", Type: &types.Ptr{Elem: elem}, IsParam: true}
 	a := &ir.Local{CName: "a", Type: elem, IsParam: true}

@@ -172,7 +172,8 @@ func partitionPackageFunctions(prog *ir.Program) ([]*sema.Package, map[string]ma
 	}
 	eligiblePkg := make(map[string]*sema.Package)
 	for _, pkg := range prog.Checked.Packages {
-		if pkg == nil || pkg.IsEntry || pkg.IsCore || pkg.Tag == "" {
+		// std/raw goes with std/core, which every program has.
+		if pkg == nil || pkg.IsEntry || pkg.IsCore || pkg.ID == "std/raw" || pkg.Tag == "" {
 			continue
 		}
 		eligiblePkg[pkg.ID] = pkg

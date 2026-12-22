@@ -9,41 +9,42 @@
 
 import "std/io"
 import "std/os"
+import "std/raw"
 import "std/sort"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-	extern fopen as _fs_fopen: fn(path: ptr[u8], mode: ptr[u8]) ptr[u8]
-	extern fclose as _fs_fclose: fn(fp: ptr[u8]) i32
-	extern fread as _fs_fread: fn(buf: ptr[u8], size: int, count: int, fp: ptr[u8]) int
-	extern fwrite as _fs_fwrite: fn(buf: ptr[u8], size: int, count: int, fp: ptr[u8]) int
-	extern fseek as _fs_fseek: fn(fp: ptr[u8], offset: int, whence: i32) i32
-	extern ftell as _fs_ftell: fn(fp: ptr[u8]) int
-	extern fflush as _fs_fflush: fn(fp: ptr[u8]) i32
-	extern ferror as _fs_ferror: fn(fp: ptr[u8]) i32
-	extern clearerr as _fs_clearerr: fn(fp: ptr[u8])
-	extern fileno as _fs_fileno: fn(fp: ptr[u8]) i32
+	extern fopen as _fs_fopen: fn(path: raw.Ptr[u8], mode: raw.Ptr[u8]) raw.Ptr[u8]
+	extern fclose as _fs_fclose: fn(fp: raw.Ptr[u8]) i32
+	extern fread as _fs_fread: fn(buf: raw.Ptr[u8], size: int, count: int, fp: raw.Ptr[u8]) int
+	extern fwrite as _fs_fwrite: fn(buf: raw.Ptr[u8], size: int, count: int, fp: raw.Ptr[u8]) int
+	extern fseek as _fs_fseek: fn(fp: raw.Ptr[u8], offset: int, whence: i32) i32
+	extern ftell as _fs_ftell: fn(fp: raw.Ptr[u8]) int
+	extern fflush as _fs_fflush: fn(fp: raw.Ptr[u8]) i32
+	extern ferror as _fs_ferror: fn(fp: raw.Ptr[u8]) i32
+	extern clearerr as _fs_clearerr: fn(fp: raw.Ptr[u8])
+	extern fileno as _fs_fileno: fn(fp: raw.Ptr[u8]) i32
 	extern ll_rt_fcntl as _fs_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
-	extern remove as _fs_remove: fn(path: ptr[u8]) i32
-	extern rename as _fs_rename: fn(old_path: ptr[u8], new_path: ptr[u8]) i32
-	extern symlink as _fs_symlink: fn(target: ptr[u8], linkpath: ptr[u8]) i32
-	extern readlink as _fs_readlink: fn(path: ptr[u8], buf: ptr[u8], bufsize: int) int
-	extern closedir as _fs_closedir: fn(dir: ptr[u8]) i32
-	extern mkstemp as _fs_mkstemp: fn(template: ptr[u8]) i32
-	extern fdopen as _fs_fdopen: fn(fd: i32, mode: ptr[u8]) ptr[u8]
+	extern remove as _fs_remove: fn(path: raw.Ptr[u8]) i32
+	extern rename as _fs_rename: fn(old_path: raw.Ptr[u8], new_path: raw.Ptr[u8]) i32
+	extern symlink as _fs_symlink: fn(target: raw.Ptr[u8], linkpath: raw.Ptr[u8]) i32
+	extern readlink as _fs_readlink: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8], bufsize: int) int
+	extern closedir as _fs_closedir: fn(dir: raw.Ptr[u8]) i32
+	extern mkstemp as _fs_mkstemp: fn(template: raw.Ptr[u8]) i32
+	extern fdopen as _fs_fdopen: fn(fd: i32, mode: raw.Ptr[u8]) raw.Ptr[u8]
 	extern close as _fs_close: fn(fd: i32) i32
-	extern access as _fs_access: fn(path: ptr[u8], mode: i32) i32
+	extern access as _fs_access: fn(path: raw.Ptr[u8], mode: i32) i32
 	comptime if(comp.TARGET.arch == comp.TargetArch.amd64): {
-		extern "stat\$INODE64" as _fs_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern "fstat\$INODE64" as _fs_fstat: fn(fd: i32, buf: ptr[u8]) i32
-		extern "lstat\$INODE64" as _fs_lstat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern "opendir\$INODE64" as _fs_opendir: fn(path: ptr[u8]) ptr[u8]
-		extern "readdir\$INODE64" as _fs_readdir: fn(dir: ptr[u8]) ptr[u8]
+		extern "stat\$INODE64" as _fs_stat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern "fstat\$INODE64" as _fs_fstat: fn(fd: i32, buf: raw.Ptr[u8]) i32
+		extern "lstat\$INODE64" as _fs_lstat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern "opendir\$INODE64" as _fs_opendir: fn(path: raw.Ptr[u8]) raw.Ptr[u8]
+		extern "readdir\$INODE64" as _fs_readdir: fn(dir: raw.Ptr[u8]) raw.Ptr[u8]
 	} else comptime if(comp.TARGET.arch == comp.TargetArch.arm64): {
-		extern stat as _fs_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern fstat as _fs_fstat: fn(fd: i32, buf: ptr[u8]) i32
-		extern lstat as _fs_lstat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern opendir as _fs_opendir: fn(path: ptr[u8]) ptr[u8]
-		extern readdir as _fs_readdir: fn(dir: ptr[u8]) ptr[u8]
+		extern stat as _fs_stat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern fstat as _fs_fstat: fn(fd: i32, buf: raw.Ptr[u8]) i32
+		extern lstat as _fs_lstat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern opendir as _fs_opendir: fn(path: raw.Ptr[u8]) raw.Ptr[u8]
+		extern readdir as _fs_readdir: fn(dir: raw.Ptr[u8]) raw.Ptr[u8]
 	} else: {
 		const _fs_unsupported_darwin_arch = comp.compile_error("std/fs: unsupported Darwin architecture")
 	}
@@ -133,26 +134,26 @@ define RenameResult result [
 // ```
 @unsafe_guarantee(Sendable, Shareable)
 define File struct [
-	_handle: ptr[u8],
+	_handle: raw.Ptr[u8],
 	_fd: int,
 	_is_open: bool,
 	_has_err: bool,
-	_wbuf: ptr[u8],
+	_wbuf: raw.Ptr[u8],
 	_wlen: int,
 	_wcap: int,
 ]
 
-bind File._write_all_fd = fn(&self, buf: ptr[u8], count: int) int: {
+bind File._write_all_fd = fn(&self, buf: raw.Ptr[u8], count: int) int: {
 	if(count <= 0): func <- 0
 	self._has_err = false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_write = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 64 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 1 else: comp.compile_error("std/fs: unsupported Linux architecture for write")
 		let off = 0
 		for(off < count): {
-			let n = unsafe syscall(
+			let n = unsafe raw.syscall(
 				sys_write,
 				self._fd,
-				int(ptr_addr(unsafe ptr_add(buf, off))),
+				int((unsafe buf.add(off)).addr()),
 				count - off,
 				0,
 				0,
@@ -183,7 +184,7 @@ bind File._flush_write_buf = fn(&self) bool: {
 		}
 		if(written > 0): {
 			let rem = self._wlen - written
-			unsafe copy_bytes(self._wbuf, ptr_add(self._wbuf, written), rem)
+			unsafe raw.copy_bytes(self._wbuf, self._wbuf.add(written), rem)
 			self._wlen = rem
 		}
 		false
@@ -191,9 +192,9 @@ bind File._flush_write_buf = fn(&self) bool: {
 }
 
 bind File._free_write_buf = fn(&self): {
-	if(unsafe not is_null(self._wbuf)): {
-		unsafe free_raw(self._wbuf)
-		self._wbuf = unsafe null_ptr[u8]()
+	if(unsafe not self._wbuf.is_null()): {
+		unsafe raw.free(self._wbuf)
+		self._wbuf = unsafe raw.null[u8]()
 	}
 	self._wlen = 0
 	self._wcap = 0
@@ -206,13 +207,13 @@ bind File.drop = fn(&self): {
 			let _ = self._flush_write_buf()
 			self._free_write_buf()
 			let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/fs: unsupported Linux architecture for close")
-			let _ = unsafe syscall(sys_close, self._fd, 0, 0, 0, 0, 0)
+			let _ = unsafe raw.syscall(sys_close, self._fd, 0, 0, 0, 0, 0)
 		} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 			let _ = unsafe _fs_fclose(self._handle)
 		}
 		self._is_open = false
 		self._fd = -1
-		self._handle = unsafe null_ptr[u8]()
+		self._handle = unsafe raw.null[u8]()
 	} else: {
 		self._free_write_buf()
 	}
@@ -263,20 +264,20 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 				code = 22
 			} else: {
 				let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/fs: unsupported Linux architecture for openat")
-				let fd = unsafe syscall(
+				let fd = unsafe raw.syscall(
 					sys_openat,
 					-100,
-					int(ptr_addr(path_z.c_str())),
+					int(raw.c_str(path_z).addr()),
 					flags,
 					420,
 					0,
 					0,
 				)
 				while(fd == -4): {
-					fd = unsafe syscall(
+					fd = unsafe raw.syscall(
 						sys_openat,
 						-100,
-						int(ptr_addr(path_z.c_str())),
+						int(raw.c_str(path_z).addr()),
 						flags,
 						420,
 						0,
@@ -285,11 +286,11 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 				}
 				if(fd >= 0): func <- value(
 					File[
-						_handle: unsafe null_ptr[u8](),
+						_handle: unsafe raw.null[u8](),
 						_fd: fd,
 						_is_open: true,
 						_has_err: false,
-						_wbuf: unsafe null_ptr[u8](),
+						_wbuf: unsafe raw.null[u8](),
 						_wlen: 0,
 						_wcap: 0,
 					]
@@ -298,8 +299,8 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 				os.set_last_errno(code)
 			}
 		} else: {
-			let fp = unsafe _fs_fopen(path_z.c_str(), mode_z.c_str())
-			if(unsafe (fp != null_ptr[u8]())): {
+			let fp = unsafe _fs_fopen(raw.c_str(path_z), raw.c_str(mode_z))
+			if(unsafe (fp != raw.null[u8]())): {
 				let cfd = unsafe _fs_fileno(fp)
 				if(cfd >= i32(0)): {
 					let _ = unsafe _fs_fcntl(cfd, i32(2), i32(1))
@@ -310,7 +311,7 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 						_fd: -1,
 						_is_open: true,
 						_has_err: false,
-						_wbuf: unsafe null_ptr[u8](),
+						_wbuf: unsafe raw.null[u8](),
 						_wlen: 0,
 						_wcap: 0,
 					]
@@ -344,7 +345,7 @@ bind File.is_valid = fn(self) bool: {
 	if(not self._is_open): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): self._fd >= 0
 	else comptime if(comp.TARGET.os == comp.TargetOs.darwin):
-		unsafe (self._handle != null_ptr[u8]())
+		unsafe (self._handle != raw.null[u8]())
 	else: false
 }
 
@@ -365,7 +366,7 @@ bind File.close = fn(&self) Status: {
 		if(not flush_ok): flush_code = os.last_errno()
 		self._free_write_buf()
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/fs: unsupported Linux architecture for close")
-		let r = unsafe syscall(sys_close, self._fd, 0, 0, 0, 0, 0)
+		let r = unsafe raw.syscall(sys_close, self._fd, 0, 0, 0, 0, 0)
 		if(r < 0): {
 			rc = -1
 			code = -r
@@ -377,7 +378,7 @@ bind File.close = fn(&self) Status: {
 	}
 	self._is_open = false
 	self._fd = -1
-	self._handle = unsafe null_ptr[u8]()
+	self._handle = unsafe raw.null[u8]()
 	if(not flush_ok): !.err(os.error_from_errno(flush_code, "failed to flush file"))
 	else if(rc != 0): !.err(os.error_from_errno(code, "failed to close file"))
 	else: !.value
@@ -413,7 +414,7 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 			os.error_from_errno(os.last_errno(), "failed to flush before seek")
 		)
 		let sys_lseek = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 62 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 8 else: comp.compile_error("std/fs: unsupported Linux architecture for lseek")
-		let pos = unsafe syscall(sys_lseek, self._fd, offset, int(whence), 0, 0, 0)
+		let pos = unsafe raw.syscall(sys_lseek, self._fd, offset, int(whence), 0, 0, 0)
 		if(pos < 0): {
 			let c = -pos
 			os.set_last_errno(c)
@@ -442,7 +443,7 @@ bind File.tell = fn(&self) Result[int]: {
 			os.error_from_errno(os.last_errno(), "failed to flush before tell")
 		)
 		let sys_lseek = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 62 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 8 else: comp.compile_error("std/fs: unsupported Linux architecture for lseek")
-		let pos = unsafe syscall(sys_lseek, self._fd, 0, 1, 0, 0, 0)
+		let pos = unsafe raw.syscall(sys_lseek, self._fd, 0, 1, 0, 0, 0)
 		if(pos < 0): {
 			let c = -pos
 			os.set_last_errno(c)
@@ -470,7 +471,7 @@ bind File.size = fn(&self) Result[int]: {
 	!.value(total)
 }
 
-bind File._write_raw = fn(&self, buf: ptr[u8], count: int) int: {
+bind File._write_raw = fn(&self, buf: raw.Ptr[u8], count: int) int: {
 	if(count <= 0): func <- 0
 	self._has_err = false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -479,11 +480,11 @@ bind File._write_raw = fn(&self, buf: ptr[u8], count: int) int: {
 			if(not self._flush_write_buf()): func <- 0
 			if(count >= 8192): func <- self._write_all_fd(buf, count)
 		}
-		if(unsafe is_null(self._wbuf)): {
-			self._wbuf = unsafe alloc_raw[u8](8192)
+		if(unsafe self._wbuf.is_null()): {
+			self._wbuf = unsafe raw.alloc[u8](8192)
 			self._wcap = 8192
 		}
-		unsafe copy_bytes(ptr_add(self._wbuf, self._wlen), buf, count)
+		unsafe raw.copy_bytes(self._wbuf.add(self._wlen), buf, count)
 		self._wlen += count
 		count
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
@@ -496,14 +497,14 @@ bind File._write_raw = fn(&self, buf: ptr[u8], count: int) int: {
 	}
 }
 
-bind File._read_raw = fn(&self, buf: ptr[u8], count: int) int: {
+bind File._read_raw = fn(&self, buf: raw.Ptr[u8], count: int) int: {
 	if(count <= 0): func <- 0
 	self._has_err = false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		if(self._wlen > 0 and not self._flush_write_buf()): func <- -1
 		let sys_read = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 63 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 0 else: comp.compile_error("std/fs: unsupported Linux architecture for read")
 		for(true): {
-			let n = unsafe syscall(sys_read, self._fd, int(ptr_addr(buf)), count, 0, 0, 0)
+			let n = unsafe raw.syscall(sys_read, self._fd, int(buf.addr()), count, 0, 0, 0)
 			if(n == -4): next <-
 			if(n < 0): {
 				os.set_last_errno(-n)
@@ -542,7 +543,7 @@ bind File._read_raw = fn(&self, buf: ptr[u8], count: int) int: {
 bind File.write_string = fn(&self, s: string) Result[int]: {
 	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	if(s.len() == 0): func <- !.value(0)
-	let written = unsafe self._write_raw(s.c_str(), s.len())
+	let written = unsafe self._write_raw(raw.c_str(s), s.len())
 	if(written < s.len()):
 		!.err(os.error_from_errno(os.last_errno(), "short write: wrote $written of ${s.len()} bytes"))
 	else: !.value(written)
@@ -619,7 +620,7 @@ bind File.read = fn(&self, buf: &[u8], max: int) Result[int]: {
 	let want = if(max > _MAX_READ_CHUNK): _MAX_READ_CHUNK else: max
 	unsafe {
 		buf.reserve(buf.len + want)
-		let n = self._read_raw(ptr_add(buf.data, buf.len), want)
+		let n = self._read_raw(buf.data.add(buf.len), want)
 		if(n <= 0): {
 			if(self._has_err): func <- !.err(os.error_from_errno(os.last_errno(), "read error"))
 			func <- !.value(0)
@@ -650,7 +651,7 @@ bind File.read_all_bytes = fn(&self) Result[[u8]]: {
 		for(true): {
 			out.reserve(out.len + 16384)
 			let avail = out.cap - out.len
-			let n = self._read_raw(ptr_add(out.data, out.len), avail)
+			let n = self._read_raw(out.data.add(out.len), avail)
 			if(n <= 0): for <-
 			out.len += n
 		}
@@ -670,14 +671,14 @@ bind File.read_to_string = fn(&self) Result[string]: {
 	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	unsafe {
 		let chunk_size = 8192
-		let raw = alloc_raw[u8](chunk_size)
+		let buf = raw.alloc[u8](chunk_size)
 		let out = ""
 		for(true): {
-			let n = self._read_raw(raw, chunk_size)
+			let n = self._read_raw(buf, chunk_size)
 			if(n <= 0): for <-
-			out.push_bytes(raw, n)
+			out.push_bytes(buf, n)
 		}
-		free_raw(raw)
+		raw.free(buf)
 		if(self._has_err):
 			!.err(os.error_from_errno(os.last_errno(), "read error after ${out.len()} bytes"))
 		else: !.value(own out)
@@ -781,9 +782,9 @@ bind exists = fn(path: string) bool: {
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_faccessat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 48 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 269 else: comp.compile_error("std/fs: unsupported Linux architecture for faccessat")
-		unsafe syscall(sys_faccessat, -100, int(ptr_addr(path_z.c_str())), 0, 0, 0, 0) == 0
+		unsafe raw.syscall(sys_faccessat, -100, int(raw.c_str(path_z).addr()), 0, 0, 0, 0) == 0
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe _fs_access(path_z.c_str(), i32(0)) == i32(0)
+		unsafe _fs_access(raw.c_str(path_z), i32(0)) == i32(0)
 	} else: false
 }
 
@@ -821,17 +822,17 @@ bind remove_file = fn(path: string) RemoveResult: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_unlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 35 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 263 else: comp.compile_error("std/fs: unsupported Linux architecture for unlinkat")
-			let rc = unsafe syscall(sys_unlinkat, -100, int(ptr_addr(path_z.c_str())), 0, 0, 0, 0)
+			let rc = unsafe raw.syscall(sys_unlinkat, -100, int(raw.c_str(path_z).addr()), 0, 0, 0, 0)
 			if(rc == 0): func <- value
 			if(rc == -21): {
-				rc = unsafe syscall(sys_unlinkat, -100, int(ptr_addr(path_z.c_str())), 512, 0, 0, 0)
+				rc = unsafe raw.syscall(sys_unlinkat, -100, int(raw.c_str(path_z).addr()), 512, 0, 0, 0)
 				if(rc == 0): func <- value
 			}
 			let c = -rc
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_remove(path_z.c_str()) == i32(0)): func <- !.value
+			if(unsafe _fs_remove(raw.c_str(path_z)) == i32(0)): func <- !.value
 			os.last_errno()
 		}
 		let e = os.error_from_errno(code, "failed to remove \"$path\"")
@@ -857,12 +858,12 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_renameat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 38 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 264 else: comp.compile_error("std/fs: unsupported Linux architecture for renameat")
-			let rc = unsafe syscall(
+			let rc = unsafe raw.syscall(
 				sys_renameat,
 				-100,
-				int(ptr_addr(old_path_z.c_str())),
+				int(raw.c_str(old_path_z).addr()),
 				-100,
-				int(ptr_addr(new_path_z.c_str())),
+				int(raw.c_str(new_path_z).addr()),
 				0,
 				0,
 			)
@@ -871,7 +872,7 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_rename(old_path_z.c_str(), new_path_z.c_str()) == i32(0)): func <- !.value
+			if(unsafe _fs_rename(raw.c_str(old_path_z), raw.c_str(new_path_z)) == i32(0)): func <- !.value
 			os.last_errno()
 		}
 		let e = os.error_from_errno(code, "failed to rename \"$old_path\" to \"$new_path\"")
@@ -892,36 +893,36 @@ bind File._is_same_target = fn(self, dst_path: string) bool: {
 		let sys_fstat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 80 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 5 else: comp.compile_error("std/fs: unsupported Linux architecture for fstat")
 		let sys_newfstatat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 79 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 262 else: comp.compile_error("std/fs: unsupported Linux architecture for newfstatat")
 		unsafe {
-			let sb = alloc_raw[u8](160)
-			let db = alloc_raw[u8](160)
+			let sb = raw.alloc[u8](160)
+			let db = raw.alloc[u8](160)
 			let same = false
-			if(syscall(sys_fstat, self._fd, int(ptr_addr(sb)), 0, 0, 0, 0) == 0 and syscall(sys_newfstatat, -100, int(ptr_addr(dst_path_z.c_str())), int(ptr_addr(db)), 0, 0, 0) == 0): {
-				let sdev = ptr_read(ptr_cast[u64](sb))
-				let sino = ptr_read(ptr_cast[u64](ptr_add(sb, 8)))
-				let ddev = ptr_read(ptr_cast[u64](db))
-				let dino = ptr_read(ptr_cast[u64](ptr_add(db, 8)))
+			if(raw.syscall(sys_fstat, self._fd, int(sb.addr()), 0, 0, 0, 0) == 0 and raw.syscall(sys_newfstatat, -100, int(raw.c_str(dst_path_z).addr()), int(db.addr()), 0, 0, 0) == 0): {
+				let sdev = sb.cast[u64]().read()
+				let sino = sb.add(8).cast[u64]().read()
+				let ddev = db.cast[u64]().read()
+				let dino = db.add(8).cast[u64]().read()
 				same = sdev == ddev and sino == dino
 			}
-			free_raw(db)
-			free_raw(sb)
+			raw.free(db)
+			raw.free(sb)
 			same
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
 			let sfd = _fs_fileno(self._handle)
 			if(sfd < i32(0)): func <- false
-			let sb = alloc_raw[u8](144)
-			let db = alloc_raw[u8](144)
+			let sb = raw.alloc[u8](144)
+			let db = raw.alloc[u8](144)
 			let same = false
-			if(_fs_fstat(sfd, sb) == i32(0) and _fs_stat(dst_path_z.c_str(), db) == i32(0)): {
-				let sdev = int(ptr_read(ptr_cast[i32](sb)))
-				let sino = ptr_read(ptr_cast[u64](ptr_add(sb, 8)))
-				let ddev = int(ptr_read(ptr_cast[i32](db)))
-				let dino = ptr_read(ptr_cast[u64](ptr_add(db, 8)))
+			if(_fs_fstat(sfd, sb) == i32(0) and _fs_stat(raw.c_str(dst_path_z), db) == i32(0)): {
+				let sdev = int(sb.cast[i32]().read())
+				let sino = sb.add(8).cast[u64]().read()
+				let ddev = int(db.cast[i32]().read())
+				let dino = db.add(8).cast[u64]().read()
 				same = sdev == ddev and sino == dino
 			}
-			free_raw(db)
-			free_raw(sb)
+			raw.free(db)
+			raw.free(sb)
 			same
 		}
 	} else: {
@@ -960,19 +961,19 @@ bind copy_file = fn(src_path: string, dst_path: string) FileResult[int]: {
 	let total_copied = 0
 	unsafe {
 		let chunk_size = 16384
-		let raw = alloc_raw[u8](chunk_size)
+		let buf = raw.alloc[u8](chunk_size)
 		for(true): {
-			let n = src._read_raw(raw, chunk_size)
+			let n = src._read_raw(buf, chunk_size)
 			if(n <= 0): for <-
-			let written = dst._write_raw(raw, n)
+			let written = dst._write_raw(buf, n)
 			if(written < n): {
 				let code = os.last_errno()
-				free_raw(raw)
+				raw.free(buf)
 				func <- !.err(os.error_from_errno(code, "failed to write to \"$dst_path\""))
 			}
 			total_copied += written
 		}
-		free_raw(raw)
+		raw.free(buf)
 		if(src._has_err):
 			func <- !.err(os.error_from_errno(os.last_errno(), "failed to read \"$src_path\""))
 	}
@@ -1023,26 +1024,26 @@ bind _stat_path = fn(path: string, follow: bool) _StatInfo: {
 		// AT_SYMLINK_NOFOLLOW
 		let flags = if(follow): 0 else: 256
 		unsafe {
-			let st = alloc_raw[u8](160)
-			let rc = syscall(sys_newfstatat, -100, int(ptr_addr(path_z.c_str())), int(ptr_addr(st)), flags, 0, 0)
+			let st = raw.alloc[u8](160)
+			let rc = raw.syscall(sys_newfstatat, -100, int(raw.c_str(path_z).addr()), int(st.addr()), flags, 0, 0)
 			let info = if(rc == 0): _StatInfo[
 				code: 0,
-				mode: int(ptr_read(ptr_cast[u32](ptr_add(st, mode_off)))),
-				mtime_ms: ptr_read(ptr_cast[int](ptr_add(st, 88))) * 1000 + ptr_read(ptr_cast[int](ptr_add(st, 96))) / 1000000,
+				mode: int(st.add(mode_off).cast[u32]().read()),
+				mtime_ms: st.add(88).cast[int]().read() * 1000 + st.add(96).cast[int]().read() / 1000000,
 			] else: _StatInfo[code: -rc, mode: 0, mtime_ms: 0]
-			free_raw(st)
+			raw.free(st)
 			info
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let st = alloc_raw[u8](144)
-			let rc = if(follow): _fs_stat(path_z.c_str(), st) else: _fs_lstat(path_z.c_str(), st)
+			let st = raw.alloc[u8](144)
+			let rc = if(follow): _fs_stat(raw.c_str(path_z), st) else: _fs_lstat(raw.c_str(path_z), st)
 			let info = if(rc == i32(0)): _StatInfo[
 				code: 0,
-				mode: int(ptr_read(ptr_cast[u16](ptr_add(st, 4)))),
-				mtime_ms: ptr_read(ptr_cast[int](ptr_add(st, 48))) * 1000 + ptr_read(ptr_cast[int](ptr_add(st, 56))) / 1000000,
+				mode: int(st.add(4).cast[u16]().read()),
+				mtime_ms: st.add(48).cast[int]().read() * 1000 + st.add(56).cast[int]().read() / 1000000,
 			] else: _StatInfo[code: os.last_errno(), mode: 0, mtime_ms: 0]
-			free_raw(st)
+			raw.free(st)
 			info
 		}
 	} else: {
@@ -1135,14 +1136,14 @@ bind read_dir = fn(path: string) FileResult[[DirEntry]]: {
 		// O_RDONLY | O_DIRECTORY | O_CLOEXEC
 		let open_flags = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 540672 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 589824 else: comp.compile_error("std/fs: unsupported Linux architecture for open flags")
 		unsafe {
-			let fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), open_flags, 0, 0, 0)
-			while(fd == -4): fd = syscall(sys_openat, -100, int(ptr_addr(path_z.c_str())), open_flags, 0, 0, 0)
+			let fd = raw.syscall(sys_openat, -100, int(raw.c_str(path_z).addr()), open_flags, 0, 0, 0)
+			while(fd == -4): fd = raw.syscall(sys_openat, -100, int(raw.c_str(path_z).addr()), open_flags, 0, 0, 0)
 			if(fd < 0): -fd
 			else: {
-				let buf = alloc_raw[u8](8192)
+				let buf = raw.alloc[u8](8192)
 				let read_err = 0
 				for(true): {
-					let n = syscall(sys_getdents64, fd, int(ptr_addr(buf)), 8192, 0, 0, 0)
+					let n = raw.syscall(sys_getdents64, fd, int(buf.addr()), 8192, 0, 0, 0)
 					if(n == -4): next <-
 					if(n == 0): for <-
 					if(n < 0): {
@@ -1151,37 +1152,37 @@ bind read_dir = fn(path: string) FileResult[[DirEntry]]: {
 					}
 					let off = 0
 					for(off + 19 <= n): {
-						let rlen = int(ptr_read(ptr_cast[u16](ptr_add(buf, off + 16))))
+						let rlen = int(buf.add(off + 16).cast[u16]().read())
 						if(rlen <= 0 or off + rlen > n): for <-
-						let name = str_from_cstr(ptr_add(buf, off + 19))
+						let name = raw.string_at(buf.add(off + 19))
 						if(name != "." and name != ".."): {
-							let kind = _kind_from_dtype(int(ptr_read(ptr_add(buf, off + 18))), path, name)
+							let kind = _kind_from_dtype(int(buf.add(off + 18).read()), path, name)
 							entries.push(DirEntry[name: own name, kind: kind])
 						}
 						off += rlen
 					}
 				}
-				free_raw(buf)
-				let _ = syscall(sys_close, fd, 0, 0, 0, 0, 0)
+				raw.free(buf)
+				let _ = raw.syscall(sys_close, fd, 0, 0, 0, 0, 0)
 				read_err
 			}
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let d = _fs_opendir(path_z.c_str())
-			if(is_null(d)): os.last_errno()
+			let d = _fs_opendir(raw.c_str(path_z))
+			if(d.is_null()): os.last_errno()
 			else: {
 				let read_err = 0
 				for(true): {
 					os.set_last_errno(0)
 					let de = _fs_readdir(d)
-					if(is_null(de)): {
+					if(de.is_null()): {
 						read_err = os.last_errno()
 						for <-
 					}
-					let name = str_from_cstr(ptr_add(de, 21))
+					let name = raw.string_at(de.add(21))
 					if(name != "." and name != ".."): {
-						let kind = _kind_from_dtype(int(ptr_read(ptr_add(de, 20))), path, name)
+						let kind = _kind_from_dtype(int(de.add(20).read()), path, name)
 						entries.push(DirEntry[name: own name, kind: kind])
 					}
 				}
@@ -1298,27 +1299,27 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 			let path = "$base/$prefix"
 			let got = 0
 			unsafe {
-				let rnd = alloc_raw[u8](12)
-				got = syscall(sys_getrandom, int(ptr_addr(rnd)), 12, 0, 0, 0, 0)
-				while(got == -4): got = syscall(sys_getrandom, int(ptr_addr(rnd)), 12, 0, 0, 0, 0)
+				let rnd = raw.alloc[u8](12)
+				got = raw.syscall(sys_getrandom, int(rnd.addr()), 12, 0, 0, 0, 0)
+				while(got == -4): got = raw.syscall(sys_getrandom, int(rnd.addr()), 12, 0, 0, 0, 0)
 				if(got == 12):
-					for(i in 0..12): path.push_byte(alphabet.byte_at(int(ptr_read(ptr_add(rnd, i))) % 36))
-				free_raw(rnd)
+					for(i in 0..12): path.push_byte(alphabet.byte_at(int(rnd.add(i).read()) % 36))
+				raw.free(rnd)
 			}
 			if(got != 12): {
 				code = if(got < 0): -got else: 5
 				for <-
 			}
-			let fd = unsafe syscall(sys_openat, -100, int(ptr_addr(path.c_str())), flags, 384, 0, 0)
-			while(fd == -4): fd = unsafe syscall(sys_openat, -100, int(ptr_addr(path.c_str())), flags, 384, 0, 0)
+			let fd = unsafe raw.syscall(sys_openat, -100, int(raw.c_str(path).addr()), flags, 384, 0, 0)
+			while(fd == -4): fd = unsafe raw.syscall(sys_openat, -100, int(raw.c_str(path).addr()), flags, 384, 0, 0)
 			if(fd >= 0): func <- value(
 				TempFile[
 					file: File[
-						_handle: unsafe null_ptr[u8](),
+						_handle: unsafe raw.null[u8](),
 						_fd: fd,
 						_is_open: true,
 						_has_err: false,
-						_wbuf: unsafe null_ptr[u8](),
+						_wbuf: unsafe raw.null[u8](),
 						_wlen: 0,
 						_wcap: 0,
 					],
@@ -1337,25 +1338,25 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 		let template = "$base/${prefix}XXXXXXXXXX"
 		let n = template.len()
 		unsafe {
-			let buf = alloc_raw[u8](n + 1)
-			for(i in 0..n): ptr_write(ptr_add(buf, i), template.byte_at(i))
-			ptr_write(ptr_add(buf, n), u8(0))
+			let buf = raw.alloc[u8](n + 1)
+			for(i in 0..n): buf.add(i).write(template.byte_at(i))
+			buf.add(n).write(u8(0))
 			let fd = _fs_mkstemp(buf)
 			if(fd < i32(0)): {
 				let code = os.last_errno()
-				free_raw(buf)
+				raw.free(buf)
 				let e = os.error_from_errno(code, what)
 				func <- if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 			}
-			let path = str_from_cstr(buf)
-			free_raw(buf)
+			let path = raw.string_at(buf)
+			raw.free(buf)
 			// FD_CLOEXEC, as File.open sets.
 			let _ = _fs_fcntl(fd, i32(2), i32(1))
-			let fp = _fs_fdopen(fd, "w+b".c_str())
-			if(is_null(fp)): {
+			let fp = _fs_fdopen(fd, raw.c_str("w+b"))
+			if(fp.is_null()): {
 				let code = os.last_errno()
 				let _ = _fs_close(fd)
-				let _ = _fs_remove(path.c_str())
+				let _ = _fs_remove(raw.c_str(path))
 				os.set_last_errno(code)
 				func <- !.err(os.error_from_errno(code, what))
 			}
@@ -1366,7 +1367,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 						_fd: -1,
 						_is_open: true,
 						_has_err: false,
-						_wbuf: null_ptr[u8](),
+						_wbuf: raw.null[u8](),
 						_wlen: 0,
 						_wcap: 0,
 					],
@@ -1385,37 +1386,37 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 // -----------------------------------------------------------------------------
 
 @test_only
-extern getenv as _test_getenv: fn(name: ptr[u8]) ptr[u8]
+extern getenv as _test_getenv: fn(name: raw.Ptr[u8]) raw.Ptr[u8]
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	@test_only
-	extern clock_gettime as _fs_test_clock: fn(clk_id: i32, ts: ptr[u8]) i32
+	extern clock_gettime as _fs_test_clock: fn(clk_id: i32, ts: raw.Ptr[u8]) i32
 }
 
 @test_only
 bind _test_tmp_path = fn(name: string) string: {
-	let base = str_from_cstr(unsafe _test_getenv("TMPDIR".c_str()))
+	let base = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
 	if(base.len() == 0): base = "/tmp"
 	if(base.len() > 1 and base.byte_at(base.len() - 1) == u8(47)): base = base[0..base.len() - 1]
 	let stamp = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_clock = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 113 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 228 else: comp.compile_error("std/fs: unsupported Linux architecture for clock_gettime")
 		unsafe {
-			let ts = alloc_raw[int](2)
-			ptr_write(ts, 0)
-			ptr_write(ptr_add(ts, 1), 0)
-			let _ = syscall(sys_clock, 0, int(ptr_addr(ts)), 0, 0, 0, 0)
-			let n = ptr_read(ts) * 1000000000 + ptr_read(ptr_add(ts, 1))
-			free_raw(ts)
+			let ts = raw.alloc[int](2)
+			ts.write(0)
+			ts.add(1).write(0)
+			let _ = raw.syscall(sys_clock, 0, int(ts.addr()), 0, 0, 0, 0)
+			let n = ts.read() * 1000000000 + ts.add(1).read()
+			raw.free(ts)
 			n
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let ts = alloc_raw[int](2)
-			ptr_write(ts, 0)
-			ptr_write(ptr_add(ts, 1), 0)
-			let _ = _fs_test_clock(i32(0), ptr_cast[u8](ts))
-			let n = ptr_read(ts) * 1000000000 + ptr_read(ptr_add(ts, 1))
-			free_raw(ts)
+			let ts = raw.alloc[int](2)
+			ts.write(0)
+			ts.add(1).write(0)
+			let _ = _fs_test_clock(i32(0), ts.cast[u8]())
+			let n = ts.read() * 1000000000 + ts.add(1).read()
+			raw.free(ts)
 			n
 		}
 	} else: 1
@@ -1479,7 +1480,7 @@ bind test_fs_high_level = fn(): {
 	assert(not exists(p3), "p3 does not exist after remove")
 	assert(not exists(""), "empty path does not exist")
 
-	let tmp_parent = str_from_cstr(unsafe _test_getenv("TMPDIR".c_str()))
+	let tmp_parent = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
 	if(tmp_parent.len() == 0): tmp_parent = "/tmp"
 	assert(exists(tmp_parent), "exists returns true for directory")
 }
@@ -1534,7 +1535,7 @@ bind test_fs_file_stream = fn(): {
 }
 
 @test_only
-extern pipe as _test_pipe: fn(fds: ptr[i32]) i32
+extern pipe as _test_pipe: fn(fds: raw.Ptr[i32]) i32
 
 @test_only
 extern close as _test_close: fn(fd: i32) i32
@@ -1545,7 +1546,7 @@ bind test_fs_non_seekable = fn(): {
 	let payload_len = 12000
 	let run = cl(as_string: bool): {
 		unsafe {
-			let fds = alloc_raw[i32](2)
+			let fds = raw.alloc[i32](2)
 			assert(_test_pipe(fds) == i32(0), "pipe() succeeds")
 			let payload: [u8] = []
 			for(i in 0..payload_len): payload.push(u8(65 + i % 26))
@@ -1571,7 +1572,7 @@ bind test_fs_non_seekable = fn(): {
 				)
 			}
 			let _ = _test_close(fds[0])
-			free_raw(fds)
+			raw.free(fds)
 		}
 	}
 	run(false)
@@ -1676,10 +1677,10 @@ bind test_fs_open_and_read_failures = fn(): {
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	@test_only
-	extern link as _fs_test_link: fn(existing: ptr[u8], linkpath: ptr[u8]) i32
+	extern link as _fs_test_link: fn(existing: raw.Ptr[u8], linkpath: raw.Ptr[u8]) i32
 
 	@test_only
-	extern symlink as _fs_test_symlink: fn(target: ptr[u8], linkpath: ptr[u8]) i32
+	extern symlink as _fs_test_symlink: fn(target: raw.Ptr[u8], linkpath: raw.Ptr[u8]) i32
 }
 
 @test_only
@@ -1687,15 +1688,15 @@ bind _test_link_pair = fn(existing: string, linkpath: string, sym: bool) bool: {
 	let existing_z = existing._nul_terminated()
 	let linkpath_z = linkpath._nul_terminated()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		if(sym): unsafe (_fs_test_symlink(existing_z.c_str(), linkpath_z.c_str()) == i32(0))
-		else: unsafe (_fs_test_link(existing_z.c_str(), linkpath_z.c_str()) == i32(0))
+		if(sym): unsafe (_fs_test_symlink(raw.c_str(existing_z), raw.c_str(linkpath_z)) == i32(0))
+		else: unsafe (_fs_test_link(raw.c_str(existing_z), raw.c_str(linkpath_z)) == i32(0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		if(sym): {
 			let sys_sym = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 36 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 266 else: comp.compile_error("std/fs: unsupported Linux architecture for symlinkat")
-			unsafe syscall(sys_sym, int(ptr_addr(existing_z.c_str())), -100, int(ptr_addr(linkpath_z.c_str())), 0, 0, 0) == 0
+			unsafe raw.syscall(sys_sym, int(raw.c_str(existing_z).addr()), -100, int(raw.c_str(linkpath_z).addr()), 0, 0, 0) == 0
 		} else: {
 			let sys_lnk = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 37 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 265 else: comp.compile_error("std/fs: unsupported Linux architecture for linkat")
-			unsafe syscall(sys_lnk, -100, int(ptr_addr(existing_z.c_str())), -100, int(ptr_addr(linkpath_z.c_str())), 0, 0) == 0
+			unsafe raw.syscall(sys_lnk, -100, int(raw.c_str(existing_z).addr()), -100, int(raw.c_str(linkpath_z).addr()), 0, 0) == 0
 		}
 	} else: {
 		let _ = existing.len() + linkpath.len()
@@ -1813,11 +1814,11 @@ bind symlink = fn(target: string, link_path: string) Status: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_symlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 36 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 266 else: comp.compile_error("std/fs: unsupported Linux architecture for symlinkat")
-			let rc = unsafe syscall(
+			let rc = unsafe raw.syscall(
 				sys_symlinkat,
-				int(ptr_addr(target_z.c_str())),
+				int(raw.c_str(target_z).addr()),
 				-100,
-				int(ptr_addr(link_path_z.c_str())),
+				int(raw.c_str(link_path_z).addr()),
 				0,
 				0,
 				0,
@@ -1827,7 +1828,7 @@ bind symlink = fn(target: string, link_path: string) Status: {
 			os.set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _fs_symlink(target_z.c_str(), link_path_z.c_str()) == i32(0)): func <- !.value
+			if(unsafe _fs_symlink(raw.c_str(target_z), raw.c_str(link_path_z)) == i32(0)): func <- !.value
 			os.last_errno()
 		}
 		!.err(os.error_from_errno(code, "failed to create symlink \"$link_path\" -> \"$target\""))
@@ -1850,20 +1851,20 @@ bind read_link = fn(path: string) Result[string]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let cap = 4096
 		for(true): {
-			let buf = unsafe alloc_raw[u8](cap)
+			let buf = unsafe raw.alloc[u8](cap)
 			let n = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 				let sys_readlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 78 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 267 else: comp.compile_error("std/fs: unsupported Linux architecture for readlinkat")
-				unsafe syscall(
+				unsafe raw.syscall(
 					sys_readlinkat,
 					-100,
-					int(ptr_addr(path_z.c_str())),
-					int(ptr_addr(buf)),
+					int(raw.c_str(path_z).addr()),
+					int(buf.addr()),
 					cap,
 					0,
 					0,
 				)
 			} else: {
-				unsafe _fs_readlink(path_z.c_str(), buf, cap)
+				unsafe _fs_readlink(raw.c_str(path_z), buf, cap)
 			}
 			if(n < 0): {
 				let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
@@ -1871,16 +1872,16 @@ bind read_link = fn(path: string) Result[string]: {
 					os.set_last_errno(c)
 					c
 				} else: os.last_errno()
-				unsafe free_raw(buf)
+				unsafe raw.free(buf)
 				func <- !.err(os.error_from_errno(code, "failed to read symlink \"$path\""))
 			}
 			if(n < cap or cap >= 65536): {
 				let out = string.with_capacity(n)
-				for(i in 0..n): out.push_byte(unsafe ptr_read(ptr_add(buf, i)))
-				unsafe free_raw(buf)
+				for(i in 0..n): out.push_byte(unsafe buf.add(i).read())
+				unsafe raw.free(buf)
 				func <- !.value(own out)
 			}
-			unsafe free_raw(buf)
+			unsafe raw.free(buf)
 			cap *= 2
 		}
 		!.err(Error.new("failed to read symlink \"$path\""))

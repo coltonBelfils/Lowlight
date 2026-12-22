@@ -5,14 +5,14 @@
 
 // One block of an arena's memory.
 define _ArenaChunk struct [
-	data: ptr[u8],
+	data: Ptr[u8],
 	cap: int,
 ]
 
 // A value in an arena that has a destructor: where it is, and the function that drops it.
 define _ArenaDrop struct [
-	at: ptr[u8],
-	run: fn(ptr[u8]),
+	at: Ptr[u8],
+	run: fn(Ptr[u8]),
 ]
 
 // A region allocator: [`Arena.alloc`] moves a value into the arena and returns a `ref[T]` to it,
@@ -63,14 +63,14 @@ bind Arena.with_capacity = fn(bytes: int) Arena: Arena[
 // Returns `size` bytes aligned to `align` (a power of two), starting a new chunk if they don't
 // fit in the current one.
 @inline
-bind Arena._bump = fn(&self, size: int, align: int) ptr[u8]: {
+bind Arena._bump = fn(&self, size: int, align: int) Ptr[u8]: {
 	let at = self._next + align - 1 & ~(align - 1)
 	if(at + size > self._end): {
 		self._new_chunk(size + align)
 		at = self._next + align - 1 & ~(align - 1)
 	}
 	self._next = at + size
-	unsafe ptr_cast[u8](at)
+	unsafe from_addr[u8](u64(at))
 }
 
 // Starts a chunk with room for at least `need` bytes: twice the last chunk's size, or the first
@@ -79,10 +79,10 @@ bind Arena._bump = fn(&self, size: int, align: int) ptr[u8]: {
 bind Arena._new_chunk = fn(&self, need: int): {
 	let n = self._chunks.len()
 	let cap = max(if(n > 0): self._chunks[n - 1].cap * 2 else: self._first_cap, need * 2)
-	let data = unsafe alloc_raw[u8](cap)
+	let data = unsafe alloc[u8](cap)
 	self._chunks.push(_ArenaChunk[data: data, cap: cap])
 	self._done += self._next - self._start
-	self._start = int(unsafe ptr_addr(data))
+	self._start = int(unsafe data.addr())
 	self._next = self._start
 	self._end = self._start + cap
 }
@@ -91,15 +91,15 @@ bind Arena._new_chunk = fn(&self, need: int): {
 // until [`Arena.reset`]).
 bind Arena.alloc[T] = fn(pin &self, value: own T) scoped ref[T]: {
 	let at = self._bump(max(type.size_of[T](), 1), max(type.align_of[T](), 1))
-	unsafe ptr_write(ptr_cast[T](at), own value)
+	unsafe at.cast[T]().write(own value)
 	if(not type.is_plain[T]()):
 		self._drops.push(_ArenaDrop[
 			at: at,
-			run: fn(p: ptr[u8]): {
-				let _ = unsafe ptr_read(ptr_cast[T](p))
+			run: fn(p: Ptr[u8]): {
+				let _ = unsafe p.cast[T]().read()
 			},
 		])
-	unsafe ref_from_ptr(ptr_cast[T](at))
+	unsafe ref_at(at.cast[T]())
 }
 
 // Drops the values that have destructors, newest first.
@@ -120,11 +120,11 @@ bind Arena.reset = fn(&self): {
 	self._run_drops()
 	let n = self._chunks.len()
 	if(n == 0): func <-
-	for(i in 0..n - 1): unsafe free_raw(self._chunks[i].data)
+	for(i in 0..n - 1): unsafe free(self._chunks[i].data)
 	let last = self._chunks[n - 1]
 	self._chunks.clear()
 	self._chunks.push(last)
-	self._start = int(unsafe ptr_addr(last.data))
+	self._start = int(unsafe last.data.addr())
 	self._next = self._start
 	self._end = self._start + last.cap
 	self._done = 0
@@ -137,7 +137,7 @@ bind Arena.bytes_used = fn(self) int: self._done + self._next - self._start
 // Drops everything in the arena and frees its memory.
 bind Arena.drop = fn(&self): {
 	self._run_drops()
-	for(ch in self._chunks): unsafe free_raw(ch.data)
+	for(ch in self._chunks): unsafe free(ch.data)
 	self._chunks.clear()
 }
 

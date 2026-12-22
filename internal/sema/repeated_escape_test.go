@@ -6,13 +6,15 @@ import (
 )
 
 const repeatedPrelude = `
+import "std/raw"
+
 define C struct [c: RawCell[[int]]]
-bind C.view = fn(pin self) scoped view[[int]]: unsafe view_from_ptr(self.c.get())
+bind C.view = fn(pin self) scoped view[[int]]: unsafe raw.view_at(self.c.get())
 bind later = fn(f: own cl() + Sendable): {}
 bind twice = fn(f: scoped cl()): { f(); f() }
 bind main = fn(): {}
-bind test = fn(kp: ptr[[int]], c: bool, c_int: int) view[[int]]: {
-	let k = unsafe view_from_ptr(kp)
+bind test = fn(kp: raw.Ptr[[int]], c: bool, c_int: int) view[[int]]: {
+	let k = unsafe raw.view_at(kp)
 	let o = k
 	{
 		let src = C[c: RawCell[[int]].new([1])]

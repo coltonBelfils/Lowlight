@@ -19,6 +19,7 @@
 // ```
 
 import "std/os"
+import "std/raw"
 
 // A source of bytes.
 define Reader interface [
@@ -118,9 +119,9 @@ bind copy[R: Reader, W: Writer] = fn(src: &R, dst: &W) Result[int]: {
 // -----------------------------------------------------------------------------
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-	extern read as _io_read: fn(fd: i32, buf: ptr[u8], count: int) int
-	extern write as _io_write: fn(fd: i32, buf: ptr[u8], count: int) int
-	extern fflush as _io_fflush: fn(fp: ptr[u8]) i32
+	extern read as _io_read: fn(fd: i32, buf: raw.Ptr[u8], count: int) int
+	extern write as _io_write: fn(fd: i32, buf: raw.Ptr[u8], count: int) int
+	extern fflush as _io_fflush: fn(fp: raw.Ptr[u8]) i32
 }
 
 // The process's standard input, an unbuffered [`Reader`] over file descriptor 0. Get one with
@@ -180,7 +181,7 @@ bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
 		unsafe {
 			buf.reserve(buf.len + want)
 			for(true): {
-				let n = _io_read(fd, ptr_add(buf.data, buf.len), want)
+				let n = _io_read(fd, buf.data.add(buf.len), want)
 				if(n < 0): {
 					let e = os.last_errno()
 					if(e == 4): next <-
@@ -199,14 +200,14 @@ bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
 
 // Flushes C stdio's buffers, then writes all `count` bytes at `data` to `fd`, retrying on `EINTR`
 // and short writes.
-bind _fd_write = fn(fd: i32, data: ptr[u8], count: int, what: string) Result[int]: {
+bind _fd_write = fn(fd: i32, data: raw.Ptr[u8], count: int, what: string) Result[int]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		unsafe {
 			// fflush(NULL) flushes every output stream, so earlier print/println output comes first.
-			let _ = _io_fflush(null_ptr[u8]())
+			let _ = _io_fflush(raw.null[u8]())
 			let off = 0
 			while(off < count): {
-				let n = _io_write(fd, ptr_add(data, off), count - off)
+				let n = _io_write(fd, data.add(off), count - off)
 				if(n < 0): {
 					let e = os.last_errno()
 					if(e == 4): next <-
@@ -228,7 +229,7 @@ bind _fd_write = fn(fd: i32, data: ptr[u8], count: int, what: string) Result[int
 // Flushes C stdio's output buffers (what `print` and friends have written).
 bind _stdio_flush = fn(what: string) Status:
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux):
-		if(unsafe _io_fflush(null_ptr[u8]()) != i32(0)):
+		if(unsafe _io_fflush(raw.null[u8]()) != i32(0)):
 			!.err(os.error_from_errno(os.last_errno(), "failed to flush $what"))
 		else: !.value
 	else: value
@@ -257,7 +258,7 @@ bind Stdout.write = fn(&self, data: [u8]) Result[int]: {
 // Fails if the write fails, with the OS's description.
 bind Stdout.write_string = fn(&self, s: string) Result[int]: {
 	if(s.len() == 0): func <- !.value(0)
-	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard output")
+	unsafe _fd_write(self._fd, raw.c_str(s), s.len(), "standard output")
 }
 
 // Flushes output that `print` and `println` have buffered. Writes through this handle are not
@@ -282,7 +283,7 @@ bind Stderr.write = fn(&self, data: [u8]) Result[int]: {
 // Fails if the write fails, with the OS's description.
 bind Stderr.write_string = fn(&self, s: string) Result[int]: {
 	if(s.len() == 0): func <- !.value(0)
-	unsafe _fd_write(self._fd, s.c_str(), s.len(), "standard error")
+	unsafe _fd_write(self._fd, raw.c_str(s), s.len(), "standard error")
 }
 
 // Flushes output that `eprint` and `eprintln` have buffered. Writes through this handle are not
@@ -427,14 +428,14 @@ bind test_io_dynamic_reader = fn(): {
 }
 
 @test_only
-extern pipe as _test_pipe: fn(fds: ptr[i32]) i32
+extern pipe as _test_pipe: fn(fds: raw.Ptr[i32]) i32
 
 @test_only
 extern close as _test_close: fn(fd: i32) i32
 
 @test("io Stdin.read with a huge max into a non-empty buffer stays in bounds")
 bind test_io_read_huge_max = fn(): unsafe {
-	let fds = alloc_raw[i32](2)
+	let fds = raw.alloc[i32](2)
 	assert(_test_pipe(fds) == i32(0), "pipe() succeeds")
 	let out = Stdout[_fd: fds[1]]
 	write_all(&out, _bytes(_long_text(5000))): default panic
@@ -445,7 +446,7 @@ bind test_io_read_huge_max = fn(): unsafe {
 	assert(n == 5000, "read everything that was written")
 	assert(buf.len() == 5001 and buf[0] == u8(33) and buf[1] == u8(97), "appended after the first byte")
 	let _ = _test_close(fds[0])
-	free_raw(fds)
+	raw.free(fds)
 }
 
 @test("io stdin, stdout, and stderr handles read and write their descriptors")
@@ -461,7 +462,7 @@ bind test_io_std_handles = fn(): {
 	assert((se.write_string("") ?? -1) == 0)
 
 	unsafe {
-		let fds = alloc_raw[i32](2)
+		let fds = raw.alloc[i32](2)
 		assert(_test_pipe(fds) == i32(0), "pipe() succeeds")
 		let out = Stdout[_fd: fds[1]]
 		let errh = Stderr[_fd: fds[1]]
@@ -480,7 +481,7 @@ bind test_io_std_handles = fn(): {
 		assert(_str(rest) == "lo, world! bye")
 		assert((input.read(&small, 10) ?? -1) == 0)
 		let _ = _test_close(fds[0])
-		free_raw(fds)
+		raw.free(fds)
 
 		// The descriptors are closed now, so both directions fail with EBADF.
 		match(input.read(&small, 4)):

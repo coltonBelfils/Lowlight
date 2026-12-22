@@ -445,12 +445,12 @@ func (t *Tuple) IsPlain() bool {
 	return true
 }
 
-// Ptr represents a raw pointer `ptr[Elem]` (dereference/ops require `unsafe`).
+// Ptr is a raw pointer, `raw.Ptr[Elem]`. Using one needs `unsafe`.
 type Ptr struct {
 	Elem Type
 }
 
-func (p *Ptr) String() string  { return "ptr[" + p.Elem.String() + "]" }
+func (p *Ptr) String() string  { return "raw.Ptr[" + p.Elem.String() + "]" }
 func (p *Ptr) Mangled() string { return "ptr_" + p.Elem.Mangled() }
 func (p *Ptr) Equals(other Type) bool {
 	o, ok := other.(*Ptr)

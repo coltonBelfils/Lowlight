@@ -6,9 +6,11 @@ import "testing"
 // points at: every row of the table in section 3.1 of design/references.md.
 func TestPointerType(t *testing.T) {
 	t.Parallel()
-	const src = `@unsafe_guarantee(Pointer)
-define P[T] scoped struct [_at: ptr[T]]
-bind P[T].target = fn(self) ptr[T]: self._at
+	const src = `import "std/raw"
+
+@unsafe_guarantee(Pointer)
+define P[T] scoped struct [_at: raw.Ptr[T]]
+bind P[T].target = fn(self) raw.Ptr[T]: self._at
 bind P[T].eq = fn(self, other: P[T]) bool: self._at == other._at
 
 @derive(Printable)
@@ -34,8 +36,8 @@ bind main = fn(): {
 	let b = Node[name: "b", pos: Pos[x: 5, y: 6], items: [7], tags: #["k": 1], next?: none, id: 20]
 	let a = Node[name: "a", pos: Pos[x: 1, y: 2], items: [1, 2, 3], tags: #["t": 9], next?: none, id: 10]
 	{
-		let r = unsafe P[Node][_at: addr_of(a)]
-		let q = unsafe P[Node][_at: addr_of(b)]
+		let r = unsafe P[Node][_at: raw.addr_of(a)]
+		let q = unsafe P[Node][_at: raw.addr_of(b)]
 		r.next? = q
 		println("fields ${r.name} ${r.pos.x} ${r.items.len()} ${r.id}")
 		r.pos.x = 100
@@ -55,7 +57,7 @@ bind main = fn(): {
 		println("chain bump ${r.next?.id ?? 0}")
 		let same = r
 		println("eq ${same == r} ${q == r}")
-		let p = unsafe P[Pos][_at: addr_of(a.pos)]
+		let p = unsafe P[Pos][_at: raw.addr_of(a.pos)]
 		println("read ${read(p)} ${show(p)} ${p}")
 		move_right(&p)
 		println("moved ${p.x} ${*p}")
@@ -63,15 +65,15 @@ bind main = fn(): {
 		let c = *p
 		p.x = 7
 		println("star ${c} ${*p}")
-		let li = unsafe P[[int]][_at: addr_of(a.items)]
+		let li = unsafe P[[int]][_at: raw.addr_of(a.items)]
 		for(x in li): print("${x} ")
 		for(&x in li): x += 1
 		println("list ${li.len()} ${li[1]} ${total(li)} ${li} ${first(li)} ${li[1..3]}")
 		li[2] = 0
 		println("list ${li}")
-		let s = unsafe P[string][_at: addr_of(a.name)]
+		let s = unsafe P[string][_at: raw.addr_of(a.name)]
 		println("str ${s} ${s.len()}")
-		let n = unsafe P[int][_at: addr_of(a.id)]
+		let n = unsafe P[int][_at: raw.addr_of(a.id)]
 		*n += 1
 		*n = *n * 2
 		println("int ${n} ${*n}")
@@ -106,18 +108,20 @@ bind main = fn(): {
 // through it, and run its destructor once.
 func TestOwningPointerTemporaries(t *testing.T) {
 	t.Parallel()
-	const src = `@unsafe_guarantee(Pointer)
-define Box[T] struct [_at: ptr[T]]
+	const src = `import "std/raw"
+
+@unsafe_guarantee(Pointer)
+define Box[T] struct [_at: raw.Ptr[T]]
 bind Box[T].of = fn(value: own T) Box[T]: {
-	let at = unsafe alloc_raw[T](1)
-	unsafe ptr_write(at, own value)
+	let at = unsafe raw.alloc[T](1)
+	unsafe at.write(own value)
 	Box[T][_at: at]
 }
-bind Box[T].target = fn(self) ptr[T]: { println("at"); self._at }
+bind Box[T].target = fn(self) raw.Ptr[T]: { println("at"); self._at }
 bind Box[T].drop = fn(&self): {
 	println("drop box")
-	let _ = unsafe ptr_read(self._at)
-	unsafe free_raw(self._at)
+	let _ = unsafe self._at.read()
+	unsafe raw.free(self._at)
 }
 define Item struct [name: string, parts: [string], kind: Kind]
 define Kind enum [ none_, num: int, text: string ]

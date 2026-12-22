@@ -36,7 +36,9 @@ func TestMathIntrinsicsParity(t *testing.T) {
 	want := results.String() + results.String() + "true\n3\n"
 	src := `
 import "std/math"
-const INPUTS: [float] = [` + strings.Join(lits, ", ") + `]
+const INPUTS: [float] = [` + strings.Join(lits, ", ") + `import "std/raw"
+
+]
 const results = fn(inputs: [float]) [float]: {
 	let out: [float] = []
 	for(x in inputs):
@@ -46,7 +48,7 @@ const results = fn(inputs: [float]) [float]: {
 @comptime_limit(steps: 20000000)
 const AT_COMPTIME = results(INPUTS)
 bind show = fn(xs: [float]): {
-	for(x in xs): println("${unsafe *ptr_cast[u64](addr_of(x))}")
+	for(x in xs): println("${unsafe *raw.addr_of(x).cast[u64]()}")
 }
 bind apply = fn(f: fn(float) float, x: float) float: f(x)
 bind main = fn(): {

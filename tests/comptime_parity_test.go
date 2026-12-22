@@ -98,7 +98,7 @@ func TestComptimeStaticRodataWriteTraps(t *testing.T) {
 bind main = fn(): {
 	let xs = comptime [10, 20, 30]
 	unsafe {
-		ptr_write(xs.data, 999)
+		xs.data.write(999)
 	}
 	println(xs[0])
 }
@@ -475,6 +475,8 @@ bind main = fn(): {
 
 func TestComptimeParityFieldElemAndCollectFor(t *testing.T) {
 	src := `
+import "std/raw"
+
 @table("items")
 define Entry struct [
 	@col("id")
@@ -486,11 +488,11 @@ define Entry struct [
 
 define CustomBox struct [
 	label: string,
-	drops: ptr[int],
+	drops: raw.Ptr[int],
 ]
 
 bind CustomBox.drop = fn(&self): {
-	if(unsafe ptr_addr(self.drops) != u64(0)): {
+	if(unsafe self.drops.addr() != u64(0)): {
 		unsafe { self.drops[0] += 1 }
 	}
 }
@@ -555,7 +557,7 @@ bind main = fn(): {
 	assert(re.id == 123)
 
 	{
-		let cbox = CustomBox[label: "box_lbl", drops: unsafe addr_of(drop_cnt)]
+		let cbox = CustomBox[label: "box_lbl", drops: unsafe raw.addr_of(drop_cnt)]
 		assert(cbox.label == "box_lbl")
 	}
 	assert(drop_cnt == 1)
@@ -571,12 +573,12 @@ bind main = fn(): {
 			comptime for(f in comp.fields_of[DropPair]()) DropPair: {
 				if(f.name == "c"): {
 					dp_brk <- DropPair[
-						a: CustomBox[label: "fb_a", drops: unsafe addr_of(early_drops)],
-						b: CustomBox[label: "fb_b", drops: unsafe addr_of(early_drops)],
-						c: CustomBox[label: "fb_c", drops: unsafe addr_of(early_drops)],
+						a: CustomBox[label: "fb_a", drops: unsafe raw.addr_of(early_drops)],
+						b: CustomBox[label: "fb_b", drops: unsafe raw.addr_of(early_drops)],
+						c: CustomBox[label: "fb_c", drops: unsafe raw.addr_of(early_drops)],
 					]
 				}
-				CustomBox[label: "iter_${f.name}", drops: unsafe addr_of(early_drops)]
+				CustomBox[label: "iter_${f.name}", drops: unsafe raw.addr_of(early_drops)]
 			}
 		}
 		assert(dp_res.a.label == "fb_a")
@@ -589,12 +591,12 @@ bind main = fn(): {
 		let lp_res = comptime for(f in comp.fields_of[DropPair]()) DropPair: {
 			if(f.name == "c"): {
 				for <- DropPair[
-					a: CustomBox[label: "lp_a", drops: unsafe addr_of(early_drops2)],
-					b: CustomBox[label: "lp_b", drops: unsafe addr_of(early_drops2)],
-					c: CustomBox[label: "lp_c", drops: unsafe addr_of(early_drops2)],
+					a: CustomBox[label: "lp_a", drops: unsafe raw.addr_of(early_drops2)],
+					b: CustomBox[label: "lp_b", drops: unsafe raw.addr_of(early_drops2)],
+					c: CustomBox[label: "lp_c", drops: unsafe raw.addr_of(early_drops2)],
 				]
 			}
-			CustomBox[label: "iter_${f.name}", drops: unsafe addr_of(early_drops2)]
+			CustomBox[label: "iter_${f.name}", drops: unsafe raw.addr_of(early_drops2)]
 		}
 		assert(lp_res.a.label == "lp_a")
 		assert(early_drops2 == 2, "expected 2 partial iter drops on for<- break, got $early_drops2")
@@ -732,6 +734,8 @@ bind main = fn(): {
 
 func TestComptimeParityVariantIntrinsics(t *testing.T) {
 	src := `
+import "std/raw"
+
 define Sparse enum [
 	Zero = 3,
 	One = 9,
@@ -740,11 +744,11 @@ define Sparse enum [
 
 define CustomPay struct [
 	txt: string,
-	drops: ptr[int],
+	drops: raw.Ptr[int],
 ]
 
 bind CustomPay.drop = fn(&self): {
-	if(unsafe ptr_addr(self.drops) != u64(0)): {
+	if(unsafe self.drops.addr() != u64(0)): {
 		unsafe { self.drops[0] += 1 }
 	}
 }
@@ -810,7 +814,7 @@ bind main = fn(): {
 	// Non-Copyable Resource (CustomPay) zero-copy borrow + mutation via as_variant & ref[Msg]
 	let drop_cnt = 0
 	{
-		let cm = make_variant[Msg](comp.variants_of[Msg]()[2], CustomPay[txt: "noncopy".copy(), drops: unsafe addr_of(drop_cnt)])
+		let cm = make_variant[Msg](comp.variants_of[Msg]()[2], CustomPay[txt: "noncopy".copy(), drops: unsafe raw.addr_of(drop_cnt)])
 		if(cm.as_variant(comp.variants_of[Msg]()[2]) as &cp): {
 			cp.txt.push("!")
 		} else: {

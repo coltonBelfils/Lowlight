@@ -1,54 +1,56 @@
 // std/os — Process execution, filesystem queries, and host platform introspection.
 
+import "std/raw"
+
 // -----------------------------------------------------------------------------
 // Target POSIX / Syscall Bindings
 // -----------------------------------------------------------------------------
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-	extern __error as _os_errno_ptr: fn() ptr[i32]
-	extern strerror_r as _os_strerror_r: fn(code: i32, buf: ptr[u8], len: int) i32
-	extern openat as _os_openat: fn(dirfd: i32, path: ptr[u8], flags: i32) i32
-	extern unlinkat as _os_unlinkat: fn(dirfd: i32, path: ptr[u8], flags: i32) i32
-	extern dirfd as _os_dirfd: fn(dir: ptr[u8]) i32
+	extern __error as _os_errno_ptr: fn() raw.Ptr[i32]
+	extern strerror_r as _os_strerror_r: fn(code: i32, buf: raw.Ptr[u8], len: int) i32
+	extern openat as _os_openat: fn(dirfd: i32, path: raw.Ptr[u8], flags: i32) i32
+	extern unlinkat as _os_unlinkat: fn(dirfd: i32, path: raw.Ptr[u8], flags: i32) i32
+	extern dirfd as _os_dirfd: fn(dir: raw.Ptr[u8]) i32
 	extern ll_rt_fcntl as _os_fcntl: fn(fd: i32, cmd: i32, arg: i32) i32
-	extern popen as _os_popen: fn(cmd: ptr[u8], mode: ptr[u8]) ptr[u8]
-	extern pclose as _os_pclose: fn(stream: ptr[u8]) i32
-	extern fread as _os_fread: fn(buf: ptr[u8], size: int, count: int, stream: ptr[u8]) int
-	extern ferror as _os_ferror: fn(stream: ptr[u8]) i32
-	extern clearerr as _os_clearerr: fn(stream: ptr[u8])
-	extern system as _os_system: fn(cmd: ptr[u8]) i32
-	extern access as _os_access: fn(path: ptr[u8], mode: i32) i32
-	extern mkdir as _os_mkdir: fn(path: ptr[u8], mode: i32) i32
-	extern open as _os_open: fn(path: ptr[u8], flags: i32) i32
+	extern popen as _os_popen: fn(cmd: raw.Ptr[u8], mode: raw.Ptr[u8]) raw.Ptr[u8]
+	extern pclose as _os_pclose: fn(stream: raw.Ptr[u8]) i32
+	extern fread as _os_fread: fn(buf: raw.Ptr[u8], size: int, count: int, stream: raw.Ptr[u8]) int
+	extern ferror as _os_ferror: fn(stream: raw.Ptr[u8]) i32
+	extern clearerr as _os_clearerr: fn(stream: raw.Ptr[u8])
+	extern system as _os_system: fn(cmd: raw.Ptr[u8]) i32
+	extern access as _os_access: fn(path: raw.Ptr[u8], mode: i32) i32
+	extern mkdir as _os_mkdir: fn(path: raw.Ptr[u8], mode: i32) i32
+	extern open as _os_open: fn(path: raw.Ptr[u8], flags: i32) i32
 	extern close as _os_close: fn(fd: i32) i32
-	extern unlink as _os_unlink: fn(path: ptr[u8]) i32
-	extern rmdir as _os_rmdir: fn(path: ptr[u8]) i32
-	extern closedir as _os_closedir: fn(dir: ptr[u8]) i32
+	extern unlink as _os_unlink: fn(path: raw.Ptr[u8]) i32
+	extern rmdir as _os_rmdir: fn(path: raw.Ptr[u8]) i32
+	extern closedir as _os_closedir: fn(dir: raw.Ptr[u8]) i32
 	extern sysconf as _os_sysconf: fn(name: i32) int
 	extern getpid as _os_getpid: fn() i32
-	extern getenv as _os_getenv: fn(name: ptr[u8]) ptr[u8]
+	extern getenv as _os_getenv: fn(name: raw.Ptr[u8]) raw.Ptr[u8]
 	comptime if(comp.TARGET.arch == comp.TargetArch.amd64): {
-		extern "stat\$INODE64" as _os_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern "fdopendir\$INODE64" as _os_fdopendir: fn(fd: i32) ptr[u8]
-		extern "readdir\$INODE64" as _os_readdir: fn(dir: ptr[u8]) ptr[u8]
+		extern "stat\$INODE64" as _os_stat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern "fdopendir\$INODE64" as _os_fdopendir: fn(fd: i32) raw.Ptr[u8]
+		extern "readdir\$INODE64" as _os_readdir: fn(dir: raw.Ptr[u8]) raw.Ptr[u8]
 	} else comptime if(comp.TARGET.arch == comp.TargetArch.arm64): {
-		extern stat as _os_stat: fn(path: ptr[u8], buf: ptr[u8]) i32
-		extern fdopendir as _os_fdopendir: fn(fd: i32) ptr[u8]
-		extern readdir as _os_readdir: fn(dir: ptr[u8]) ptr[u8]
+		extern stat as _os_stat: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8]) i32
+		extern fdopendir as _os_fdopendir: fn(fd: i32) raw.Ptr[u8]
+		extern readdir as _os_readdir: fn(dir: raw.Ptr[u8]) raw.Ptr[u8]
 	} else: {
 		const _os_unsupported_darwin_arch = comp.compile_error("std/os: unsupported Darwin architecture")
 	}
 } else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-	extern __errno_location as _os_errno_ptr: fn() ptr[i32]
-	extern "__xpg_strerror_r" as _os_strerror_r: fn(code: i32, buf: ptr[u8], len: int) i32
-	extern dirfd as _os_dirfd: fn(dir: ptr[u8]) i32
-	extern popen as _os_popen: fn(cmd: ptr[u8], mode: ptr[u8]) ptr[u8]
-	extern pclose as _os_pclose: fn(stream: ptr[u8]) i32
-	extern fread as _os_fread: fn(buf: ptr[u8], size: int, count: int, stream: ptr[u8]) int
-	extern ferror as _os_ferror: fn(stream: ptr[u8]) i32
-	extern clearerr as _os_clearerr: fn(stream: ptr[u8])
-	extern system as _os_system: fn(cmd: ptr[u8]) i32
-	extern getenv as _os_getenv: fn(name: ptr[u8]) ptr[u8]
+	extern __errno_location as _os_errno_ptr: fn() raw.Ptr[i32]
+	extern "__xpg_strerror_r" as _os_strerror_r: fn(code: i32, buf: raw.Ptr[u8], len: int) i32
+	extern dirfd as _os_dirfd: fn(dir: raw.Ptr[u8]) i32
+	extern popen as _os_popen: fn(cmd: raw.Ptr[u8], mode: raw.Ptr[u8]) raw.Ptr[u8]
+	extern pclose as _os_pclose: fn(stream: raw.Ptr[u8]) i32
+	extern fread as _os_fread: fn(buf: raw.Ptr[u8], size: int, count: int, stream: raw.Ptr[u8]) int
+	extern ferror as _os_ferror: fn(stream: raw.Ptr[u8]) i32
+	extern clearerr as _os_clearerr: fn(stream: raw.Ptr[u8])
+	extern system as _os_system: fn(cmd: raw.Ptr[u8]) i32
+	extern getenv as _os_getenv: fn(name: raw.Ptr[u8]) raw.Ptr[u8]
 }
 
 // -----------------------------------------------------------------------------
@@ -60,7 +62,7 @@ bind last_errno = fn() int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		unsafe {
 			let p = _os_errno_ptr()
-			if(is_null(p)): 0 else: int(ptr_read(p))
+			if(p.is_null()): 0 else: int(p.read())
 		}
 	} else: 0
 }
@@ -70,7 +72,7 @@ bind set_last_errno = fn(code: int): {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		unsafe {
 			let p = _os_errno_ptr()
-			if(not is_null(p)): ptr_write(p, i32(code))
+			if(not p.is_null()): p.write(i32(code))
 		}
 	} else: {
 		let _ = code
@@ -226,11 +228,11 @@ bind errno_name = fn(code: int) string: {
 bind error_from_errno = fn(code: int, what: string) Error: {
 	let desc = comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		unsafe {
-			let sbuf = alloc_uninit[u8](256)
-			ptr_write(sbuf, u8(0))
+			let sbuf = raw.alloc_uninit[u8](256)
+			sbuf.write(u8(0))
 			let s_rc = _os_strerror_r(i32(code), sbuf, 256)
-			let msg = if(s_rc == i32(0)): str_from_cstr(sbuf) else: "errno $code"
-			free_raw(sbuf)
+			let msg = if(s_rc == i32(0)): raw.string_at(sbuf) else: "errno $code"
+			raw.free(sbuf)
 			msg
 		}
 	} else: {
@@ -279,19 +281,19 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let stream = unsafe _os_popen(cmd_z.c_str(), "r".c_str())
-		if(unsafe (stream == null_ptr[u8]())):
+		let stream = unsafe _os_popen(raw.c_str(cmd_z), raw.c_str("r"))
+		if(unsafe (stream == raw.null[u8]())):
 			func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		let out_str = ""
 		let read_failed = false
 		let read_err = 0
 		unsafe {
 			let chunk_size = 4096
-			let raw = alloc_raw[u8](chunk_size)
+			let buf = raw.alloc[u8](chunk_size)
 			for(true): {
 				set_last_errno(0)
-				let n = _os_fread(raw, 1, chunk_size, stream)
-				if(n > 0): out_str.push_bytes(raw, n)
+				let n = _os_fread(buf, 1, chunk_size, stream)
+				if(n > 0): out_str.push_bytes(buf, n)
 				if(n < chunk_size): {
 					if(_os_ferror(stream) != i32(0)): {
 						let code = last_errno()
@@ -305,7 +307,7 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 					for <-
 				}
 			}
-			free_raw(raw)
+			raw.free(buf)
 		}
 		let raw_close = int(unsafe _os_pclose(stream))
 		if(read_failed): {
@@ -333,7 +335,7 @@ bind system_run = fn(cmd: string) Result[int]: {
 		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
+		let status = _decode_wait_status(int(unsafe _os_system(raw.c_str(cmd_z))))
 		if(status < 0): func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		!.value(if(status >= 256): -1 else: status)
 	} else: {
@@ -354,7 +356,7 @@ bind system_run_status = fn(cmd: string) Result[ExecResult]: {
 		func <- !.err(error_from_errno(22, "invalid command: interior NUL byte"))
 	}
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let status = _decode_wait_status(int(unsafe _os_system(cmd_z.c_str())))
+		let status = _decode_wait_status(int(unsafe _os_system(raw.c_str(cmd_z))))
 		if(status < 0): func <- !.err(error_from_errno(last_errno(), "failed to run `$cmd`"))
 		!.value(_exec_result("", status))
 	} else: {
@@ -374,9 +376,9 @@ bind file_exists = fn(path: string) bool: {
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_faccessat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 48 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 269 else: comp.compile_error("std/os: unsupported Linux architecture for faccessat")
-		unsafe syscall(sys_faccessat, -100, int(ptr_addr(path_z.c_str())), 0, 0, 0, 0) == 0
+		unsafe raw.syscall(sys_faccessat, -100, int(raw.c_str(path_z).addr()), 0, 0, 0, 0) == 0
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe _os_access(path_z.c_str(), i32(0)) == i32(0)
+		unsafe _os_access(raw.c_str(path_z), i32(0)) == i32(0)
 	} else: false
 }
 
@@ -406,13 +408,13 @@ bind mkdir = fn(path: string) MkdirResult: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux or comp.TARGET.os == comp.TargetOs.darwin): {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_mkdirat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 34 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 258 else: comp.compile_error("std/os: unsupported Linux architecture for mkdirat")
-			let rc = unsafe syscall(sys_mkdirat, -100, int(ptr_addr(path_z.c_str())), 493, 0, 0, 0)
+			let rc = unsafe raw.syscall(sys_mkdirat, -100, int(raw.c_str(path_z).addr()), 493, 0, 0, 0)
 			if(rc == 0): func <- value
 			let c = -rc
 			set_last_errno(c)
 			c
 		} else: {
-			if(unsafe _os_mkdir(path_z.c_str(), i32(493)) == i32(0)): func <- !.value
+			if(unsafe _os_mkdir(raw.c_str(path_z), i32(493)) == i32(0)): func <- !.value
 			last_errno()
 		}
 		let e = error_from_errno(code, "failed to create directory \"$path\"")
@@ -427,18 +429,18 @@ bind _is_dir = fn(path: string) bool: {
 		let sys_newfstatat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 79 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 262 else: comp.compile_error("std/os: unsupported Linux architecture for newfstatat")
 		let mode_off = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 16 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 24 else: comp.compile_error("std/os: unsupported Linux architecture for stat layout")
 		unsafe {
-			let st = alloc_raw[u8](160)
-			let rc = syscall(sys_newfstatat, -100, int(ptr_addr(path_z.c_str())), int(ptr_addr(st)), 0, 0, 0)
-			let ok = rc == 0 and (int(ptr_read(ptr_cast[u32](ptr_add(st, mode_off)))) & 61440) == 16384
-			free_raw(st)
+			let st = raw.alloc[u8](160)
+			let rc = raw.syscall(sys_newfstatat, -100, int(raw.c_str(path_z).addr()), int(st.addr()), 0, 0, 0)
+			let ok = rc == 0 and (int(st.add(mode_off).cast[u32]().read()) & 61440) == 16384
+			raw.free(st)
 			ok
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		unsafe {
-			let st = alloc_raw[u8](144)
-			let rc = _os_stat(path_z.c_str(), st)
-			let ok = rc == i32(0) and (int(ptr_read(ptr_cast[u16](ptr_add(st, 4)))) & 61440) == 16384
-			free_raw(st)
+			let st = raw.alloc[u8](144)
+			let rc = _os_stat(raw.c_str(path_z), st)
+			let ok = rc == i32(0) and (int(st.add(4).cast[u16]().read()) & 61440) == 16384
+			raw.free(st)
 			ok
 		}
 	} else: false
@@ -490,7 +492,7 @@ bind _is_dot_or_dotdot = fn(clean: string) bool:
 // description of the first failure. Whatever could be removed is gone.
 // FD-anchored recursive removal helper so symlink replacements between directory
 // traversal and unlinking cannot redirect operations outside `parent_fd`.
-bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string) Status: {
+bind _remove_all_at = fn(parent_fd: int, name_ptr: raw.Ptr[u8], display_path: string) Status: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_openat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 56 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 257 else: comp.compile_error("std/os: unsupported Linux architecture for openat")
 		let sys_close = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 57 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 3 else: comp.compile_error("std/os: unsupported Linux architecture for close")
@@ -499,15 +501,15 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 		// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 		let open_dir_flags = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 573440 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 720896 else: comp.compile_error("std/os: unsupported Linux architecture for open flags")
 		unsafe {
-			let urc = syscall(sys_unlinkat, parent_fd, int(ptr_addr(name_ptr)), 0, 0, 0, 0)
+			let urc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 0, 0, 0, 0)
 			while(urc == -4): {
-				urc = syscall(sys_unlinkat, parent_fd, int(ptr_addr(name_ptr)), 0, 0, 0, 0)
+				urc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 0, 0, 0, 0)
 			}
 			if(urc == 0 or urc == -2): func <- value
 			let uerr = -urc
-			let dfd = syscall(sys_openat, parent_fd, int(ptr_addr(name_ptr)), open_dir_flags, 0, 0, 0)
+			let dfd = raw.syscall(sys_openat, parent_fd, int(name_ptr.addr()), open_dir_flags, 0, 0, 0)
 			while(dfd == -4): {
-				dfd = syscall(sys_openat, parent_fd, int(ptr_addr(name_ptr)), open_dir_flags, 0, 0, 0)
+				dfd = raw.syscall(sys_openat, parent_fd, int(name_ptr.addr()), open_dir_flags, 0, 0, 0)
 			}
 			if(dfd == -2): func <- value
 			if(dfd < 0): {
@@ -515,11 +517,11 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				set_last_errno(code)
 				func <- err(error_from_errno(code, "failed to remove \"$display_path\""))
 			}
-			let buf = alloc_raw[u8](4096)
+			let buf = raw.alloc[u8](4096)
 			let read_err = 0
 			let children: [string] = []
 			for(true): {
-				let n = syscall(sys_getdents64, dfd, int(ptr_addr(buf)), 4096, 0, 0, 0)
+				let n = raw.syscall(sys_getdents64, dfd, int(buf.addr()), 4096, 0, 0, 0)
 				if(n == -4): next <-
 				if(n == 0): for <-
 				if(n < 0): {
@@ -528,25 +530,25 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				}
 				let off = 0
 				for(off + 19 <= n): {
-					let lo = int(ptr_read(ptr_add(buf, off + 16)))
-					let hi = int(ptr_read(ptr_add(buf, off + 17)))
+					let lo = int(buf.add(off + 16).read())
+					let hi = int(buf.add(off + 17).read())
 					let rlen = lo + (hi << 8)
 					if(rlen <= 0 or off + rlen > n): for <-
-					let name = str_from_cstr(ptr_add(buf, off + 19))
+					let name = raw.string_at(buf.add(off + 19))
 					if(name != "." and name != ".."): children.push(own name)
 					off += rlen
 				}
 			}
-			free_raw(buf)
+			raw.free(buf)
 			if(read_err != 0): {
-				let _ = syscall(sys_close, dfd, 0, 0, 0, 0, 0)
+				let _ = raw.syscall(sys_close, dfd, 0, 0, 0, 0, 0)
 				set_last_errno(read_err)
 				func <- err(error_from_errno(read_err, "failed to remove \"$display_path\""))
 			}
 			let first_code = 0
 			let first_msg = ""
 			for(ch in children): {
-				_remove_all_at(dfd, ch.c_str(), "$display_path/$ch"):
+				_remove_all_at(dfd, raw.c_str(ch), "$display_path/$ch"):
 					default err(own e): {
 						if(first_code == 0): {
 							first_code = last_errno()
@@ -555,16 +557,16 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 						}
 					}
 			}
-			let _ = syscall(sys_close, dfd, 0, 0, 0, 0, 0)
+			let _ = raw.syscall(sys_close, dfd, 0, 0, 0, 0, 0)
 			if(first_code != 0): {
 				set_last_errno(first_code)
 				let name = errno_name(first_code)
 				let out_err = Error.coded(own name, own first_msg)
 				func <- err(own out_err)
 			}
-			let rrc = syscall(sys_unlinkat, parent_fd, int(ptr_addr(name_ptr)), 512, 0, 0, 0)
+			let rrc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 512, 0, 0, 0)
 			while(rrc == -4): {
-				rrc = syscall(sys_unlinkat, parent_fd, int(ptr_addr(name_ptr)), 512, 0, 0, 0)
+				rrc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 512, 0, 0, 0)
 			}
 			if(rrc == 0 or rrc == -2): value
 			else: {
@@ -604,7 +606,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 				func <- !.err(error_from_errno(derr, "failed to remove \"$display_path\""))
 			}
 			let d = _os_fdopendir(dup_fd)
-			if(is_null(d)): {
+			if(d.is_null()): {
 				let derr = last_errno()
 				let _ = _os_close(dup_fd)
 				let _ = _os_close(dfd)
@@ -616,11 +618,11 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 			for(true): {
 				set_last_errno(0)
 				let de = _os_readdir(d)
-				if(is_null(de)): {
+				if(de.is_null()): {
 					read_err = last_errno()
 					for <-
 				}
-				let name = str_from_cstr(ptr_add(de, 21))
+				let name = raw.string_at(de.add(21))
 				if(name != "." and name != ".."): children.push(own name)
 			}
 			let _ = _os_closedir(d)
@@ -632,7 +634,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: ptr[u8], display_path: string
 			let first_code = 0
 			let first_msg = ""
 			for(ch in children): {
-				_remove_all_at(int(dfd), ch.c_str(), "$display_path/$ch"):
+				_remove_all_at(int(dfd), raw.c_str(ch), "$display_path/$ch"):
 					default err(own e): {
 						if(first_code == 0): {
 							first_code = last_errno()
@@ -680,7 +682,7 @@ bind _remove_all_impl = fn(path: string) Status: {
 		func <- !.err(Error.new("refusing to remove \".\" or \"..\" directory component in \"$path\""))
 	}
 	let at_fdcwd = comptime if(comp.TARGET.os == comp.TargetOs.darwin): -2 else: -100
-	unsafe _remove_all_at(at_fdcwd, target.c_str(), path)
+	unsafe _remove_all_at(at_fdcwd, raw.c_str(target), path)
 }
 
 bind remove_all = fn(path: string) Status: {
@@ -705,20 +707,20 @@ bind num_cpus = fn() int: {
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_sched_getaffinity = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 123 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 204 else: comp.compile_error("std/os: unsupported Linux architecture for sched_getaffinity")
 		unsafe {
-			let mask = alloc_raw[u8](128)
-			fill_bytes(mask, u8(0), 128)
-			let n = syscall(sys_sched_getaffinity, 0, 128, int(ptr_addr(mask)), 0, 0, 0)
+			let mask = raw.alloc[u8](128)
+			raw.fill_bytes(mask, u8(0), 128)
+			let n = raw.syscall(sys_sched_getaffinity, 0, 128, int(mask.addr()), 0, 0, 0)
 			let count = 0
 			if(n > 0): {
 				let bytes_n = if(n > 128): 128 else: n
 				for(i in 0..bytes_n): {
-					let b = int(ptr_read(ptr_add(mask, i)))
+					let b = int(mask.add(i).read())
 					for(bit in 0..8): {
 						if(((b >> bit) & 1) != 0): count += 1
 					}
 				}
 			}
-			free_raw(mask)
+			raw.free(mask)
 			if(count >= 1): count else: 1
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
@@ -756,7 +758,7 @@ bind pid = fn() int: {
 		int(unsafe _os_getpid())
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_getpid = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 172 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 39 else: comp.compile_error("std/os: unsupported Linux architecture for getpid")
-		int(unsafe syscall(sys_getpid, 0, 0, 0, 0, 0, 0))
+		int(unsafe raw.syscall(sys_getpid, 0, 0, 0, 0, 0, 0))
 	} else: 0
 }
 
@@ -764,9 +766,9 @@ bind pid = fn() int: {
 bind temp_dir = fn() string: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		for(name in ["TMPDIR", "TEMP", "TMP"]): {
-			let p = unsafe _os_getenv(name.c_str())
-			if(not unsafe is_null(p)): {
-				let s = str_from_cstr(p)
+			let p = unsafe _os_getenv(raw.c_str(name))
+			if(not unsafe p.is_null()): {
+				let s = raw.string_at(p)
 				if(s.len() > 0): {
 					if(s.len() > 1 and s.byte_at(s.len() - 1) == u8(47)):
 						func <- s[0..s.len() - 1]
@@ -783,24 +785,24 @@ bind temp_dir = fn() string: {
 // -----------------------------------------------------------------------------
 
 @test_only
-extern getenv as _test_getenv: fn(name: ptr[u8]) ptr[u8]
+extern getenv as _test_getenv: fn(name: raw.Ptr[u8]) raw.Ptr[u8]
 
 @test_only
-extern clock_gettime as _os_test_clock: fn(clk_id: i32, ts: ptr[u8]) i32
+extern clock_gettime as _os_test_clock: fn(clk_id: i32, ts: raw.Ptr[u8]) i32
 
 @test_only
 bind _test_tmp_path = fn(name: string) string: {
-	let base = str_from_cstr(unsafe _test_getenv("TMPDIR".c_str()))
+	let base = raw.string_at(unsafe _test_getenv(raw.c_str("TMPDIR")))
 	if(base.len() == 0): base = "/tmp"
 	if(base.len() > 1 and base.byte_at(base.len() - 1) == u8(47)):
 		base = base[0..base.len() - 1]
 	let stamp = unsafe {
-		let ts = alloc_raw[int](2)
-		ptr_write(ts, 0)
-		ptr_write(ptr_add(ts, 1), 0)
-		let _ = _os_test_clock(i32(0), ptr_cast[u8](ts))
-		let n = ptr_read(ts) * 1000000000 + ptr_read(ptr_add(ts, 1))
-		free_raw(ts)
+		let ts = raw.alloc[int](2)
+		ts.write(0)
+		ts.add(1).write(0)
+		let _ = _os_test_clock(i32(0), ts.cast[u8]())
+		let n = ts.read() * 1000000000 + ts.add(1).read()
+		raw.free(ts)
 		n
 	}
 	"${base}/lowlight_test_${name}_${pid()}_${stamp}"
@@ -847,7 +849,7 @@ bind test_os_exec = fn(): {
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	@test_only
-	extern symlink as _os_test_symlink: fn(target: ptr[u8], linkpath: ptr[u8]) i32
+	extern symlink as _os_test_symlink: fn(target: raw.Ptr[u8], linkpath: raw.Ptr[u8]) i32
 }
 
 @test_only
@@ -855,14 +857,14 @@ bind _test_symlink = fn(target: string, linkpath: string) bool: {
 	let target_z = target._nul_terminated()
 	let linkpath_z = linkpath._nul_terminated()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe (_os_test_symlink(target_z.c_str(), linkpath_z.c_str()) == i32(0))
+		unsafe (_os_test_symlink(raw.c_str(target_z), raw.c_str(linkpath_z)) == i32(0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_symlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 36 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 266 else: comp.compile_error("std/os: unsupported Linux architecture for symlinkat")
-		unsafe syscall(
+		unsafe raw.syscall(
 			sys_symlinkat,
-			int(ptr_addr(target_z.c_str())),
+			int(raw.c_str(target_z).addr()),
 			-100,
-			int(ptr_addr(linkpath_z.c_str())),
+			int(raw.c_str(linkpath_z).addr()),
 			0,
 			0,
 			0,
@@ -934,17 +936,17 @@ bind test_os_filesystem = fn(): {
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 	@test_only
-	extern chmod as _os_test_chmod: fn(path: ptr[u8], mode: i32) i32
+	extern chmod as _os_test_chmod: fn(path: raw.Ptr[u8], mode: i32) i32
 }
 
 @test_only
 bind _test_chmod = fn(path: string, mode: int) bool: {
 	let path_z = path._nul_terminated()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		unsafe (_os_test_chmod(path_z.c_str(), i32(mode)) == i32(0))
+		unsafe (_os_test_chmod(raw.c_str(path_z), i32(mode)) == i32(0))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let sys_fchmodat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 53 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 268 else: comp.compile_error("std/os: unsupported Linux architecture for fchmodat")
-		unsafe syscall(sys_fchmodat, -100, int(ptr_addr(path_z.c_str())), mode, 0, 0, 0) == 0
+		unsafe raw.syscall(sys_fchmodat, -100, int(raw.c_str(path_z).addr()), mode, 0, 0, 0) == 0
 	} else: {
 		let _ = path.len() + mode
 		false

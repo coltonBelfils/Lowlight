@@ -318,6 +318,8 @@ bind test_three = fn(): {
 func TestTestRunnerDetectsMemoryLeaks(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 @test("clean test")
 bind test_clean = fn(): {
     let lst = [1, 2, 3, 4, 5]
@@ -328,7 +330,7 @@ bind test_clean = fn(): {
 bind test_leaky = fn(): {
     // Manually allocate raw heap memory without freeing to simulate leak
     unsafe {
-        let _p = alloc_raw[u8](64)
+        let _p = raw.alloc[u8](64)
     }
 }
 `

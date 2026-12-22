@@ -1,27 +1,28 @@
 import "std/fs"
+import "std/raw"
 
 bind test_unsafe_call = fn(): {
     let msg = "Hello from Lowlight!"
     // unsafe expression reading raw null-terminated byte buffer length
-    let len = unsafe raw_strlen(msg.c_str())
+    let len = unsafe raw.strlen(raw.c_str(msg))
     assert(len == 20)
 }
 
 bind test_unsafe_alloc_and_deref = fn(): {
     // unsafe expression initializing a pointer
-    let p = unsafe alloc_raw[int](4)
+    let p = unsafe raw.alloc[int](4)
     
     // unsafe expression assigning to dereferenced pointer
     unsafe *p = 100
-    unsafe *ptr_add(p, 1) = 200
-    unsafe *ptr_add(p, 2) = 300
-    unsafe *ptr_add(p, 3) = 400
+    unsafe *p.add(1) = 200
+    unsafe *p.add(2) = 300
+    unsafe *p.add(3) = 400
 
     // unsafe expression reading dereferenced pointer
     let v0 = unsafe *p
-    let v1 = unsafe *ptr_add(p, 1)
-    let v2 = unsafe *ptr_add(p, 2)
-    let v3 = unsafe *ptr_add(p, 3)
+    let v1 = unsafe *p.add(1)
+    let v2 = unsafe *p.add(2)
+    let v3 = unsafe *p.add(3)
 
     assert(v0 == 100)
     assert(v1 == 200)
@@ -39,11 +40,11 @@ bind test_unsafe_alloc_and_deref = fn(): {
     assert(unsafe *p == 999)
 
     // unsafe expression statement
-    unsafe free_raw(p)
+    unsafe raw.free(p)
 }
 
 bind test_unsafe_parenthesized_and_binary = fn(): {
-    let p = unsafe alloc_raw[int](1)
+    let p = unsafe raw.alloc[int](1)
     unsafe *p = 42
 
     let matches = unsafe (*p == 42)
@@ -52,16 +53,16 @@ bind test_unsafe_parenthesized_and_binary = fn(): {
     let sum = (unsafe *p) + 8
     assert(sum == 50)
 
-    unsafe free_raw(p)
+    unsafe raw.free(p)
 }
 
 bind test_unsafe_block = fn(): {
     // Traditional unsafe block expression still works seamlessly
     let res = unsafe {
-        let p = alloc_raw[int](1)
+        let p = raw.alloc[int](1)
         *p = 77
         let v = *p
-        free_raw(p)
+        raw.free(p)
         v
     }
     assert(res == 77)

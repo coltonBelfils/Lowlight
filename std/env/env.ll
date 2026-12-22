@@ -5,23 +5,24 @@
 // and `list_env`) along with `current_dir`, `set_current_dir`, and `executable_path`.
 
 import "std/os"
+import "std/raw"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-	extern getenv as _env_getenv: fn(name: ptr[u8]) ptr[u8]
-	extern setenv as _env_setenv: fn(name: ptr[u8], value: ptr[u8], overwrite: i32) i32
-	extern unsetenv as _env_unsetenv: fn(name: ptr[u8]) i32
-	extern getcwd as _env_getcwd: fn(buf: ptr[u8], size: int) ptr[u8]
-	extern chdir as _env_chdir: fn(path: ptr[u8]) i32
+	extern getenv as _env_getenv: fn(name: raw.Ptr[u8]) raw.Ptr[u8]
+	extern setenv as _env_setenv: fn(name: raw.Ptr[u8], value: raw.Ptr[u8], overwrite: i32) i32
+	extern unsetenv as _env_unsetenv: fn(name: raw.Ptr[u8]) i32
+	extern getcwd as _env_getcwd: fn(buf: raw.Ptr[u8], size: int) raw.Ptr[u8]
+	extern chdir as _env_chdir: fn(path: raw.Ptr[u8]) i32
 
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		extern _NSGetEnviron as _env_ns_get_environ: fn() ptr[ptr[ptr[u8]]]
-		extern _NSGetExecutablePath as _env_ns_get_executable_path: fn(buf: ptr[u8], bufsize: ptr[u32]) i32
+		extern _NSGetEnviron as _env_ns_get_environ: fn() raw.Ptr[raw.Ptr[raw.Ptr[u8]]]
+		extern _NSGetExecutablePath as _env_ns_get_executable_path: fn(buf: raw.Ptr[u8], bufsize: raw.Ptr[u32]) i32
 	} else: {
-		extern dlsym as _env_dlsym: fn(handle: ptr[u8], symbol: ptr[u8]) ptr[ptr[ptr[u8]]]
-		extern readlink as _env_readlink: fn(path: ptr[u8], buf: ptr[u8], bufsize: int) int
+		extern dlsym as _env_dlsym: fn(handle: raw.Ptr[u8], symbol: raw.Ptr[u8]) raw.Ptr[raw.Ptr[raw.Ptr[u8]]]
+		extern readlink as _env_readlink: fn(path: raw.Ptr[u8], buf: raw.Ptr[u8], bufsize: int) int
 	}
 } else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
-	extern GetModuleFileNameW as _env_get_module_file_name_w: fn(hmodule: ptr[u8], lp_filename: ptr[u16], n_size: u32) u32
+	extern GetModuleFileNameW as _env_get_module_file_name_w: fn(hmodule: raw.Ptr[u8], lp_filename: raw.Ptr[u16], n_size: u32) u32
 }
 
 // Returns the value of environment variable `key`, or `none` if it is unset.
@@ -30,9 +31,9 @@ bind get_env = fn(key: string) ?string: {
 	let key_z = key._nul_terminated()
 	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0))): func <- none
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		let p = unsafe _env_getenv(key_z.c_str())
-		if(unsafe is_null(p)): func <- none
-		func <- str_from_cstr(p)
+		let p = unsafe _env_getenv(raw.c_str(key_z))
+		if(unsafe p.is_null()): func <- none
+		func <- raw.string_at(p)
 	} else: {
 		func <- none
 	}
@@ -46,7 +47,7 @@ bind set_env = fn(key: string, val: string) bool: {
 	let val_z = val._nul_terminated()
 	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0)) or val.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_setenv(key_z.c_str(), val_z.c_str(), i32(1)) == i32(0)
+		func <- unsafe _env_setenv(raw.c_str(key_z), raw.c_str(val_z), i32(1)) == i32(0)
 	} else: {
 		func <- false
 	}
@@ -59,7 +60,7 @@ bind unset_env = fn(key: string) bool: {
 	let key_z = key._nul_terminated()
 	if(key.len() == 0 or key.contains("=") or key.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_unsetenv(key_z.c_str()) == i32(0)
+		func <- unsafe _env_unsetenv(raw.c_str(key_z)) == i32(0)
 	} else: {
 		func <- false
 	}
@@ -71,17 +72,17 @@ bind list_env = fn() #[string: string]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let envp = comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 			let ep = unsafe _env_ns_get_environ()
-			if(unsafe is_null(ep)): unsafe null_ptr[ptr[u8]]() else: unsafe ptr_read(ep)
+			if(unsafe ep.is_null()): unsafe raw.null[raw.Ptr[u8]]() else: unsafe ep.read()
 		} else: {
-			let ep = unsafe _env_dlsym(unsafe null_ptr[u8](), "environ".c_str())
-			if(unsafe is_null(ep)): unsafe null_ptr[ptr[u8]]() else: unsafe ptr_read(ep)
+			let ep = unsafe _env_dlsym(unsafe raw.null[u8](), raw.c_str("environ"))
+			if(unsafe ep.is_null()): unsafe raw.null[raw.Ptr[u8]]() else: unsafe ep.read()
 		}
-		if(unsafe is_null(envp)): func <- out
+		if(unsafe envp.is_null()): func <- out
 		let i = 0
 		while(true): {
-			let entry_ptr = unsafe ptr_read(ptr_add(envp, i))
-			if(unsafe is_null(entry_ptr)): while <-
-			let entry = str_from_cstr(entry_ptr)
+			let entry_ptr = unsafe envp.add(i).read()
+			if(unsafe entry_ptr.is_null()): while <-
+			let entry = raw.string_at(entry_ptr)
 			let eq = -1
 			for(j in 0..entry.len()): {
 				if(entry.byte_at(j) == u8(61)): {
@@ -108,15 +109,15 @@ bind current_dir = fn() Result[string]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let cap = 4096
 		for(true): {
-			let buf = unsafe alloc_raw[u8](cap)
+			let buf = unsafe raw.alloc[u8](cap)
 			let p = unsafe _env_getcwd(buf, cap)
-			if(not unsafe is_null(p)): {
-				let out = str_from_cstr(p)
-				unsafe free_raw(buf)
+			if(not unsafe p.is_null()): {
+				let out = raw.string_at(p)
+				unsafe raw.free(buf)
 				func <- !.value(own out)
 			}
 			let code = os.last_errno()
-			unsafe free_raw(buf)
+			unsafe raw.free(buf)
 			if(code == 34 and cap < 65536): {
 				cap *= 2
 			} else: {
@@ -135,7 +136,7 @@ bind set_current_dir = fn(path: string) bool: {
 	let path_z = path._nul_terminated()
 	if(path.len() == 0 or path.contains_byte(u8(0))): func <- false
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
-		func <- unsafe _env_chdir(path_z.c_str()) == i32(0)
+		func <- unsafe _env_chdir(raw.c_str(path_z)) == i32(0)
 	} else: {
 		let _ = path.len()
 		func <- false
@@ -148,24 +149,24 @@ bind set_current_dir = fn(path: string) bool: {
 // Returns [`Result.err`] if querying the OS executable path fails or the target is unsupported.
 bind executable_path = fn() Result[string]: {
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
-		let size_ptr = unsafe alloc_raw[u32](1)
+		let size_ptr = unsafe raw.alloc[u32](1)
 		let cap = 4096
 		for(true): {
-			unsafe ptr_write(size_ptr, u32(cap))
-			let buf = unsafe alloc_raw[u8](cap)
+			unsafe size_ptr.write(u32(cap))
+			let buf = unsafe raw.alloc[u8](cap)
 			let rc = unsafe _env_ns_get_executable_path(buf, size_ptr)
 			if(rc == i32(0)): {
-				let out = str_from_cstr(buf)
-				unsafe free_raw(buf)
-				unsafe free_raw(size_ptr)
+				let out = raw.string_at(buf)
+				unsafe raw.free(buf)
+				unsafe raw.free(size_ptr)
 				func <- !.value(own out)
 			}
-			let needed = int(unsafe ptr_read(size_ptr))
-			unsafe free_raw(buf)
+			let needed = int(unsafe size_ptr.read())
+			unsafe raw.free(buf)
 			if(needed > cap and needed <= 65536): {
 				cap = needed
 			} else: {
-				unsafe free_raw(size_ptr)
+				unsafe raw.free(size_ptr)
 				func <- !.err(Error.new("failed to determine executable path"))
 			}
 		}
@@ -173,40 +174,40 @@ bind executable_path = fn() Result[string]: {
 	} else comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 		let cap = 4096
 		for(true): {
-			let buf = unsafe alloc_raw[u8](cap)
-			let n = unsafe _env_readlink("/proc/self/exe".c_str(), buf, cap)
+			let buf = unsafe raw.alloc[u8](cap)
+			let n = unsafe _env_readlink(raw.c_str("/proc/self/exe"), buf, cap)
 			if(n < 0): {
 				let code = os.last_errno()
-				unsafe free_raw(buf)
+				unsafe raw.free(buf)
 				func <- err(os.error_from_errno(code, "failed to read /proc/self/exe"))
 			}
 			if(n < cap or cap >= 65536): {
 				let out = string.with_capacity(n)
-				for(i in 0..n): out.push_byte(unsafe ptr_read(ptr_add(buf, i)))
-				unsafe free_raw(buf)
+				for(i in 0..n): out.push_byte(unsafe buf.add(i).read())
+				unsafe raw.free(buf)
 				func <- value(own out)
 			}
-			unsafe free_raw(buf)
+			unsafe raw.free(buf)
 			cap *= 2
 		}
 		err(Error.new("failed to read /proc/self/exe"))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
 		let cap = 1024
 		for(true): {
-			let wbuf = unsafe alloc_raw[u16](cap)
-			let n = int(unsafe _env_get_module_file_name_w(unsafe null_ptr[u8](), wbuf, u32(cap)))
+			let wbuf = unsafe raw.alloc[u16](cap)
+			let n = int(unsafe _env_get_module_file_name_w(unsafe raw.null[u8](), wbuf, u32(cap)))
 			if(n <= 0): {
-				unsafe free_raw(wbuf)
+				unsafe raw.free(wbuf)
 				func <- err(Error.new("failed to determine executable path"))
 			}
 			if(n < cap or cap >= 32768): {
 				let out = string.with_capacity(n * 3)
 				let i = 0
 				while(i < n): {
-					let w = int(unsafe ptr_read(ptr_add(wbuf, i)))
+					let w = int(unsafe wbuf.add(i).read())
 					let cp = w
 					if(w >= 0xD800 and w <= 0xDBFF and i + 1 < n): {
-						let w2 = int(unsafe ptr_read(ptr_add(wbuf, i + 1)))
+						let w2 = int(unsafe wbuf.add(i + 1).read())
 						if(w2 >= 0xDC00 and w2 <= 0xDFFF): {
 							cp = 0x10000 + ((w - 0xD800) << 10) + (w2 - 0xDC00)
 							i += 1
@@ -229,10 +230,10 @@ bind executable_path = fn() Result[string]: {
 					}
 					i += 1
 				}
-				unsafe free_raw(wbuf)
+				unsafe raw.free(wbuf)
 				func <- value(own out)
 			}
-			unsafe free_raw(wbuf)
+			unsafe raw.free(wbuf)
 			cap *= 2
 		}
 		err(Error.new("failed to determine executable path"))

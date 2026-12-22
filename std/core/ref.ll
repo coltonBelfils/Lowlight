@@ -11,15 +11,15 @@
 // # Example
 // ```lowlight
 // @unsafe_guarantee(Pointer)
-// define Handle[T] scoped struct [_at: ptr[T]]
+// define Handle[T] scoped struct [_at: Ptr[T]]
 //
-// bind Handle[T].target = fn(self) ptr[T]: self._at
+// bind Handle[T].target = fn(self) Ptr[T]: self._at
 // ```
 @lang("pointer")
 define Pointer[T] interface [
 	// Returns the address of the value. It must hold a T, and stay at that address, for as long as
 	// the pointer can be used.
-	target: fn(self) ptr[T],
+	target: fn(self) Ptr[T],
 ]
 
 // A reference to a T that lives elsewhere, such as in an [`Arena`]. It is used like the T itself, and
@@ -29,9 +29,9 @@ define Pointer[T] interface [
 // A `Ref[T]` always points at a live value: it can't outlive what it was made from. One that may be
 // missing is a `?Ref[T]`.
 @unsafe_guarantee(Pointer)
-define Ref[T] scoped struct [_at: ptr[T]]
+define Ref[T] scoped struct [_at: Ptr[T]]
 
-bind Ref[T].target = fn(self) ptr[T]: self._at
+bind Ref[T].target = fn(self) Ptr[T]: self._at
 
 // Reports whether both refer to the same value, at the same address.
 bind Ref[T].eq = fn(self, other: Ref[T]) bool: self._at == other._at

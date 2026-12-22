@@ -420,7 +420,7 @@ func TestTargetSystemLibsDuplicateExternAndSplitIsolation(t *testing.T) {
 	writePkg(filepath.Join(tmpDir, "dep_b"),
 		"[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\n",
 		"dep_b.ll",
-		"extern \"float.h\"\nextern \"test_dup_sym\" as dup_ptr: fn(p: ptr[u8]) ptr[u8]\nbind call_b = fn() ptr[u8]: unsafe {\n\tlet p = null_ptr[u8]()\n\tdup_ptr(p)\n}\n",
+		"import \"std/raw\"\nextern \"float.h\"\nextern \"test_dup_sym\" as dup_ptr: fn(p: raw.Ptr[u8]) raw.Ptr[u8]\nbind call_b = fn() raw.Ptr[u8]: unsafe {\n\tlet p = raw.null[u8]()\n\tdup_ptr(p)\n}\n",
 	)
 	writePkg(filepath.Join(tmpDir, "dep_c"),
 		"[package]\nname = \"dep_c\"\nversion = \"0.1.0\"\n",

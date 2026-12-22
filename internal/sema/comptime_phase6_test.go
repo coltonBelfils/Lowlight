@@ -13,7 +13,7 @@ import (
 )
 
 func TestPhase6SemaAndParserRegressions(t *testing.T) {
-	// B10: addr_of string materialization propagates pl.set abort instead of silent ignore.
+	// B10: raw.addr_of string materialization propagates pl.set abort instead of silent ignore.
 	repB10 := diag.NewReporter()
 	aB10 := &Analyzer{Rep: repB10, Prog: &CheckedProgram{}}
 	stB10 := newCtState(aB10, nil, 0)
@@ -33,9 +33,9 @@ func TestPhase6SemaAndParserRegressions(t *testing.T) {
 		locals: map[*Symbol]*ctSlot{immSym: {ty: types.TypeString, refPlace: &roPlace, frameAlive: &aliveB10}},
 	}}
 	callB10 := &ast.CallExpr{Args: []ast.Expr{argId}}
-	infB10 := &ExprInfo{BuiltinName: "addr_of", Type: &types.Ptr{Elem: types.TypeString}, IntrinsicType: types.TypeString}
+	infB10 := &ExprInfo{BuiltinName: "raw.addr_of", Type: &types.Ptr{Elem: types.TypeString}, IntrinsicType: types.TypeString}
 	if _, sig := stB10.evalIntrinsicCall(callB10, infB10); sig.kind != sigAbort || !strings.Contains(sig.errMsg, "immutable") {
-		t.Fatalf("expected abort taking addr_of immutable string binding, got sig=%+v", sig)
+		t.Fatalf("expected abort taking raw.addr_of immutable string binding, got sig=%+v", sig)
 	}
 
 	// H6: closure in external module/method cannot inherit derive auth to read private `_val` field.

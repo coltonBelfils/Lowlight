@@ -32,11 +32,11 @@ define _MapSlot[K: Hashable, V] struct [
 @unsafe_guarantee(Sendable, Shareable)
 define Map[K: Hashable, V] struct [
 	// Bucket index table mapping hashes to entry indices (`-1` empty, `-2` tombstone).
-	buckets: ptr[int],
+	buckets: Ptr[int],
 	// Allocated bucket table size (power of two).
 	buck_cap: int,
 	// Dense entry array holding key-value slots and cached hashes.
-	entries: ptr[_MapSlot[K, V]],
+	entries: Ptr[_MapSlot[K, V]],
 	// Allocated capacity of `entries`.
 	ent_cap: int,
 	// High-water mark of used/tombstoned slots in `entries`.
@@ -48,9 +48,9 @@ define Map[K: Hashable, V] struct [
 // Constructs an empty [`Map`] with zero heap allocation.
 const Map[K, V].new = fn() Map[K, V]:
 	Map[K, V][
-		buckets: unsafe null_ptr[int](),
+		buckets: unsafe null[int](),
 		buck_cap: 0,
-		entries: unsafe null_ptr[_MapSlot[K, V]](),
+		entries: unsafe null[_MapSlot[K, V]](),
 		ent_cap: 0,
 		ent_len: 0,
 		len: 0,
@@ -66,7 +66,7 @@ const Map[K, V].with_capacity = fn(cap: int) Map[K, V]: {
 	if(cap > 288230376151711744): panic("capacity $cap is too large")
 	let bcap = 8
 	for(bcap < cap * 2): bcap *= 2
-	let b = unsafe alloc_raw[int](bcap)
+	let b = unsafe alloc[int](bcap)
 	let i = 0
 	for(i < bcap): {
 		unsafe {
@@ -74,7 +74,7 @@ const Map[K, V].with_capacity = fn(cap: int) Map[K, V]: {
 		}
 		i += 1
 	}
-	let e = unsafe alloc_raw[_MapSlot[K, V]](cap)
+	let e = unsafe alloc[_MapSlot[K, V]](cap)
 	Map[K, V][
 		buckets: b,
 		buck_cap: bcap,
@@ -93,7 +93,7 @@ const Map[K, V].is_empty = fn(self) bool: self.len == 0
 
 // Internal probe lookup returning the entry index of `needle` with hash `h`, or `-1`.
 const Map[K, V]._find_entry = fn(self, needle: K, h: u64) int: {
-	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- -1
+	if(self.buck_cap == 0 or unsafe self.buckets.is_null()): func <- -1
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(true): {
@@ -148,8 +148,8 @@ const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 				if(self.entries[r].alive): {
 					if(w != r):
 						copy_bytes(
-							ptr_cast[u8](ptr_add(self.entries, w)),
-							ptr_cast[u8](ptr_add(self.entries, r)),
+							self.entries.add(w).cast[u8](),
+							self.entries.add(r).cast[u8](),
 							type.size_of[_MapSlot[K, V]](),
 						)
 					w += 1
@@ -159,14 +159,14 @@ const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 		}
 		if(w < self.ent_len): {
 			unsafe zero_bytes(
-				ptr_cast[u8](ptr_add(self.entries, w)),
+				self.entries.add(w).cast[u8](),
 				(self.ent_len - w) * type.size_of[_MapSlot[K, V]](),
 			)
 		}
 		self.ent_len = w
 	}
-	let in_place = new_bcap == self.buck_cap and not unsafe is_null(self.buckets)
-	let nb = if(in_place): self.buckets else: unsafe alloc_raw[int](new_bcap)
+	let in_place = new_bcap == self.buck_cap and not unsafe self.buckets.is_null()
+	let nb = if(in_place): self.buckets else: unsafe alloc[int](new_bcap)
 	let bi = 0
 	for(bi < new_bcap): {
 		unsafe {
@@ -188,7 +188,7 @@ const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 	}
 	if(not in_place): {
 		unsafe {
-			if(not is_null(self.buckets)): free_raw(self.buckets)
+			if(not self.buckets.is_null()): free(self.buckets)
 		}
 		self.buckets = nb
 		self.buck_cap = new_bcap
@@ -206,8 +206,8 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 		// Writing through a raw pointer does not drop what it overwrites, so drop the old value first.
 		unsafe {
 			let vp = addr_of(self.entries[existing].val)
-			let _ = ptr_read(vp)
-			ptr_write(vp, own val)
+			let _ = vp.read()
+			vp.write(own val)
 		}
 		func <-
 	}
@@ -223,11 +223,11 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 		let ncap = if(old_cap > 0): old_cap * 2 else: 8
 		let ne = unsafe {
 			if(old_cap == 0): {
-				alloc_raw[_MapSlot[K, V]](ncap)
+				alloc[_MapSlot[K, V]](ncap)
 			} else: {
-				let p = realloc_raw(self.entries, ncap)
+				let p = realloc(self.entries, ncap)
 				zero_bytes(
-					ptr_cast[u8](ptr_add(p, old_cap)),
+					p.add(old_cap).cast[u8](),
 					(ncap - old_cap) * type.size_of[_MapSlot[K, V]](),
 				)
 				p
@@ -238,8 +238,8 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 	}
 	let idx = self.ent_len
 	self.ent_len += 1
-	// `ptr_write` fills the empty slot without dropping its old bytes as a value.
-	unsafe ptr_write(ptr_add(self.entries, idx), _MapSlot[K, V][alive: true, hash: h, key: own key, val: own val])
+	// `Ptr.write` fills the empty slot without dropping its old bytes as a value.
+	unsafe self.entries.add(idx).write(_MapSlot[K, V][alive: true, hash: h, key: own key, val: own val])
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
 	for(unsafe self.buckets[slot] >= 0): slot = slot + 1 & mask
@@ -252,15 +252,15 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 // Inserts a [`MapEntry`] pair into the map (satisfies [`Collectable`] for map comprehensions).
 // The key and value are moved out of `entry`, not copied.
 const Map[K, V].push = fn(&self, entry: own MapEntry[K, V]): {
-	let key = unsafe ptr_read(addr_of(entry.key))
-	let val = unsafe ptr_read(addr_of(entry.value))
+	let key = unsafe addr_of(entry.key).read()
+	let val = unsafe addr_of(entry.value).read()
 	unsafe forget(own entry)
 	self.insert(own key, own val)
 }
 
 // Removes `key` and returns the value it mapped to, or `none` if `key` is absent.
 const Map[K, V].remove = fn(&self, key: K) ?V: {
-	if(self.buck_cap == 0 or unsafe is_null(self.buckets)): func <- none
+	if(self.buck_cap == 0 or unsafe self.buckets.is_null()): func <- none
 	let h = key.hash()
 	let mask = self.buck_cap - 1
 	let slot = int(h & u64(mask))
@@ -271,9 +271,9 @@ const Map[K, V].remove = fn(&self, key: K) ?V: {
 			unsafe {
 				if(self.entries[idx].alive and self.entries[idx].hash == h and self.entries[idx].key == key): {
 					// Move the value out and drop the key, so `V` need not be copyable.
-					let out = ptr_read(addr_of(self.entries[idx].val))
-					let _ = ptr_read(addr_of(self.entries[idx].key))
-					zero_bytes(ptr_cast[u8](ptr_add(self.entries, idx)), type.size_of[_MapSlot[K, V]]())
+					let out = addr_of(self.entries[idx].val).read()
+					let _ = addr_of(self.entries[idx].key).read()
+					zero_bytes(self.entries.add(idx).cast[u8](), type.size_of[_MapSlot[K, V]]())
 					self.buckets[slot] = -2
 					self.len -= 1
 					func <- out
@@ -286,19 +286,19 @@ const Map[K, V].remove = fn(&self, key: K) ?V: {
 
 // Drops all stored entries and resets the map to empty while retaining allocated capacity.
 const Map[K, V].clear = fn(&self): {
-	if(not unsafe is_null(self.entries)): {
+	if(not unsafe self.entries.is_null()): {
 		let i = 0
 		for(i < self.ent_len): {
 			unsafe {
 				if(self.entries[i].alive): {
-					let _ = ptr_read(ptr_add(self.entries, i))
+					let _ = self.entries.add(i).read()
 				}
-				zero_bytes(ptr_cast[u8](ptr_add(self.entries, i)), type.size_of[_MapSlot[K, V]]())
+				zero_bytes(self.entries.add(i).cast[u8](), type.size_of[_MapSlot[K, V]]())
 			}
 			i += 1
 		}
 	}
-	if(self.buck_cap > 0 and unsafe not is_null(self.buckets)): {
+	if(self.buck_cap > 0 and unsafe not self.buckets.is_null()): {
 		let i = 0
 		for(i < self.buck_cap): {
 			unsafe {
@@ -517,21 +517,21 @@ const Map[K, V].iter = fn(self) Iterator[MapEntry[K, V]]: {
 
 // Drops all remaining keys/values and frees the entry and bucket tables.
 const Map[K, V].drop = fn(&self): {
-	if(not unsafe is_null(self.entries)): {
+	if(not unsafe self.entries.is_null()): {
 		let i = 0
 		for(i < self.ent_len): {
 			unsafe {
 				if(self.entries[i].alive): {
-					let _ = ptr_read(ptr_add(self.entries, i))
+					let _ = self.entries.add(i).read()
 				}
 			}
 			i += 1
 		}
-		unsafe free_raw(self.entries)
+		unsafe free(self.entries)
 	}
-	if(not unsafe is_null(self.buckets)): unsafe free_raw(self.buckets)
-	self.entries = unsafe null_ptr[_MapSlot[K, V]]()
-	self.buckets = unsafe null_ptr[int]()
+	if(not unsafe self.buckets.is_null()): unsafe free(self.buckets)
+	self.entries = unsafe null[_MapSlot[K, V]]()
+	self.buckets = unsafe null[int]()
 	self.buck_cap = 0
 	self.ent_cap = 0
 	self.ent_len = 0
@@ -542,9 +542,9 @@ const Map[K, V].drop = fn(&self): {
 // Inline Unit Tests
 // -----------------------------------------------------------------------------
 
-@test("Map[K, V] realloc_raw growth, compaction, and clear with Resource keys and values")
+@test("Map[K, V] realloc growth, compaction, and clear with Resource keys and values")
 bind test_map_realloc_and_slot_zeroing = fn(): {
-	// Churn dirty heap blocks filled with 0xFF before Map grows via realloc_raw.
+	// Churn dirty heap blocks filled with 0xFF before Map grows via realloc.
 	for(c in 0..8): {
 		let dirty = List[u8].filled(512, u8(255))
 		assert(dirty[0] == u8(255), "dirty block populated")

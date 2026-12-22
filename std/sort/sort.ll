@@ -4,6 +4,8 @@
 // Extends [`List`] (`[T]`), [`Array`] (`[N: T]`), [`Set`], and [`Map`] with sorting and
 // searching operations plus the [`Sortable`] contract.
 
+import "std/raw"
+
 // -----------------------------------------------------------------------------
 // Sortable Interface
 // -----------------------------------------------------------------------------
@@ -19,19 +21,19 @@ define Sortable interface [
 // -----------------------------------------------------------------------------
 
 // In-place bitwise slot swap without invoking copy constructors or destructors.
-bind _swap_ptr[T] = fn(data: ptr[T], i: int, j: int): {
+bind _swap_ptr[T] = fn(data: raw.Ptr[T], i: int, j: int): {
 	if(i == j): func <-
 	unsafe {
-		let pi = ptr_add(data, i)
-		let pj = ptr_add(data, j)
-		let tmp = ptr_read(pi)
-		ptr_write(pi, ptr_read(pj))
-		ptr_write(pj, own tmp)
+		let pi = data.add(i)
+		let pj = data.add(j)
+		let tmp = pi.read()
+		pi.write(pj.read())
+		pj.write(own tmp)
 	}
 }
 
 // Reverses elements in `[0..len)` bitwise without requiring `Copyable`.
-bind _reverse_ptr[T] = fn(data: ptr[T], len: int): {
+bind _reverse_ptr[T] = fn(data: raw.Ptr[T], len: int): {
 	if(len <= 1): func <-
 	let i = 0
 	let j = len - 1
@@ -58,7 +60,7 @@ bind _max_depth = fn(n: int) int: {
 // -----------------------------------------------------------------------------
 
 // In-place insertion sort for small partitions (`hi - lo <= 16`). Stable on equal keys.
-bind _sort_insertion[T] = fn(data: ptr[T], lo: int, hi: int): {
+bind _sort_insertion[T] = fn(data: raw.Ptr[T], lo: int, hi: int): {
 	let i = lo + 1
 	while(i <= hi): {
 		let j = i
@@ -75,7 +77,7 @@ bind _sort_insertion[T] = fn(data: ptr[T], lo: int, hi: int): {
 }
 
 // Restores max-heap invariant at `root_in` over `data[lo .. lo + count)`.
-bind _sift_down[T] = fn(data: ptr[T], lo: int, root_in: int, count: int): {
+bind _sift_down[T] = fn(data: raw.Ptr[T], lo: int, root_in: int, count: int): {
 	let root = root_in
 	while(true): {
 		let left = 2 * root + 1
@@ -98,7 +100,7 @@ bind _sift_down[T] = fn(data: ptr[T], lo: int, root_in: int, count: int): {
 }
 
 // Worst-case O(n log n) in-place Heapsort fallback for `data[lo..=hi]`.
-bind _heapsort_range[T] = fn(data: ptr[T], lo: int, hi: int): {
+bind _heapsort_range[T] = fn(data: raw.Ptr[T], lo: int, hi: int): {
 	let count = hi - lo + 1
 	if(count <= 1): func <-
 	let start = count / 2 - 1
@@ -115,7 +117,7 @@ bind _heapsort_range[T] = fn(data: ptr[T], lo: int, hi: int): {
 }
 
 // Median-of-three Hoare/Lomuto partition on `data[lo..=hi]`.
-bind _partition[T] = fn(data: ptr[T], lo: int, hi: int) int: {
+bind _partition[T] = fn(data: raw.Ptr[T], lo: int, hi: int) int: {
 	let mid = lo + (hi - lo) / 2
 	unsafe {
 		if(data[mid] < data[lo]): _swap_ptr(data, lo, mid)
@@ -143,7 +145,7 @@ bind _partition[T] = fn(data: ptr[T], lo: int, hi: int) int: {
 }
 
 // Depth-bounded Introsort with tail recursion elimination onto the larger subrange.
-bind _sort_range[T] = fn(data: ptr[T], lo_in: int, hi_in: int, depth_in: int) void: {
+bind _sort_range[T] = fn(data: raw.Ptr[T], lo_in: int, hi_in: int, depth_in: int) void: {
 	let lo = lo_in
 	let hi = hi_in
 	let depth_limit = depth_in
@@ -169,7 +171,7 @@ bind _sort_range[T] = fn(data: ptr[T], lo_in: int, hi_in: int, depth_in: int) vo
 // Introsort (Custom Comparator)
 // -----------------------------------------------------------------------------
 
-bind _sort_by_insertion[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int): {
+bind _sort_by_insertion[T] = fn(data: raw.Ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int): {
 	let i = lo + 1
 	while(i <= hi): {
 		let j = i
@@ -183,7 +185,7 @@ bind _sort_by_insertion[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T)
 	}
 }
 
-bind _sift_down_by[T] = fn(data: ptr[T], lo: int, root_in: int, count: int, cmp_fn: cl(T, T) int): {
+bind _sift_down_by[T] = fn(data: raw.Ptr[T], lo: int, root_in: int, count: int, cmp_fn: cl(T, T) int): {
 	let root = root_in
 	while(true): {
 		let left = 2 * root + 1
@@ -201,7 +203,7 @@ bind _sift_down_by[T] = fn(data: ptr[T], lo: int, root_in: int, count: int, cmp_
 	}
 }
 
-bind _heapsort_by_range[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int): {
+bind _heapsort_by_range[T] = fn(data: raw.Ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int): {
 	let count = hi - lo + 1
 	if(count <= 1): func <-
 	let start = count / 2 - 1
@@ -217,7 +219,7 @@ bind _heapsort_by_range[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T)
 	}
 }
 
-bind _partition_by[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int) int: {
+bind _partition_by[T] = fn(data: raw.Ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int) int: {
 	let mid = lo + (hi - lo) / 2
 	unsafe {
 		if(cmp_fn(data[mid], data[lo]) < 0): _swap_ptr(data, lo, mid)
@@ -244,7 +246,7 @@ bind _partition_by[T] = fn(data: ptr[T], lo: int, hi: int, cmp_fn: cl(T, T) int)
 	i
 }
 
-bind _sort_by_range[T] = fn(data: ptr[T], lo_in: int, hi_in: int, depth_in: int, cmp_fn: cl(T, T) int) void: {
+bind _sort_by_range[T] = fn(data: raw.Ptr[T], lo_in: int, hi_in: int, depth_in: int, cmp_fn: cl(T, T) int) void: {
 	let lo = lo_in
 	let hi = hi_in
 	let depth_limit = depth_in
@@ -270,7 +272,7 @@ bind _sort_by_range[T] = fn(data: ptr[T], lo_in: int, hi_in: int, depth_in: int,
 // Stable Bottom-Up Merge Sort (Comparable & Custom Comparator)
 // -----------------------------------------------------------------------------
 
-bind _stable_sort_ptr[T] = fn(data: ptr[T], len: int): {
+bind _stable_sort_ptr[T] = fn(data: raw.Ptr[T], len: int): {
 	if(len <= 1): func <-
 	if(len <= 16): {
 		_sort_insertion(data, 0, len - 1)
@@ -286,7 +288,7 @@ bind _stable_sort_ptr[T] = fn(data: ptr[T], len: int): {
 		run += 16
 	}
 
-	let buf = unsafe alloc_uninit[T](len)
+	let buf = unsafe raw.alloc_uninit[T](len)
 	let width = 16
 	while(width < len): {
 		let left = 0
@@ -307,27 +309,27 @@ bind _stable_sort_ptr[T] = fn(data: ptr[T], len: int): {
 						data[ri] < data[li]
 					}
 					if(take_right): {
-						unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, ri)))
+						unsafe buf.add(k).write(data.add(ri).read())
 						ri += 1
 					} else: {
-						unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, li)))
+						unsafe buf.add(k).write(data.add(li).read())
 						li += 1
 					}
 					k += 1
 				}
 				while(li < mid): {
-					unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, li)))
+					unsafe buf.add(k).write(data.add(li).read())
 					li += 1
 					k += 1
 				}
 				while(ri < right): {
-					unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, ri)))
+					unsafe buf.add(k).write(data.add(ri).read())
 					ri += 1
 					k += 1
 				}
-				unsafe copy_bytes(
-					ptr_cast[u8](ptr_add(data, left)),
-					ptr_cast[u8](buf),
+				unsafe raw.copy_bytes(
+					data.add(left).cast[u8](),
+					buf.cast[u8](),
 					(right - left) * type.size_of[T](),
 				)
 			}
@@ -335,10 +337,10 @@ bind _stable_sort_ptr[T] = fn(data: ptr[T], len: int): {
 		}
 		width *= 2
 	}
-	unsafe free_raw(buf)
+	unsafe raw.free(buf)
 }
 
-bind _stable_sort_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int): {
+bind _stable_sort_by_ptr[T] = fn(data: raw.Ptr[T], len: int, cmp_fn: cl(T, T) int): {
 	if(len <= 1): func <-
 	if(len <= 16): {
 		_sort_by_insertion(data, 0, len - 1, cmp_fn)
@@ -353,7 +355,7 @@ bind _stable_sort_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int): 
 		run += 16
 	}
 
-	let buf = unsafe alloc_uninit[T](len)
+	let buf = unsafe raw.alloc_uninit[T](len)
 	let width = 16
 	while(width < len): {
 		let left = 0
@@ -370,27 +372,27 @@ bind _stable_sort_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int): 
 				while(li < mid and ri < right): {
 					let take_right = unsafe cmp_fn(data[ri], data[li]) < 0
 					if(take_right): {
-						unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, ri)))
+						unsafe buf.add(k).write(data.add(ri).read())
 						ri += 1
 					} else: {
-						unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, li)))
+						unsafe buf.add(k).write(data.add(li).read())
 						li += 1
 					}
 					k += 1
 				}
 				while(li < mid): {
-					unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, li)))
+					unsafe buf.add(k).write(data.add(li).read())
 					li += 1
 					k += 1
 				}
 				while(ri < right): {
-					unsafe ptr_write(ptr_add(buf, k), ptr_read(ptr_add(data, ri)))
+					unsafe buf.add(k).write(data.add(ri).read())
 					ri += 1
 					k += 1
 				}
-				unsafe copy_bytes(
-					ptr_cast[u8](ptr_add(data, left)),
-					ptr_cast[u8](buf),
+				unsafe raw.copy_bytes(
+					data.add(left).cast[u8](),
+					buf.cast[u8](),
 					(right - left) * type.size_of[T](),
 				)
 			}
@@ -398,14 +400,14 @@ bind _stable_sort_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int): 
 		}
 		width *= 2
 	}
-	unsafe free_raw(buf)
+	unsafe raw.free(buf)
 }
 
 // -----------------------------------------------------------------------------
 // Search & Order Verification Helpers
 // -----------------------------------------------------------------------------
 
-bind _is_sorted_ptr[T] = fn(data: ptr[T], len: int) bool: {
+bind _is_sorted_ptr[T] = fn(data: raw.Ptr[T], len: int) bool: {
 	if(len <= 1): func <- true
 	let i = 0
 	while(i < len - 1): {
@@ -418,7 +420,7 @@ bind _is_sorted_ptr[T] = fn(data: ptr[T], len: int) bool: {
 	true
 }
 
-bind _is_sorted_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int) bool: {
+bind _is_sorted_by_ptr[T] = fn(data: raw.Ptr[T], len: int, cmp_fn: cl(T, T) int) bool: {
 	if(len <= 1): func <- true
 	let i = 0
 	while(i < len - 1): {
@@ -431,7 +433,7 @@ bind _is_sorted_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T, T) int) boo
 	true
 }
 
-bind _binary_search_ptr[T] = fn(data: ptr[T], len: int, target: T) ?int: {
+bind _binary_search_ptr[T] = fn(data: raw.Ptr[T], len: int, target: T) ?int: {
 	if(len <= 0): func <- none
 	let lo = 0
 	let hi = len - 1
@@ -459,7 +461,7 @@ bind _binary_search_ptr[T] = fn(data: ptr[T], len: int, target: T) ?int: {
 	none
 }
 
-bind _binary_search_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T) int) ?int: {
+bind _binary_search_by_ptr[T] = fn(data: raw.Ptr[T], len: int, cmp_fn: cl(T) int) ?int: {
 	if(len <= 0): func <- none
 	let lo = 0
 	let hi = len - 1
@@ -473,7 +475,7 @@ bind _binary_search_by_ptr[T] = fn(data: ptr[T], len: int, cmp_fn: cl(T) int) ?i
 	none
 }
 
-bind _lower_bound_ptr[T] = fn(data: ptr[T], len: int, target: T) int: {
+bind _lower_bound_ptr[T] = fn(data: raw.Ptr[T], len: int, target: T) int: {
 	let lo = 0
 	let hi = len
 	while(lo < hi): {
@@ -487,7 +489,7 @@ bind _lower_bound_ptr[T] = fn(data: ptr[T], len: int, target: T) int: {
 	lo
 }
 
-bind _upper_bound_ptr[T] = fn(data: ptr[T], len: int, target: T) int: {
+bind _upper_bound_ptr[T] = fn(data: raw.Ptr[T], len: int, target: T) int: {
 	let lo = 0
 	let hi = len
 	while(lo < hi): {
@@ -505,7 +507,7 @@ bind _upper_bound_ptr[T] = fn(data: ptr[T], len: int, target: T) int: {
 // Methods Extending List[T] (`[T]`)
 // -----------------------------------------------------------------------------
 
-bind _list_data_mut[T] = fn(xs: &List[T]) ptr[T]: {
+bind _list_data_mut[T] = fn(xs: &List[T]) raw.Ptr[T]: {
 	if(xs.cap <= 0 and xs.len > 0): xs.reserve(xs.len)
 	xs.data
 }
@@ -730,13 +732,13 @@ bind _StablePair.cmp = fn(self, other: _StablePair) int:
 define _NonCopyRecord struct [
 	id: int,
 	name: string,
-	tag: ptr[int],
+	tag: raw.Ptr[int],
 ]
 
 bind _NonCopyRecord.drop = fn(&self): {
-	if(not unsafe is_null(self.tag)): {
-		unsafe free_raw(self.tag)
-		self.tag = unsafe null_ptr[int]()
+	if(not unsafe self.tag.is_null()): {
+		unsafe raw.free(self.tag)
+		self.tag = unsafe raw.null[int]()
 	}
 }
 
@@ -958,7 +960,7 @@ bind test_sort_binary_search_and_bounds = fn(): {
 	assert(fixed.is_sorted(), "fixed array sort_by ascending")
 
 	// Array[T] slice-view struct methods and standalone views
-	let view = Array[int][data: unsafe ptr_add(list.data, 1), len: 4]
+	let view = Array[int][data: unsafe list.data.add(1), len: 4]
 	assert(view.is_sorted(), "Array[int] view is_sorted")
 	assert(is_sorted(view), "standalone is_sorted accepts Array[int]")
 	assert(view.lower_bound(20) == 0, "Array[int] lower_bound")
@@ -973,8 +975,8 @@ bind test_sort_binary_search_and_bounds = fn(): {
 bind test_sort_non_copyable_resources = fn(): {
 	let items = List[_NonCopyRecord].new()
 	for(i in 0..24): {
-		let p = unsafe alloc_raw[int](1)
-		unsafe ptr_write(p, i)
+		let p = unsafe raw.alloc[int](1)
+		unsafe p.write(i)
 		let key = (23 - i) / 3
 		items.push(_NonCopyRecord[id: key, name: "item_$i", tag: p])
 	}
@@ -986,14 +988,14 @@ bind test_sort_non_copyable_resources = fn(): {
 	let k = 0
 	for(k + 1 < items.len()): {
 		if(items[k].id == items[k + 1].id): {
-			let cur_seq = unsafe ptr_read(items[k].tag)
-			let next_seq = unsafe ptr_read(items[k + 1].tag)
+			let cur_seq = unsafe items[k].tag.read()
+			let next_seq = unsafe items[k + 1].tag.read()
 			assert(cur_seq < next_seq, "stable_sort preserved equal-key order on non-Copyable resources")
 		}
 		k += 1
 	}
 
-	let empty_tag = unsafe null_ptr[int]()
+	let empty_tag = unsafe raw.null[int]()
 	let probe = _NonCopyRecord[id: 5, name: "probe", tag: empty_tag]
 	let found? = items.binary_search(probe)
 	assert(found? != none, "binary_search without Copyable found matching id")

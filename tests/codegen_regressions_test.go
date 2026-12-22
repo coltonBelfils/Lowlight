@@ -161,9 +161,11 @@ bind main = fn(): {
 func TestOwnSelfFieldMove(t *testing.T) {
 	t.Parallel()
 	src := `
+import "std/raw"
+
 define Handle struct [
 	fd: int,
-	drops: ptr[int],
+	drops: raw.Ptr[int],
 ]
 
 bind Handle.drop = fn(&self): {
@@ -199,7 +201,7 @@ bind take_generic_field[T, F] = fn(v: own T) F: {
 bind main = fn(): {
 	let drops = 0
 	{
-		let w = Wrapper[h: Handle[fd: 11, drops: unsafe addr_of(drops)], label: "wrap" + "!"]
+		let w = Wrapper[h: Handle[fd: 11, drops: unsafe raw.addr_of(drops)], label: "wrap" + "!"]
 		let moved_h = w.into_handle()
 		assert(moved_h.fd == 11)
 		assert(drops == 0)
@@ -209,9 +211,9 @@ bind main = fn(): {
 	drops = 0
 	{
 		let o = Outer[
-			inner: Inner[h: Handle[fd: 22, drops: unsafe addr_of(drops)], note: "in" + "!"],
+			inner: Inner[h: Handle[fd: 22, drops: unsafe raw.addr_of(drops)], note: "in" + "!"],
 			extra: "out" + "!",
-			h2: Handle[fd: 33, drops: unsafe addr_of(drops)],
+			h2: Handle[fd: 33, drops: unsafe raw.addr_of(drops)],
 		]
 		let inner = o.into_inner()
 		// Sibling h2 on Outer must have been dropped when o was partially moved; inner.h stays alive.
@@ -222,7 +224,7 @@ bind main = fn(): {
 
 	drops = 0
 	{
-		let w2 = Wrapper[h: Handle[fd: 44, drops: unsafe addr_of(drops)], label: "gen" + "!"]
+		let w2 = Wrapper[h: Handle[fd: 44, drops: unsafe raw.addr_of(drops)], label: "gen" + "!"]
 		let h_gen = take_generic_field[Wrapper, Handle](own w2)
 		assert(h_gen.fd == 44)
 		assert(drops == 0)
@@ -725,14 +727,16 @@ bind main = fn(): {
 // LOW-530
 func TestExternLibcCollision(t *testing.T) {
 	src := `
-extern strlen: fn(s: ptr[u8]) i32
+import "std/raw"
+
+extern strlen: fn(s: raw.Ptr[u8]) i32
 extern exit: fn(code: i32)
 extern close: fn(fd: i32) i32
 extern close as close64: fn(fd: int) int
 
 bind main = fn(): {
 	let msg = "hello"
-	let n = unsafe strlen(msg.c_str())
+	let n = unsafe strlen(raw.c_str(msg))
 	let c = unsafe close(i32(-1))
 	let c64 = unsafe close64(-1)
 	if(false): unsafe exit(i32(1))

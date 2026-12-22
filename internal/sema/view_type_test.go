@@ -9,7 +9,7 @@ bind P.grow = fn(&self): { self.x += 1 }
 bind P.eat = fn(own self): {}
 bind P.sum = fn(self) int: self.x + self.l.len()
 define Holder struct [p: P]
-bind Holder.get = fn(pin self) scoped view[P]: unsafe view_from_ptr(addr_of(self.p))
+bind Holder.get = fn(pin self) scoped view[P]: unsafe raw.view_at(raw.addr_of(self.p))
 define E enum [a, b: int]
 define W struct [v: view[P]]
 define D (view[P])
@@ -40,11 +40,11 @@ func TestViewReadOnly(t *testing.T) {
 		{"consume", `v.eat()`, "cannot call consuming `own self` method"},
 		{"move field", `let l = own v.l; println(l.len())`, "cannot move"},
 		{"not a ref", `let r: ref[P] = v`, "type mismatch"},
-		{"whole list", `let l = [1]; let w = unsafe view_from_ptr(addr_of(l)); w[0] = 1`, "through the read-only view[[int]]"},
-		{"whole list loop", `let l = [1]; let w = unsafe view_from_ptr(addr_of(l)); for(&x in w): x = 1`, "through the read-only view[[int]]"},
-		{"whole map", `let m = #[1: 2]; let w = unsafe view_from_ptr(addr_of(m)); w[1] = 1`, "through the read-only view["},
-		{"enum payload", "let e = E.b(1); let w = unsafe view_from_ptr(addr_of(e))\n\tmatch(w):\n\t\twhen b(&n): n = 2\n\t\tdefault: {}", "through the read-only view[E]"},
-		{"needs unsafe", `let n = 1; let w = view_from_ptr(unsafe addr_of(n)); let _ = w`, "unsafe"},
+		{"whole list", `let l = [1]; let w = unsafe raw.view_at(raw.addr_of(l)); w[0] = 1`, "through the read-only view[[int]]"},
+		{"whole list loop", `let l = [1]; let w = unsafe raw.view_at(raw.addr_of(l)); for(&x in w): x = 1`, "through the read-only view[[int]]"},
+		{"whole map", `let m = #[1: 2]; let w = unsafe raw.view_at(raw.addr_of(m)); w[1] = 1`, "through the read-only view["},
+		{"enum payload", "let e = E.b(1); let w = unsafe raw.view_at(raw.addr_of(e))\n\tmatch(w):\n\t\twhen b(&n): n = 2\n\t\tdefault: {}", "through the read-only view[E]"},
+		{"needs unsafe", `let n = 1; let w = raw.view_at(unsafe raw.addr_of(n)); let _ = w`, "unsafe"},
 	} {
 		runPropCase(t, c.name, viewPrelude, "let h = mk(); let v = h.get()\n\t"+c.body, c.want)
 	}
@@ -61,9 +61,9 @@ func TestViewTethersAndProps(t *testing.T) {
 		{"escape list", "", `let o = List[view[P]].new(); { let i = mk(); o.push(i.get()) }; println(o.len())`, "tied to an anchor"},
 		{"move source", "", `let h = mk(); let v = h.get(); let g = own h; println(v.x + g.p.x)`, "pinned"},
 		{"detached", "", `let h = mk(); let v = h.get(); later(cl(): println(v.x))`, "borrow"},
-		{"untethered", `bind f = fn(p: ptr[P]) view[P]: unsafe view_from_ptr(p)`, `let v = f(unsafe null_ptr[P]()); later(cl(): println(v.x))`, ""},
+		{"untethered", `bind f = fn(p: raw.Ptr[P]) view[P]: unsafe raw.view_at(p)`, `let v = f(unsafe raw.null[P]()); later(cl(): println(v.x))`, ""},
 		{"send", "", `let h = mk(); send(h.get()); share(h.get())`, ""},
-		{"not shareable", "", `let c = RawCell[int].new(1); send(unsafe view_from_ptr(addr_of(c)))`, "view[RawCell[int]] is not Sendable"},
+		{"not shareable", "", `let c = RawCell[int].new(1); send(unsafe raw.view_at(raw.addr_of(c)))`, "view[RawCell[int]] is not Sendable"},
 	} {
 		runPropCase(t, c.name, viewPrelude+c.decl, c.body, c.want)
 	}
