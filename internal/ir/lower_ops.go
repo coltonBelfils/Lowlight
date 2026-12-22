@@ -879,6 +879,9 @@ func (fl *funcLowerer) lowerLoopDriver(
 			colHoldSlot = fl.allocSlot("_ll_colhold", colTy)
 			fl.assignLocal(colHoldSlot, fl.lowerRawExpr(condOrIter, colTy, true))
 			colPtrExpr = &ExprAddrOf{Place: NewLocalExpr(colHoldSlot), Typ: &types.Ptr{Elem: colTy}}
+			if _, isSlice := fl.unwrapASTWrappers(condOrIter).(*ast.SliceExpr); isSlice {
+				finishColTemps = fl.keepStmtTempsAlive() // the slice may be a view of one (`make().xs[1..]`)
+			}
 		}
 		fl.flushStmtTemps()
 

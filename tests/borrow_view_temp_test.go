@@ -37,3 +37,29 @@ bind main = fn(): {
 		t.Fatalf("got %q, want %q", out, want)
 	}
 }
+
+// LOW-768: a slice of a temporary's list is a view, so the temporary must outlive the loop over it.
+func TestLoopOverSliceOfTemporary(t *testing.T) {
+	t.Parallel()
+	const src = `
+define Item struct [name: string, parts: [string]]
+bind Item.drop = fn(&self): { println("drop ${self.name}") }
+bind make = fn(n: string) Item: Item[name: n.copy(), parts: ["p" + n, "q" + n, "r" + n]]
+bind list = fn(n: string) [string]: ["p" + n, "q" + n]
+
+bind main = fn(): {
+	for(p in make("a").parts[1..]): println(p)
+	for(p in list("b")[..1]): println(p)
+	for(p in make("c").parts[..2]): {
+		if(p == "pc"): next <-
+		println(p)
+		for <-
+	}
+}
+`
+	out := runInlineStrict(t, "loop_slice_temp", src, false)
+	want := "qa\nra\ndrop a\npb\nqc\ndrop c\n"
+	if out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}
