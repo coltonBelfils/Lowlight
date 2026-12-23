@@ -5308,6 +5308,9 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 				fnTy = f
 			}
 		}
+		if lam != nil {
+			s.a.ctClosures = append(s.a.ctClosures, lam)
+		}
 		return wrap(&ctVal{kind: ctFn, ty: fnTy, lambda: lam, captures: caps}), okSig()
 
 	case *ast.UnsafeExpr:

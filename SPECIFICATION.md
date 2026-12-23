@@ -1941,6 +1941,7 @@ A field is being read during a `for` loop over it, an `if ... as` or `match` tha
 - An argument that borrows a field through a reference is held for the whole call: `y.rename_parent(x.name)` is an error if `rename_parent` can change any node's `name`. Two arguments that may be the same value can't both be passed as `&`.
 - A `scoped` result of a `&self` method, such as a `SliceRef` from `split_at_mut`, may change the field without the compiler seeing it. While it lasts, nothing else may even read that field, on any value of the type, through a reference. A result that is only made of references, such as a `Ref[T]`, doesn't need this, since changes through those are followed.
 - For a call through an interface, every type that the program uses as that interface counts. For a function value that may be one of several, such as an element of a list, every closure of that type counts, and every function of that type that the program uses as a value.
+- Methods that the compiler calls by itself count too: `to_string` for `"${x}"` and `println(x)`, `eq` and `cmp` for operators and `match`, `hash` for the keys of maps and sets, `copy`, and `drop`.
 
 To get around it, loop by index (`for(i in 0..a.kids.len())`), which copies the reference out of the list and holds nothing, or loop over a copy (`for(k in a.kids.copy())`).
 
@@ -2126,7 +2127,7 @@ bind main = fn(): {
 
 `std/sort` adds its methods to `SliceRef[T]` too.
 
-**Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good:
+**Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good and that `target` changes nothing:
 
 ```lowlight fragment
 @unsafe_guarantee(Pointer)

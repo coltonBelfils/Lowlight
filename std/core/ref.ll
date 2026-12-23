@@ -6,7 +6,8 @@
 // itself declares comes before the T's method of the same name.
 //
 // The implementing type must be marked `@unsafe_guarantee(Pointer)`: the compiler can't check that the
-// address is good. Only the compiler and the type's own package may call `target`.
+// address is good, or that `target` changes nothing. Only the compiler and the type's own package may
+// call `target`.
 //
 // # Example
 // ```lowlight

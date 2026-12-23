@@ -312,7 +312,10 @@ func (l *linker) lendStored(st *linkState) bool {
 	found := false
 	for v := range st.stored {
 		for _, m := range st.makers[v] {
-			found = m.facts.lendArg(m) || found
+			if m.facts.lendArg(m) {
+				l.a.again(m.facts)
+				found = true
+			}
 		}
 	}
 	return found

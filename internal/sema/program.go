@@ -837,19 +837,14 @@ type Analyzer struct {
 	atEnd         []func()
 
 	// The by-field rule (field_rule.go).
-	fieldFacts     map[*FuncInstance]*fieldFacts
+	facts          factTable
 	litFacts       map[litKey]*fieldFacts
-	closureFacts   []*fieldFacts
-	allFacts       []*fieldFacts
 	fieldsTaken    bool // a `scoped` result may change what a reference leads to without a trace
-	closuresByType map[string][]*fieldFacts
-	fnValues       map[*FuncInstance]bool // functions used as a value
+	ctClosures     []*LambdaInfo          // made at compile time
 	reassigned     map[*Symbol]bool       // see isReassigned
 	allBodies      []*FuncInstance        // see bodies
 	byValue        map[[2]string]bool
 	behindRefs     map[[2]string][]fieldPlace // see placesBehind
-	dropMethods    []*FuncInstance
-	dropFacts      map[string][]*fieldFacts
 	boxed         []*VTableImpl
 	globalKeeps   []globalKeep         // see global_stores.go
 	kept          map[closureSlot]bool // parameters that functions keep for good

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -192,7 +191,7 @@ type linker struct {
 	loading map[link]bool // see contents
 	settled bool          // what borrowing variables stand for is known
 	report  bool
-	errs    []diag.Diagnostic
+	errs    []linkError
 	seen    map[string]bool
 }
 
@@ -212,19 +211,25 @@ type linkWalk struct {
 func (a *Analyzer) checkLinks() {
 	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[string]*pointees{},
 		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, loading: map[link]bool{}, seen: map[string]bool{}}
+	// Like the by-field rule, this only looks at the instances of std's generic functions that something
+	// calls.
 	var roots []*linkState
-	for _, fi := range a.bodies() {
-		if l.hasReferences(fi) {
-			roots = append(roots, l.stateOf(fi))
+	noted := 0
+	note := func() {
+		for ; noted < len(a.facts.all); noted++ {
+			if fi := a.facts.all[noted].fi; fi != nil && (a.alwaysChecked(fi) || fi.IsGenericInst || fi.IsDerived) && l.hasReferences(fi) {
+				roots = append(roots, l.stateOf(fi))
+			}
 		}
 	}
-	if len(roots) == 0 {
+	if note(); len(roots) == 0 {
 		return
 	}
 	for i := range 2 {
 		l.settled = i == 1
 		for l.grew = true; l.grew; {
-			l.grew = false
+			l.grew = a.settleFacts()
+			note()
 			for i := 0; i < len(l.order); i++ {
 				l.walk(l.order[i])
 			}
@@ -241,12 +246,15 @@ func (a *Analyzer) checkLinks() {
 	if lent && len(l.errs) == 0 {
 		a.checkAllFacts()
 	}
-	sort.Slice(l.errs, func(i, j int) bool {
-		p, q := l.errs[i].Span.Start, l.errs[j].Span.Start
-		return p.File < q.File || p.File == q.File && p.Offset < q.Offset
+	// The walk finds them in any order. One error for each place is enough.
+	slices.SortFunc(l.errs, func(d, e linkError) int {
+		return cmp.Or(cmp.Compare(d.Span.Start.File, e.Span.Start.File), cmp.Compare(d.Span.Start.Offset, e.Span.Start.Offset),
+			cmp.Compare(d.Span.End.Offset, e.Span.End.Offset), d.rank-e.rank, cmp.Compare(d.Message, e.Message))
 	})
-	for _, d := range l.errs {
-		a.Rep.Report(d)
+	for i, d := range l.errs {
+		if i == 0 || d.Span != l.errs[i-1].Span {
+			a.Rep.Report(d.Diagnostic)
+		}
 	}
 }
 
@@ -285,10 +293,9 @@ func (l *linker) stateOf(fi *FuncInstance) *linkState {
 	st := &linkState{vars: map[*Symbol]links{}, alias: map[*Symbol]linkPlace{}, values: map[link]links{},
 		inside: map[link]linkPlace{}, yields: map[int]links{}, decls: map[*Symbol]linkDecl{}, scopes: map[linkScopeKey]*linkScope{}, lits: map[litKey]*linkBody{},
 		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, kept: links{}, calls: map[link]*linkCall{}, holdState: newHoldState()}
-	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, facts: l.a.fieldFacts[fi], out: links{}}
-	if f := l.a.fieldFacts[fi]; f == nil || f.unsafe {
-		st.unsafe = true
-	}
+	f := l.a.reach(fi)
+	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, facts: f, out: links{}}
+	st.unsafe = f == nil || f.unsafe
 	l.fns[fi] = st
 	l.order = append(l.order, st)
 	l.grew = true
@@ -997,7 +1004,7 @@ func (w *linkWalk) failWithin(span diag.Span, via string, val link, into string)
 	} else if val.via == "" {
 		why = "that is only borrowed here"
 	}
-	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+	w.addRanked(2, diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
 		Message: fmt.Sprintf("%s can store a reference to something %s in %s, which lives longer", what, why, into), Hint: hint})
 }
 
@@ -1014,11 +1021,11 @@ func (w *linkWalk) fail(span diag.Span, via string, from *Symbol, into string) {
 	if !w.report || w.unsafe > 0 {
 		return
 	}
-	msg := fmt.Sprintf("this can store something scoped to %q in %s, which lives longer", from.Name, into)
+	rank, msg := 1, fmt.Sprintf("this can store something scoped to %q in %s, which lives longer", from.Name, into)
 	if via != "" {
-		msg = fmt.Sprintf("%q can store something scoped to %q in %s, which lives longer", via, from.Name, into)
+		rank, msg = 0, fmt.Sprintf("%q can store something scoped to %q in %s, which lives longer", via, from.Name, into)
 	}
-	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span, Message: msg,
+	w.addRanked(rank, diag.Diagnostic{Severity: diag.Error, Span: span, Full: span, Message: msg,
 		Hint: "one of the values here leads to the longer-lived one; a reference may only be stored behind a value that doesn't outlive what it refers to"})
 }
 
@@ -1035,11 +1042,19 @@ func (w *linkWalk) failDrop(span diag.Span, holder types.Type, val link, from *S
 		Hint:    "refer to something declared before the holder, or do the work before the end of the block instead of in `drop`"})
 }
 
-func (l *linker) add(d diag.Diagnostic) {
-	k := fmt.Sprintf("%s:%d:%d", d.Span.Start.File, d.Span.Start.Offset, d.Span.End.Offset)
+// linkError is an error with its rank among others for the same place, which is lower if it says more.
+type linkError struct {
+	diag.Diagnostic
+	rank int
+}
+
+func (l *linker) add(d diag.Diagnostic) { l.addRanked(0, d) }
+
+func (l *linker) addRanked(rank int, d diag.Diagnostic) {
+	k := fmt.Sprintf("%s:%d:%d %s", d.Span.Start.File, d.Span.Start.Offset, d.Span.End.Offset, d.Message)
 	if !l.seen[k] {
 		l.seen[k] = true
-		l.errs = append(l.errs, d)
+		l.errs = append(l.errs, linkError{d, rank})
 	}
 }
 
@@ -1386,6 +1401,7 @@ func (w *linkWalk) assign(v *ast.AssignStmt) {
 	if fi := w.info(v.Target).OpMethod; fi != nil {
 		w.opCall(fi, v.Span, v.Target, v.Value)
 	}
+	w.implicit(w.a.implicitInsert(w.bm, v))
 	if v.FallbackUnwind != nil {
 		w.stmt(v.FallbackUnwind)
 	}
@@ -1412,6 +1428,7 @@ func (w *linkWalk) expr(e ast.Expr) links {
 		return w.fit(w.load(w.place(e)), inf.Type)
 	}
 	vals := w.own(e)
+	w.implicit(w.a.implicitCalls(w.bm, e))
 	if w.bm.ComptimeVals[e] != nil {
 		vals = join(vals, links{someCode: true})
 	}
@@ -1424,6 +1441,20 @@ func (w *linkWalk) all(es ...ast.Expr) links {
 		out = join(out, w.expr(e))
 	}
 	return out
+}
+
+// implicit makes calls that the compiler makes by itself. They return nothing that refers to something new.
+func (w *linkWalk) implicit(calls []implicitCall) {
+	for _, c := range calls {
+		args := make([]linkArg, len(c.fi.Sig.Params))
+		for i, p := range c.fi.Sig.Params {
+			args[i].par = p
+			if i < len(c.args) && c.args[i] != nil && w.leads(w.info(c.args[i]).OwnType()) {
+				args[i] = w.arg(c.args[i], p)
+			}
+		}
+		w.callFunc(c.fi, args, c.fi.Sig.Ret, c.span)
+	}
 }
 
 // own is expr for the value of e itself, before a pointer in it is followed.
@@ -1687,9 +1718,9 @@ func (w *linkWalk) match(v *ast.MatchExpr) links {
 			for _, c := range arm.Cases {
 				for j, pat := range c.Patterns {
 					if j < len(vals) {
-						w.pattern(pat, places[j], vals[j])
+						w.pattern(pat, v.Scrutinees[j], places[j], vals[j])
 					} else {
-						w.pattern(pat, linkPlace{}, nil)
+						w.pattern(pat, nil, linkPlace{}, nil)
 					}
 				}
 			}
@@ -1700,15 +1731,17 @@ func (w *linkWalk) match(v *ast.MatchExpr) links {
 	return out
 }
 
-func (w *linkWalk) pattern(pat ast.Pattern, p linkPlace, vals links) {
+func (w *linkWalk) pattern(pat ast.Pattern, subject ast.Expr, p linkPlace, vals links) {
 	switch v := pat.(type) {
 	case *ast.ExprPattern:
 		w.expr(v.Expr)
+		w.implicit(w.a.implicitPatternCalls(w.bm, v, subject))
 	case *ast.ContainsPattern:
 		w.expr(v.Container)
+		w.implicit(w.a.implicitPatternCalls(w.bm, v, subject))
 	case *ast.MethodPattern:
 		if vp := w.bm.BareVariantPatterns[v]; vp != nil {
-			w.pattern(vp, p, vals)
+			w.pattern(vp, subject, p, vals)
 		} else if mi := w.bm.MethodPatterns[v]; mi != nil {
 			w.call(mi.Call)
 		}
@@ -1727,6 +1760,11 @@ func (w *linkWalk) lock(v *ast.LockExpr) links {
 			p := w.base(v.Subject)
 			p.held = true
 			w.bind(li.Var, p, join(vals, w.load(p)))
+			for _, c := range []*ast.CallExpr{li.Acquire, li.Wait, li.Release} {
+				if c != nil {
+					w.expr(c)
+				}
+			}
 		}
 		w.all(v.When, v.Timeout)
 		out = w.expr(v.Body)
@@ -2068,7 +2106,7 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 	if !w.matters(args) && !w.hasCode(ret) {
 		return nil
 	}
-	f := w.a.fieldFacts[fi]
+	f := w.a.reach(fi)
 	if fi.Body == nil || fi.BodyMaps == nil || f == nil || f.unsafe {
 		args = slices.Clone(args)
 		for i := range args {
