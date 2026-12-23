@@ -73,6 +73,9 @@ type fieldEvent struct {
 	// change is what an assignment, or a `&` borrow by code outside the program, changes.
 	change *fieldPlace
 	call   *fieldCall
+	// ending says that only holds are held, and with leaves also what the result of the function may be
+	// borrowed from: this is where a block ends.
+	ending, leaves bool
 }
 
 type fieldCall struct {
@@ -80,10 +83,15 @@ type fieldCall struct {
 	name    string
 	targets func() []*fieldFacts
 	args    []fieldArg // the receiver comes first
-	// drops is the type of a value that is made here, and so also destroyed somewhere near.
+	// drops is the type of a value that is destroyed here, or made here and so destroyed somewhere near.
 	drops types.Type
 	// closureParam is the parameter that is called, when a function calls its own closure parameter.
 	closureParam *Symbol
+}
+
+// onlyDrops reports whether nothing happens at ev but the end of a value.
+func (ev *fieldEvent) onlyDrops() bool {
+	return ev.call != nil && ev.call.drops != nil && ev.call.expr == nil && ev.call.targets == nil
 }
 
 type fieldArg struct {
@@ -171,6 +179,16 @@ type fieldWalker struct {
 	seq    *int
 	end    *int                             // when the block ends
 	lits   map[*Symbol]func() []*fieldFacts // variables that always hold a known closure or function
+	made   []madeValue                      // what the enclosing blocks and statements destroy
+	starts map[int]int                      // by TargetID: the length of made before a construct
+	given  ast.Expr                         // what gets the value of this says when it is destroyed
+}
+
+// madeValue is a value that is destroyed when its block or statement ends, unless it was given away.
+type madeValue struct {
+	typ   types.Type
+	span  diag.Span
+	param bool // an `own` parameter
 }
 
 func (w *fieldWalker) info(e ast.Expr) *ExprInfo {
@@ -190,15 +208,21 @@ func (a *Analyzer) walkFunc(fi *FuncInstance) *fieldFacts {
 	a.facts.of[fi] = f
 	a.facts.all = append(a.facts.all, f)
 	w := a.newFieldWalker(fi.BodyMaps, f)
-	w.addParams(f)
-	w.expr(fi.Body)
+	w.body(f, fi.Body)
 	return f
+}
+
+// body walks e, the body of the function or closure f.
+func (w *fieldWalker) body(f *fieldFacts, e ast.Expr) {
+	w.addParams(f)
+	w.expr(e)
+	w.destroy(0, e, "the result")
 }
 
 func (a *Analyzer) newFieldWalker(bm *BodyMaps, f *fieldFacts) *fieldWalker {
 	seq, end := 0, endless
 	return &fieldWalker{a: a, bm: bm, facts: f, names: map[*Symbol]fieldPlace{}, params: map[*Symbol]types.FuncParam{},
-		lits: map[*Symbol]func() []*fieldFacts{}, seq: &seq, end: &end}
+		lits: map[*Symbol]func() []*fieldFacts{}, seq: &seq, end: &end, starts: map[int]int{}}
 }
 
 // endless is the end of a block that is still being walked.
@@ -214,6 +238,9 @@ func (w *fieldWalker) addParams(f *fieldFacts) {
 	for i, s := range f.syms {
 		if s != nil && i < len(f.sig) {
 			w.params[s] = f.sig[i]
+			if f.sig[i].Mode == types.ModeOwn && w.a.runsDrop(s.Type) {
+				w.made = append(w.made, madeValue{typ: s.Type, span: s.Span, param: true})
+			}
 		}
 	}
 }
@@ -260,6 +287,66 @@ func (w *fieldWalker) change(p fieldPlace, span diag.Span) {
 			w.event(fieldEvent{span: span, change: &q})
 		}
 	}
+}
+
+// makes notes that a value of type t is made here, or replaced or given away, and so destroyed somewhere near.
+func (w *fieldWalker) makes(t types.Type, span diag.Span) {
+	if w.a.runsDrop(t) {
+		w.made = append(w.made, madeValue{typ: t, span: span})
+		w.event(fieldEvent{span: span, call: &fieldCall{name: "this", drops: t}})
+	}
+}
+
+// destroy notes that what was made since from is destroyed, and then forgets it. e is what is used after that:
+// the result of a block, or the value of a variable. what names it for messages.
+func (w *fieldWalker) destroy(from int, e ast.Expr, what string) {
+	w.destroyBefore(from, e, what)
+	w.made = w.made[:from:from]
+}
+
+// destroyBefore is destroy, for one of the ways to leave a block.
+func (w *fieldWalker) destroyBefore(from int, e ast.Expr, what string) {
+	if len(w.made) == from {
+		return
+	}
+	prev := w.holds
+	w.holds = nil
+	leaves := w.holdResult(e, what)
+	for i, m := range w.made[from:] {
+		again := slices.ContainsFunc(w.made[from+i+1:], func(n madeValue) bool { return sameType(m.typ, n.typ) })
+		if m.param || !again && (leaves || len(w.holds) > 0) {
+			w.event(fieldEvent{span: m.span, call: &fieldCall{name: "this", drops: m.typ}, ending: true, leaves: leaves})
+		}
+	}
+	w.holds = prev
+}
+
+// holdResult holds what the value e is borrowed from. It reports whether e may also be borrowed from
+// something that it can't tell.
+func (w *fieldWalker) holdResult(e ast.Expr, what string) (unknown bool) {
+	for _, r := range w.bm.results(e) {
+		lent := false
+		for _, l := range w.facts.lends {
+			if l.span == r.GetSpan() {
+				h := *l.fieldHold
+				h.what = what
+				w.holds, lent = append(w.holds[:len(w.holds):len(w.holds)], &h), true
+			}
+		}
+		p, ok := w.place(r)
+		if ok && len(p.typs) > 0 && !isPlain(p.typ()) {
+			if _, isRef := w.a.pointee(p.typ()); !isRef {
+				for _, q := range p.all() {
+					if q.base != baseOwned {
+						w.hold(q, r.GetSpan(), what).lent = true
+						lent = true
+					}
+				}
+			}
+		}
+		unknown = unknown || !lent && typeMayHoldArenaRef(w.info(r).OwnType())
+	}
+	return unknown
 }
 
 func (w *fieldWalker) inLoop(fn func()) {
@@ -408,21 +495,31 @@ func (w *fieldWalker) lender(e ast.Expr, always bool) *Symbol {
 func (w *fieldWalker) stmt(s ast.Stmt) {
 	switch v := s.(type) {
 	case *ast.ExprStmt:
+		made := len(w.made)
 		w.expr(v.Expr)
+		w.made = w.made[:made:made]
 	case *ast.UnwindStmt:
 		w.expr(v.Value)
+		if v.Value != nil {
+			w.destroyBefore(w.startOf(v), v.Value, "the result")
+		}
 	case *ast.VarStmt:
-		lends := len(w.facts.lends)
-		w.expr(v.Value)
+		lends, made := len(w.facts.lends), len(w.made)
+		if v.Value != nil {
+			w.give(v.Value)
+		}
 		if v.FallbackUnwind != nil {
 			w.stmt(v.FallbackUnwind)
 		}
 		sym := w.bm.VarSymbols[v]
+		if v.Value != nil {
+			w.destroy(made, v.Value, fmt.Sprintf("%q", v.Name))
+		}
 		if sym == nil || v.Value == nil {
 			return
 		}
-		if !isPlain(sym.Type) {
-			w.event(fieldEvent{span: v.Span, call: &fieldCall{name: "this", drops: sym.Type}})
+		if !v.Scoped {
+			w.makes(sym.Type, v.Span)
 		}
 		if fs := w.knownClosure(stripOwn(v.Value)); fs != nil && !w.a.isReassigned(sym) {
 			w.lits[sym] = fs
@@ -449,8 +546,20 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 			w.names[sym] = p
 		}
 	case *ast.AssignStmt:
+		made := len(w.made)
 		w.assign(v)
+		w.made = w.made[:made:made]
 	}
+}
+
+// startOf returns the length of w.made before the construct that v leaves.
+func (w *fieldWalker) startOf(v *ast.UnwindStmt) int {
+	for id, n := range w.starts {
+		if slices.Contains(w.bm.Yields[id], v.Value) {
+			return n
+		}
+	}
+	return 0
 }
 
 // lentPlace returns the place that the new variable v, whose type is t, borrows from: what a
@@ -490,12 +599,15 @@ func (w *fieldWalker) assign(v *ast.AssignStmt) {
 			w.hold(p, v.Target.GetSpan(), "this assignment")
 		}
 	}
-	w.expr(v.Value)
+	w.give(v.Value)
 	w.holds = w.holds[:n]
 	for _, t := range targets {
 		w.placeParts(t)
 		if p, ok := w.place(t); ok {
 			w.change(p, t.GetSpan())
+			if p.base == baseOwned && !compound {
+				w.makes(p.typ(), t.GetSpan())
+			}
 		} else if ie, isIndex := unwrapExprWrappers(t).(*ast.IndexExpr); isIndex {
 			if call := w.info(ie).IndexAssignCall; call != nil {
 				w.call(call)
@@ -622,6 +734,10 @@ func (w *fieldWalker) endAt(e ast.Expr, from int) {
 }
 
 func (w *fieldWalker) exprInner(e ast.Expr) {
+	if inf := w.bm.ExprInfos[e]; inf != nil && inf.TargetID != 0 {
+		w.starts[inf.TargetID] = len(w.made)
+		defer delete(w.starts, inf.TargetID)
+	}
 	w.parts(e)
 	w.implicit(w.a.implicitCalls(w.bm, e))
 }
@@ -653,6 +769,13 @@ func (w *fieldWalker) implicit(calls []implicitCall) {
 
 // parts walks the expressions that e is made of, and notes what e itself does with them.
 func (w *fieldWalker) parts(e ast.Expr) {
+	given := e != nil && w.given == e
+	w.given = nil
+	made := func(t types.Type) {
+		if !given {
+			w.makes(t, e.GetSpan())
+		}
+	}
 	switch v := e.(type) {
 	case nil:
 	case *ast.IdentExpr:
@@ -682,6 +805,9 @@ func (w *fieldWalker) parts(e ast.Expr) {
 			return
 		}
 		w.expr(v.Operand)
+		if v.Op == token.KwOwn {
+			made(w.info(v.Operand).OwnType())
+		}
 	case *ast.BinaryExpr:
 		w.expr(v.Left)
 		w.scoped(func() {
@@ -695,21 +821,27 @@ func (w *fieldWalker) parts(e ast.Expr) {
 		w.scoped(func() { w.inOrder(v.Exprs, "this string") })
 	case *ast.VecLit:
 		w.inOrder(v.Elems, "")
+		made(w.info(v).Type)
 	case *ast.ArrayLit:
 		w.inOrder(v.Elems, "")
+		made(w.info(v).Type)
 	case *ast.SetLit:
 		w.inOrder(v.Elems, "")
+		made(w.info(v).Type)
 	case *ast.TupleLit:
 		w.inOrder(v.Elems, "")
+		made(w.info(v).Type)
 	case *ast.MapLit:
 		for _, en := range v.Entries {
 			w.expr(en.Key)
 			w.expr(en.Value)
 		}
+		made(w.info(v).Type)
 	case *ast.StructLit:
 		for _, f := range v.Fields {
-			w.expr(f.Value)
+			w.give(f.Value)
 		}
+		made(w.info(v).Type)
 	case *ast.RangeExpr:
 		w.expr(v.Low)
 		w.expr(v.High)
@@ -717,15 +849,18 @@ func (w *fieldWalker) parts(e ast.Expr) {
 		w.call(v)
 	case *ast.FuncLit:
 		w.closure(v)
+		made(w.info(v).Type)
 	case *ast.BlockExpr:
 		if v.Unsafe {
 			w.facts.unsafe = true
 		}
 		w.block(func() {
+			made := len(w.made)
 			for _, s := range v.Stmts {
 				w.stmt(s)
 			}
 			w.expr(v.Tail)
+			w.leave(made, v.Tail)
 		})
 	case *ast.StmtBodyExpr:
 		w.block(func() { w.stmt(v.Stmt) })
@@ -748,9 +883,30 @@ func (w *fieldWalker) parts(e ast.Expr) {
 	}
 }
 
+// give walks e, whose value is given to something that says when it is destroyed.
+func (w *fieldWalker) give(e ast.Expr) {
+	w.given = e
+	w.expr(e)
+}
+
+// branch walks e, a block or a value of its own that is destroyed at its end, except for its result.
+func (w *fieldWalker) branch(e ast.Expr) {
+	made := len(w.made)
+	w.expr(e)
+	w.leave(made, e)
+}
+
+// leave notes that a block with the result e, in which everything since from was made, ends.
+func (w *fieldWalker) leave(from int, e ast.Expr) {
+	w.destroy(from, e, "the result of this block")
+	if e != nil && !w.info(e).Lent && w.a.runsDrop(w.info(e).OwnType()) {
+		w.made = append(w.made, madeValue{typ: w.info(e).OwnType(), span: e.GetSpan()})
+	}
+}
+
 func (w *fieldWalker) inOrder(es []ast.Expr, what string) {
 	for _, e := range es {
-		w.expr(e)
+		w.give(e)
 		if what != "" {
 			w.holdPlace(e, what)
 		}
@@ -772,10 +928,10 @@ func (w *fieldWalker) bind(sym *Symbol, p fieldPlace, h *fieldHold, mut bool) {
 func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, mut bool, body, els ast.Expr) {
 	w.block(func() {
 		if kind == ast.ForCond {
-			w.inLoop(func() { w.expr(iter); w.expr(body) })
+			w.inLoop(func() { w.expr(iter); w.branch(body) })
 			return
 		}
-		nLends := len(w.facts.lends)
+		nLends, made := len(w.facts.lends), len(w.made)
 		w.expr(iter)
 		w.expr(end)
 		defer w.endLends(w.a.takenPart(iter), nLends)
@@ -787,9 +943,10 @@ func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol
 				}
 			}
 		}
-		w.inLoop(func() { w.expr(body) })
+		w.destroyBefore(made, iter, "this loop")
+		w.inLoop(func() { w.branch(body) })
 	})
-	w.expr(els)
+	w.branch(els)
 }
 
 // endLends ends what the `&place` that ref stands for borrowed. It is among the lends from number from on.
@@ -818,7 +975,7 @@ func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
 			return
 		}
 	}
-	nLends := len(w.facts.lends)
+	nLends, made := len(w.facts.lends), len(w.made)
 	w.expr(v.Cond)
 	w.block(func() {
 		if v.CondKind != ast.IfCondBool {
@@ -834,11 +991,12 @@ func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
 			if sym := w.bm.IfUnwrapSyms[v]; ok && sym != nil && p.base != baseOwned && (v.MutUnwrap || !isPlain(sym.Type)) {
 				w.bind(sym, p, w.holdFor(p, v.MutUnwrap, span, "this `if`"), v.MutUnwrap)
 			}
+			w.destroyBefore(made, v.Cond, "this `if`")
 		}
-		w.expr(v.Then)
+		w.branch(v.Then)
 	})
 	w.endAt(v, nLends)
-	w.expr(v.Else)
+	w.branch(v.Else)
 }
 
 func (w *fieldWalker) match(v *ast.MatchExpr) {
@@ -847,7 +1005,9 @@ func (w *fieldWalker) match(v *ast.MatchExpr) {
 		arms = m
 	}
 	for _, s := range v.Scrutinees {
+		made := len(w.made)
 		w.expr(s)
+		w.destroyBefore(made, s, "this `match`")
 	}
 	chosen, comptime := w.bm.ComptimeMatchArm[v]
 	for i, arm := range arms {
@@ -864,7 +1024,7 @@ func (w *fieldWalker) match(v *ast.MatchExpr) {
 					w.pattern(pat, s)
 				}
 			}
-			w.expr(arm.Body)
+			w.branch(arm.Body)
 		})
 	}
 }
@@ -973,10 +1133,10 @@ func (w *fieldWalker) lambda(li *LambdaInfo) *fieldFacts {
 	// it runs is checked at the call.
 	seq, end := 0, endless
 	inner.facts, inner.holds, inner.loops, inner.seq, inner.end = f, nil, nil, &seq, &end
-	inner.addParams(f)
+	inner.made, inner.starts, inner.given = nil, map[int]int{}, nil
 	prev := w.a.curBM
 	w.a.curBM = inner.bm
-	inner.expr(li.Lit.Body)
+	inner.body(f, li.Lit.Body)
 	w.a.curBM = prev
 	return f
 }
@@ -1114,7 +1274,10 @@ func (a *Analyzer) isReassigned(sym *Symbol) bool {
 func (w *fieldWalker) call(v *ast.CallExpr) {
 	inf := w.info(v)
 	callee := w.a.resolvedCallee(v)
-	c := &fieldCall{expr: v, name: "this call", drops: inf.Type}
+	c := &fieldCall{expr: v, name: "this call"}
+	if !inf.Loan && !inf.PlaceCall && w.a.runsDrop(inf.Type) {
+		c.drops = inf.Type
+	}
 	var params []types.FuncParam
 	known := true
 	switch inf.CallKind {
@@ -1165,8 +1328,13 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	each := func(e ast.Expr, p types.FuncParam) {
 		if _, isLit := w.a.stripArg(e).(*ast.FuncLit); isLit {
 			w.closure(w.a.stripArg(e).(*ast.FuncLit))
+			if !known || p.Mode != types.ModeOwn {
+				w.makes(w.info(w.a.stripArg(e)).Type, e.GetSpan())
+			}
 		} else if p.Mode == types.ModeMut && w.a.takenRef(e) == nil {
 			w.placeParts(w.a.stripArg(e))
+		} else if known && p.Mode == types.ModeOwn {
+			w.give(e)
 		} else {
 			w.expr(e)
 		}
@@ -1209,6 +1377,9 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	}
 	w.holds = w.holds[:n]
 	w.event(fieldEvent{span: v.Span, call: c})
+	if c.drops != nil {
+		w.made = append(w.made, madeValue{typ: c.drops, span: v.Span})
+	}
 	w.endAt(v, nLends)
 	if inf.SiblingCall != nil {
 		w.lend(inf.SiblingCall)
@@ -1327,7 +1498,7 @@ func (a *Analyzer) reads(f *fieldFacts, ev *fieldEvent) []effect {
 func (f *fieldFacts) heldAt(ev *fieldEvent) []*fieldHold {
 	hs := ev.holds
 	for _, l := range f.lends {
-		if l.covers(ev) {
+		if l.covers(ev) && (!ev.ending || ev.leaves && l.param != nil) {
 			hs = append(hs[:len(hs):len(hs)], l.fieldHold)
 		}
 	}
@@ -1519,6 +1690,7 @@ type conflict struct {
 	stale  bool // the reader is a read-only parameter that is used later
 	both   bool // held and change are two `&` arguments of one call
 	taken  bool // change is only a read, of something that the reader may change
+	drop   bool // the `drop` of the value at span makes the change
 }
 
 // clash compares two places that must not overlap. If only f's caller can tell, it adds a demand.
@@ -1563,14 +1735,14 @@ func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
 		for _, e := range effects {
 			for _, h := range holds {
 				if !reachedThrough(e.place, h) && !a.spares(e.place, h.place) && a.clash(f, h.place, e.place, ev.span) {
-					found(conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause})
+					found(conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause, drop: ev.onlyDrops()})
 				}
 			}
 			if e.place.base == baseRef && !isPlain(e.place.typ()) {
 				for j := range f.uses {
 					u := &f.uses[j]
 					if u.after(ev) && u.place.sameRoot(e.place) {
-						found(conflict{span: ev.span, held: u.place, reader: u.place.param.Name, at: u.span, change: e.place, cause: e.cause, stale: true})
+						found(conflict{span: ev.span, held: u.place, reader: u.place.param.Name, at: u.span, change: e.place, cause: e.cause, stale: true, drop: ev.onlyDrops()})
 						break
 					}
 				}
@@ -1687,6 +1859,9 @@ func (a *Analyzer) reportConflict(c conflict) {
 	if c.cause != nil && c.cause.next != nil {
 		what = "this call"
 	}
+	if c.drop {
+		what = "destroying this value"
+	}
 	switch {
 	case c.taken:
 		d.Message = fmt.Sprintf("%s reads `%s` while %s has `%s` to itself, which may be the same value", what, change, c.reader, held)
@@ -1713,6 +1888,9 @@ func (a *Analyzer) reportConflict(c conflict) {
 		d.Message = fmt.Sprintf("%s changes `%s` while %s %s `%s`, which may be the same value", what, change, c.reader, verb, held)
 		if c.reader == "this loop" {
 			d.Hint = "loop by index, `for(i in 0..xs.len())`, or over a copy, `for(x in xs.copy())`"
+		}
+		if c.drop {
+			d.Hint = fmt.Sprintf("let the value end before or after that, or use a copy of `%s`", held)
 		}
 	}
 	note := func(span diag.Span, msg string) {

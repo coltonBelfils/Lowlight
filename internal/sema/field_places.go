@@ -257,7 +257,8 @@ func (a *Analyzer) spares(p, held fieldPlace) bool {
 }
 
 // holdsByValue reports whether a value of type t can contain one of type u. What t only refers to
-// doesn't count. A raw pointer does: std's containers own what theirs point at.
+// doesn't count. A raw pointer does: std's containers own what theirs point at. So does a closure, which
+// may own what any closure of its type captured.
 func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 	k := [2]string{typeKey(t), typeKey(u)}
 	if r, ok := a.byValue[k]; ok {
@@ -316,6 +317,14 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 					return true
 				}
 			}
+		case *types.Func:
+			for _, li := range a.lambdasLike(v) {
+				for _, c := range li.Captures {
+					if !c.Borrowed && any(c.Type) {
+						return true
+					}
+				}
+			}
 		}
 		return false
 	}
@@ -325,6 +334,23 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 	}
 	a.byValue[k] = r
 	return r
+}
+
+// lambdasLike returns the closures of type f, which only a closure type can hold.
+func (a *Analyzer) lambdasLike(f *types.Func) []*LambdaInfo {
+	if !f.Closure {
+		return nil
+	}
+	if a.lambdas == nil {
+		a.lambdas = map[string][]*LambdaInfo{}
+		for _, li := range a.Prog.Lambdas {
+			if len(li.Captures) > 0 {
+				k := closureKey(li.Sig)
+				a.lambdas[k] = append(a.lambdas[k], li)
+			}
+		}
+	}
+	return a.lambdas[closureKey(f)]
 }
 
 // place returns the place e names; ok is false if e is a new value.

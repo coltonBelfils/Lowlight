@@ -218,6 +218,17 @@ func (a *Analyzer) factsOf(fi *FuncInstance) func() []*fieldFacts {
 
 // droppers returns the `drop` methods of t and of what it contains.
 func (a *Analyzer) droppers(t types.Type) []*fieldFacts {
+	var out []*fieldFacts
+	for _, fi := range a.dropsOf(t) {
+		out = append(out, a.reach(fi))
+	}
+	return out
+}
+
+// runsDrop reports whether t has droppers.
+func (a *Analyzer) runsDrop(t types.Type) bool { return !isPlain(t) && len(a.dropsOf(t)) > 0 }
+
+func (a *Analyzer) dropsOf(t types.Type) []*FuncInstance {
 	k := typeKey(t)
 	fis, ok := a.facts.drops[k]
 	if !ok {
@@ -228,11 +239,7 @@ func (a *Analyzer) droppers(t types.Type) []*fieldFacts {
 		}
 		a.facts.drops[k] = fis
 	}
-	var out []*fieldFacts
-	for _, fi := range fis {
-		out = append(out, a.reach(fi))
-	}
-	return out
+	return fis
 }
 
 // noteFnValue notes that sym is used as a value if it names a function.

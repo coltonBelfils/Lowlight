@@ -839,6 +839,7 @@ type Analyzer struct {
 	// The by-field rule (field_rule.go).
 	facts          factTable
 	litFacts       map[litKey]*fieldFacts
+	lambdas        map[string][]*LambdaInfo // those that capture something, see lambdasLike
 	fieldsTaken    bool // a `scoped` result may change what a reference leads to without a trace
 	ctClosures     []*LambdaInfo          // made at compile time
 	reassigned     map[*Symbol]bool       // see isReassigned
