@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -46,17 +47,11 @@ func (inf *ExprInfo) through() bool { return inf.Pointer != nil && !inf.Pointer.
 
 // hasPointerTypes reports whether the program uses any type as a pointer.
 func (a *Analyzer) hasPointerTypes() bool {
-	for _, t := range a.Prog.Structs {
-		if a.pointerType(t) != nil {
-			return true
-		}
-	}
-	for _, t := range a.Prog.Enums {
-		if a.pointerType(t) != nil {
-			return true
-		}
-	}
-	return false
+	return anyPointer(a, a.Prog.Structs) || anyPointer(a, a.Prog.Enums) || anyPointer(a, a.Prog.Distincts)
+}
+
+func anyPointer[T types.Type](a *Analyzer, ts []T) bool {
+	return slices.ContainsFunc(ts, func(t T) bool { return a.pointerType(t) != nil })
 }
 
 // claims reports whether t is marked `@unsafe_guarantee(name)`.
@@ -288,10 +283,14 @@ func (fc *funcChecker) checkTargetUse(fi *FuncInstance, span diag.Span) {
 		return
 	}
 	if p := fc.a.pointerType(fi.RecvType); p != nil && p.Target == fi {
-		fc.a.Rep.ErrorWithHint(span,
-			fmt.Sprintf("`target` can only be called by the compiler and inside the package of %s", fi.RecvType),
-			"use the pointer like the value it points at, or write `*r` for the value itself")
+		fc.reportTarget(fi.RecvType, span)
 	}
+}
+
+func (fc *funcChecker) reportTarget(ptr types.Type, span diag.Span) {
+	fc.a.Rep.ErrorWithHint(span,
+		fmt.Sprintf("`target` can only be called by the compiler and inside the package of %s", ptr),
+		"use the pointer like the value it points at, or write `*r` for the value itself")
 }
 
 // throughMark is through for something that a pointer type can't provide itself.
@@ -310,6 +309,12 @@ func (fc *funcChecker) throughPrinted(e ast.Expr, t types.Type) types.Type {
 // indexesItself reports whether `c[k]` on a pointer type means its own method.
 func (fc *funcChecker) indexesItself(t types.Type) bool {
 	return fc.hasOwnMethod(t, "must_get") || fc.hasOwnMethod(t, "get") || fc.hasOwnMethod(t, placeReadMethod)
+}
+
+// isEnum reports whether t is an enum, so that `match` on it means its own variants.
+func isEnum(t types.Type) bool {
+	_, ok := t.(*types.Enum)
+	return ok
 }
 
 // methodIsOwn returns the stop function of through for the call of a method.

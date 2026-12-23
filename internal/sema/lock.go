@@ -88,10 +88,15 @@ func (fc *funcChecker) checkLockHookUse(fi *FuncInstance, span diag.Span) {
 	if fc.inLockHook || fi.IsStaticAssoc || fi.Sig == nil || len(fi.Sig.Params) == 0 || fi.Mod == nil {
 		return
 	}
-	name := fi.Name[strings.LastIndex(fi.Name, ".")+1:]
-	if isLockHook(name) && claimsLockable(fi.Sig.Params[0].Type) && !fc.a.SamePackage(fc.mod, fi.Mod) {
+	if name, ok := lockHookOf(fi); ok && !fc.a.SamePackage(fc.mod, fi.Mod) {
 		fc.reportLockHook(name, span)
 	}
+}
+
+// lockHookOf returns the method name of fi, and whether fi is a hook of a lock.
+func lockHookOf(fi *FuncInstance) (string, bool) {
+	name := fi.Name[strings.LastIndex(fi.Name, ".")+1:]
+	return name, isLockHook(name) && claimsLockable(fi.Sig.Params[0].Type)
 }
 
 func (fc *funcChecker) reportLockHook(name string, span diag.Span) {

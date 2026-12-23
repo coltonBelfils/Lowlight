@@ -37,6 +37,7 @@ func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span di
 	if fi != nil {
 		fc.checkLockHookUse(fi, span)
 		fc.checkTargetUse(fi, span)
+		fc.checkRawUse(fi, span)
 		fc.checkStdInLockCond(fi, span)
 		fc.checkSliceRefElem(fi, span)
 		if fi.Mod != nil && fc.mod != nil {
@@ -351,9 +352,6 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 				if sym.FuncInst.Intrinsic != "" {
 					return fc.checkRawCall(sym.FuncInst, nil, call, expected)
 				}
-				if fc.a.takesRawPtr(sym.FuncInst) {
-					fc.requireUnsafe(call, "raw."+sym.Name)
-				}
 				fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 				inf.CallKind = CallDirectFunc
 				fc.recordTargetFunc(inf, sym.FuncInst, call.Span)
@@ -616,9 +614,6 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 				if sym.FuncInst != nil {
 					if sym.FuncInst.Intrinsic != "" {
 						return fc.checkRawCall(sym.FuncInst, nil, call, expected)
-					}
-					if fc.a.takesRawPtr(sym.FuncInst) {
-						fc.requireUnsafe(call, "raw."+sym.Name)
 					}
 					fc.checkSignatureArgs(sym.FuncInst.Sig.Params, call.Args, nil, call.Span)
 					inf.CallKind = CallDirectFunc
@@ -1489,9 +1484,6 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
-	if fc.a.takesRawPtr(fi) {
-		fc.requireUnsafe(call, "raw."+decl.Name)
-	}
 	fc.checkSignatureArgs(fi.Sig.Params, call.Args, nil, call.Span)
 	inf.CallKind = CallDirectFunc
 	fc.recordTargetFunc(inf, fi, call.Span)
@@ -1534,6 +1526,10 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 
 	if fc.a.isLockInterface(ifc) && !fc.inLockHook {
 		fc.reportLockHook(mem.Member, call.Span)
+	}
+	if fc.a.isPointerInterface(ifc) {
+		fc.a.Rep.ErrorWithHint(call.Span, "`target` can only be called by the compiler",
+			fmt.Sprintf("a function that uses what a pointer points at takes the pointer's own type, not %s", ifc))
 	}
 	if !IsExported(mem.Member) {
 		ifcMod := fc.a.Prog.InterfaceMods[ifc]

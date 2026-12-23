@@ -68,7 +68,7 @@ For a value `r` whose type is a pointer to `T`:
 | `f(&r)` where `f` takes `x: &T` | changes the value during the call |
 | `f(own r)` where `f` takes `x: own T` | error: a reference doesn't own its value |
 
-- If the pointer type and `T` both have a method with the same name, the pointer type's own method wins. `(*r).name()` reaches the other one.
+- If the pointer type and `T` both have a method with the same name, the pointer type's own method wins. `(*r).name()` reaches the other one. In the same way, `match` on a pointer type that is an enum matches its own variants.
 - An exact type match is tried first. `f(&r)` passes the reference itself when `f` takes `x: &Ref[T]`, and a generic `f[U](x: U)` gets `U = Ref[T]`.
 - `Ref[T]` has two public methods of its own, `equals` and `hash`. Both go by address, so `a == b` asks "is it the same object?", as today, and references can be set elements and map keys, which is new.
 - `r.copy()` copies the value it points at, as today. Copying the reference is `let q = r`.

@@ -9057,7 +9057,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 	var comparedRoots []*Symbol // of what the patterns read where it is
 	for i, s := range me.Scrutinees {
 		st := fc.checkExpr(s, true)
-		if at := fc.throughMark(s, st); at != st {
+		if at := fc.through(s, st, isEnum); at != st {
 			st, isRefScrut[i] = at, true
 		}
 		scrutRoots[i] = fc.lockRoots(s)

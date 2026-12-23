@@ -80,3 +80,46 @@ func TestRefTargetIsPrivate(t *testing.T) {
 	runPropCase(t, "not Sendable", "bind f = fn(r: Ref[int]): send(r)\n", "", "is not Sendable")
 	runPropCase(t, "map key and set", "bind f = fn(r: Ref[int]) int: { let s = #[r]; let m = #[r: 1]; s.len() + m.len() }\n", "", "")
 }
+
+// A pointer type declared with `define X Y` or as an enum gets the same checks as a struct, also when
+// the program has no other pointer type.
+func TestPointerTypeKinds(t *testing.T) {
+	const node = `
+import "std/raw"
+define Node struct [kids: [string]]
+define Box struct [p: raw.Ptr[Node]]
+`
+	kinds := map[string]string{
+		"struct":   "@unsafe_guarantee(Pointer)\ndefine P struct [p: raw.Ptr[Node]]\nbind P.target = fn(self) raw.Ptr[Node]: self.p\nbind point = fn(n: Node) P: P[p: unsafe raw.addr_of(n)]\n",
+		"distinct": "@unsafe_guarantee(Pointer)\ndefine P Box\nbind P.target = fn(self) raw.Ptr[Node]: Box(self).p\nbind point = fn(n: Node) P: P(Box[p: unsafe raw.addr_of(n)])\n",
+		"enum":     "@unsafe_guarantee(Pointer)\ndefine P enum [at: raw.Ptr[Node], other: raw.Ptr[Node]]\nbind P.target = fn(self) raw.Ptr[Node]: match(self):\n\twhen P.at(p): p\n\tdefault P.other(p): p\nbind point = fn(n: Node) P: P.at(unsafe raw.addr_of(n))\n",
+	}
+	for kind, decls := range kinds {
+		checkRaw(t, kind+", by-field rule", node+decls+
+			"bind main = fn(): { let n = Node[kids: [\"a\"]]; let p = point(n); let q = p; for(k in p.kids): { q.kids.clear(); println(k) } }\n",
+			"Node.kids")
+	}
+}
+
+// The hooks of a pointer or a lock can't be reached through an interface either.
+func TestHooksThroughInterfaces(t *testing.T) {
+	const own = "define Has interface [target: fn(self) raw.Ptr[int]]\n"
+	const guard = "define Has interface [acquire: fn(self) raw.Ptr[int], release: fn(self)]\n"
+	const private = "`target` can only be called by the compiler"
+	for _, c := range []struct{ name, decls, want string }{
+		{"Pointer", "bind f = fn(p: Pointer[int]) raw.Ptr[int]: p.target()\n", private},
+		{"optional Pointer", "bind f = fn(p?: ?Pointer[int]) ?raw.Ptr[int]: p?.target()\n", private},
+		{"holding a Pointer", "bind f = fn(p: Pointer[int]): {}\nbind g = fn(r: Ref[int], p: raw.Ptr[int]): f(r)\n", ""},
+		{"own interface", own + "bind f = fn(h: Has): {}\nbind g = fn(r: Ref[int]): f(r)\n", "`Has`"},
+		{"bound", own + "bind f[T: Has] = fn(h: T): {}\nbind g = fn(r: Ref[int]): f(r)\n", "does not satisfy interface Has"},
+		{"own interface for a lock", guard + "bind f = fn(h: Has): {}\nbind g = fn(m: sync.Mutex[int]): f(m)\n", "`Has`"},
+		{"an ordinary target", own + "define A struct [at: raw.Ptr[int]]\nbind A.target = fn(self) raw.Ptr[int]: self.at\n" +
+			"bind f = fn(h: Has): {}\nbind g = fn(a: A): f(a)\n", ""},
+	} {
+		src := "import \"std/raw\"\n" + c.decls + "bind main = fn(): {}\n"
+		if c.name == "own interface for a lock" {
+			src = "import \"std/sync\"\n" + src
+		}
+		checkRaw(t, c.name, src, c.want)
+	}
+}

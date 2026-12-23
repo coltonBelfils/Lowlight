@@ -5013,6 +5013,20 @@ func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Ty
 	return ok
 }
 
+// isGuarded reports whether fi, a method of t, is one that not everyone may call: a hook of a lock or a
+// pointer type, or a method of std/raw that needs `unsafe`. An interface with a method like it would
+// let anyone call it, so only the interfaces that the compiler knows can have it.
+func (a *Analyzer) isGuarded(t types.Type, fi *FuncInstance) bool {
+	if _, ok := t.(*types.Ptr); ok && a.inRaw(fi.Mod) || a.trustsCaller(fi) {
+		return true
+	}
+	if _, ok := lockHookOf(fi); ok {
+		return true
+	}
+	p := a.pointerType(t)
+	return p != nil && p.Target == fi
+}
+
 // ImplementsInterface checks structural satisfaction (including built-in Printable, Copyable, Drop)
 // and registers a VTableImpl when `ifc` is a runtime object-safe interface.
 func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface) bool {
@@ -5163,6 +5177,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		}
 	}
 
+	ownIfc := a.isLockInterface(ifc) || a.isPointerInterface(ifc)
 	impls := make([]*FuncInstance, len(ifc.Methods))
 	for idx, req := range ifc.Methods {
 		if gtmpl := a.lookupGenericMethodTemplate(concrete, req.Name); gtmpl != nil && len(gtmpl.MethodDecl.TypeParams) > 0 {
@@ -5177,7 +5192,7 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 			}
 			return false
 		}
-		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 {
+		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 || !ownIfc && a.isGuarded(concrete, fi) {
 			return false
 		}
 		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.From != req.From || fi.Sig.Loan != req.Loan {

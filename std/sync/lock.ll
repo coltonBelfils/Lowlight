@@ -50,7 +50,7 @@ bind Mutex[T].into_inner = fn(own self) T: self._cell.into_inner()
 @track_caller
 bind Mutex[T].acquire = fn(self) raw.Ptr[T]: {
 	_check_not_owner(self._owner)
-	self._lock.lock()
+	unsafe self._lock.lock()
 	self._owner.store_with(unsafe _lock_owner(), Ordering.relaxed)
 	self._cell.get()
 }
@@ -62,7 +62,7 @@ bind Mutex[T].release = fn(self): {
 
 bind Mutex[T]._unlock = fn(self): {
 	self._owner.store_with(0, Ordering.relaxed)
-	self._lock.unlock()
+	unsafe self._lock.unlock()
 }
 
 bind Mutex[T].wait = fn(self, timeout_ns: int) bool: unsafe {

@@ -1,9 +1,10 @@
 // std/raw — Direct access to memory: pointers, allocation, atomics, and what C code needs.
 //
-// Everything here can break the rules the rest of the language keeps, so using it takes both
-// `import "std/raw"` and `unsafe`. Most programs never need it. To refer to a value that lives
-// elsewhere, use a [`Ref`]; to change part of a list, a [`SliceRef`]; to share a value between threads,
-// `sync.Mutex` or `sync.Atomic`.
+// This is where code can break the rules the rest of the language keeps. Using it takes
+// `import "std/raw"`, and `unsafe` for everything that could go wrong: nearly all functions, and
+// reading or changing what a pointer points at. Most programs never need it. To refer to a value that
+// lives elsewhere, use a [`Ref`]; to change part of a list, a [`SliceRef`]; to share a value between
+// threads, `sync.Mutex` or `sync.Atomic`.
 //
 // The usual place for it is inside a type that keeps what it does with memory to itself and offers
 // safe methods, as the collections and locks of the standard library do.

@@ -24,7 +24,8 @@ extern ll_rt_note_kept as _note_kept: fn()
 // A plain operating-system lock, for library code that guards its own data. Most code wants
 // `sync.Mutex`, which ties the lock to the value it protects.
 //
-// Nothing checks that it is held or released, so data guarded by it needs a [`Cell`] and `unsafe`.
+// Nothing checks that it is held or released, so taking and releasing it needs `unsafe`, and data
+// guarded by it needs a [`Cell`]. Destroying it while it is held is a bug.
 @unsafe_guarantee(Sendable, Shareable)
 define Lock struct [_m: Ptr[u8]]
 
@@ -142,11 +143,11 @@ define Condvar struct [
 bind Condvar.new = fn() Condvar: Condvar[_lock: Lock.new(), _waiters: Cell[WaitList].new(WaitList.new())]
 
 // Releases `held`, which this thread must have locked, sleeps until notified, and locks it again.
-bind Condvar.wait = fn(self, held: Lock): { let _ = self.wait_timeout(held, -1) }
+bind Condvar.wait = fn(self, held: Lock): { let _ = unsafe self.wait_timeout(held, -1) }
 
 // Like [`Condvar.wait`], for at most `nanos` nanoseconds. Returns false if time ran out. A negative
 // `nanos` waits forever.
-bind Condvar.wait_timeout = fn(self, held: Lock, nanos: int) bool: {
+bind Condvar.wait_timeout = fn(self, held: Lock, nanos: int) bool: unsafe {
 	let parker = Parker.new()
 	self._with(cl(waiters: &WaitList): waiters.add(parker))
 	held.unlock()
@@ -195,7 +196,7 @@ bind _drop_local = fn(at: Ptr[Ptr[_Local]]): unsafe {
 
 // Destroys all of the calling thread's [`ThreadLocal`] values, newest first, including any their
 // destructors make. Threads from `std/thread` do this when they end; one that C code started has to
-// do it itself.
+// do it itself. Nothing may use a pointer from [`ThreadLocal.get`] afterwards.
 bind drop_thread_locals = fn(): unsafe { while(not (*_locals()).is_null()): _drop_local(_locals()) }
 
 // A value that each thread has its own copy of, for library and FFI code such as allocator caches.
@@ -265,7 +266,7 @@ bind ThreadLocal[T].drop = fn(&self): unsafe {
 }
 
 @test("Lock and Condvar")
-bind test_condvar = fn(): {
+bind test_condvar = fn(): unsafe {
 	let l = Lock.new()
 	let cv = Condvar.new()
 	cv.notify_one()

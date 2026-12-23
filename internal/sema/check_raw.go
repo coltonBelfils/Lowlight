@@ -3,6 +3,7 @@ package sema
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -32,7 +33,7 @@ func (fc *funcChecker) checkRawFuncValue(sym *Symbol, span diag.Span) {
 		return
 	}
 	name := sym.FuncInst.Intrinsic
-	if fc.a.takesRawPtr(sym.FuncInst) {
+	if fc.a.trustsCaller(sym.FuncInst) {
 		name = "raw." + sym.Name
 	}
 	if name != "" {
@@ -40,10 +41,27 @@ func (fc *funcChecker) checkRawFuncValue(sym *Symbol, span diag.Span) {
 	}
 }
 
-// takesRawPtr reports whether fi is a function of std/raw, written in Lowlight, that uses a pointer
-// it is given. Nothing in its body can tell whether the pointer is good, so a call needs `unsafe`.
-func (a *Analyzer) takesRawPtr(fi *FuncInstance) bool {
-	return fi.Intrinsic == "" && a.inRaw(fi.Mod) && slices.ContainsFunc(fi.Sig.Params, func(p types.FuncParam) bool {
+// checkRawUse rejects calling fi outside `unsafe` if it is a function of std/raw that needs it.
+func (fc *funcChecker) checkRawUse(fi *FuncInstance, span diag.Span) {
+	if fc.unsafeDepth == 0 && fc.a.trustsCaller(fi) {
+		name, _, _ := strings.Cut(fi.Name, "[") // without type arguments
+		fc.a.Rep.Errorf(span, "`raw.%s` requires `unsafe`", name)
+	}
+}
+
+// trustsCaller reports whether fi is a function of std/raw, written in Lowlight, that is only safe if
+// its caller keeps a promise that nothing can check: that a pointer it is given is good, that a lock is
+// or isn't held, or that nobody uses a thread's values any more. A call needs `unsafe`.
+func (a *Analyzer) trustsCaller(fi *FuncInstance) bool {
+	if fi.Intrinsic != "" || fi.Sig == nil || !a.inRaw(fi.Mod) {
+		return false
+	}
+	switch fi.Name {
+	case "drop_thread_locals", "Lock.lock", "Lock.unlock", "Condvar.wait", "Condvar.wait_timeout":
+		return true
+	}
+	// No method takes a pointer, except as a T that it only keeps.
+	return fi.RecvType == nil && slices.ContainsFunc(fi.Sig.Params, func(p types.FuncParam) bool {
 		_, ok := p.Type.(*types.Ptr)
 		return ok
 	})

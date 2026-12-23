@@ -112,3 +112,28 @@ func TestRawChecks(t *testing.T) {
 func TestRawLangItems(t *testing.T) {
 	checkRaw(t, "outside", "@lang(\"raw.alloc\")\nbind f[T] = fn(n: int) T: panic(\"no\")\nbind main = fn(): {}", "unknown function lang item")
 }
+
+// What trusts its caller needs `unsafe`, also without a pointer among its arguments, and however it is
+// called.
+func TestRawTrustsCaller(t *testing.T) {
+	const lock = "let l = raw.Lock.new(); let cv = raw.Condvar.new(); "
+	const has = "define Has interface [lock: fn(self), unlock: fn(self)]\nbind f = fn(h: Has): {}\nbind g[T: Has] = fn(h: T): {}\n"
+	const reads = "define Reads interface [read: fn(self) int]\nbind f = fn(r: Reads) int: r.read()\n"
+	for _, c := range []struct{ name, decls, body, want string }{
+		{"thread locals", "", "raw.drop_thread_locals()", "`raw.drop_thread_locals` requires `unsafe`"},
+		{"thread locals as a value", "", "let f = raw.drop_thread_locals; f()", "`raw.drop_thread_locals` as a value requires `unsafe`"},
+		{"lock", "", lock + "l.lock()", "`raw.Lock.lock` requires `unsafe`"},
+		{"unlock", "", lock + "l.unlock()", "`raw.Lock.unlock` requires `unsafe`"},
+		{"by the type's name", "", lock + "raw.Lock.unlock(l)", "`raw.Lock.unlock` requires `unsafe`"},
+		{"wait", "", lock + "cv.wait(l)", "`raw.Condvar.wait` requires `unsafe`"},
+		{"wait_timeout", "", lock + "let _ = cv.wait_timeout(l, 1)", "`raw.Condvar.wait_timeout` requires `unsafe`"},
+		{"in unsafe", "", lock + "unsafe { l.lock(); let _ = cv.wait_timeout(l, 1); l.unlock(); raw.drop_thread_locals() }", ""},
+		{"harmless", "", lock + "cv.notify_one(); cv.notify_all(); let p = raw.Parker.new(); p.unpark(); p.park()", ""},
+		{"interface", has, lock + "f(l)", "`Has`"},
+		{"bound", has, lock + "g(l)", "does not satisfy interface Has"},
+		{"pointer in an interface", reads, "println(f(unsafe raw.null[int]()))", "`Reads`"},
+		{"own type of the same name", "define Lock struct [n: int]\nbind Lock.lock = fn(self): {}\nbind Lock.unlock = fn(self): {}\n" + has, "let l = Lock[n: 1]; l.lock(); f(l); g(l); raw.Parker.new().unpark()", ""},
+	} {
+		checkRaw(t, c.name, "import \"std/raw\"\n"+c.decls+"bind main = fn(): { "+c.body+" }\n", c.want)
+	}
+}

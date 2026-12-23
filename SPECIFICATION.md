@@ -2675,11 +2675,11 @@ Memory from `raw.alloc` is not tracked by ownership: it must be released with `r
 |---|---|
 | `raw.Buffer[T]` | room for a number of values: `new(n)`, `cap()`, `ptr()`, and `resize(n)`. It frees the memory but doesn't know which slots hold a value, so the type that uses it must move the values out first |
 | `raw.Cell[T]` | a value that `unsafe` code may change through a read-only borrow ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)): `new(v)`, `get()` for its address, and `into_inner()` |
-| `raw.Lock` | an operating-system lock that isn't tied to a value: `lock()` and `unlock()` |
+| `raw.Lock` | an operating-system lock that isn't tied to a value: `lock()` and `unlock()`, both unsafe |
 | `raw.Parker` | puts a thread to sleep (`park`, `park_timeout(nanos)`) until another wakes it (`unpark`); `handle()` gives another handle to the same one |
 | `raw.WaitList` | the parkers of threads waiting for one thing: `add`, `remove`, `wake_one`, `wake_all` |
-| `raw.Condvar` | a condition variable for a `raw.Lock`: `wait(lock)`, `wait_timeout(lock, nanos)`, `notify_one`, `notify_all` |
-| `raw.ThreadLocal[T]` | a value that each thread has its own copy of: `new(init)`, and `get()` for the address of this thread's. A thread that C code started must call `raw.drop_thread_locals()` before it ends |
+| `raw.Condvar` | a condition variable for a `raw.Lock`: `wait(lock)` and `wait_timeout(lock, nanos)`, both unsafe, `notify_one`, `notify_all` |
+| `raw.ThreadLocal[T]` | a value that each thread has its own copy of: `new(init)`, and `get()` for the address of this thread's. A thread that C code started must call `raw.drop_thread_locals()`, which is unsafe, before it ends |
 
 **Atomic functions.** These operate on the `T` at `p: raw.Ptr[T]`, where `T` is an integer type, `bool`, or a `raw.Ptr[U]`. `p` must be aligned for `T`. All are unsafe.
 
