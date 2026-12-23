@@ -46,7 +46,16 @@ func (fl *funcLowerer) lowerLoanVar(s *ast.VarStmt, loc *Local) {
 		Cond: &ExprUnary{Op: token.KwNot, Operand: optHasValueExpr(tmp, opt), Typ: types.TypeBool},
 		Then: none,
 	})
-	fl.assignLocal(loc, fl.coerceUnpackedElem(optUnwrapValExpr(NewLocalExpr(tmp), opt), opt.Elem, loc.Type))
+	val = optUnwrapValExpr(NewLocalExpr(tmp), opt)
+	if !types.Rep(opt.Elem).Equals(types.Rep(loc.Type)) {
+		switch to := loc.Type.(type) {
+		case *types.Interface:
+			val = fl.viewLent(val, opt.Elem, to)
+		case *types.Optional:
+			val = fl.wrapLent(val, to)
+		}
+	}
+	fl.assignLocal(loc, val)
 }
 
 // The `?T` of a recursive type is a pointer to a box. A lent T is not in one, and its address may be
@@ -77,6 +86,11 @@ func (fl *funcLowerer) callResult(call *ExprCall, loan bool) Expr {
 // optional opt.
 func (fl *funcLowerer) optChainResult(call *ExprCall, ret types.Type, loan bool, opt *types.Optional) Expr {
 	val := fl.callResult(call, loan)
+	return fl.optChainValue(val, ret, loan, opt)
+}
+
+// optChainValue wraps val, what a call through `?.` returned, into opt if it isn't an optional already.
+func (fl *funcLowerer) optChainValue(val Expr, ret types.Type, loan bool, opt *types.Optional) Expr {
 	if _, already := ret.(*types.Optional); already {
 		return val
 	}
@@ -94,6 +108,15 @@ func (fl *funcLowerer) wrapLent(val Expr, opt *types.Optional) Expr {
 	slot := fl.allocSlot("_ll_lent", opt.Elem)
 	fl.assignLocal(slot, EnsureExpr(val, opt.Elem))
 	return &ExprWrapOptional{OptType: opt, Value: NewLocalExpr(slot), Borrowed: true}
+}
+
+// viewLent makes an ifc of val, a value of type t that something else owns.
+func (fl *funcLowerer) viewLent(val Expr, t types.Type, ifc *types.Interface) Expr {
+	fl.tc.visit(ifc)
+	slot := fl.allocSlot("_ll_lent", t)
+	fl.assignLocal(slot, EnsureExpr(val, t))
+	at := &ExprAddrOf{Place: NewLocalExpr(slot), Typ: &types.Ptr{Elem: t}}
+	return &ExprBoxInterface{IfcType: ifc, ConcreteType: t, Value: at, Owned: false}
 }
 
 // returnSlot returns slot, the function's result.

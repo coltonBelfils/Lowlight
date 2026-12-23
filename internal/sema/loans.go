@@ -599,6 +599,7 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 		fc.reportNotLent(s.Name, value, lv)
 	}
 	fc.markViewIfApplicable(value, valTy)
+	fc.a.infoFor(s.Value).Lent = true
 
 	sym := fc.declareLocal(s.Name, ty, true, BindReadBorrow, s.Span)
 	sym.From, sym.IsLoan = lv.from, true

@@ -16,6 +16,7 @@ func TestLoans(t *testing.T) {
 		{"comptime", loanComptimeSrc, loanComptimeWant},
 		{"derived", loanDerivedSrc, loanDerivedWant},
 		{"discarded", loanDiscardedSrc, loanDiscardedWant},
+		{"converted", loanConvertedSrc, loanConvertedWant},
 	} {
 		for _, release := range []bool{false, true} {
 			name := c.name
@@ -696,3 +697,95 @@ bind main = fn(): {
 
 const loanDiscardedWant = "label\nsize\nfirst\nfind true\nfind false\nup\nfirst\nlabel\nfirst\nlabel\nlabel\nfirst\nlabel\nvia\n" +
 	"next 0\nnext 1\nend 2\n-t\n"
+
+// A lent value that is read as an interface or as an optional is still its owner's to destroy.
+const loanConvertedSrc = `define User struct [ name: string, ]
+define Node struct [ s: string, kid?: ?Node, ]
+define Dir struct [ a: Node, b: Node, u: User, v: User, ]
+define Fns struct [
+	node: cl(x: Node) scoped(x) Node,
+	maybe: cl(x: Node) scoped(x) ?Node,
+	user: cl(x: User) scoped(x) User,
+]
+
+bind User.to_string = fn(self) string: "<" + self.name + ">"
+bind User.drop = fn(&self): println("drop ${self.name}")
+bind Node.drop = fn(&self): println("drop ${self.s}")
+
+bind Dir.user = fn(self) scoped User: self.u
+bind Dir.find = fn(self, found: bool) scoped ?User: if(found): self.u
+bind Dir.node = fn(self, found: bool) scoped ?Node: if(found): self.a
+bind Dir.pick = fn(self, i: int) scoped ?Node: match(i): when 0: { self.a } when 1: { self.b } default: none
+
+bind node = fn(s: string) Node: Node[s: s.copy(), kid?: none]
+bind dir = fn() Dir: Dir[a: node("a"), b: node("b"), u: User[name: "ada".copy()], v: User[name: "bob".copy()]]
+bind show = fn(p: Printable): println(p.to_string())
+
+bind interfaces = fn(d: Dir): {
+	let scoped place: Printable = d.u
+	show(place)
+	let scoped called: Printable = d.user()
+	show(called)
+	println("${called}")
+	for(i in 0..3): {
+		let scoped p: Printable = match(i): when 0: d.v when 1: { d.user() } default: "text"
+		show(p)
+		let scoped q: Printable = if(i == 0): d.user() else: d.v
+		show(q)
+	}
+	let scoped raw: Printable = unsafe d.v
+	show(raw)
+	let scoped inner: Printable = { let scoped v = d.v; v }
+	show(inner)
+}
+
+bind unwound = fn(d: Dir, found: bool): {
+	let scoped p: Printable = d.find(found) ?? func <-
+	show(p)
+	let scoped n?: ?Node = d.node(found) ?? func <-
+	if(n? as x): println(x.s)
+}
+
+bind optionals = fn(d: Dir): {
+	let scoped n?: ?Node = { println("block"); d.a }
+	if(n? as x): println(x.s)
+	let scoped m?: ?Node = { let scoped q = d.b; q }
+	if(m? as x): println(x.s)
+	for(i in 0..3): if(d.pick(i) as x): println(x.s) else: println("no")
+}
+
+bind chained = fn(d: Dir, some: bool): {
+	let c?: ?Fns = if(some): Fns[
+		node: cl(x: Node) scoped(x) Node: x,
+		maybe: cl(x: Node) scoped(x) ?Node: x,
+		user: cl(x: User) scoped(x) User: x,
+	] else: none
+	if(c?.node(d.a) as y): println(y.s) else: println("no")
+	if(c?.maybe(d.b) as y): println(y.s) else: println("no")
+	if(c?.user(d.u) as y): println(y.name) else: println("no")
+}
+
+bind text = fn(found: bool) string: {
+	let d = Dir[a: Node[s: "a".copy(), kid?: none], b: Node[s: "b".copy(), kid?: none], u: User[name: "cy".copy()], v: User[name: "di".copy()]]
+	let scoped p: Printable = if(found): d.u else: d.v
+	let scoped q: Printable = d.find(found) ?? func <- "none".copy()
+	p.to_string() + q.to_string()
+}
+
+bind main = fn(): {
+	let d = dir()
+	interfaces(d)
+	unwound(d, true)
+	unwound(d, false)
+	optionals(d)
+	chained(d, true)
+	chained(d, false)
+	println(text(true))
+	println(text(false))
+}
+`
+
+const loanConvertedWant = "<ada>\n<ada>\n<ada>\n<bob>\n<ada>\n<ada>\n<bob>\ntext\n<bob>\n<bob>\n<bob>\n" +
+	"<ada>\na\n" + "block\na\nb\na\nb\nno\n" + "a\nb\nada\nno\nno\nno\n" +
+	"drop di\ndrop cy\ndrop b\ndrop a\n<cy><cy>\ndrop di\ndrop cy\ndrop b\ndrop a\nnone\n" +
+	"drop bob\ndrop ada\ndrop b\ndrop a\n"

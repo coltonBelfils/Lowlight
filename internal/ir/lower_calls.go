@@ -317,11 +317,7 @@ func (fl *funcLowerer) lowerClosureValueCall(call *ast.CallExpr, inf *sema.ExprI
 			emitInvoke := func(fnVal Expr) {
 				callExpr := fl.buildClosureCallExpr(fnVal, calleeTy, call.Args)
 				if resSlot != nil {
-					if _, retAlreadyOpt := calleeTy.Ret.(*types.Optional); retAlreadyOpt {
-						fl.assignLocal(resSlot, callExpr)
-					} else {
-						fl.assignLocal(resSlot, fl.wrapInOptionalExpr(callExpr, resOpt))
-					}
+					fl.assignLocal(resSlot, fl.optChainValue(callExpr, calleeTy.Ret, calleeTy.Loan, resOpt))
 				} else {
 					fl.emit(&InstrExpr{Expr: callExpr})
 				}

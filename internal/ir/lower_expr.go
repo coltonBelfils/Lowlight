@@ -362,19 +362,23 @@ func (fl *funcLowerer) applyOwnedCoercions(_ ast.Expr, inf *sema.ExprInfo, valEx
 	}
 	// Owned Interface boxing (`let s: Shape = my_circle` or `[Printable(x)]`)
 	if inf.BoxInterface != nil && !inf.BorrowAsView && !inf.Type.Equals(inf.BoxInterface) {
+		if inf.Lent {
+			return fl.viewLent(valExpr, inf.Type, inf.BoxInterface)
+		}
 		return fl.boxConcreteIntoInterface(valExpr, inf.Type, inf.BoxInterface)
 	}
 	// Implicit `T -> ?T` wrapping (either via `inf.WrapOptional` or target `?T` expecting `Elem`)
-	if optTy, isOpt := targetTy.(*types.Optional); isOpt && inf.Type != nil && inf.Type.Equals(optTy.Elem) {
-		fl.tc.visit(optTy)
-		return fl.wrapInOptionalExpr(valExpr, optTy)
+	optTy, isOpt := targetTy.(*types.Optional)
+	if !isOpt || inf.Type == nil || !inf.Type.Equals(optTy.Elem) {
+		if !inf.WrapOptional {
+			return valExpr
+		}
+		optTy = types.NewOptional(inf.Type)
 	}
-	if inf.WrapOptional {
-		optTy := types.NewOptional(inf.Type)
-		fl.tc.visit(optTy)
-		return fl.wrapInOptionalExpr(valExpr, optTy)
+	if inf.Lent {
+		return fl.wrapLent(valExpr, optTy)
 	}
-	return valExpr
+	return fl.wrapInOptionalExpr(valExpr, optTy)
 }
 
 // lowerExprRead lowers `e` for read-only consumption.
@@ -392,8 +396,11 @@ func (fl *funcLowerer) lowerExprRead(e ast.Expr) Expr {
 	inf := fl.info(e)
 	fl.tc.visit(inf.Type)
 
-	// Zero-allocation read-only views for call arguments:
-	if inf.BorrowAsView {
+	// Zero-allocation read-only views for call arguments, and for lent values:
+	if inf.Lent && inf.BoxInterface != nil && !inf.Type.Equals(inf.BoxInterface) && !fl.isAddressable(e) {
+		return fl.viewLent(fl.lowerRawExpr(e, inf.Type, false), inf.Type, inf.BoxInterface)
+	}
+	if inf.BorrowAsView || inf.Lent && inf.BoxInterface != nil {
 		// 1. Concrete value passed to read-only `Interface` parameter -> zero-allocation stack fat pointer!
 		if inf.BoxInterface != nil && !inf.Type.Equals(inf.BoxInterface) {
 			var addr Expr
