@@ -89,6 +89,9 @@ type link struct {
 // linkFn is the typ of a function value (`fn`), which refers to nothing but can be called.
 const linkFn = "fn"
 
+// someCode is a function that only its type says something about, such as one from a top-level variable.
+var someCode = link{home: linkHome{kind: homeNowhere}, typ: linkFn}
+
 // linkAny is link.via for a value of an unknown type.
 const linkAny = "?"
 
@@ -210,8 +213,8 @@ func (a *Analyzer) checkLinks() {
 	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[string]*pointees{},
 		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, loading: map[link]bool{}, seen: map[string]bool{}}
 	var roots []*linkState
-	for _, fi := range a.Prog.Funcs {
-		if fi.Body != nil && fi.BodyMaps != nil && fi.Checked && l.hasReferences(fi) {
+	for _, fi := range a.bodies() {
+		if l.hasReferences(fi) {
 			roots = append(roots, l.stateOf(fi))
 		}
 	}
@@ -361,6 +364,18 @@ func (l *linker) pointees(t types.Type) *pointees {
 	l.direct[key] = p
 	l.directParts(t, p, map[string]bool{})
 	return p
+}
+
+// leads reports whether a t can refer to something.
+func (l *linker) leads(t types.Type) bool {
+	p := l.pointees(t)
+	return p.any || len(p.types) > 1 || len(p.types) == 1 && !p.types[linkFn]
+}
+
+// hasCode reports whether a function can be called through a t.
+func (l *linker) hasCode(t types.Type) bool {
+	p := l.pointees(t)
+	return p.any || p.code
 }
 
 func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
@@ -767,6 +782,13 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			w.check(l, v, span, via)
 			w.checkShared(w.typs[l.typ], v, span, via)
 		}
+		if l.home.kind != homeVar {
+			for v := range fit {
+				if v.kind == linkCode {
+					w.noteStore(l, v, span)
+				}
+			}
+		}
 		if q, ok := w.st.inside[l]; ok {
 			w.storeIn(q, join(fit, w.followedByDrop(l.typ, fit)), span, via, seen)
 		}
@@ -888,11 +910,7 @@ func (w *linkWalk) check(into, val link, span diag.Span, via string) {
 		w.failWithin(span, via, val, name)
 		return
 	case intoArg && valArg:
-		k := [2]link{into, val}
-		if _, ok := w.st.stores[k]; !ok {
-			w.st.stores[k] = span
-			w.grew = true
-		}
+		w.noteStore(into, val, span)
 	case valArg:
 	case intoArg:
 		w.fail(span, via, val.home.sym, name)
@@ -910,6 +928,15 @@ func (w *linkWalk) check(into, val link, span diag.Span, via string) {
 		return // whatever ends one of them ends the other
 	}
 	w.hold(w.st.homeOf(into), intoArg, val, span)
+}
+
+// noteStore records for the callers that val is stored in into.
+func (w *linkWalk) noteStore(into, val link, span diag.Span) {
+	k := [2]link{into, val}
+	if _, ok := w.st.stores[k]; !ok {
+		w.st.stores[k] = span
+		w.grew = true
+	}
 }
 
 // returned records that a function or closure returns vals at span.
@@ -1121,7 +1148,8 @@ func (l *linker) usesRefs(bm *BodyMaps, seen map[*FuncInstance]bool, todo []*Fun
 		case *ast.CallExpr:
 			switch inf.CallKind {
 			case CallClosureValue:
-				if sig, ok := types.Rep(typeIn(bm, l.a.resolvedCallee(v))).(*types.Func); !ok || sig.Closure {
+				sig, ok := types.Rep(typeIn(bm, l.a.resolvedCallee(v))).(*types.Func)
+				if !ok || sig.Closure || slices.ContainsFunc(sig.Params, func(p types.FuncParam) bool { return l.leads(p.Type) }) {
 					return true, todo
 				}
 			case CallInterfaceMethod:
@@ -1383,7 +1411,11 @@ func (w *linkWalk) expr(e ast.Expr) links {
 		w.own(e)
 		return w.fit(w.load(w.place(e)), inf.Type)
 	}
-	return w.fit(w.own(e), inf.OwnType())
+	vals := w.own(e)
+	if w.bm.ComptimeVals[e] != nil {
+		vals = join(vals, links{someCode: true})
+	}
+	return w.fit(vals, inf.OwnType())
 }
 
 func (w *linkWalk) all(es ...ast.Expr) links {
@@ -1404,12 +1436,16 @@ func (w *linkWalk) own(e ast.Expr) links {
 		case s == nil:
 		case s.FuncInst != nil:
 			return links{link{kind: linkCode, code: w.stateOf(s.FuncInst).fn}: true}
-		case !s.IsTopLevel:
+		case s.IsTopLevel || s.ConstVal != nil:
+			return links{someCode: true}
+		default:
 			return w.load(linkPlace{vars: map[*Symbol]bool{s: true}})
 		}
 	case *ast.MemberExpr:
 		if s := inf.Sym; s != nil && s.FuncInst != nil {
 			return links{link{kind: linkCode, code: w.stateOf(s.FuncInst).fn}: true}
+		} else if s != nil {
+			return links{someCode: true}
 		}
 		base := w.a.resolvedMemberBase(v)
 		vals := w.expr(base)
@@ -1485,6 +1521,9 @@ func (w *linkWalk) own(e ast.Expr) links {
 			vals := w.expr(f.Value)
 			w.checkSiblingLit(inf.StructType, f.Name, vals, f.Value.GetSpan())
 			out = join(out, vals)
+		}
+		if st := inf.StructType; st != nil && len(v.Fields) < len(st.Fields) {
+			out = join(out, links{someCode: true}) // from a default
 		}
 		return out
 	case *ast.RangeExpr:
@@ -2026,7 +2065,7 @@ func (w *linkWalk) matters(args []linkArg) bool {
 }
 
 func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, span diag.Span) links {
-	if !w.matters(args) {
+	if !w.matters(args) && !w.hasCode(ret) {
 		return nil
 	}
 	f := w.a.fieldFacts[fi]
@@ -2038,15 +2077,11 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 		if st := w.fns[fi]; st != nil {
 			w.applyStores(st, args, map[linkHome]links{}, span) // as far as it can be known
 		}
-		var changes []*changeCause
-		if f != nil && w.followsRefs(fi) {
-			for _, k := range sortedKeys(f.changes) {
-				if ch := f.changes[k]; w.a.changesBorrow(ch.place) {
-					changes = append(changes, ch)
-				}
-			}
+		code := &unknownCode{follows: w.followsRefs(fi), named: !w.a.inStd(fi.DeclSpan.Start.File)}
+		if f != nil && code.follows {
+			w.addChanges(code, f)
 		}
-		return w.callUnknown(fi.Name, args, ret, &unknownCode{changes: changes, follows: w.followsRefs(fi)}, span)
+		return w.callUnknown(fi.Name, args, ret, code, span)
 	}
 	return w.apply(w.stateOf(fi), args, ret, span)
 }
@@ -2107,7 +2142,7 @@ func (w *linkWalk) substituteAll(st *linkState, ls links, args []linkArg, result
 
 // substitute returns what l, seen from inside the function of st called with args, is here.
 func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map[linkHome]links) links {
-	if l.kind == linkCode {
+	if l.kind == linkCode || l == someCode {
 		return links{l: true}
 	}
 	if l.home.kind == homeVar || l.home.kind == homeNowhere || l.home.idx >= len(args) {
@@ -2204,14 +2239,10 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 		case f.kind == linkCode:
 			// A closure that another function made.
 			with := append(args[:len(args):len(args)], linkArg{vals: w.contents(f)})
-			out = join(out, w.callUnknown("", with, ret, w.closureCode(f.code.lit.Sig), span))
-		case f.sib != "" && (f.typ == "" || f.typ == linkFn):
-			// One in the memory that a field is scoped to, which nothing keeps track of.
-			sig := &types.Func{Ret: ret, Closure: f.typ == ""}
-			for _, a := range args {
-				sig.Params = append(sig.Params, a.par)
-			}
-			out = join(out, w.callUnknown("", args, ret, w.closureCode(sig), span))
+			out = join(out, w.callUnknown("", with, ret, w.codeFor(with), span))
+		case (f.sib != "" || f.home.kind == homeNowhere) && (f.typ == "" || f.typ == linkFn):
+			// One in the memory that a field is scoped to, which nothing keeps track of, or from out of sight.
+			out = join(out, w.callUnknown("", args, ret, w.codeFor(args), span))
 		case (f.typ == "" || f.typ == linkFn) && f.home.kind != homeVar:
 			c := w.st.calls[f]
 			if c == nil {
@@ -2266,27 +2297,7 @@ func (w *linkWalk) localsTo(args []linkArg, span diag.Span) {
 	if !local {
 		return
 	}
-	var changes []*changeCause
-	seen := map[string]bool{}
-	for _, f := range w.a.closureFacts {
-		if len(f.sig) != len(args) {
-			continue
-		}
-		same := true
-		for i := range args {
-			same = same && args[i].par.Type != nil && sameType(f.sig[i].Type, args[i].par.Type)
-		}
-		if !same {
-			continue
-		}
-		for _, k := range sortedKeys(f.changes) {
-			if ch := f.changes[k]; !seen[k] && w.a.changesBorrow(ch.place) {
-				seen[k] = true
-				changes = append(changes, ch)
-			}
-		}
-	}
-	w.link(args, changes, "", span)
+	w.link(args, w.codeFor(args).changes, "", span)
 }
 
 // closureResult returns what a call of the closure code, which is in this function, returns.
@@ -2324,18 +2335,31 @@ func (w *linkWalk) giveArgs(code *linkBody, args []linkArg) {
 type unknownCode struct {
 	changes []*changeCause // changes through references that can store a borrow
 	follows bool           // it may look at what references point at
+	named   bool           // it may name functions itself, which the built-ins and std don't do
 }
 
-func (w *linkWalk) closureCode(sig *types.Func) *unknownCode {
-	u := &unknownCode{follows: true}
-	for _, f := range w.a.closuresLike(sig) {
-		for _, k := range sortedKeys(f.changes) {
-			if ch := f.changes[k]; w.a.changesBorrow(ch.place) {
-				u.changes = append(u.changes, ch)
-			}
+// codeFor returns what may happen when any closure or function in the program that takes args gets them.
+func (w *linkWalk) codeFor(args []linkArg) *unknownCode {
+	u := &unknownCode{follows: true, named: true}
+	var params []types.FuncParam
+	for _, a := range args {
+		if a.par.Type != nil {
+			params = append(params, a.par)
 		}
 	}
+	for _, f := range w.a.closuresTaking(params) {
+		w.addChanges(u, f)
+	}
 	return u
+}
+
+// addChanges adds the changes f makes that can store a reference or a function.
+func (w *linkWalk) addChanges(u *unknownCode, f *fieldFacts) {
+	for _, k := range sortedKeys(f.changes) {
+		if ch := f.changes[k]; w.a.changesBorrow(ch.place) || w.hasCode(ch.place.typ()) {
+			u.changes = append(u.changes, ch)
+		}
+	}
 }
 
 // link checks code that may make changes with anything it reaches through args.
@@ -2343,7 +2367,7 @@ func (w *linkWalk) link(args []linkArg, changes []*changeCause, name string, spa
 	if len(changes) == 0 {
 		return
 	}
-	var all links
+	all := links{someCode: true}
 	for _, a := range args {
 		all = join(all, a.vals)
 	}
@@ -2364,13 +2388,16 @@ func (w *linkWalk) link(args []linkArg, changes []*changeCause, name string, spa
 
 // callUnknown calls code of which only the signature is known: a built-in, or a function with `unsafe`.
 func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code *unknownCode, span diag.Span) links {
-	if !w.matters(args) {
-		return nil
-	}
 	if code == nil {
 		code = &unknownCode{}
 	}
+	if !w.matters(args) && !(code.named && w.hasCode(ret)) {
+		return nil
+	}
 	var all links
+	if code.named {
+		all = links{someCode: true}
+	}
 	for _, a := range args {
 		all = join(all, a.vals)
 		if a.par.Type != nil {

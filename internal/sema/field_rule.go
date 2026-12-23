@@ -92,10 +92,10 @@ type fieldArg struct {
 	mut    bool
 	stored bool // through a `&self` method that needs the place, not what is in it
 	span   diag.Span
-	// closure is a closure or function the callee may call: its literal, or a parameter passed on.
-	closure      *fieldFacts
+	// closures returns the closures and functions that it may be, if the callee can call it. For a parameter
+	// passed on, which only the caller knows, closureParam is set instead.
+	closures     func() []*fieldFacts
 	closureParam *Symbol
-	closureType  *types.Func
 }
 
 // paramUse is a use of a read-only parameter. Those are passed as copied bits, so what they point at
@@ -141,6 +141,13 @@ type fieldFacts struct {
 	demands map[string]demand
 }
 
+func (arg *fieldArg) mayCall() []*fieldFacts {
+	if arg.closures == nil {
+		return nil
+	}
+	return arg.closures()
+}
+
 func (f *fieldFacts) paramIndex(sym *Symbol) int {
 	for i, s := range f.syms {
 		if s == sym {
@@ -159,8 +166,8 @@ type fieldWalker struct {
 	holds  []*fieldHold
 	loops  []int
 	seq    *int
-	end    *int                    // when the block ends
-	lits   map[*Symbol]*fieldFacts // variables holding a known closure
+	end    *int                             // when the block ends
+	lits   map[*Symbol]func() []*fieldFacts // variables that always hold a known closure or function
 }
 
 func (w *fieldWalker) info(e ast.Expr) *ExprInfo {
@@ -174,16 +181,57 @@ func (w *fieldWalker) info(e ast.Expr) *ExprInfo {
 func (a *Analyzer) checkFieldRule() {
 	a.fieldFacts = map[*FuncInstance]*fieldFacts{}
 	var all []*fieldFacts
+	for _, fi := range a.bodies() {
+		all = append(all, a.walkFunc(fi)...)
+		if fi.IsDrop && fi.RecvType != nil {
+			a.dropMethods = append(a.dropMethods, fi)
+		}
+	}
+	// Closures made at compile time are in code that the walk skips.
+	n, i := len(a.closureFacts), 0
+	walked := map[*LambdaInfo]bool{}
+	for _, li := range a.Prog.Lambdas {
+		for ; i < len(a.closureFacts); i++ {
+			walked[a.closureFacts[i].lit] = true
+		}
+		if !walked[li] && li.BodyMaps != nil {
+			a.newFieldWalker(li.BodyMaps, nil).lambda(li)
+		}
+	}
+	a.allFacts = append(all, a.closureFacts[n:]...)
+	a.checkAllFacts()
+}
+
+// bodies returns the functions of the program, and one for each top-level initializer and field default.
+func (a *Analyzer) bodies() []*FuncInstance {
+	if a.allBodies != nil {
+		return a.allBodies
+	}
+	var out []*FuncInstance
 	for _, fi := range a.Prog.Funcs {
 		if fi.Body != nil && fi.BodyMaps != nil && fi.Checked {
-			all = append(all, a.walkFunc(fi)...)
-			if fi.IsDrop && fi.RecvType != nil {
-				a.dropMethods = append(a.dropMethods, fi)
+			out = append(out, fi)
+		}
+	}
+	code := func(name string, mod *Module, t types.Type, body ast.Expr, bm *BodyMaps) {
+		if body != nil && bm != nil {
+			out = append(out, &FuncInstance{Name: name, Mod: mod, Sig: &types.Func{Ret: t}, Body: body, BodyMaps: bm, DeclSpan: body.GetSpan(), Checked: true})
+		}
+	}
+	for _, tv := range a.Prog.TopVars {
+		code(tv.Sym.Name, tv.Mod, tv.Sym.Type, tv.Decl.Value, a.Prog.TopBodyMaps)
+	}
+	for _, st := range a.Prog.Structs {
+		if decl := a.Prog.StructDecls[st]; decl != nil {
+			for i, f := range decl.Fields {
+				if i < len(st.Fields) {
+					code(st.Name+"."+f.Name, a.Prog.StructMods[st], st.Fields[i].Type, f.Default, a.Prog.StructBodyMaps[st])
+				}
 			}
 		}
 	}
-	a.allFacts = all
-	a.checkAllFacts()
+	a.allBodies = out
+	return out
 }
 
 func (a *Analyzer) checkAllFacts() {
@@ -211,12 +259,16 @@ func (a *Analyzer) walkFunc(fi *FuncInstance) []*fieldFacts {
 	f.init()
 	a.fieldFacts[fi] = f
 	n := len(a.closureFacts)
-	seq, end := 0, endless
-	w := &fieldWalker{a: a, bm: fi.BodyMaps, facts: f, names: map[*Symbol]fieldPlace{},
-		params: map[*Symbol]types.FuncParam{}, lits: map[*Symbol]*fieldFacts{}, seq: &seq, end: &end}
+	w := a.newFieldWalker(fi.BodyMaps, f)
 	w.addParams(f)
 	w.expr(fi.Body)
 	return append([]*fieldFacts{f}, a.closureFacts[n:]...)
+}
+
+func (a *Analyzer) newFieldWalker(bm *BodyMaps, f *fieldFacts) *fieldWalker {
+	seq, end := 0, endless
+	return &fieldWalker{a: a, bm: bm, facts: f, names: map[*Symbol]fieldPlace{}, params: map[*Symbol]types.FuncParam{},
+		lits: map[*Symbol]func() []*fieldFacts{}, seq: &seq, end: &end}
 }
 
 // endless is the end of a block that is still being walked.
@@ -442,8 +494,8 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 		if !isPlain(sym.Type) {
 			w.event(fieldEvent{span: v.Span, call: &fieldCall{name: "this", drops: sym.Type}})
 		}
-		if lit, ok := stripOwn(v.Value).(*ast.FuncLit); ok {
-			w.lits[sym] = w.a.litFacts[litKey{w.bm, lit}]
+		if fs := w.knownClosure(stripOwn(v.Value)); fs != nil && !w.a.isReassigned(sym) {
+			w.lits[sym] = fs
 		}
 		p, ok := w.lentPlace(v, sym.Type)
 		if !ok || p.base == baseOwned {
@@ -642,8 +694,10 @@ func (w *fieldWalker) exprInner(e ast.Expr) {
 	switch v := e.(type) {
 	case nil:
 	case *ast.IdentExpr:
+		w.a.noteFnValue(w.info(v).Sym)
 		w.use(v)
 	case *ast.MemberExpr, *ast.SliceExpr:
+		w.a.noteFnValue(w.info(v).Sym)
 		w.use(v)
 		w.placeParts(v)
 	case *ast.IndexExpr:
@@ -908,26 +962,7 @@ func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
 	if li == nil {
 		return nil
 	}
-	f := &fieldFacts{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params}
-	f.init()
-	if w.a.litFacts == nil {
-		w.a.litFacts = map[litKey]*fieldFacts{}
-	}
-	w.a.litFacts[litKey{w.bm, v}] = f
-	w.a.closureFacts = append(w.a.closureFacts, f)
-	inner := *w
-	if li.BodyMaps != nil {
-		inner.bm = li.BodyMaps
-	}
-	// The closure runs later, when what is held here may be free again. What its caller holds while
-	// it runs is checked at the call.
-	seq, end := 0, endless
-	inner.facts, inner.holds, inner.loops, inner.seq, inner.end = f, nil, nil, &seq, &end
-	inner.addParams(f)
-	prev := w.a.curBM
-	w.a.curBM = inner.bm
-	inner.expr(v.Body)
-	w.a.curBM = prev
+	f := w.lambda(li)
 	// What it makes from a parameter of the function around it may still be there after it has run.
 	for _, l := range f.lends {
 		if l.param != nil && f.paramIndex(l.param) < 0 {
@@ -940,6 +975,31 @@ func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
 			w.facts.uses = append(w.facts.uses, u)
 		}
 	}
+	return f
+}
+
+// lambda walks the closure li.
+func (w *fieldWalker) lambda(li *LambdaInfo) *fieldFacts {
+	f := &fieldFacts{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params}
+	f.init()
+	if w.a.litFacts == nil {
+		w.a.litFacts = map[litKey]*fieldFacts{}
+	}
+	w.a.litFacts[litKey{w.bm, li.Lit}] = f
+	w.a.closureFacts = append(w.a.closureFacts, f)
+	inner := *w
+	if li.BodyMaps != nil {
+		inner.bm = li.BodyMaps
+	}
+	// The closure runs later, when what is held here may be free again. What its caller holds while
+	// it runs is checked at the call.
+	seq, end := 0, endless
+	inner.facts, inner.holds, inner.loops, inner.seq, inner.end = f, nil, nil, &seq, &end
+	inner.addParams(f)
+	prev := w.a.curBM
+	w.a.curBM = inner.bm
+	inner.expr(li.Lit.Body)
+	w.a.curBM = prev
 	return f
 }
 
@@ -987,8 +1047,7 @@ func (w *fieldWalker) arg(e ast.Expr, p types.FuncParam) fieldArg {
 	inner := w.a.stripArg(e)
 	t := w.info(inner).Type
 	if ft, ok := types.Rep(p.Type).(*types.Func); ok {
-		arg.closureType = ft
-		arg.closure, arg.closureParam = w.closureOf(inner)
+		arg.closures, arg.closureParam = w.closureOf(inner, ft)
 	}
 	if p.Mode == types.ModeOwn {
 		return arg
@@ -1017,26 +1076,61 @@ func (w *fieldWalker) basePlaceFor(e ast.Expr, want types.Type) (fieldPlace, boo
 	return w.basePlace(e)
 }
 
-func (w *fieldWalker) closureOf(e ast.Expr) (*fieldFacts, *Symbol) {
-	switch v := e.(type) {
-	case *ast.FuncLit:
-		return w.closure(v), nil
-	case *ast.IdentExpr, *ast.MemberExpr:
-		sym := w.info(v).Sym
-		if sym == nil {
-			return nil, nil
-		}
-		if sym.FuncInst != nil {
-			return w.a.fieldFacts[sym.FuncInst], nil
-		}
-		if f := w.lits[sym]; f != nil {
-			return f, nil
-		}
-		if _, ok := w.params[sym]; ok {
+// closureOf returns the closures and functions that e, a function value of type sig, may be. If only the
+// caller knows, it returns the parameter that e is instead.
+func (w *fieldWalker) closureOf(e ast.Expr, sig *types.Func) (func() []*fieldFacts, *Symbol) {
+	if fs := w.knownClosure(e); fs != nil {
+		return fs, nil
+	}
+	if id, ok := e.(*ast.IdentExpr); ok {
+		sym := w.info(id).Sym
+		if i := w.facts.paramIndex(sym); sym != nil && i >= 0 && (w.facts.sig[i].Mode == types.ModeRead || !w.a.isReassigned(sym)) {
 			return nil, sym
 		}
 	}
-	return nil, nil
+	return func() []*fieldFacts { return w.a.closuresLike(sig) }, nil
+}
+
+// knownClosure returns what e does if it is a certain closure or function, and otherwise nil.
+func (w *fieldWalker) knownClosure(e ast.Expr) func() []*fieldFacts {
+	switch v := e.(type) {
+	case *ast.FuncLit:
+		if f := w.closure(v); f != nil {
+			return func() []*fieldFacts { return []*fieldFacts{f} }
+		}
+	case *ast.IdentExpr, *ast.MemberExpr:
+		if sym := w.info(v).Sym; sym != nil {
+			if sym.FuncInst != nil {
+				return w.a.factsOf(sym.FuncInst)
+			}
+			return w.lits[sym]
+		}
+	}
+	return nil
+}
+
+// isReassigned reports whether the local variable sym may get another value than the one that it is
+// declared with.
+func (a *Analyzer) isReassigned(sym *Symbol) bool {
+	if a.reassigned == nil {
+		a.reassigned = map[*Symbol]bool{}
+		note := func(bm *BodyMaps) {
+			for _, u := range bm.Changes {
+				if !u.moves() {
+					a.reassigned[u.sym] = true
+				}
+			}
+		}
+		for _, fi := range a.bodies() {
+			note(fi.BodyMaps)
+		}
+		for _, li := range a.Prog.Lambdas {
+			if li.BodyMaps != nil {
+				note(li.BodyMaps)
+			}
+		}
+	}
+	return a.reassigned[sym]
 }
 
 func (a *Analyzer) factsOf(fi *FuncInstance) func() []*fieldFacts {
@@ -1048,32 +1142,55 @@ func (a *Analyzer) factsOf(fi *FuncInstance) func() []*fieldFacts {
 	}
 }
 
+// noteFnValue notes that sym is used as a value if it names a function, so that closuresLike finds it.
+func (a *Analyzer) noteFnValue(sym *Symbol) {
+	if sym != nil && sym.FuncInst != nil {
+		if a.fnValues == nil {
+			a.fnValues = map[*FuncInstance]bool{}
+		}
+		a.fnValues[sym.FuncInst] = true
+	}
+}
+
 // closuresLike returns every closure and function value in the program of type sig, for a call of one
 // that can't be followed.
 func (a *Analyzer) closuresLike(sig *types.Func) []*fieldFacts {
-	k := closureKey(sig)
-	if fs, ok := a.closuresByType[k]; ok {
-		return fs
-	}
-	var out []*fieldFacts
-	for _, f := range a.closureFacts {
-		if closureKey(f.lit.Sig) == k {
-			out = append(out, f)
-		}
-	}
-	if a.closuresByType == nil {
-		a.closuresByType = map[string][]*fieldFacts{}
-	}
-	a.closuresByType[k] = out
-	return out
+	return a.closuresByKey(closureKey(sig))
 }
 
-func closureKey(f *types.Func) string {
+// closuresTaking is closuresLike for any result.
+func (a *Analyzer) closuresTaking(params []types.FuncParam) []*fieldFacts {
+	return a.closuresByKey(paramsKey(params))
+}
+
+func (a *Analyzer) closuresByKey(k string) []*fieldFacts {
+	if a.closuresByType == nil {
+		a.closuresByType = map[string][]*fieldFacts{}
+		add := func(f *fieldFacts, sig *types.Func) {
+			for _, k := range []string{paramsKey(sig.Params), closureKey(sig)} {
+				a.closuresByType[k] = append(a.closuresByType[k], f)
+			}
+		}
+		for _, f := range a.closureFacts {
+			add(f, f.lit.Sig)
+		}
+		for _, fi := range a.bodies() {
+			if f := a.fieldFacts[fi]; f != nil && a.fnValues[fi] {
+				add(f, fi.Sig)
+			}
+		}
+	}
+	return a.closuresByType[k]
+}
+
+func closureKey(f *types.Func) string { return paramsKey(f.Params) + ")" + typeKey(f.Ret) }
+
+func paramsKey(params []types.FuncParam) string {
 	k := ""
-	for _, p := range f.Params {
+	for _, p := range params {
 		k += fmt.Sprintf("%d%s,", p.Mode, typeKey(p.Type))
 	}
-	return k + ")" + typeKey(f.Ret)
+	return k
 }
 
 func (w *fieldWalker) call(v *ast.CallExpr) {
@@ -1120,16 +1237,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 			break
 		}
 		params = sig.Params
-		f, param := w.closureOf(w.a.stripArg(callee))
-		a := w.a
-		switch {
-		case f != nil:
-			c.targets = func() []*fieldFacts { return []*fieldFacts{f} }
-		case param != nil:
-			c.closureParam = param
-		default:
-			c.targets = func() []*fieldFacts { return a.closuresLike(sig) }
-		}
+		c.targets, c.closureParam = w.closureOf(w.a.stripArg(callee), sig)
 	default:
 		known = false
 	}
@@ -1252,12 +1360,11 @@ func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
 		}
 	}
 	for _, arg := range c.args {
-		if arg.closure == nil {
-			continue
-		}
-		for _, k := range sortedKeys(arg.closure.changes) {
-			ch := arg.closure.changes[k]
-			add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: -1, lit: true})
+		for _, t := range arg.mayCall() {
+			for _, k := range sortedKeys(t.changes) {
+				ch := t.changes[k]
+				add(effect{place: ch.place, cause: &changeCause{place: ch.place, span: ch.span, next: ch}, arg: -1, lit: true})
+			}
 		}
 	}
 	return a.addDrops(out, ev.span)
@@ -1290,9 +1397,7 @@ func (a *Analyzer) reads(f *fieldFacts, ev *fieldEvent) []effect {
 		add(c.targets()...)
 	}
 	for _, arg := range c.args {
-		if arg.closure != nil {
-			add(arg.closure)
-		}
+		add(arg.mayCall()...)
 	}
 	if !isPlain(c.drops) {
 		add(a.droppers(c.drops)...)
@@ -1617,14 +1722,17 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 		}
 	}
 	for i, arg := range c.args {
-		if arg.closure == nil {
+		closures := arg.mayCall()
+		if len(closures) == 0 {
 			continue
 		}
 		for _, h := range a.readsDuring(c, i) {
-			for _, k := range sortedKeys(arg.closure.changes) {
-				ch := arg.closure.changes[k]
-				if a.clash(f, h.place, ch.place, ev.span) {
-					found(conflict{span: arg.span, held: h.place, reader: c.name, at: h.span, change: ch.place, cause: ch})
+			for _, t := range closures {
+				for _, k := range sortedKeys(t.changes) {
+					ch := t.changes[k]
+					if a.clash(f, h.place, ch.place, ev.span) {
+						found(conflict{span: arg.span, held: h.place, reader: c.name, at: h.span, change: ch.place, cause: ch})
+					}
 				}
 			}
 		}

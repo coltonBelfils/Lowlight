@@ -843,6 +843,9 @@ type Analyzer struct {
 	allFacts       []*fieldFacts
 	fieldsTaken    bool // a `scoped` result may change what a reference leads to without a trace
 	closuresByType map[string][]*fieldFacts
+	fnValues       map[*FuncInstance]bool // functions used as a value
+	reassigned     map[*Symbol]bool       // see isReassigned
+	allBodies      []*FuncInstance        // see bodies
 	byValue        map[[2]string]bool
 	behindRefs     map[[2]string][]fieldPlace // see placesBehind
 	dropMethods    []*FuncInstance

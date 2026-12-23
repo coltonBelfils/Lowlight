@@ -1940,7 +1940,7 @@ A field is being read during a `for` loop over it, an `if ... as` or `match` tha
   A read-only parameter `x: T` also can't be used after such a change, since it may still show the old value.
 - An argument that borrows a field through a reference is held for the whole call: `y.rename_parent(x.name)` is an error if `rename_parent` can change any node's `name`. Two arguments that may be the same value can't both be passed as `&`.
 - A `scoped` result of a `&self` method, such as a `SliceRef` from `split_at_mut`, may change the field without the compiler seeing it. While it lasts, nothing else may even read that field, on any value of the type, through a reference. A result that is only made of references, such as a `Ref[T]`, doesn't need this, since changes through those are followed.
-- For a call through an interface, every type that the program uses as that interface counts. For a closure value, every closure of that type does.
+- For a call through an interface, every type that the program uses as that interface counts. For a function value that may be one of several, such as an element of a list, every closure of that type counts, and every function of that type that the program uses as a value.
 
 To get around it, loop by index (`for(i in 0..a.kids.len())`), which copies the reference out of the list and holds nothing, or loop over a copy (`for(k in a.kids.copy())`).
 

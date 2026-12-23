@@ -5485,6 +5485,7 @@ func (s *ctState) evalIdent(v *ast.IdentExpr) (*ctVal, ctSignal) {
 		}
 	}
 	if sym.FuncInst != nil {
+		s.a.noteFnValue(sym)
 		return &ctVal{kind: ctFn, ty: sym.Type, fn: sym.FuncInst}, okSig()
 	}
 	if sym.IsTopLevel {
@@ -5534,6 +5535,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 	if inf != nil && inf.Sym != nil {
 		sym := inf.Sym
 		if sym.FuncInst != nil {
+			s.a.noteFnValue(sym)
 			return &ctVal{kind: ctFn, ty: sym.Type, fn: sym.FuncInst}, okSig()
 		}
 		if sym.IsTopLevel {
@@ -5589,6 +5591,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 	if baseId, isId := mBase.(*ast.IdentExpr); isId && !baseId.IsOpt && !m.QuestDot && !m.MemberHasOpt && !hasBaseTypeArgs {
 		if sym := s.a.lookupTopSymbol(s.curMod(), baseId.Name, m.Member); sym != nil {
 			if sym.FuncInst != nil {
+				s.a.noteFnValue(sym)
 				return &ctVal{kind: ctFn, ty: sym.Type, fn: sym.FuncInst}, okSig()
 			}
 			if sym.ConstVal != nil {

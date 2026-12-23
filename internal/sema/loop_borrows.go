@@ -30,6 +30,11 @@ type varUse struct {
 	lends  lendConflict
 }
 
+// moves reports whether u takes the value away, rather than changing it.
+func (u *varUse) moves() bool {
+	return u.action == "move" || u.action == "capture and move" || u.action == "move a part of"
+}
+
 type loopFrame struct {
 	index int  // position in fc.loops
 	once  bool // the body never runs a second time
