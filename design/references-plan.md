@@ -119,8 +119,8 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 ## Task 6: `&x` in a variable, and `SliceRef`
 
 - [x] **6a.** `&place` as an expression of type `Ref[T]`, with the six points of section 3.2, one accepted and one rejected test each.
-- [ ] **6b.** `MutView` becomes `SliceRef`. `&xs[a..b]`, slicing a `SliceRef`, `copy_from`.
-- [ ] **6c.** `read_le`, `read_be`, `write_le`, `write_be` on byte slices. Tests: every integer and float width both ways round, out of bounds panics, `bool` is a compile error.
+- [x] **6b.** `MutView` becomes `SliceRef`. `&xs[a..b]`, slicing a `SliceRef`, `copy_from`.
+- [x] **6c.** `read_le`, `read_be`, `write_le`, `write_be` on byte slices. Tests: every integer and float width both ways round, out of bounds panics, `bool` is a compile error.
 
 ## Task 7: places in `Pool`, `Map` and `BTreeMap`
 

@@ -12,7 +12,7 @@ import (
 // A function that takes a `+ Sendable` closure without `scoped` may hand it to a detached thread, so
 // the closure must not hold a borrowing value. Callers check that for every parameter whose type
 // contains such a closure or interface (sendsAway). A function can't know where its other borrowing
-// parameters come from (a `MutView[T]`, or a `T` that is one), so where it has one, it may only pass
+// parameters come from (a `SliceRef[T]`, or a `T` that is one), so where it has one, it may only pass
 // on closures that can't hold it (checkSentAway).
 
 // anyPart reports whether t or a part of it satisfies f, looking behind the raw pointers a struct

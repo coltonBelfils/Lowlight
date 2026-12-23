@@ -1355,7 +1355,12 @@ func (w *linkWalk) loop(v ast.Expr, kind ast.ForKind, iter, end ast.Expr, syms [
 	var out links
 	w.repeats(v.GetSpan())
 	w.block(v, v.GetSpan(), func() {
+		stmtAt := w.stmtAt
+		if w.a.takenPart(iter) != nil {
+			w.stmtAt = v.GetSpan()
+		}
 		vals := w.all(iter, end)
+		w.stmtAt = stmtAt
 		if kind == ast.ForIter {
 			p := w.base(iter)
 			vals = join(vals, w.load(p))
@@ -1671,6 +1676,18 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 	default:
 		known = false
 	}
+	brief := map[int]bool{} // the arguments that are a `&place` which lasts only for this call
+	for i := range w.a.takenArgs(v) {
+		brief[i] = !w.a.mayKeep(v, i)
+	}
+	stmtAt := w.stmtAt
+	argOf := func(i int, eval func()) {
+		if brief[i] {
+			w.stmtAt = v.Span
+		}
+		eval()
+		w.stmtAt = stmtAt
+	}
 	var args []linkArg
 	off := 0
 	if recv := inf.MethodRecv; recv != nil {
@@ -1678,7 +1695,8 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		if known && len(params) > 0 {
 			p, off = params[0], 1
 		}
-		arg := linkArg{par: p, vals: w.expr(recv), path: strings.Join(w.path(recv), "."), expr: recv}
+		arg := linkArg{par: p, path: strings.Join(w.path(recv), "."), expr: recv}
+		argOf(-1, func() { arg.vals = w.expr(recv) })
 		arg.at = w.base(recv)
 		if !arg.at.empty() {
 			arg.vals = join(arg.vals, w.load(arg.at))
@@ -1697,7 +1715,7 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		if known && i+off < len(params) {
 			p = params[i+off]
 		}
-		args = append(args, w.arg(e, p))
+		argOf(i, func() { args = append(args, w.arg(e, p)) })
 	}
 	from, _ := calledSources(inf, func() types.Type { return w.info(callee).OwnType() })
 	for i := range args {

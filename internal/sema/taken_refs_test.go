@@ -35,7 +35,7 @@ func TestTakenRefs(t *testing.T) {
 		{"1 loop variable", `let xs = [item(1)]; for(x in xs): { let r = &x; r.name = "z" }`, `cannot take a reference to read-only borrowed variable "x"`},
 		{"1 unknown", `let r = &nothing; println(1)`, `undeclared identifier "nothing"`},
 
-		{"2 changed", `let p = pos(1); let r = &p; p.x = 3; println(r.x)`, `cannot use "p" here: it is borrowed by "r"` + until},
+		{"2 changed", `let p = pos(1); let r = &p; p.x = 3; println(r.x)`, `cannot mutate "p" here: it is borrowed by "r"` + until},
 		{"2 read", `let p = pos(1); let r = &p; println(p.x); println(r.x)`, `cannot use "p" here`},
 		{"2 moved", `let p = pos(1); let r = &p; let q = own p; println(r.x + q.x)`, `borrowed by "r"`},
 		{"2 part", `let n = node(); let r = &n.name; println(n.name); r.push("x")`, `"n.name" is borrowed by "r"`},

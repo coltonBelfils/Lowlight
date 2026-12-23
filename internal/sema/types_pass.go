@@ -1157,9 +1157,9 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 						if a.Prog.GenStructArray != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"array\")")
 						}
-					case "mut_view":
-						if a.Prog.GenStructMutView != nil {
-							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"mut_view\")")
+					case "slice_ref":
+						if a.Prog.GenStructSliceRef != nil {
+							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"slice_ref\")")
 						}
 					case "ptr":
 						if a.Prog.GenStructPtr != nil {
@@ -1245,8 +1245,8 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 					a.Prog.GenStructList = tmpl
 				case "array":
 					a.Prog.GenStructArray = tmpl
-				case "mut_view":
-					a.Prog.GenStructMutView = tmpl
+				case "slice_ref":
+					a.Prog.GenStructSliceRef = tmpl
 				case "ptr":
 					a.Prog.GenStructPtr = tmpl
 				case "raw_cell":
@@ -3194,8 +3194,8 @@ func (a *Analyzer) instantiateStruct(tmpl *GenericStructTemplate, typeArgs []typ
 		inst.Lang = "list"
 	case a.Prog.GenStructArray:
 		inst.Lang = "array"
-	case a.Prog.GenStructMutView:
-		inst.Lang = "mut_view"
+	case a.Prog.GenStructSliceRef:
+		inst.Lang = "slice_ref"
 	case a.Prog.GenStructRawCell:
 		inst.Lang = "raw_cell"
 	case a.Prog.GenStructSet:
@@ -4768,8 +4768,17 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 	if len(decl.TypeParams) > 0 {
 		if len(methodTypeArgs) != len(decl.TypeParams) {
 			if span != (diag.Span{}) {
-				a.Rep.Errorf(span, "method `%s.%s` expects %d type argument(s), got %d",
+				msg := fmt.Sprintf("method `%s.%s` expects %d type argument(s), got %d",
 					decl.RecvType, decl.Name, len(decl.TypeParams), len(methodTypeArgs))
+				hint := ""
+				if len(methodTypeArgs) == 0 {
+					var names []string
+					for _, tp := range decl.TypeParams {
+						names = append(names, tp.Name)
+					}
+					hint = fmt.Sprintf("the arguments don't say what they are; write `.%s[%s](...)` with types in the brackets", decl.Name, strings.Join(names, ", "))
+				}
+				a.Rep.ErrorWithHint(span, msg, hint)
 			}
 			return nil
 		}

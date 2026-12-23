@@ -389,6 +389,25 @@ bind main = fn(): {
 }
 `, "`@comptime_only` builtin `comp.compile_error`")
 
+	const onlyPlain = `
+bind only_plain[T] = fn(x: T) int: {
+	comptime if(not type.is_plain[T]()): comp.compile_error("${comp.type_name[T]()} isn't plain")
+	let y: int = "wrong"
+	y
+}
+bind on_os = fn(): comptime match(comp.TARGET.ptr_size):
+	when 1: println("tiny")
+	default: comp.compile_error("too big")
+`
+	assertComptimeError(t, "compile_error in a chosen branch", onlyPlain+"bind main = fn(): println(only_plain(\"a\"))", "string isn't plain")
+	assertComptimeError(t, "compile_error in a chosen arm", onlyPlain+"bind main = fn(): on_os()", "too big")
+	if _, rep := checkComptimeSrc(t, onlyPlain + "bind main = fn(): println(only_plain(\"a\"))"); strings.Contains(rep.Format(), "wrong") || !strings.Contains(rep.Format(), "`only_plain[string]` is used here") {
+		t.Errorf("a compile_error should be the only error in its function, and say where that is used:\n%s", rep.Format())
+	}
+	if _, rep := checkComptimeSrc(t, strings.Replace(onlyPlain, `"wrong"`, "1", 1) + "bind main = fn(): println(only_plain(1))"); strings.Contains(rep.Format(), "plain") {
+		t.Errorf("compile_error in a branch that isn't chosen:\n%s", rep.Format())
+	}
+
 	// comp.log emits non-fatal Note diagnostic cleanly
 	_, logRep := checkComptimeSrc(t, `
 @comptime_only

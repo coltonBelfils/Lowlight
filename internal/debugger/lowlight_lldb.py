@@ -1133,7 +1133,7 @@ def from_lldb(value, name, path):
 
 def is_sequence(value):
     name = value.type_name
-    return name.startswith("[") or name.startswith("MutView[")
+    return name.startswith("[") or name.startswith("SliceRef[")
 
 
 def is_table(value):
@@ -1479,7 +1479,7 @@ def __lldb_init_module(debugger, _dict):
     formatter("string", "string_summary")
     formatter("char", "char_summary", options="")
     formatter("-x '^\\['", "sequence_summary", "SequenceChildren", "-e")
-    formatter("-x '^MutView\\['", "sequence_summary", "SequenceChildren", "-e")
+    formatter("-x '^SliceRef\\['", "sequence_summary", "SequenceChildren", "-e")
     formatter("-x '^(#|Map|Set)\\['", "table_summary", "TableChildren", "-e")
     formatter("-x '^\\?'", "optional_summary", "OptionalChildren")
     formatter("-x '^Ref\\['", "ref_summary", "RefChildren")

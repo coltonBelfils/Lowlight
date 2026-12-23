@@ -38,7 +38,7 @@ func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span di
 		fc.checkLockHookUse(fi, span)
 		fc.checkTargetUse(fi, span)
 		fc.checkStdInLockCond(fi, span)
-		fc.checkMutViewElem(fi, span)
+		fc.checkSliceRefElem(fi, span)
 		if fi.Mod != nil && fc.mod != nil {
 			for qual, targetMod := range fc.mod.Aliased {
 				if targetMod != nil && targetMod.Pkg == fi.Mod.Pkg {
@@ -64,11 +64,11 @@ func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span di
 	}
 }
 
-// checkMutViewElem rejects mutable views of borrowing elements. A view lives in an inner block, so
-// storing a value tied to that block through it would leave the value in the outer collection.
-func (fc *funcChecker) checkMutViewElem(fi *FuncInstance, span diag.Span) {
+// checkSliceRefElem rejects a `SliceRef` of borrowing elements. It can be made in an inner block, and storing
+// a value that belongs to that block through it would leave the value in the outer collection.
+func (fc *funcChecker) checkSliceRefElem(fi *FuncInstance, span diag.Span) {
 	if fi.Mod == nil || fi.Mod.Pkg == nil || fi.Mod.Pkg.ID != "std/core" || fi.Sig == nil || fi.Sig.Ret == nil ||
-		!strings.HasSuffix(fi.Name, ".split_at_mut") && !strings.HasSuffix(fi.Name, ".chunks_mut") {
+		!slices.Contains([]string{"split_at_mut", "chunks_mut", sliceRefMethod}, baseName(fi.Name)) {
 		return
 	}
 	ret := fi.Sig.Ret
@@ -76,8 +76,8 @@ func (fc *funcChecker) checkMutViewElem(fi *FuncInstance, span diag.Span) {
 		ret = tup.Elems[0]
 	}
 	if st, ok := ret.(*types.Struct); ok && len(st.TypeArgs) == 1 && !typeIsTypeParam(st.TypeArgs[0]) && typeMayHoldArenaRef(st.TypeArgs[0]) {
-		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot make a mutable view of %s elements: it is a borrowing type", st.TypeArgs[0]),
-			"a value stored through the view could outlive what it borrows; change the collection directly")
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot make a `SliceRef` of %s elements: it is a borrowing type", st.TypeArgs[0]),
+			"a value stored through it could outlive what it borrows; change the collection directly")
 	}
 }
 
@@ -129,7 +129,7 @@ func (fc *funcChecker) isBracketIndexableType(base types.Type, span diag.Span) b
 	case *types.Vector, *types.StackArray, *types.Map, *types.Ptr:
 		return true
 	case *types.Struct:
-		if v.Lang == "list" || v.Lang == "array" || v.Lang == "mut_view" {
+		if v.Lang == "list" || v.Lang == "array" || v.Lang == "slice_ref" {
 			return true
 		}
 	case *types.Interface:
@@ -207,6 +207,7 @@ func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) ty
 	fc.noteReentrantCall(call)
 	fc.followClosures(call)
 	fc.keepClosures(call)
+	fc.endBriefLends(call)
 	if mem, ok := call.Callee.(*ast.MemberExpr); ok && mem.BaseMark != 0 {
 		// Calls that don't go through a method lookup (built-in methods) still get their mark checked;
 		// their receiver mode isn't known here, so no "doesn't change it" warning.
@@ -681,7 +682,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 				inf.Type = types.TypeInvalid
 				return types.TypeInvalid
 			}
-			if !IsExported(mem.Member) && !fc.a.SamePackage(fc.mod, fi.Mod) && !fc.a.SamePackageDir(fc.mod, types.TypePkgDir(recvTy), "") {
+			if !fc.mayCall(fi, mem.Member, recvTy) {
 				fc.a.Rep.Errorf(call.Span, "cannot call unexported method %q on type %s outside its package", mem.Member, recvTy.String())
 				inf.Type = types.TypeInvalid
 				return types.TypeInvalid
@@ -744,7 +745,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 						inf.Type = types.TypeInvalid
 						return types.TypeInvalid
 					}
-					if !IsExported(mem.Member) && !fc.a.SamePackage(fc.mod, fi.Mod) && !fc.a.SamePackageDir(fc.mod, types.TypePkgDir(recvTy), "") {
+					if !fc.mayCall(fi, mem.Member, recvTy) {
 						fc.a.Rep.Errorf(call.Span, "cannot call unexported method %q on type %s outside its package", mem.Member, recvTy.String())
 						inf.Type = types.TypeInvalid
 						return types.TypeInvalid
@@ -1042,8 +1043,10 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
-	if fi := fc.lookupMethod(actualRecvTy, mem.Member, mTypeArgs, call.Span); fi != nil && !fi.IsStaticAssoc {
-		if !IsExported(mem.Member) && !fc.a.SamePackage(fc.mod, fi.Mod) && !fc.a.SamePackageDir(fc.mod, types.TypePkgDir(actualRecvTy), "") {
+	errs := fc.a.Rep.Len()
+	fi := fc.lookupMethod(actualRecvTy, mem.Member, mTypeArgs, call.Span)
+	if fi != nil && !fi.IsStaticAssoc {
+		if !fc.mayCall(fi, mem.Member, actualRecvTy) && !inf.RefSlice {
 			fc.a.Rep.Errorf(call.Span, "cannot call unexported method %q on type %s outside its package", mem.Member, actualRecvTy.String())
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
@@ -1110,6 +1113,14 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		}
 		inf.Type = retTy
 		return retTy
+	}
+
+	if fi == nil && fc.a.Rep.Len() > errs && fc.a.lookupGenericMethodTemplate(actualRecvTy, mem.Member) != nil {
+		for _, a := range call.Args {
+			_ = fc.checkExpr(a, true)
+		}
+		inf.Type = types.TypeInvalid
+		return inf.Type // the method exists, but not for these type arguments
 	}
 
 	// 3c. Built-in Methods (`.copy()`, `.to_string()`, `string.*`, `char.*`, `arr.*`, `Arena.*`)
@@ -1716,6 +1727,17 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				_ = fc.checkExpr(arg, true)
 				continue
 			}
+			if _, ok := types.SliceRefElem(param.Type); ok && takenSlice(u) != nil {
+				// A new value, which nothing else can use.
+				fc.verifyAssignable(fc.checkExprExpect(arg, param.Type, true), param.Type, arg, arg.GetSpan(), fmt.Sprintf("argument %d", i+1))
+				continue
+			} else if takenSlice(u) != nil {
+				if t := fc.checkExpr(arg, true); t != types.TypeInvalid {
+					fc.a.Rep.ErrorWithHint(arg.GetSpan(), fmt.Sprintf("argument %d expects `&%s`, but this is a `%s`", i+1, param.Type.String(), t.String()),
+						"part of a list can't grow or shrink: a function that only changes the elements should take a `&SliceRef[T]`")
+				}
+				continue
+			}
 			// Check the inner operand of `&operand`!
 			aty := fc.throughArg(u.Operand, fc.checkExpr(u.Operand, true), param.Type)
 			fc.a.infoFor(arg).Type = aty
@@ -1775,7 +1797,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			fc.consumeValue(arg, param.Type, true)
 
 		case types.ModeRead:
-			if u, isU := arg.(*ast.UnaryExpr); isU && u.Op == token.Amp && !fc.wantsRef(param.Type) {
+			if u, isU := arg.(*ast.UnaryExpr); isU && u.Op == token.Amp && !fc.wantsRef(param.Type, u) {
 				fc.a.Rep.ErrorWithHint(
 					arg.GetSpan(),
 					fmt.Sprintf("unexpected `&` on read-only parameter %d (`%s: %s`)", i+1, param.Name, param.Type.String()),
@@ -3055,9 +3077,42 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 	return false, nil
 }
 
+// mayCall reports whether the method fi of recvTy, called name, can be called here: private ones only from
+// the package of the method or of the type. Built-in types belong to the whole standard library.
+func (fc *funcChecker) mayCall(fi *FuncInstance, name string, recvTy types.Type) bool {
+	if IsExported(name) || fc.a.SamePackage(fc.mod, fi.Mod) {
+		return true
+	}
+	if dir := types.TypePkgDir(recvTy); dir != "" {
+		return fc.a.SamePackageDir(fc.mod, dir, "")
+	}
+	return fc.inStd()
+}
+
+// failHere reports the message of a `comp.compile_error(msg)` in ordinary code, in a branch that was chosen
+// at compile time. What else is wrong in the function follows from that.
+func (fc *funcChecker) failHere(mem *ast.MemberExpr, call *ast.CallExpr) bool {
+	if mem.Member != "compile_error" || fc.inChosen == 0 || fc.inComptimeOnlyContext() || len(call.Args) != 1 {
+		return false
+	}
+	t, msg, ok := fc.evalComptimeArg(call.Args[0])
+	if !ok || !t.Equals(types.TypeString) {
+		return false
+	}
+	fc.a.Rep.Errorf(call.Span, "%s", ctStringStr(msg))
+	if fc.failedAt == 0 && fc.probing == 0 {
+		fc.failedAt = fc.a.Rep.Len()
+	}
+	return true
+}
+
 func (fc *funcChecker) checkCompNamespaceCall(mem *ast.MemberExpr, call *ast.CallExpr, inChain bool) types.Type {
 	inf := fc.a.infoFor(call)
 	chainable := inChain && (mem.Member == "fields_of" || mem.Member == "variants_of" || mem.Member == "elems_of" || mem.Member == "attrs_of")
+	if fc.failHere(mem, call) {
+		inf.CallKind, inf.BuiltinName, inf.Type = CallBuiltinFunc, "compile_error", types.TypeNever
+		return types.TypeNever
+	}
 	if !fc.inComptimeOnlyContext() && !chainable {
 		fc.a.Rep.ErrorWithHint(
 			call.Span,

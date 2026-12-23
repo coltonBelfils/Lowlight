@@ -1386,10 +1386,11 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 | `p[i]` | `raw.Ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
 | `xs[lo..hi]`, `xs[lo..=hi]` | list, array, string | the elements from `lo` up to `hi`; **traps** unless `0 <= lo <= hi <= len` |
 | `xs[..hi]`, `xs[lo..]` | list, array, string | a missing bound is `0` or `len` |
+| `&xs[lo..hi]` | list, array | a [`SliceRef[T]`](#76-references-and-scoped-results), to change the elements through |
 
 `[]` means one thing everywhere: the element itself, trapping when it is absent; `.get(k)` is the optional form. On lists, arrays, and strings the element is read and assigned in place. On maps and user types `c[k]` is a copy returned by `must_get`, so it can't be changed in place: `m[k].push(x)`, `m[k].field = v`, and `m[k] += 1` are compile errors (assign the whole element, or use a method such as `Map.update`). In `c[k] = v`, the key and the value are moved into the container.
 
-The index of a list, array, or string must be an `int` (or an integer literal). A slice of a list or array is a read-only view of the original elements; a slice of a string is a `string`.
+The index of a list, array, or string must be an `int` (or an integer literal). A slice of a list or array only reads the original elements; a slice of a string is a `string`. A `SliceRef[T]` can be indexed and sliced like a list.
 
 ### 5.8 Optional chaining and fallback
 
@@ -1686,6 +1687,7 @@ Method and `in` patterns never count toward exhaustiveness.
 **Compile-time control flow (`comptime if`, `comptime match`, `comptime for`).**
 
 - **`comptime if(cond):`** evaluates `bool` conditions at compile time (inside monomorphized bodies for generic functions) and checks/lowers only the selected branch. In expression position it **must** include an `else` branch (it cannot omit `else` to yield `?T`); omitting `else` is valid only in statement (`void`) position. Optional unwrap headers (`if(x?)` / `if(expr as v)`) are not supported on `comptime if`.
+  A `comp.compile_error("...")` in the selected branch is an error with that message, also in an ordinary function. That is how a generic function says which types it takes: `comptime if(not type.is_plain[T]()): comp.compile_error("only plain types")`. The same goes for the selected arm of a `comptime match`.
 - **`comptime match(scrut):`** evaluates its scrutinee(s) and pattern predicates at compile time, checks **all** arm patterns and full exhaustiveness statically across every arm, and then checks/lowers only the single matching arm with bound pattern variables available as compile-time constants (mutable `&` destructuring is disallowed).
 - **`comptime for(var in seq):`** evaluates ranges and compile-time collections (`[N: T]`, `[T]`, `Range`, `string`, `Set`, `Map`) statically and unrolls the body (including collecting `comptime for(...) T:` comprehensions, `next <-`, `for <-`, labeled unwinds, and `else` fallbacks). Loop headers must be compile-time expressions and loop variables cannot be `&`-mutable. Unrolling enforces a per-function statement limit (default `1024`, adjustable via `@comptime_limit(...)`) and warns on large runtime loops over plain data that do not use compile-time specialization.
 
@@ -1915,7 +1917,7 @@ A field is being read during a `for` loop over it, an `if ... as` or `match` tha
 
   A read-only parameter `x: T` also can't be used after such a change, since it may still show the old value.
 - An argument that borrows a field through a reference is held for the whole call: `y.rename_parent(x.name)` is an error if `rename_parent` can change any node's `name`. Two arguments that may be the same value can't both be passed as `&`.
-- A `scoped` result of a `&self` method, such as a `MutView` from `split_at_mut`, may change the field without the compiler seeing it. While it lasts, nothing else may even read that field, on any value of the type, through a reference. A result that is only made of references, such as a `Ref[T]`, doesn't need this, since changes through those are followed.
+- A `scoped` result of a `&self` method, such as a `SliceRef` from `split_at_mut`, may change the field without the compiler seeing it. While it lasts, nothing else may even read that field, on any value of the type, through a reference. A result that is only made of references, such as a `Ref[T]`, doesn't need this, since changes through those are followed.
 - For a call through an interface, every type that the program uses as that interface counts. For a closure value, every closure of that type does.
 
 To get around it, loop by index (`for(i in 0..a.kids.len())`), which copies the reference out of the list and holds nothing, or loop over a copy (`for(k in a.kids.copy())`).
@@ -1970,7 +1972,7 @@ A `drop` method that leaves the references alone has no such limit, nor does a t
 
 ### 7.6 References and scoped results
 
-A function can return something that it doesn't give away: a reference to a value in an arena, a view into a list, or a value that is only lent. Lowlight has no lifetime annotations for this. Instead, the contextual word `scoped` ([§2.6](#26-keywords)) in a signature says that a value is borrowed, and from what. The compiler then keeps the borrowed value from outliving its **source**, and keeps the source as it is for as long as the value may be used. The value is said to be **scoped to** its source.
+A function can return something that it doesn't give away: a reference to a value in an arena or to part of a list, or a value that is only lent. Lowlight has no lifetime annotations for this. Instead, the contextual word `scoped` ([§2.6](#26-keywords)) in a signature says that a value is borrowed, and from what. The compiler then keeps the borrowed value from outliving its **source**, and keeps the source as it is for as long as the value may be used. The value is said to be **scoped to** its source.
 
 | Written | Means |
 |---|---|
@@ -2065,9 +2067,40 @@ bind main = fn(): {
 3. The reference is scoped to the variable. It can't leave the block, be returned, or be stored in anything that lives longer. A `&self` method can return one if its result is `scoped`, like `place` above.
 4. All elements of a list count as one place, so `&xs[0]` and `&xs[1]` can't be held together. `xs.split_at_mut(i)` gives two parts that can.
 5. A place that may be `none` has to be checked first: `if(&node.left? as &l): { let r = &l ... }`.
-6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` until the end of the block, since `f` may store the reference or return it.
+6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` for the call only, if `f` has nowhere to keep the reference: its result can't hold one, and neither can anything else it gets. Otherwise `p` is borrowed until the end of the block.
 
 A place can also be reached through another reference. If only fields lead there, as in `&n.name` where `n` is a `Ref[Node]`, then the new reference is just as good as `n`: it borrows nothing, lasts as long, and can be stored and returned like `n` itself. If the way leads through a list, an optional or an enum, as in `&n.items[0]`, the reference can't leave the block, and until then no `Node` can have its `items` added to, removed from or replaced through a reference ([§7.4](#74-borrowing-rules)). The items themselves can still be changed.
+
+**Part of a list.** `&xs[a..b]` makes a `SliceRef[T]`, a reference to those elements of a list or an array. `xs[a..b]` without `&` can only be read.
+
+```lowlight
+bind main = fn(): {
+	let xs = [1, 2, 3, 4, 5]
+	{
+		let part = &xs[1..4]
+		part[0] = 20
+		part.copy_from([7, 8, 9])
+	}
+	(&xs[..2]).swap(0, 1)
+	for(&x in &xs[3..]): x *= 10
+	println("$xs")    // [7, 1, 8, 90, 50]
+}
+```
+
+1. `part[i]`, `for(x in part)` and `for(&x in part)` work in place, as on a list. `part[a..b]` reads some of the elements, and `&part[a..b]` is a smaller `SliceRef`. The bounds are checked as for a slice.
+2. It borrows the whole list, exclusively, by the rules for `&place` above: until the end of the block, or for the call only in `f(&xs[a..b])` and `(&xs[a..b]).method()` if nothing there can keep it. In `for(&x in &xs[a..b])` it lasts as long as the loop.
+3. It can't be copied, only moved, and it can't grow or shrink.
+4. Its elements can't be of a type that holds a borrow.
+
+| Method | Meaning |
+|---|---|
+| `len()` · `is_empty()` · `get(i) ?T` · `must_get(i) T` · `to_list() [T]` | read |
+| `swap(i, j)` | exchanges two elements |
+| `copy_from(other: [T])` | copies as many elements over these; plain ones only. Panics if the lengths differ |
+| `split_at_mut(i)` · `chunks_mut(n)` | the first `i` elements and the rest; an iterator over parts of `n` elements. Lists and arrays have both as well |
+| `write_le(at, v)` · `write_be(at, v)` | on `SliceRef[u8]`: writes a number over the bytes from `at` on ([§12.6](#126-collections)) |
+
+`std/sort` adds its methods to `SliceRef[T]` too.
 
 **Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good:
 
@@ -2317,7 +2350,7 @@ let names = ["a"]
 names.push("b")                                // fine
 ```
 
-If the closure takes a borrowed value with it, for example a view from `chunks_mut` captured with `own`, the source of that value stays lent until the same block ends, and must also be declared before the keeper. A closure that borrows nothing has no such limits.
+If the closure takes a borrowed value with it, for example a `SliceRef` from `chunks_mut` captured with `own`, the source of that value stays lent until the same block ends, and must also be declared before the keeper. A closure that borrows nothing has no such limits.
 
 **Keeping a scoped closure.** Safe code may call a `scoped` parameter but not store it, even in `self`, because a stored `cl()` could be copied back out as an ordinary closure that outlives the variables it borrows. Safe code can only pass it on to something that keeps it, and says so in its own signature. Only `unsafe` code may store it ([§10](#10-unsafe-code-and-foreign-functions)), and that code must not let it, or a copy of it, outlive the keeper. The method should take `self`, with what it changes in a `raw.Cell` ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)), because of rule 3: a `&self` method couldn't be called a second time. The standard library's `Scope` keeps its tasks this way and runs or joins them all when it is destroyed:
 
@@ -2869,7 +2902,9 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 
 **Range** `Range[T]`: `contains(x)`, `is_empty()`, `len()`, `to_string()`, `iter()`.
 
-Sorting and searching are in `std/sort`, which adds methods such as `sort`, `sort_by`, `binary_search`, and `reverse` to lists and arrays. `MutView[T]` ([§21.4](#214-structured-scopes-borrowing-and-process-lifetime-values)) has the sorting methods too.
+**Numbers in bytes.** `bytes.read_le[N](at)` and `bytes.read_be[N](at)` on `[u8]` and `SliceRef[u8]` read a number that starts at the byte `at`, and `write_le(at, v)` and `write_be(at, v)` on `SliceRef[u8]` write one: `header.read_be[u16](2)`, `(&header[..]).write_le(4, u32(size))`. `_le` puts the least significant byte first, `_be` the most significant. `N` must be an integer or float type; `bool`, `char` and all other types are compile errors, since not all bytes are a valid value of them. A number that doesn't fit between `at` and the end panics.
+
+Sorting and searching are in `std/sort`, which adds methods such as `sort`, `sort_by`, `binary_search`, and `reverse` to lists and arrays. `SliceRef[T]` ([§7.6](#76-references-and-scoped-results)) has the sorting methods too.
 
 ### 12.7 Result and Error
 
@@ -3481,7 +3516,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
   bind join[A: Sendable, B: Sendable] = fn(a: scoped cl() A + Sendable, b: scoped cl() B + Sendable) +[A, B]: ...
   ```
 
-- **Disjoint mutable access.** `MutView[T]` is exclusive access to some consecutive elements of a list or array. `xs.split_at_mut(mid)` returns two views, and `xs.chunks_mut(size)` returns an iterator whose `next()` gives one view of up to `size` elements at a time. Views from one call never overlap, so different tasks can change them without locks. Both methods work on lists, arrays, and views, and lend the source exclusively until the end of the block ([§7.6](#76-references-and-scoped-results)).
+- **Disjoint mutable access.** A `SliceRef[T]` refers to some consecutive elements of a list or array ([§7.6](#76-references-and-scoped-results)). `xs.split_at_mut(mid)` returns two of them, and `xs.chunks_mut(size)` returns an iterator whose `next()` gives one at a time, with up to `size` elements. The ones from one call never overlap, so different tasks can change them without locks. Both methods work on lists, arrays, and `SliceRef`s, and lend the source exclusively until the end of the block.
 
   ```lowlight fragment
   let xs = [4, 3, 2, 1]
@@ -3491,7 +3526,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
   }
   ```
 
-  `v[i]` and `for(&x in v)` work in place, as on a list. A view is move-only and can't grow or shrink. Its element type can't be a type that holds a borrow. To give each task one chunk, move it in: `scope.spawn(cl(): (own c).sort())`. A `mid` outside `0..=len` or a `size` below 1 panics.
+  To give each task one chunk, move it in: `scope.spawn(cl(): (own c).sort())`. A `mid` outside `0..=len` or a `size` below 1 panics.
 - **No user-visible `Arc[T]` / `Shared[T]`.** Lowlight does not expose shared-ownership handles. Cross-thread sharing uses moves (`Sendable`), scoped borrows (`Shareable`), `Mutex[T]`/`Atomic[T]` declared before a scope, channels, join results, or the actor pattern. Standard library concurrency types (such as channel endpoints and `Thread` handles) may use atomic reference counts internally without exposing user-visible shared ownership.
 - **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns a `process.Kept[T]`: a small handle that can be copied, stored and used by any thread, detached ones included. `kept.get()` lends the value. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
 

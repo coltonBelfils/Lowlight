@@ -323,6 +323,9 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 	case *ast.SliceExpr:
 		return w.basePlace(v.Base)
 	case *ast.CallExpr:
+		if inf.RefSlice {
+			return p, false
+		}
 		if inf.MethodRecv != nil && isProjectionBuiltin(inf.BuiltinName) {
 			p, ok = w.basePlace(inf.MethodRecv)
 			if !ok {

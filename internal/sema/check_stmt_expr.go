@@ -93,16 +93,19 @@ type funcChecker struct {
 	initName           string                      // the variable whose initial value consumeValue is looking at
 	lentExprs          map[ast.Expr]lentUse        // expressions whose value stays with its owner (loans.go)
 	refVars            map[*ast.CallExpr]string    // the variables that a `&place` was put in, by RefCall
-	lendCallDepth      map[*ast.CallExpr]int       // tether depth of a lending call's result: the block the lend ends with
-	scopedLits         map[*ast.FuncLit]bool       // closure literals passed directly to a `scoped` parameter
-	loanVar            *loanVar                    // the `let scoped` variable whose value is being checked
-	placeMarked        bool                        // the place being checked for mutation carries an explicit `&` (§7.7)
-	allowOptChainPlace bool                        // true while checking the `&self` receiver of a `?.` method call
-	checkedMarks       map[*ast.MemberExpr]bool    // `(&x)` / `(own x)` marks already checked
-	mutUnwrapOrigin    map[*Symbol]*Symbol         // maps unwrapped `&user` -> `user?` so mutating `user` is allowed while reassigning `user?` is blocked
+	lastLent           lentReport
+	lendCallDepth      map[*ast.CallExpr]int    // tether depth of a lending call's result: the block the lend ends with
+	scopedLits         map[*ast.FuncLit]bool    // closure literals passed directly to a `scoped` parameter
+	loanVar            *loanVar                 // the `let scoped` variable whose value is being checked
+	placeMarked        bool                     // the place being checked for mutation carries an explicit `&` (§7.7)
+	allowOptChainPlace bool                     // true while checking the `&self` receiver of a `?.` method call
+	checkedMarks       map[*ast.MemberExpr]bool // `(&x)` / `(own x)` marks already checked
+	mutUnwrapOrigin    map[*Symbol]*Symbol      // maps unwrapped `&user` -> `user?` so mutating `user` is allowed while reassigning `user?` is blocked
 	cfStack            []*cfTarget
 	unsafeDepth        int
 	comptimeExprDepth  int
+	inChosen           int // how many branches chosen at compile time (`comptime if`, `comptime match`) this is in
+	failedAt           int // if not 0: diagnostics from this one on follow from a `comp.compile_error`
 	allowComptimeChain int // > 0 while checking base of a `MemberExpr`/`IndexExpr` projecting out of `@comptime_only`
 	comptimeMinScope   int // minimum ScopeDepth of non-const locals visible inside a `comptime` block
 	unrolledStmts      int // cumulative unrolled statements in this function (H15)
@@ -935,6 +938,9 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		}
 	}
 
+	if fc.failedAt > 0 {
+		a.Rep.Truncate(fc.failedAt)
+	}
 	fc.cfStack = fc.cfStack[:len(fc.cfStack)-1]
 	fc.flushClosures()
 	fc.noteGlobalKeeps(fi)
@@ -1815,7 +1821,13 @@ func (fc *funcChecker) checkMarkedPlace(place ast.Expr, action string) *Symbol {
 func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, isOptChain bool) *Symbol {
 	defer func(prev bool) { fc.allowOptChainPlace = prev }(fc.allowOptChainPlace)
 	fc.allowOptChainPlace = isOptChain
+	if takenSlice(base) != nil && fc.a.takenRef(base) != nil {
+		return nil // `(&xs[a..b]).sort()`: a new value, which nothing else can use
+	}
 	action := fmt.Sprintf("call `&self` method `%s` on", mem.Member)
+	if mem.Member == sliceRefMethod {
+		action = "take a reference to"
+	}
 	switch mem.BaseMark {
 	case token.Amp:
 		return fc.checkMarkedPlace(base, action)
@@ -1836,6 +1848,11 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 			fc.a.Rep.ErrorWithHint(place.GetSpan(),
 				fmt.Sprintf("cannot %s an element of %s in place: `c[k]` on it is a copy returned by `must_get`", action, baseTy.String()),
 				"assign the whole element with `c[k] = v`, or use a method that updates in place, such as `Map.update(k, f)`")
+			return nil
+		}
+		if sl := fc.readOnlySliceIn(place); sl != nil {
+			fc.a.Rep.ErrorWithHint(place.GetSpan(), fmt.Sprintf("cannot %s a slice, which is read-only", action),
+				"`&xs[a..b]` refers to the elements and can change them")
 			return nil
 		}
 		fc.a.Rep.Errorf(place.GetSpan(), "cannot %s temporary rvalue expression", action)
@@ -2005,6 +2022,25 @@ func (fc *funcChecker) analyzeOwnCapture(e ast.Expr) (root *Symbol, isLval bool,
 	}
 	lf.ownChanged[sym] = true
 	return sym, true, true, ""
+}
+
+// readOnlySliceIn returns the `xs[a..b]` that place is or is in, if a `&` before it would make it writable.
+func (fc *funcChecker) readOnlySliceIn(place ast.Expr) *ast.SliceExpr {
+	for {
+		switch v := unwrapExprWrappers(place).(type) {
+		case *ast.SliceExpr:
+			if t := fc.a.infoFor(v.Base).Type; t != nil && hasSliceRef(fc.a.followed(t)) {
+				return v
+			}
+			return nil
+		case *ast.IndexExpr:
+			place = v.Base
+		case *ast.MemberExpr:
+			place = fc.a.resolvedMemberBase(v)
+		default:
+			return nil
+		}
+	}
 }
 
 // copiedIndexIn returns the `c[k]` index expression a place goes through when that element is a
@@ -2384,7 +2420,10 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 // Blocks & Statements
 // -----------------------------------------------------------------------------
 
-func (fc *funcChecker) allowComptimeUnsafe() bool {
+func (fc *funcChecker) allowComptimeUnsafe() bool { return fc.inStd() }
+
+// inStd reports whether the code being checked is in the standard library.
+func (fc *funcChecker) inStd() bool {
 	return fc.mod != nil && fc.mod.Pkg != nil && fc.mod.Pkg.IsStd
 }
 
@@ -5431,7 +5470,7 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 			inf.Type = elem
 			return elem
 		}
-		if elem, ok := types.MutViewElem(v); ok {
+		if elem, ok := types.SliceRefElem(v); ok {
 			kTy := fc.checkIndexOperand(idx, types.TypeInt)
 			fc.verifyAssignable(kTy, types.TypeInt, idx.Index, idx.Index.GetSpan(), "view index")
 			inf.Type = elem
@@ -5470,7 +5509,7 @@ func isBuiltinIndexBase(t types.Type) bool {
 	case *types.Primitive:
 		return v.Kind == types.PrimString
 	case *types.Struct:
-		return v.Lang == "list" || v.Lang == "array" || v.Lang == "mut_view"
+		return v.Lang == "list" || v.Lang == "array" || v.Lang == "slice_ref"
 	case *types.Distinct:
 		_, isTup := v.Base.(*types.Tuple)
 		return isTup
@@ -5596,6 +5635,16 @@ func (fc *funcChecker) checkSliceExpr(sl *ast.SliceExpr) types.Type {
 		}
 		inf.Type = vt
 		return vt
+	case *types.Struct:
+		if elem, ok := types.SliceRefElem(v); ok {
+			vt := &types.Vector{Elem: elem}
+			fc.requireListMethod(vt, "_slice_view", sl.Span)
+			if fc.a.supportsCopy(elem) {
+				fc.requireListMethod(vt, "_slice", sl.Span)
+			}
+			inf.Type = vt
+			return vt
+		}
 	}
 	if baseTy != types.TypeInvalid {
 		fc.a.Rep.Errorf(sl.Span, "cannot slice value of type %s", baseTy.String())
@@ -6599,7 +6648,7 @@ func (fc *funcChecker) markOwnCapture(e ast.Expr, span diag.Span) bool {
 
 // checkMemberMark checks the `(&x)` / `(own x)` mark on a member access's base, once (§7.7).
 func (fc *funcChecker) checkMemberMark(mem *ast.MemberExpr, recvMode types.ParamMode, isMethod bool) {
-	if mem.BaseMark == 0 {
+	if mem.BaseMark == 0 || mem.Member == sliceRefMethod {
 		return
 	}
 	if fc.checkedMarks == nil {
@@ -7240,6 +7289,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 
 	fc.pushScope()
+	fc.inChosen++
 	var chosenTy types.Type
 	if !wantValue {
 		chosenTy = fc.checkVoidOrDiscardedBody(chosenExpr)
@@ -7248,6 +7298,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	} else {
 		chosenTy = fc.checkExprExpect(chosenExpr, branchExp, true)
 	}
+	fc.inChosen--
 	chosenAd := fc.depthLeaving(chosenExpr, outerDepth, wantValue)
 	fc.popScope()
 
@@ -7346,9 +7397,10 @@ type loopHeaderInfo struct {
 	var2IsOpt  bool
 	var2Mut    bool
 	span       diag.Span
+	part       *ast.CallExpr // for `x in &xs[a..b]`, the call that borrows the part, for this loop only
 }
 
-func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Symbol, lockedCol []*Symbol, isInfiniteTrue bool) {
+func (fc *funcChecker) checkLoopHeader(h *loopHeaderInfo, id int) (sym1, sym2 *Symbol, lockedCol []*Symbol, isInfiniteTrue bool) {
 	switch h.kind {
 	case ast.ForCond:
 		if bl, ok := h.condOrIter.(*ast.BoolLit); ok && bl.Val {
@@ -7383,10 +7435,14 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 
 	case ast.ForIter:
 		colTy := fc.checkExpr(h.condOrIter, true)
+		h.part = fc.a.takenPart(h.condOrIter)
+		fc.eachLend(h.part, func(l *lendState) { l.loop = true })
 		colTy = fc.throughMark(h.condOrIter, colTy)
 		lockedCol = fc.lockRoots(h.condOrIter)
 		if (h.var1Mut || h.var2Mut) && colTy != types.TypeInvalid {
-			_ = fc.checkMarkedPlace(h.condOrIter, "mutably iterate over")
+			if h.part == nil {
+				_ = fc.checkMarkedPlace(h.condOrIter, "mutably iterate over")
+			}
 			// Lowering promotes a copy-on-write (.rodata / view) list before handing out
 			// element pointers, which calls the list's `_data_mut`.
 			if _, isVec := colTy.(*types.Vector); isVec {
@@ -7412,7 +7468,7 @@ func (fc *funcChecker) checkLoopHeader(h loopHeaderInfo, id int) (sym1, sym2 *Sy
 	return
 }
 
-func (fc *funcChecker) resolveIterVars(h loopHeaderInfo, colTy types.Type, id int) (*Symbol, *Symbol) {
+func (fc *funcChecker) resolveIterVars(h *loopHeaderInfo, colTy types.Type, id int) (*Symbol, *Symbol) {
 	mkSym := func(name string, isOptName bool, ty types.Type, mut bool) *Symbol {
 		fc.a.checkOptionalIdentRule(name, isOptName, ty, h.span, "loop variable")
 		bkind := BindReadBorrow
@@ -7509,7 +7565,7 @@ func (fc *funcChecker) resolveIterVars(h loopHeaderInfo, colTy types.Type, id in
 			}
 			return mkSym(h.var1, h.var1IsOpt, types.TypeInt, false), mkSym(h.var2, h.var2IsOpt, elem, h.var2Mut)
 		}
-		if elem, ok := types.MutViewElem(c); ok {
+		if elem, ok := types.SliceRefElem(c); ok {
 			if h.var2 == "" {
 				return mkSym(h.var1, h.var1IsOpt, elem, h.var1Mut), nil
 			}
@@ -7545,7 +7601,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 	allowVoid := fc.inferVoidOrValue
 	fc.inferVoidOrValue = false
 
-	h := loopHeaderInfo{
+	h := &loopHeaderInfo{
 		kind:       fe.Kind,
 		condOrIter: fe.CondOrIter,
 		rangeEnd:   fe.RangeEnd,
@@ -7562,7 +7618,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 	loop := fc.openLoop()
 	defer fc.closeLoop(loop)
 	sym1, sym2, lockedCol, isInfiniteTrue := fc.checkLoopHeader(h, id)
-	loop.headerDone(h)
+	fc.headerDone(loop, h)
 	fc.a.curBM.ForSymbols[fe] = [2]*Symbol{sym1, sym2}
 
 	var evalTy types.Type
@@ -7607,6 +7663,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 
 		fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
 		fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
+		fc.endLends(h.part)
 		postBodyMoves := fc.cloneMoves()
 
 		var liveMaps []map[*Symbol]MoveState
@@ -7718,6 +7775,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 
 	fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, fe.Span)
 	fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
+	fc.endLends(h.part)
 	postBodyMoves := fc.cloneMoves()
 
 	mergeForMoves := func(hasElse bool, elseTy types.Type, elseMoves map[*Symbol]MoveState) {
@@ -8029,7 +8087,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 		)
 	}
 
-	h := loopHeaderInfo{
+	h := &loopHeaderInfo{
 		kind:       fe.Kind,
 		condOrIter: fe.CondOrIter,
 		rangeEnd:   fe.RangeEnd,
@@ -8547,7 +8605,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	allowVoid := fc.inferVoidOrValue
 	fc.inferVoidOrValue = false
 
-	h := loopHeaderInfo{
+	h := &loopHeaderInfo{
 		kind:       we.Kind,
 		condOrIter: we.CondOrIter,
 		rangeEnd:   we.RangeEnd,
@@ -8564,7 +8622,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	loop := fc.openLoop()
 	defer fc.closeLoop(loop)
 	sym1, sym2, lockedCol, isInfiniteTrue := fc.checkLoopHeader(h, id)
-	loop.headerDone(h)
+	fc.headerDone(loop, h)
 	fc.a.curBM.WhileSymbols[we] = [2]*Symbol{sym1, sym2}
 
 	var evalTy types.Type
@@ -8674,6 +8732,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 
 	fc.checkLoopIterationMoves(loop, preLoopMoves, loopScopeDepth, bodyTy == types.TypeNever, tgt.continueMoves, we.Span)
 	fc.checkLoopCarried(loop, bodyTy != types.TypeNever || len(tgt.continueMoves) > 0)
+	fc.endLends(h.part)
 	postBodyMoves := fc.cloneMoves()
 
 	if !wantValue {
@@ -9482,6 +9541,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 		fc.moves[sym] = MoveAlive
 	}
 
+	fc.inChosen++
 	var aty types.Type
 	if !wantValue {
 		aty = fc.checkVoidOrDiscardedBody(chosenArm.Body)
@@ -9490,6 +9550,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	} else {
 		aty = fc.checkExprExpect(chosenArm.Body, armExp, true)
 	}
+	fc.inChosen--
 	armAd := fc.depthLeaving(chosenArm.Body, outerDepth, wantValue)
 	fc.popScope()
 
@@ -10697,7 +10758,16 @@ type lendState struct {
 	binding string
 	loan    bool          // binding is a `let scoped` variable
 	ref     *ast.CallExpr // the call that a `&place` stands for, if that borrows it (taken_refs.go)
+	loop    bool          // ref is what a loop goes over, and the borrow ends with the loop
 	through bool          // the place is reached through a reference in the variable
+}
+
+// lentReport is an error at index in rep about the use of a lent variable.
+type lentReport struct {
+	rep   *diag.Reporter
+	sym   *Symbol
+	at    diag.Pos
+	index int
 }
 
 // lend marks the place `path` under `sym` as lent by call until the end of the current block.
@@ -10708,7 +10778,7 @@ func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, excl
 	d := fc.curDepth()
 	fc.lendCallDepth[call] = d
 	l := lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), through: through}
-	if isRefTo(call) {
+	if isRefTo(call) || fc.a.infoFor(call).RefSlice {
 		l.ref = call
 	}
 	fc.addLend(sym, l)
@@ -10744,7 +10814,7 @@ func (fc *funcChecker) mutBindingName() string {
 }
 
 // lendToLoopVar is lendToBinding for a loop's `&` variable, if it has one.
-func (fc *funcChecker) lendToLoopVar(h loopHeaderInfo, cols []*Symbol) {
+func (fc *funcChecker) lendToLoopVar(h *loopHeaderInfo, cols []*Symbol) {
 	if len(cols) == 0 {
 		return
 	}
@@ -10818,6 +10888,16 @@ func (fc *funcChecker) registerReadPath(e ast.Expr) {
 }
 
 func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, action string) {
+	// A place that is changed is also checked as one that is used, some of them more than once.
+	this := lentReport{rep: fc.a.Rep, sym: sym, at: span.Start, index: fc.a.Rep.Len()}
+	if last := fc.lastLent; last.rep == this.rep && last.sym == sym && last.at == span.Start && last.index < this.index {
+		if action == "use" {
+			return
+		}
+		fc.a.Rep.Drop(last.index)
+		this.index--
+	}
+	fc.lastLent = this
 	kind := "lent"
 	if l.exclusive {
 		kind = "exclusively lent"
@@ -10831,11 +10911,13 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		what = fmt.Sprintf("%q", placeName(sym, l.path))
 	}
 	if l.ref != nil {
-		by, hint := "a reference", "take the reference in an inner `{ ... }` block, so that it ends before this"
+		by, until, hint := "a reference", "block", "take the reference in an inner `{ ... }` block, so that it ends before this"
 		if name := fc.refVars[l.ref]; name != "" {
 			by, hint = fmt.Sprintf("%q", name), fmt.Sprintf("use %q instead, or put what uses it in an inner `{ ... }` block", name)
+		} else if l.loop {
+			until, hint = "loop", "do this before or after the loop"
 		}
-		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot %s %q here: %s is borrowed by %s until the end of the block", action, sym.Name, what, by), hint)
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot %s %q here: %s is borrowed by %s until the end of the %s", action, sym.Name, what, by, until), hint)
 		return
 	}
 	if l.loan {

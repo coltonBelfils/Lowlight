@@ -13,7 +13,7 @@ bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
 define Handle[T] struct [p: raw.Ptr[Cell[T]]]
 bind Handle[T].new = fn() Handle[T]: Handle[T][p: unsafe raw.null[Cell[T]]()]
 bind Handle[T].put = fn(self, v: own T): unsafe { (*self.p).put(own v) }
-bind put_in = fn(c: Cell[[MutView[int]]], v: own MutView[int]): c.put([own v])
+bind put_in = fn(c: Cell[[SliceRef[int]]], v: own SliceRef[int]): c.put([own v])
 bind later = fn(f: own cl() + Sendable): {}
 bind now = fn(f: scoped own cl() + Sendable): f()
 define Jobs struct [list: [cl() + Sendable]]
@@ -42,22 +42,22 @@ func TestCellEscape(t *testing.T) {
 	const inner = "tied to an"
 	const view = `let xs = [1, 2]; let v, w = unpack xs.split_at_mut(1); println(w.len()); `
 	for _, c := range []struct{ name, body, want string }{
-		{"method", `let c = Cell[[MutView[int]]].new([]); { ` + view + `c.put([own v]) }`, inner},
-		{"method through pointer", `let c = Handle[[MutView[int]]].new(); { ` + view + `c.put([own v]) }`, "can't carry a value that holds a borrow"},
-		{"function", `let c = Cell[[MutView[int]]].new([]); { ` + view + `put_in(c, own v) }`, inner},
-		{"lock assign", `let m = sync.Mutex[[MutView[int]]].new([]); { ` + view + `lock(&s in m): s = [own v] }`, inner},
-		{"lock push", `let m = sync.Mutex[[MutView[int]]].new([]); { ` + view + `lock(&s in m): s.push(own v) }`, inner},
+		{"method", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `c.put([own v]) }`, inner},
+		{"method through pointer", `let c = Handle[[SliceRef[int]]].new(); { ` + view + `c.put([own v]) }`, "can't carry a value that holds a borrow"},
+		{"function", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `put_in(c, own v) }`, inner},
+		{"lock assign", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s = [own v] }`, inner},
+		{"lock push", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s.push(own v) }`, inner},
 		{"closure", `let m = sync.Mutex[[cl()]].new([]); { ` + view + `lock(&s in m): s.push(cl(): println((own v).len())) }`, inner},
-		{"built then moved out", `let o?: ?sync.Mutex[MutView[int]] = none; { ` + view + `o? = sync.Mutex[MutView[int]].new(own v) }; println(o? == none)`, inner},
-		{"taken out", `let o?: ?MutView[int] = none; { ` + view + `let m = sync.Mutex[MutView[int]].new(own v); o? = m.into_inner() }; println(o? == none)`, inner},
+		{"built then moved out", `let o?: ?sync.Mutex[SliceRef[int]] = none; { ` + view + `o? = sync.Mutex[SliceRef[int]].new(own v) }; println(o? == none)`, inner},
+		{"taken out", `let o?: ?SliceRef[int] = none; { ` + view + `let m = sync.Mutex[SliceRef[int]].new(own v); o? = m.into_inner() }; println(o? == none)`, inner},
 
-		{"for loop", `let o: [[MutView[int]]] = [[]]; { ` + view + `for(&s in o): s = [own v] }`, inner},
-		{"for loop push", `let o: [[MutView[int]]] = [[]]; { ` + view + `for(&s in o): { s.push(own v); for <- } }`, inner},
-		{"if binding", `let o?: ?[MutView[int]] = []; { ` + view + `if(&o?): &o.push(own v) }`, inner},
+		{"for loop", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): s = [own v] }`, inner},
+		{"for loop push", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): { s.push(own v); for <- } }`, inner},
+		{"if binding", `let o?: ?[SliceRef[int]] = []; { ` + view + `if(&o?): &o.push(own v) }`, inner},
 
-		{"method, same block", view + `let c = Cell[[MutView[int]]].new([]); c.put([own v])`, ""},
-		{"lock, same block", view + `let m = sync.Mutex[[MutView[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
-		{"mutex of views", view + `let m = sync.Mutex[MutView[int]].new(own v); lock(&s in m): s[0] += 1`, ""},
+		{"method, same block", view + `let c = Cell[[SliceRef[int]]].new([]); c.put([own v])`, ""},
+		{"lock, same block", view + `let m = sync.Mutex[[SliceRef[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
+		{"mutex of views", view + `let m = sync.Mutex[SliceRef[int]].new(own v); lock(&s in m): s[0] += 1`, ""},
 		{"owned data", `let m = sync.Mutex[[[int]]].new([]); { let xs = [1]; lock(&s in m): s.push(own xs) }`, ""},
 		{"untethered closure", `let m = sync.Mutex[[cl() + Sendable]].new([]); { let xs = [1]; lock(&s in m): s.push(cl(): println((own xs).len())) }`, ""},
 		{"untethered closure, method", `let c = Cell[[cl()]].new([]); { let xs = [1]; c.put([cl(): println((own xs).len())]) }`, ""},
@@ -69,7 +69,7 @@ func TestCellEscape(t *testing.T) {
 		{"generic with owned data", `gen([1]); relay(cl(): println("x")); relay_wrapped(cl(): println("x"), 1)`, ""},
 		{"generic with a view", view + `gen(own v)`, "may hold the borrow in parameter"},
 		{"function value", view + `let f = later; f(cl(): println((own v).len()))`, "holds a borrow"},
-		{"lambda with a view", `let f = fn(v: own MutView[int]): later(cl(): println((own v).len())); let _ = f`, "may hold the borrow in parameter"},
+		{"lambda with a view", `let f = fn(v: own SliceRef[int]): later(cl(): println((own v).len())); let _ = f`, "may hold the borrow in parameter"},
 		{"started from a list", view + `let j = Jobs[list: []]; j.list.push(cl(): println((own v).len())); j.start()`, "holds a borrow"},
 		{"started owned jobs", `let j = Jobs[list: []]; j.add(cl(): println("x")); j.start()`, ""},
 		{"now takes a view", view + `now(cl(): println((own v).len()))`, ""},
@@ -121,7 +121,7 @@ bind main = fn(): {
 func TestChannelCarriesNoBorrow(t *testing.T) {
 	const no = "can't carry a value that holds a borrow"
 	const view = `let xs = [1, 2]; let v, w = unpack xs.split_at_mut(1); println(w.len()); `
-	const views = `let tx, rx = unpack channel.unbounded[MutView[int]](); let _ = rx.try_recv(); `
+	const views = `let tx, rx = unpack channel.unbounded[SliceRef[int]](); let _ = rx.try_recv(); `
 	const jobs = `let tx, rx = unpack channel.unbounded[cl() + Sendable](); let _ = rx.try_recv(); `
 	for _, c := range []struct{ name, body, want string }{
 		{"view", view + views + `let _ = tx.send(own v)`, no},
@@ -136,16 +136,16 @@ func TestChannelCarriesNoBorrow(t *testing.T) {
 		{"owned job", `let tx = worker(); let xs = [1]; let _ = tx.send(cl(): println((own xs).len()))`, ""},
 		{"kept value", `let k = process.keep(1); let tx, rx = unpack channel.unbounded[process.Kept[int]](); let _ = tx.send(k); let _ = rx.recv()`, ""},
 		{"views, not sending", views + `let s = sync.CancelSource.new(); let _ = rx.recv_until(s.token()); let t = tx.handle(); println(1); let _ = t`, ""},
-		{"mutex of views", view + `let m = sync.Mutex[[MutView[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
+		{"mutex of views", view + `let m = sync.Mutex[[SliceRef[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rep := checkSrcWithStd(t, `import "std/process"
 import "std/channel"
 import "std/thread"
 `+cellEscapePrelude+`
-define Out struct [tx: channel.Sender[MutView[int]]]
-bind Out.put = fn(self, v: own MutView[int]): { let _ = self.tx.send(own v) }
-bind pass_on = fn(tx: channel.Sender[MutView[int]], v: own MutView[int]): { let _ = tx.send(own v) }
+define Out struct [tx: channel.Sender[SliceRef[int]]]
+bind Out.put = fn(self, v: own SliceRef[int]): { let _ = self.tx.send(own v) }
+bind pass_on = fn(tx: channel.Sender[SliceRef[int]], v: own SliceRef[int]): { let _ = tx.send(own v) }
 bind worker = fn() channel.Sender[cl() + Sendable]: {
 	let tx, rx = unpack channel.unbounded[cl() + Sendable]()
 	thread.spawn(cl(): { if(rx.recv() as f): f() }).detach()

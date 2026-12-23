@@ -998,8 +998,8 @@ func (fl *funcLowerer) lowerLoopDriver(
 			emitBodyIteration(stepInit, stepAdv, loopCond)
 
 		case *types.Struct:
-			if elem, ok := types.MutViewElem(c); ok {
-				data, length := mutViewFields(c, colPtrExpr)
+			if elem, ok := types.SliceRefElem(c); ok {
+				data, length := sliceRefFields(c, colPtrExpr)
 				iterElems(data, length, elem)
 			} else if (c.Lang == "list" || c.Lang == "array") && len(c.TypeArgs) > 0 {
 				elem := c.TypeArgs[len(c.TypeArgs)-1]
@@ -2374,7 +2374,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		return &ExprIndex{Base: EnsureExpr(ptr, v), Index: EnsureExpr(idxVal, types.TypeInt), Typ: v.Elem}
 
 	case *types.Struct:
-		if elemTy, ok := types.MutViewElem(v); ok {
+		if elemTy, ok := types.SliceRefElem(v); ok {
 			bPtr := fl.lowerLValueAddr(idx.Base)
 			return &ExprDeref{Ptr: fl.indexElementPtr(v, bPtr, idxVal, file, line), Typ: elemTy}
 		}
@@ -2523,6 +2523,28 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		viewExpr := &ExprSliceView{VecType: vecTy, DataPtr: dataField, Len: NewLitInt(uint64(v.Size), false, types.TypeInt)}
 		return fl.callMethodAt(sl, vecTy, method,
 			viewExpr,
+			EnsureExpr(loVal, types.TypeInt),
+			EnsureExpr(hiVal, types.TypeInt),
+		)
+
+	case *types.Struct: // `SliceRef[T]`
+		vecTy := inf.Type.(*types.Vector)
+		fl.tc.visit(vecTy)
+		slot := fl.allocSlot("_ll_slref", &types.Ptr{Elem: v})
+		if fl.isAddressable(sl.Base) {
+			fl.assignLocal(slot, fl.lowerLValueAddr(sl.Base))
+		} else {
+			tmp := fl.allocSlot("_ll_slv", v)
+			fl.assignLocal(tmp, fl.lowerExprRead(sl.Base))
+			fl.assignLocal(slot, &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: v}})
+		}
+		data, n := sliceRefFields(v, NewLocalExpr(slot))
+		hiVal := n
+		if sl.High != nil {
+			hiVal = sliceHiVal(nil, nil, false)
+		}
+		return fl.callMethodAt(sl, vecTy, method,
+			&ExprSliceView{VecType: vecTy, DataPtr: data, Len: n},
 			EnsureExpr(loVal, types.TypeInt),
 			EnsureExpr(hiVal, types.TypeInt),
 		)

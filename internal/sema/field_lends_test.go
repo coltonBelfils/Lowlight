@@ -10,7 +10,7 @@ import "std/sync"
 import "std/thread"
 define N struct [ name: string, kids: [Ref[N]], ]
 define Ctx struct [ arena: Arena, xs: [string], ys: [string], n: int, ]
-define Holder struct [ v: MutView[string], ]
+define Holder struct [ v: SliceRef[string], ]
 bind nn = fn(s: string) N: N[name: s + "!", kids: []]
 bind mk = fn() Ctx: Ctx[arena: Arena.new(), xs: ["a" + "b", "c" + "d"], ys: [], n: 0]
 bind id = fn(r: Ref[N]) Ref[N]: r
@@ -22,7 +22,7 @@ bind wipe_n = fn(c: Ref[Ctx]) int: { wipe(c); 1 }
 bind clear_xs = fn(c: Ref[Ctx]): { let d = c; d.xs.clear() }
 bind show = fn(c: Ref[Ctx]): println(c.xs[0])
 bind show_deep = fn(c: Ref[Ctx]): show(c)
-bind set0 = fn(v: &MutView[string]): { v[0] = "new" }
+bind set0 = fn(v: &SliceRef[string]): { v[0] = "new" }
 bind both = fn(r: Ref[N], n: int): println("${r.name} $n")
 `
 	const pre = `let a = Arena.new(); let c = a.alloc(mk()); let d = c; let out: [Ref[N]] = []; `
@@ -99,7 +99,7 @@ bind f = fn(x: Ctx, o: Ref[Ctx]): { let out: [Ref[N]] = []; once(cl(): (&out).pu
 			`f(c, d)`, "Ctx.arena"},
 		{"view of a parameter", `bind Ctx.f = fn(&self, o: Ref[Ctx]): { let l, r = unpack self.xs.split_at_mut(1); for(x in o.xs): { l[0] = "new"; println(x) } }`,
 			`c.f(d)`, "Ctx.xs"},
-		{"view passed on", `bind f = fn(v: &MutView[string], o: Ref[Ctx]): for(x in o.xs): { v[0] = "new"; println(x) }`,
+		{"view passed on", `bind f = fn(v: &SliceRef[string], o: Ref[Ctx]): for(x in o.xs): { v[0] = "new"; println(x) }`,
 			`let l, r = unpack c.xs.split_at_mut(1); f(&l, d)`, "Ctx.xs"},
 
 		{"same parameter", `bind Ctx.f = fn(&self): { { let r = self.arena.alloc(nn("x")); println(r.name) }; self.arena.reset() }`, `c.f()`, ""},

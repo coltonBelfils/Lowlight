@@ -636,7 +636,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 			if (bt.Lang == "list" && len(bt.TypeArgs) == 1) || (bt.Lang == "array" && len(bt.TypeArgs) >= 1) {
 				return true
 			}
-			return bt.Lang == "mut_view"
+			return bt.Lang == "slice_ref"
 		case *types.Tuple:
 			return fl.isAddressable(v.Base)
 		default:
@@ -890,8 +890,8 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 	return &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: inf.Type}}
 }
 
-// mutViewFields returns the data pointer and length of the `MutView` that ptr points to.
-func mutViewFields(view *types.Struct, ptr Expr) (data, length Expr) {
+// sliceRefFields returns the data pointer and length of the `SliceRef` that ptr points to.
+func sliceRefFields(view *types.Struct, ptr Expr) (data, length Expr) {
 	field := func(i int) Expr {
 		return &ExprField{Base: EnsureExpr(ptr, &types.Ptr{Elem: view}), FieldName: view.Fields[i].CName, FieldIdx: i, Typ: view.Fields[i].Type, IsPtr: true}
 	}
@@ -935,9 +935,9 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 			Typ: &types.Ptr{Elem: c.Elem},
 		}
 	case *types.Struct:
-		if elem, ok := types.MutViewElem(c); ok {
+		if elem, ok := types.SliceRefElem(c); ok {
 			cp := saveColPtr(&types.Ptr{Elem: c})
-			data, length := mutViewFields(c, cp)
+			data, length := sliceRefFields(c, cp)
 			checkedIdx := fl.checkedIndexExpr(idxExpr, length, file, line)
 			return &ExprAddrOf{Place: &ExprIndex{Base: data, Index: checkedIdx, Typ: elem}, Typ: &types.Ptr{Elem: elem}}
 		}

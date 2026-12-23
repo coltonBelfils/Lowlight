@@ -83,6 +83,26 @@ bind main = fn(): {
 Argo is at 3, 4
 ```
 
+`&xs[a..b]` refers to part of a list. It is a `SliceRef[T]`, which can be changed like a list but not grow. A function that only works on it borrows the list for the call:
+
+```lowlight
+import "std/sort"
+
+bind fill = fn(part: &SliceRef[int], value: int): for(&x in part): x = value
+
+bind main = fn(): {
+	let xs = [5, 4, 3, 2, 1, 0]
+	fill(&xs[..2], 9)
+	(&xs[2..]).sort()
+	for(&x in &xs[4..]): x *= 10
+	println("$xs")
+}
+```
+
+```output
+[9, 9, 0, 1, 20, 30]
+```
+
 Nothing here is special to `Arena`, which is ordinary Lowlight code. Any method of your own with a `scoped` result follows the same rules.
 
 Use nested blocks to delimit phases. After the block that allocated, no reference is left, and the arena can be reset for the next phase.

@@ -425,6 +425,8 @@ type ExprInfo struct {
 	// RefCall is the same for a `&place` used as a value: the call that makes the `Ref[T]` (taken_refs.go).
 	RefCall *ast.CallExpr
 	RefArg  bool // the argument of that call
+	// RefSlice is set for the call that a `&xs[a..b]` stands for.
+	RefSlice bool
 	// IndexAssignCall is the synthesized `c.must_set(k, own v)` (`IndexAssignable`) or
 	// `c.insert(k, own v)` (`KeyIndexAssignable`) call for `c[k] = v`, recorded on the target
 	// index expression of a user-defined or interface-typed container.
@@ -688,7 +690,7 @@ type CheckedProgram struct {
 	GenStructList        *GenericStructTemplate
 	GenStructArray       *GenericStructTemplate
 	GenStructSet         *GenericStructTemplate
-	GenStructMutView     *GenericStructTemplate
+	GenStructSliceRef     *GenericStructTemplate
 	GenRefTo             *GenericFuncTemplate // std/core's `@lang("ref_to")`: what `&place` as a value calls
 	GenStructRawCell     *GenericStructTemplate
 	GenStructPtr         *GenericStructTemplate // std/raw's declaration of `Ptr[T]`, for its methods

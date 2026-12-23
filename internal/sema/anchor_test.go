@@ -1060,7 +1060,7 @@ bind main = fn(): {
 			crew.spawn(cl(): println((own p).i))
 	}
 	data.items.push(3)
-}`, "cannot use \"data\""},
+}`, "cannot call `&self` method `push` on \"data\": it is exclusively lent"},
 		{"moved_view_of_later_collection", `
 bind main = fn(): {
 	let crew = Crew.new()

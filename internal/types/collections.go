@@ -31,9 +31,9 @@ func CollView(t Type) Type {
 	return t
 }
 
-// MutViewElem returns the element type of a `MutView[T]`, which is indexed and iterated in place.
-func MutViewElem(t Type) (Type, bool) {
-	if st, ok := t.(*Struct); ok && st.Lang == "mut_view" && len(st.TypeArgs) == 1 {
+// SliceRefElem returns the element type of a `SliceRef[T]`, which is indexed and iterated in place.
+func SliceRefElem(t Type) (Type, bool) {
+	if st, ok := t.(*Struct); ok && st.Lang == "slice_ref" && len(st.TypeArgs) == 1 {
 		return st.TypeArgs[0], true
 	}
 	return nil, false

@@ -3,6 +3,7 @@ package diag
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -190,6 +191,16 @@ func (r *Reporter) Diagnostics() []Diagnostic {
 // Len returns the current number of recorded diagnostics (including warnings/notes).
 func (r *Reporter) Len() int {
 	return len(r.diags)
+}
+
+// Drop removes diagnostic i.
+func (r *Reporter) Drop(i int) {
+	r.diags = slices.Delete(r.diags, i, i+1)
+}
+
+// Truncate removes all but the first n diagnostics.
+func (r *Reporter) Truncate(n int) {
+	r.diags = r.diags[:min(n, len(r.diags))]
 }
 
 // HasErrorSince reports whether any Error diagnostic was recorded at index >= start.

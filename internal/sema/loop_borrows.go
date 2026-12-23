@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -40,14 +41,19 @@ type loopFrame struct {
 func (fc *funcChecker) openLoop() *loopFrame {
 	lf := &loopFrame{
 		index: len(fc.loops),
-		lent:  make(map[*Symbol][]lendState, len(fc.lent)),
+		lent:  fc.cloneLends(),
 		moves: fc.cloneMoves(),
-	}
-	for sym, ls := range fc.lent {
-		lf.lent[sym] = append([]lendState(nil), ls...)
 	}
 	fc.loops = append(fc.loops, lf)
 	return lf
+}
+
+func (fc *funcChecker) cloneLends() map[*Symbol][]lendState {
+	out := make(map[*Symbol][]lendState, len(fc.lent))
+	for sym, ls := range fc.lent {
+		out[sym] = slices.Clone(ls)
+	}
+	return out
 }
 
 // closeLoop stops recording uses for lf.
@@ -60,13 +66,16 @@ func (fc *funcChecker) closeLoop(lf *loopFrame) {
 
 // headerDone drops the uses in a loop header that runs only once. A condition runs before every
 // iteration, and a `&` loop variable keeps changing the collection.
-func (lf *loopFrame) headerDone(h loopHeaderInfo) {
+func (fc *funcChecker) headerDone(lf *loopFrame, h *loopHeaderInfo) {
 	once := h.kind == ast.ForRange || h.kind == ast.ForIter
 	if once {
 		lf.moves = nil
 	}
-	if once && !h.var1Mut && !h.var2Mut {
+	if once && !h.var1Mut && !h.var2Mut || h.part != nil {
 		lf.uses = nil
+	}
+	if h.part != nil {
+		lf.lent = fc.cloneLends()
 	}
 }
 

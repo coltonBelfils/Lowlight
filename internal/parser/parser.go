@@ -2266,10 +2266,11 @@ func (p *Parser) parsePostfixExpr() ast.Expr {
 				member = p.expect(token.Ident, "field or method name after `.`").Text
 			}
 			// `(&items).push(x)` / `(own tx).send(v)`: a unary operand here can only come from parentheses.
-			// The mark marks a captured variable in a scoped closure as changed or taken (§7.7).
+			// The mark marks a captured variable in a scoped closure as changed or taken (§7.7). `&xs[a..b]`
+			// is a value instead.
 			base := left
 			var mark token.Kind
-			if u, ok := left.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) && !isQuestDot {
+			if u, ok := left.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) && !isQuestDot && !isSlice(u.Operand) {
 				base, mark = u.Operand, u.Op
 			}
 			left = &ast.MemberExpr{
@@ -3985,4 +3986,9 @@ func (p *Parser) parseTupleVariantPatternBindings() ([]ast.VariantPatternBinding
 		p.checkTrailingComma(openP, closeP, len(bindings), lastEnd, hadComma, "variant pattern")
 	}
 	return bindings, closeP.Span.End
+}
+
+func isSlice(e ast.Expr) bool {
+	_, ok := e.(*ast.SliceExpr)
+	return ok
 }

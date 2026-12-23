@@ -312,7 +312,7 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 		t := inf.OwnType()
 		refs := w.a.onlyRefs(t)
 		what := "the reference"
-		if !isRefTo(call) {
+		if !inf.RefSlice {
 			what = fmt.Sprintf("the result of `%s`", w.a.callName(call, inf))
 		}
 		for _, q := range append([]fieldPlace{p}, p.others...) {
@@ -722,8 +722,10 @@ func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol
 			w.inLoop(func() { w.expr(iter); w.expr(body) })
 			return
 		}
+		nLends := len(w.facts.lends)
 		w.expr(iter)
 		w.expr(end)
+		defer w.endLends(w.a.takenPart(iter), nLends)
 		if kind == ast.ForIter {
 			if p, ok := w.basePlace(iter); ok && p.base != baseOwned {
 				h := w.holdFor(p, mut, iter.GetSpan(), "this loop")
@@ -735,6 +737,20 @@ func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol
 		w.inLoop(func() { w.expr(body) })
 	})
 	w.expr(els)
+}
+
+// endLends ends what the `&place` that ref stands for borrowed. It is among the lends from number from on.
+// ref may be nil.
+func (w *fieldWalker) endLends(ref *ast.CallExpr, from int) {
+	if ref == nil {
+		return
+	}
+	end := *w.seq
+	for _, l := range w.facts.lends[from:] {
+		if l.span == ref.Span {
+			l.end = &end
+		}
+	}
 }
 
 func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
@@ -1077,11 +1093,11 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	}
 
 	// The arguments are evaluated in order; what an earlier one borrows stays borrowed.
-	n := len(w.holds)
+	n, nLends := len(w.holds), len(w.facts.lends)
 	each := func(e ast.Expr, p types.FuncParam) {
 		if _, isLit := w.a.stripArg(e).(*ast.FuncLit); isLit {
 			w.closure(w.a.stripArg(e).(*ast.FuncLit))
-		} else if p.Mode == types.ModeMut {
+		} else if p.Mode == types.ModeMut && w.a.takenRef(e) == nil {
 			w.placeParts(w.a.stripArg(e))
 		} else {
 			w.expr(e)
@@ -1125,6 +1141,11 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	}
 	w.holds = w.holds[:n]
 	w.event(fieldEvent{span: v.Span, call: c})
+	for i, taken := range w.a.takenArgs(v) {
+		if !w.a.mayKeep(v, i) {
+			w.endLends(taken, nLends)
+		}
+	}
 	w.lend(v)
 }
 

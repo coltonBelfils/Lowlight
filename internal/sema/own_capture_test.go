@@ -17,7 +17,7 @@ bind two = fn(a: &[int], b: &[int]): {}
 bind both = fn(a: &[int], b: [int]): {}
 bind fill = fn(xs: &[int]): xs.push(1)
 bind eat = fn(xs: own [int]): {}
-bind refill = fn(v: &MutView[int]): { for(&x in v): x = 0 }
+bind refill = fn(v: &SliceRef[int]): { for(&x in v): x = 0 }
 `
 	const list = "let xs = [1, 2, 3]; "
 	const chunks = list + "let crew = Crew.new(); let it = xs.chunks_mut(2); while(true): { let c = it.next() ?? while <-; "
@@ -49,7 +49,7 @@ bind refill = fn(v: &MutView[int]): { for(&x in v): x = 0 }
 		{"called by several threads", list + `call_all(cl(): (own xs).push(1))`, `can't be Shareable: it changes captured variable "xs"`},
 		{"plain, several threads", `let a = [2: 1, 2]; call_all(cl(): { (own a)[0] = 1 })`, `can't be Shareable: it changes captured variable "a"`},
 		{"reads, several threads", list + `call_all(cl(): println((own xs).len()))`, ""},
-		{"inner value escapes", `let vs: [MutView[int]] = []; call(cl(): { let ys = [1]; let l, r = unpack ys.split_at_mut(1); (own vs).push(own l); println(r.len()) })`, "cannot escape"},
+		{"inner value escapes", `let vs: [SliceRef[int]] = []; call(cl(): { let ys = [1]; let l, r = unpack ys.split_at_mut(1); (own vs).push(own l); println(r.len()) })`, "cannot escape"},
 	} {
 		runPropCase(t, c.name, decls, c.body, c.want)
 	}

@@ -62,7 +62,7 @@ func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) 
 		switch p.Mode {
 		case types.ModeMut:
 			operand := arg
-			if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp {
+			if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp && fl.info(u).RefCall == nil {
 				operand = u.Operand
 			}
 			addr := fl.lowerLValueAddrMut(operand)

@@ -2,7 +2,7 @@
 //
 // Everything here can break the rules the rest of the language keeps, so using it takes both
 // `import "std/raw"` and `unsafe`. Most programs never need it. To refer to a value that lives
-// elsewhere, use a [`Ref`]; to change part of a list, a [`MutView`]; to share a value between threads,
+// elsewhere, use a [`Ref`]; to change part of a list, a [`SliceRef`]; to share a value between threads,
 // `sync.Mutex` or `sync.Atomic`.
 //
 // The usual place for it is inside a type that keeps what it does with memory to itself and offers
