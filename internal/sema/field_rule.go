@@ -123,11 +123,17 @@ type changeCause struct {
 }
 
 // demand says that param and other must not overlap, because the function changes one while it reads
-// the other.
+// the other. In a closure, other may also be in a parameter of the function around it.
 type demand struct {
 	param fieldPlace
 	other fieldPlace
 	span  diag.Span
+}
+
+// givenArg is what a function calls one of its closure parameters with, as argument arg.
+type givenArg struct {
+	arg   int
+	place fieldPlace
 }
 
 // fieldFacts is what one function or closure does.
@@ -149,6 +155,7 @@ type fieldFacts struct {
 	changes map[string]*changeCause          // through references, or in what a closure captured
 	params  map[string]*changeCause          // in `&` parameters
 	reads   map[*Symbol]map[string]fieldHold // held while calling a closure parameter
+	gives   map[*Symbol]map[string]givenArg  // by closure parameter
 	demands map[string]demand
 }
 
@@ -232,6 +239,7 @@ func (f *fieldFacts) init() {
 	f.seen = map[string]*changeCause{}
 	f.changes, f.params = map[string]*changeCause{}, map[string]*changeCause{}
 	f.reads, f.demands = map[*Symbol]map[string]fieldHold{}, map[string]demand{}
+	f.gives = map[*Symbol]map[string]givenArg{}
 }
 
 func (w *fieldWalker) addParams(f *fieldFacts) {
@@ -1556,10 +1564,7 @@ func (a *Analyzer) dropEffects(es []effect, t types.Type, span diag.Span) []effe
 // summarize updates what f changes, reads and demands from what the functions it calls do. It
 // reports whether anything is new.
 func (a *Analyzer) summarize(f *fieldFacts) bool {
-	n := len(f.changes) + len(f.params) + len(f.demands) + len(f.seen)
-	for _, r := range f.reads {
-		n += len(r)
-	}
+	n := f.size()
 	if f.unsafe {
 		for i, s := range f.syms {
 			if s != nil && i < len(f.sig) && f.sig[i].Mode == types.ModeMut {
@@ -1592,11 +1597,19 @@ func (a *Analyzer) summarize(f *fieldFacts) bool {
 		a.summarizeClosureCalls(f, ev)
 	}
 	a.conflicts(f, func(conflict) {})
-	m := len(f.changes) + len(f.params) + len(f.demands) + len(f.seen)
+	return f.size() != n
+}
+
+// size says how much the summary of f holds. That only grows.
+func (f *fieldFacts) size() int {
+	n := len(f.changes) + len(f.params) + len(f.demands) + len(f.seen)
 	for _, r := range f.reads {
-		m += len(r)
+		n += len(r)
 	}
-	return m != n
+	for _, g := range f.gives {
+		n += len(g)
+	}
+	return n
 }
 
 // summarizeClosureCalls notes what f reads while ev runs one of f's own closure parameters.
@@ -1643,14 +1656,74 @@ func (a *Analyzer) summarizeClosureCalls(f *fieldFacts, ev *fieldEvent) {
 			}
 		}
 	}
+	give := func(sym *Symbol, gs []givenArg) {
+		if f.paramIndex(sym) < 0 {
+			return
+		}
+		if f.gives[sym] == nil {
+			f.gives[sym] = map[string]givenArg{}
+		}
+		for _, g := range gs {
+			g.place.from = nil
+			f.gives[sym][fmt.Sprintf("%d %s", g.arg, g.place.key())] = g
+		}
+	}
 	if c.closureParam != nil {
 		note(c.closureParam, nil)
+		give(c.closureParam, c.given())
 	}
 	for i, arg := range c.args {
 		if arg.closureParam != nil {
 			note(arg.closureParam, a.readsDuring(c, i))
+			give(arg.closureParam, a.givenBy(c, i))
 		}
 	}
+}
+
+// given returns the arguments of c that are in a place which something else may refer to.
+func (c *fieldCall) given() []givenArg {
+	var out []givenArg
+	for i, arg := range c.args {
+		if arg.held {
+			for _, p := range arg.place.all() {
+				if p.base != baseOwned {
+					out = append(out, givenArg{i, p})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// givenBy returns what the functions called by c call argument i with, in terms of the caller.
+func (a *Analyzer) givenBy(c *fieldCall, i int) []givenArg {
+	if c.targets == nil {
+		return nil
+	}
+	var out []givenArg
+	for _, t := range c.targets() {
+		if i >= len(t.syms) {
+			continue
+		}
+		gives := t.gives[t.syms[i]]
+		for _, k := range sortedKeys(gives) {
+			g := gives[k]
+			j := -1
+			if g.place.base == baseParam {
+				j = t.paramIndex(g.place.param)
+			}
+			if j < 0 {
+				out = append(out, g)
+			} else if j < len(c.args) {
+				for _, p := range c.args[j].place.all() {
+					if p.base != baseOwned {
+						out = append(out, givenArg{g.arg, p.after(g.place)})
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // readsDuring returns what the functions called by c read while they call argument i, in terms of
@@ -1727,7 +1800,16 @@ func (a *Analyzer) clash(f *fieldFacts, p, q fieldPlace, span diag.Span) bool {
 	case p.base == baseRef && q.base == baseRef:
 		return a.placesOverlap(p, q)
 	case p.base == baseParam && q.base == baseParam:
-		return false // the caller gave them different places
+		// The caller gave them different places, unless one is a parameter of a function around f, a closure.
+		own := f.paramIndex(p.param) >= 0
+		if p.param == q.param || own && f.paramIndex(q.param) >= 0 || !a.placesOverlap(p, q) {
+			return false
+		}
+		if !own {
+			p, q = q, p
+		}
+		f.demand(p, q, span)
+		return false
 	}
 	if p.sameRoot(q) {
 		return true
@@ -1738,11 +1820,15 @@ func (a *Analyzer) clash(f *fieldFacts, p, q fieldPlace, span diag.Span) bool {
 	if q.base == baseParam {
 		p, q = q, p
 	}
+	f.demand(p, q, span)
+	return false
+}
+
+func (f *fieldFacts) demand(p, q fieldPlace, span diag.Span) {
 	p.from, q.from = nil, nil
 	if k := p.key() + " " + q.key(); f.demands[k].param.typs == nil {
 		f.demands[k] = demand{param: p, other: q, span: span}
 	}
-	return false
 }
 
 func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
@@ -1762,6 +1848,14 @@ func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
 			for _, h := range holds {
 				if !reachedThrough(e.place, h) && !a.spares(e.place, h.place) && a.clash(f, h.place, e.place, ev.span) {
 					found(conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause, drop: ev.onlyDrops()})
+				}
+			}
+			if f.lit != nil && e.place.base == baseParam && !isPlain(e.place.typ()) {
+				// What only the caller can compare with a parameter of the function around f.
+				for j := range f.uses {
+					if u := &f.uses[j]; u.after(ev) && u.place.param != e.place.param {
+						a.clash(f, u.place, e.place, ev.span)
+					}
 				}
 			}
 			if e.place.base == baseRef && !isPlain(e.place.typ()) {
@@ -1833,20 +1927,17 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 			}
 		}
 	}
-	if c.targets == nil {
-		return
-	}
-	for _, t := range c.targets() {
+	demands := func(t *fieldFacts, given []givenArg) {
 		for _, k := range sortedKeys(t.demands) {
 			d := t.demands[k]
-			ps := []fieldPlace{d.param}
-			if i := t.paramIndex(d.param.param); i >= 0 {
-				if i >= len(c.args) || !c.args[i].held {
-					continue
-				}
-				ps = c.args[i].place.all()
-				for k, p := range ps {
-					ps[k] = p.after(d.param)
+			var ps []fieldPlace
+			if i := t.paramIndex(d.param.param); i < 0 {
+				ps = append(ps, d.param)
+			} else {
+				for _, g := range given {
+					if g.arg == i {
+						ps = append(ps, g.place.after(d.param))
+					}
 				}
 			}
 			for _, p := range ps {
@@ -1854,6 +1945,20 @@ func (a *Analyzer) callConflicts(f *fieldFacts, ev *fieldEvent, effects []effect
 					found(conflict{span: ev.span, held: p, reader: t.name, at: d.span, change: d.other})
 				}
 			}
+		}
+	}
+	for i, arg := range c.args {
+		if closures := arg.mayCall(); len(closures) > 0 {
+			given := a.givenBy(c, i)
+			for _, t := range closures {
+				demands(t, given)
+			}
+		}
+	}
+	if c.targets != nil {
+		given := c.given()
+		for _, t := range c.targets() {
+			demands(t, given)
 		}
 	}
 }
