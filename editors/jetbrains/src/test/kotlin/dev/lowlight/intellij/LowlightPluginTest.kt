@@ -56,6 +56,8 @@ class LowlightPluginTest : BasePlatformTestCase() {
             	let arr = +[1, 0xff, 0b101, 3.5]
             	let k = 2
             	let scoped name = cfg.name
+            	let at: raw.Ptr[u8] = pin(view)
+            	let part: SliceRef[int] = &arr[0..1]
             	let f = cl(x: int) int: x * k
             	if(opt?) println("val=${'$'}opt")
             	<- none
@@ -79,6 +81,10 @@ class LowlightPluginTest : BasePlatformTestCase() {
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "fn" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "cl" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.KEYWORD && it.second == "scoped" })
+        assertTrue(tokens.any { it.first == LowlightTokenTypes.PRIMITIVE_TYPE && it.second == "Ptr" })
+        assertTrue(tokens.any { it.first == LowlightTokenTypes.PRIMITIVE_TYPE && it.second == "SliceRef" })
+        assertTrue(tokens.any { it.first == LowlightTokenTypes.IDENTIFIER && it.second == "pin" })
+        assertTrue(tokens.any { it.first == LowlightTokenTypes.IDENTIFIER && it.second == "view" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.OPTIONAL_IDENT && it.second == "opt?" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.PRIMITIVE_TYPE && it.second == "int" })
         assertTrue(tokens.any { it.first == LowlightTokenTypes.PLUS_BRACKET && it.second == "+[" })

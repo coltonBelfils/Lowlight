@@ -395,11 +395,11 @@
       "patterns": [
         {
           "name": "storage.type.primitive.lowlight",
-          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|Ref)(?!\\?)\\b"
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|string|void|never|Arena|Ref|SliceRef|raw\\.Ptr)(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.interface.lowlight",
-          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable|Plain|Sendable|Shareable)(?!\\?)\\b"
+          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable|Pointer|Places|Stable|Plain|Sendable|Shareable)(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.lowlight",

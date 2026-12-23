@@ -42,11 +42,13 @@ syn keyword lowlightOperatorWord     and or not
 " Built-in Types
 syn keyword lowlightType             int i8 i16 i32 i64 u8 u16 u32 u64
 syn keyword lowlightType             float f32 f64 bool char string
-syn keyword lowlightType             Arena Ref void never Self
+syn keyword lowlightType             Arena Ref SliceRef void never Self
+syn match   lowlightType             "\<raw\.Ptr\>"
 " Prelude interfaces (operators, loops, interpolation, and `@derive` arguments)
 syn keyword lowlightInterface        Plain Sendable Shareable
 syn keyword lowlightInterface        Printable Copyable Drop Equatable Comparable Hashable Addable AddAssignable
 syn keyword lowlightInterface        Iterator Iterable Collectable Indexable KeyIndexable Containable
+syn keyword lowlightInterface        Pointer Places Stable
 
 " Built-in Literals
 syn keyword lowlightBoolean          true false

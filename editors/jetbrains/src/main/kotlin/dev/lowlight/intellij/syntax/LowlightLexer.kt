@@ -27,13 +27,13 @@ class LowlightLexer : LexerBase() {
         private val PRIMITIVES = setOf(
             "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
             "float", "f32", "f64", "bool", "char", "string", "void", "never",
-            "Arena", "Ref"
+            "Arena", "Ref", "SliceRef"
         )
 
         private val INTERFACES = setOf(
             "Plain", "Sendable", "Shareable", "Printable", "Copyable", "Drop", "Equatable", "Comparable",
             "Hashable", "Addable", "AddAssignable", "Iterator", "Iterable",
-            "Collectable", "Indexable", "KeyIndexable", "Containable"
+            "Collectable", "Indexable", "KeyIndexable", "Containable", "Pointer", "Places", "Stable"
         )
 
         private val BUILTINS = setOf(
@@ -182,6 +182,8 @@ class LowlightLexer : LexerBase() {
                 (pos == 5 || !isIdentPart(buffer[pos - 6]))
             val precededByTypeDot = pos >= 5 && buffer[pos - 1] == '.' && buffer.subSequence(pos - 5, pos - 1).toString() == "type" &&
                 (pos == 5 || !isIdentPart(buffer[pos - 6]))
+            val precededByRawDot = pos >= 4 && buffer.subSequence(pos - 4, pos).toString() == "raw." &&
+                (pos == 4 || !isIdentPart(buffer[pos - 5]))
             val followedByDot = p < endOffset && buffer[p] == '.'
             tokenType = when {
                 word in KEYWORDS -> LowlightTokenTypes.KEYWORD
@@ -192,7 +194,7 @@ class LowlightLexer : LexerBase() {
                 (word == "comp" || word == "type") && followedByDot -> LowlightTokenTypes.PRIMITIVE_TYPE
                 precededByCompDot && word in COMP_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
                 precededByTypeDot && word in TYPE_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
-                word in PRIMITIVES -> LowlightTokenTypes.PRIMITIVE_TYPE
+                word in PRIMITIVES || word == "Ptr" && precededByRawDot -> LowlightTokenTypes.PRIMITIVE_TYPE
                 word in INTERFACES -> LowlightTokenTypes.INTERFACE_TYPE
                 word in BUILTINS -> LowlightTokenTypes.BUILTIN_FUNC
                 word[0].isUpperCase() -> LowlightTokenTypes.TYPE_IDENT
