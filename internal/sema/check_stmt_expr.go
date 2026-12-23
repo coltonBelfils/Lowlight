@@ -10668,7 +10668,9 @@ func (fc *funcChecker) checkResultFallback(b *ast.BinaryExpr, en *types.Enum, lt
 	if rty == types.TypeNever {
 		fc.moves = preRightMoves
 	}
-	fc.consumeValue(b.Left, lty, false)
+	if fc.lentExprs[b.Left] == notLent || !fc.rejectLentFallback(b.Left, lty) {
+		fc.consumeValue(b.Left, lty, false)
+	}
 	if rty != types.TypeNever && rty != types.TypeInvalid && !rty.Equals(elem) {
 		fc.verifyAssignable(rty, elem, b.Right, b.Right.GetSpan(), "`??` fallback")
 	}

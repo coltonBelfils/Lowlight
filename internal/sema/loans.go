@@ -295,6 +295,20 @@ func (fc *funcChecker) rejectLoan(e ast.Expr, name string) bool {
 	return true
 }
 
+// rejectLentFallback reports a `??` after e, a result of type t that stays with its owner: it would take the
+// success value out, and destroy a failure. It does nothing if e is new, or plain.
+func (fc *funcChecker) rejectLentFallback(e ast.Expr, t types.Type) bool {
+	if types.AsResult(t) == nil || t.IsPlain() || !slices.ContainsFunc(fc.a.curBM.results(e), func(r ast.Expr) bool {
+		_, ok := fc.lenders(r)
+		return ok
+	}) {
+		return false
+	}
+	fc.a.Rep.ErrorWithHint(e.GetSpan(), "this result is lent, so it can't be unwrapped with `??`",
+		"use a `match` to read what is in it: `match(r!): when value(v): v default: ...`")
+	return true
+}
+
 // lender is what a borrowed value belongs to: a place, or something that is always there.
 type lender struct {
 	place ast.Expr // nil for a constant
@@ -562,7 +576,9 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 		if o, ok := ty.(*types.Optional); ok {
 			ty = o.Elem
 		} else if ty != types.TypeInvalid {
-			fc.reportBadFallbackSubject(s.Value.GetSpan(), ty)
+			if !fc.rejectLentFallback(value, ty) {
+				fc.reportBadFallbackSubject(s.Value.GetSpan(), ty)
+			}
 			ty = types.TypeInvalid
 		}
 		if declTy != nil {
