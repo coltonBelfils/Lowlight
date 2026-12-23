@@ -1,8 +1,11 @@
 package sema
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -28,14 +31,20 @@ import (
 // how it calls the closures it gets. Functions can be recursive, so everything is repeated until nothing
 // is new. What a function with `unsafe` in it does isn't known; its signature and the fields it changes
 // (field_rule.go) say what it may do.
+//
+// The links also say how long a variable has to stay as it is. The borrow checker keeps what a `scoped`
+// result is borrowed from until the end of the block that the call is in. A reference can be stored in
+// something that lives longer; from then on, the variable it was made from can't change until that ends
+// too (link_holds.go).
 
 type linkHomeKind uint8
 
 const (
-	homeVar    linkHomeKind = iota // owned by the local variable sym
-	homeArg                        // where the argument idx itself is
-	homeBehind                     // where the values are that the argument idx refers to
-	homeDeep                       // where the values are that those lead to
+	homeVar     linkHomeKind = iota // owned by the local variable sym
+	homeArg                         // where the argument idx itself is
+	homeBehind                      // where the values are that the argument idx refers to
+	homeDeep                        // where the values are that those lead to
+	homeNowhere                     // in a temporary, or in what a closure gets from unknown code
 )
 
 type linkHome struct {
@@ -57,10 +66,25 @@ type link struct {
 	home linkHome
 	typ  string // typeKey; "" if only the running program knows, linkFn for a function value
 	code *linkBody
+	// via is the type of the value that the values are in, if that was itself reached through a
+	// reference: with a `Ref[Ctx]` in c, `c.arena.alloc(...)` makes a value in a Ctx that is in home.
+	via string
+	// within is set if nothing keeps what the values are in from changing once this block ends, so no
+	// reference to them may leave it.
+	within *linkScope
 }
 
 // linkFn is the typ of a function value (`fn`), which refers to nothing but can be called.
 const linkFn = "fn"
+
+// linkAny is link.via for a value of an unknown type.
+const linkAny = "?"
+
+// linkKept is the typ of the closures that something keeps (types.FuncParam.KeptBy).
+const linkKept = "kept"
+
+// noScope is a block that nothing is in.
+var noScope = &linkScope{}
 
 type links map[link]bool
 
@@ -68,11 +92,18 @@ type links map[link]bool
 type linkPlace struct {
 	vars map[*Symbol]bool
 	in   links
+	held bool // only for as long as a lock is held or a call lasts
 }
 
 type linkScope struct {
 	outer *linkScope
 	body  *linkBody // the innermost closure around it, if any
+	span  diag.Span // empty for a whole function
+}
+
+type linkScopeKey struct {
+	outer *linkScope
+	node  any
 }
 
 type linkDecl struct {
@@ -89,6 +120,7 @@ type linkBody struct {
 	sig   []types.FuncParam
 	body  ast.Expr
 	bm    *BodyMaps
+	scope *linkScope
 	state *linkState
 	out   links // what it returns
 }
@@ -100,9 +132,12 @@ type linkCall struct {
 }
 
 type linkArg struct {
-	vals links
-	at   linkPlace
-	par  types.FuncParam
+	vals   links
+	at     linkPlace
+	par    types.FuncParam
+	source bool   // the call's result is borrowed from it
+	path   string // the part of its variable that it is (link_holds.go)
+	expr   ast.Expr
 }
 
 // linkState is what is known about one function, with the closures in it.
@@ -115,10 +150,12 @@ type linkState struct {
 	inside map[link]linkPlace // for values that are part of a variable: the place that holds them
 	yields map[int]links      // by target
 	decls  map[*Symbol]linkDecl
+	scopes map[linkScopeKey]*linkScope
 	lits   map[litKey]*linkBody
 	params map[*Symbol]int
 	stores map[[2]link]diag.Span // [into, value], both from arguments
 	calls  map[link]*linkCall    // of closures from arguments
+	holdState
 	inited bool
 }
 
@@ -130,6 +167,8 @@ type linker struct {
 	direct  map[string]*pointees
 	typs    map[string]types.Type
 	follows map[*FuncInstance]bool
+	refs    map[types.Type]bool
+	settled bool // what borrowing variables stand for is known
 	report  bool
 	errs    []diag.Diagnostic
 	seen    map[string]bool
@@ -142,31 +181,36 @@ type linkWalk struct {
 	bm     *BodyMaps
 	scope  *linkScope
 	unsafe int
+	stmtAt diag.Span // the statement being walked
 }
 
-// checkLinks checks every function that makes references.
+// checkLinks checks every function that has references.
 func (a *Analyzer) checkLinks() {
 	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[string]*pointees{},
-		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, seen: map[string]bool{}}
+		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, seen: map[string]bool{}}
 	var roots []*linkState
 	for _, fi := range a.Prog.Funcs {
-		if fi.Body != nil && fi.BodyMaps != nil && fi.Checked && l.makesReferences(fi) {
+		if fi.Body != nil && fi.BodyMaps != nil && fi.Checked && l.hasReferences(fi) {
 			roots = append(roots, l.stateOf(fi))
 		}
 	}
 	if len(roots) == 0 {
 		return
 	}
-	for l.grew = true; l.grew; {
-		l.grew = false
-		for i := 0; i < len(l.order); i++ {
-			l.walk(l.order[i])
+	for i := range 2 {
+		l.settled = i == 1
+		for l.grew = true; l.grew; {
+			l.grew = false
+			for i := 0; i < len(l.order); i++ {
+				l.walk(l.order[i])
+			}
 		}
 	}
 	l.report = true
 	for _, st := range roots {
 		l.walk(st)
 		l.checkDrops(st)
+		l.checkHolds(st)
 	}
 	sort.Slice(l.errs, func(i, j int) bool {
 		p, q := l.errs[i].Span.Start, l.errs[j].Span.Start
@@ -177,36 +221,32 @@ func (a *Analyzer) checkLinks() {
 	}
 }
 
-// makesReferences reports whether fi calls something that gives it a reference.
-func (l *linker) makesReferences(fi *FuncInstance) bool {
-	var in func(bm *BodyMaps) bool
-	in = func(bm *BodyMaps) bool {
-		for e, inf := range bm.ExprInfos {
-			switch v := e.(type) {
-			case *ast.CallExpr:
-				if l.resultIsScoped(bm, v, inf) && len(l.pointees(inf.OwnType()).keys()) > 0 {
-					return true
-				}
-			case *ast.FuncLit:
-				if inf.Lambda != nil && inf.Lambda.BodyMaps != nil && inf.Lambda.BodyMaps != bm && in(inf.Lambda.BodyMaps) {
-					return true
-				}
-			}
+// hasReferences reports whether there are references in fi.
+func (l *linker) hasReferences(fi *FuncInstance) bool {
+	return anyInfo(fi.BodyMaps, func(inf *ExprInfo) bool {
+		t := inf.OwnType()
+		if t == nil {
+			return false
 		}
-		return false
-	}
-	return in(fi.BodyMaps)
+		has, ok := l.refs[t]
+		if !ok {
+			for k := range l.pointees(t).types {
+				has = has || k != linkFn
+			}
+			l.refs[t] = has
+		}
+		return has
+	})
 }
 
-func (l *linker) resultIsScoped(bm *BodyMaps, v *ast.CallExpr, inf *ExprInfo) bool {
-	switch {
-	case inf.CallKind == CallInterfaceMethod:
-		return inf.InterfaceMeth != nil && inf.InterfaceMeth.ScopedRet
-	case inf.CallKind == CallClosureValue:
-		sig, _ := types.Rep(typeIn(bm, l.a.resolvedCallee(v))).(*types.Func)
-		return sig != nil && sig.ScopedRet
+// anyInfo reports whether f holds for an expression in bm, or in a closure in it.
+func anyInfo(bm *BodyMaps, f func(*ExprInfo) bool) bool {
+	for _, inf := range bm.ExprInfos {
+		if f(inf) || inf.Lambda != nil && inf.Lambda.BodyMaps != nil && inf.Lambda.BodyMaps != bm && anyInfo(inf.Lambda.BodyMaps, f) {
+			return true
+		}
 	}
-	return inf.TargetFunc != nil && inf.TargetFunc.Sig.ScopedRet
+	return false
 }
 
 func (l *linker) stateOf(fi *FuncInstance) *linkState {
@@ -214,9 +254,9 @@ func (l *linker) stateOf(fi *FuncInstance) *linkState {
 		return st
 	}
 	st := &linkState{vars: map[*Symbol]links{}, alias: map[*Symbol]linkPlace{}, values: map[link]links{},
-		inside: map[link]linkPlace{}, yields: map[int]links{}, decls: map[*Symbol]linkDecl{}, lits: map[litKey]*linkBody{},
-		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, calls: map[link]*linkCall{}}
-	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, state: st, out: links{}}
+		inside: map[link]linkPlace{}, yields: map[int]links{}, decls: map[*Symbol]linkDecl{}, scopes: map[linkScopeKey]*linkScope{}, lits: map[litKey]*linkBody{},
+		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, calls: map[link]*linkCall{}, holdState: newHoldState()}
+	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, out: links{}}
 	if f := l.a.fieldFacts[fi]; f == nil || f.unsafe {
 		st.unsafe = true
 	}
@@ -230,7 +270,7 @@ func (l *linker) walk(st *linkState) {
 	prev := l.a.curBM
 	l.a.curBM = st.fn.bm
 	defer func() { l.a.curBM = prev }()
-	w := &linkWalk{linker: l, st: st, body: st.fn, bm: st.fn.bm, scope: &linkScope{}}
+	w := &linkWalk{linker: l, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
 	for i, s := range st.fn.syms {
 		if s == nil || i >= len(st.fn.sig) {
 			continue
@@ -246,7 +286,8 @@ func (l *linker) walk(st *linkState) {
 		}
 	}
 	st.inited = true
-	w.addTo(&st.fn.out, w.expr(st.fn.body))
+	w.stmtAt = st.fn.body.GetSpan()
+	w.returned(w.expr(st.fn.body), st.fn.body.GetSpan())
 }
 
 // ----------------------------------------------------------------------------
@@ -404,6 +445,8 @@ func join(sets ...links) links {
 
 func (p linkPlace) empty() bool { return len(p.vars) == 0 && len(p.in) == 0 }
 
+func varPlace(s *Symbol) linkPlace { return linkPlace{vars: map[*Symbol]bool{s: true}} }
+
 func (p linkPlace) with(q linkPlace) linkPlace {
 	if p.empty() {
 		return q
@@ -418,7 +461,7 @@ func (p linkPlace) with(q linkPlace) linkPlace {
 	for s := range q.vars {
 		vars[s] = true
 	}
-	return linkPlace{vars: vars, in: join(p.in, q.in)}
+	return linkPlace{vars: vars, in: join(p.in, q.in), held: p.held || q.held}
 }
 
 // standFor makes a borrowing variable stand for a place.
@@ -427,7 +470,7 @@ func (w *linkWalk) standFor(s *Symbol, p linkPlace) {
 		return
 	}
 	old := w.st.alias[s]
-	if sum := old.with(p); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) {
+	if sum := old.with(p); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) || sum.held != old.held {
 		w.st.alias[s] = sum
 		w.grew = true
 	}
@@ -445,9 +488,13 @@ func (w *linkWalk) contents(l link) links {
 		return out
 	}
 	if p, ok := w.st.inside[l]; ok {
-		out = join(out, w.fit(w.load(p), w.typs[l.typ]))
+		in := w.load(p)
+		if l.typ != "" {
+			in = w.fit(in, w.typs[l.typ])
+		}
+		out = join(out, in)
 	}
-	if l.home.kind == homeVar {
+	if l.home.kind == homeVar || l.home.kind == homeNowhere {
 		return out
 	}
 	// A value the caller knows more about.
@@ -507,32 +554,51 @@ func (w *linkWalk) loadFrom(p linkPlace, seen map[*Symbol]bool) links {
 	return out
 }
 
-// homes returns where the place p is.
-func (w *linkWalk) homes(p linkPlace) map[linkHome]bool {
-	out := map[linkHome]bool{}
+// made returns the links for references of type typ that are made from the part `path` of the place p.
+func (w *linkWalk) made(p linkPlace, typ, path string) links {
+	out := links{}
 	seen := map[*Symbol]bool{}
-	var add func(p linkPlace)
-	add = func(p linkPlace) {
+	var add func(p linkPlace, held bool, path string)
+	add = func(p linkPlace, held bool, path string) {
+		var within *linkScope
+		if held = held || p.held; held {
+			within = w.scope
+		}
 		for s := range p.vars {
 			if s == nil || seen[s] || s.IsTopLevel {
 				continue
 			}
 			seen[s] = true
-			if al, ok := w.st.alias[s]; ok && s.BindKind != BindOwned {
-				add(al)
-			} else if i, ok := w.st.params[s]; ok && s.BindKind != BindOwned {
-				out[linkHome{kind: homeArg, idx: i}] = true
-			} else if s.BindKind == BindOwned {
-				out[linkHome{sym: s}] = true
+			i, isParam := w.st.params[s]
+			l := link{typ: typ, within: within}
+			switch al, ok := w.st.alias[s]; {
+			case s.BindKind == BindOwned:
+				l.home = linkHome{sym: s}
+			case ok:
+				add(al, held, "") // some part of what the variable stands for
+				continue
+			case isParam:
+				l.home = linkHome{kind: homeArg, idx: i}
+			case w.settled:
+				// A closure gets it from code that isn't known.
+				l.home, l.within = linkHome{kind: homeNowhere}, w.scope
+			default:
+				continue
 			}
+			out[l] = true
+			w.madeFrom(l, path)
 		}
 		for l := range p.in {
 			if l.kind != linkCode {
-				out[l.home] = true
+				// The by-field rule keeps what a reference leads to as it is until the block ends.
+				out[link{home: l.home, typ: typ, via: cmp.Or(l.via, l.typ, linkAny), within: w.scope}] = true
 			}
 		}
 	}
-	add(p)
+	add(p, false, path)
+	if p.empty() && w.settled {
+		out[link{home: linkHome{kind: homeNowhere}, typ: typ, within: noScope}] = true
+	}
 	return out
 }
 
@@ -554,11 +620,15 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			continue
 		}
 		seen[s] = true
+		fit := w.fit(vals, s.Type)
 		set := w.st.vars[s]
-		w.addTo(&set, w.fit(vals, s.Type))
+		w.addTo(&set, fit)
 		w.st.vars[s] = set
 		if al, ok := w.st.alias[s]; ok {
 			w.storeIn(al, vals, span, via, seen)
+		}
+		for v := range w.held(fit) {
+			w.checkVar(s, v, span, via)
 		}
 	}
 	for l := range p.in {
@@ -566,7 +636,7 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			continue
 		}
 		fit := vals
-		if l.typ != "" {
+		if l.typ != "" && l.typ != linkKept {
 			fit = w.fit(vals, w.typs[l.typ])
 		}
 		set := w.st.values[l]
@@ -579,6 +649,11 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			w.storeIn(q, fit, span, via, seen)
 		}
 	}
+}
+
+// keep records that the part `path` of the place p keeps the closures in vals.
+func (w *linkWalk) keep(p linkPlace, path string, vals links, span diag.Span) {
+	w.store(linkPlace{in: w.made(p, linkKept, path)}, vals, span, "")
 }
 
 // held returns vals with every closure replaced by what it holds.
@@ -606,10 +681,40 @@ func (w *linkWalk) held(vals links) links {
 	return out
 }
 
+// checkVar checks storing val in the variable s.
+func (w *linkWalk) checkVar(s *Symbol, val link, span diag.Span, via string) {
+	_, isParam := w.st.params[s]
+	outside := isParam && s.BindKind != BindOwned
+	if s.BindKind != BindOwned && !outside {
+		return // it stands for other places
+	}
+	into := fmt.Sprintf("%q", s.Name)
+	d, known := w.st.decls[s]
+	switch {
+	case val.within != nil && known && (outside || !d.scope.within(val.within)):
+		w.failWithin(span, via, val, into)
+	case val.home.kind != homeVar:
+	case outside:
+		w.fail(span, via, val.home.sym, into)
+	case !w.outlives(val.home.sym, s):
+		w.fail(span, via, val.home.sym, into)
+	}
+	w.hold(s, outside, val, span)
+}
+
 // check reports a value stored in one that outlives it.
 func (w *linkWalk) check(into, val link, span diag.Span, via string) {
 	intoArg, valArg := into.home.kind != homeVar, val.home.kind != homeVar
+	name := "a value from outside this function"
+	if !intoArg {
+		name = fmt.Sprintf("a value in %q", into.home.sym.Name)
+	}
 	switch {
+	case into.within == noScope:
+		return // what a temporary holds ends with it
+	case val.within != nil && (into.within == nil || !into.within.within(val.within)):
+		w.failWithin(span, via, val, name)
+		return
 	case intoArg && valArg:
 		k := [2]link{into, val}
 		if _, ok := w.st.stores[k]; !ok {
@@ -618,12 +723,91 @@ func (w *linkWalk) check(into, val link, span diag.Span, via string) {
 		}
 	case valArg:
 	case intoArg:
-		w.fail(span, via, val.home.sym, "a value from outside this function")
+		w.fail(span, via, val.home.sym, name)
 	case !w.outlives(val.home.sym, into.home.sym):
-		w.fail(span, via, val.home.sym, fmt.Sprintf("a value in %q", into.home.sym.Name))
+		w.fail(span, via, val.home.sym, name)
+	case into.typ == linkKept:
+		// What keeps a closure destroys it before anything that was borrowed from it.
+		if val.home != into.home && !w.outlivesStrictly(val.home.sym, into.home.sym) {
+			w.failKept(span, val.home.sym, into.home.sym)
+		}
 	case w.dropFollows(into.typ, val) && !w.outlivesStrictly(val.home.sym, into.home.sym):
 		w.failDrop(span, w.typs[into.typ], val.home.sym)
 	}
+	if into.home == val.home && w.samePart(into, val) {
+		return // whatever ends one of them ends the other
+	}
+	w.hold(w.st.homeOf(into), intoArg, val, span)
+}
+
+// returned records that a function or closure returns vals at span.
+func (w *linkWalk) returned(vals links, span diag.Span) {
+	w.addTo(&w.body.out, vals)
+	if !w.report {
+		return
+	}
+	var from types.ParamSet
+	var ret types.Type
+	if w.body.fi != nil {
+		from, ret = w.body.fi.Sig.From, w.body.fi.Sig.Ret
+	} else {
+		from, ret = w.body.lit.Sig.From, w.body.lit.Sig.Ret
+	}
+	for v := range w.held(w.fit(vals, ret)) {
+		switch {
+		case v.within != nil:
+			if from == 0 {
+				w.failWithin(span, "", v, "the result of this function")
+			}
+		case v.home.kind == homeVar:
+			if d, ok := w.st.decls[v.home.sym]; ok && (w.body.lit == nil || d.scope.inBody(w.body)) {
+				w.fail(span, "", v.home.sym, "the result of this function")
+			}
+		case v.home.kind == homeArg && w.body.fi != nil && !from.Has(v.home.idx):
+			w.failUnnamed(span, v.home.idx)
+		}
+	}
+}
+
+func (w *linkWalk) failUnnamed(span diag.Span, param int) {
+	if !w.report || w.unsafe > 0 {
+		return
+	}
+	name := w.body.fi.Sig.Params[param].Name
+	word := "scoped(" + name + ")"
+	if name == "self" {
+		word = "scoped"
+	}
+	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+		Message: fmt.Sprintf("the result refers to something in %q, but the function doesn't say so", name),
+		Hint:    fmt.Sprintf("write the result type as `%s %s`, so that callers keep %q as it is while they use the result", word, w.body.fi.Sig.Ret, name)})
+}
+
+func (w *linkWalk) failWithin(span diag.Span, via string, val link, into string) {
+	if !w.report || w.unsafe > 0 {
+		return
+	}
+	what := "this"
+	if via != "" {
+		what = fmt.Sprintf("%q", via)
+	}
+	why, hint := "that is reached through another reference", "nothing keeps it from changing after this block; store a copy, or pass the variable that owns it"
+	if val.within == noScope {
+		why, hint = "a temporary value, which is destroyed at the end of the statement", "bind it to a variable first, for example `let a = ...`"
+	} else if val.via == "" {
+		why = "that is only borrowed here"
+	}
+	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+		Message: fmt.Sprintf("%s can store a reference to something in %s in %s, which lives longer", what, why, into), Hint: hint})
+}
+
+func (w *linkWalk) failKept(span diag.Span, from, keeper *Symbol) {
+	if !w.report || w.unsafe > 0 {
+		return
+	}
+	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+		Message: fmt.Sprintf("%q keeps this closure, which refers to something in %q, but %q is destroyed first", keeper.Name, from.Name, from.Name),
+		Hint:    fmt.Sprintf("declare %q before %q", from.Name, keeper.Name)})
 }
 
 func (w *linkWalk) fail(span diag.Span, via string, from *Symbol, into string) {
@@ -846,11 +1030,14 @@ func (w *linkWalk) declare(s *Symbol) {
 	}
 }
 
-func (w *linkWalk) block(fn func()) {
+// block walks the block that node stands for, which is at span.
+func (w *linkWalk) block(node any, span diag.Span, fn func()) {
 	prev := w.scope
-	w.scope = &linkScope{outer: prev}
-	if prev != nil {
-		w.scope.body = prev.body
+	key := linkScopeKey{prev, node}
+	w.scope = w.st.scopes[key]
+	if w.scope == nil {
+		w.scope = &linkScope{outer: prev, body: prev.body, span: span}
+		w.st.scopes[key] = w.scope
 	}
 	fn()
 	w.scope = prev
@@ -864,7 +1051,7 @@ func (w *linkWalk) assignVar(s *Symbol, vals links, span diag.Span) {
 }
 
 // bind declares s as a name for a part of p, or for a part of vals if that is a new value.
-func (w *linkWalk) bind(s *Symbol, p linkPlace, vals links, span diag.Span) {
+func (w *linkWalk) bind(s *Symbol, p linkPlace, vals links) {
 	if s == nil {
 		return
 	}
@@ -878,6 +1065,9 @@ func (w *linkWalk) bind(s *Symbol, p linkPlace, vals links, span diag.Span) {
 }
 
 func (w *linkWalk) stmt(s ast.Stmt) {
+	defer func(prev diag.Span) { w.stmtAt = prev }(w.stmtAt)
+	outer := w.stmtAt
+	w.stmtAt = s.GetSpan()
 	switch v := s.(type) {
 	case *ast.ExprStmt:
 		w.expr(v.Expr)
@@ -888,20 +1078,23 @@ func (w *linkWalk) stmt(s ast.Stmt) {
 			return
 		}
 		if inf.TargetKind == ast.UnwindFunc {
-			w.addTo(&w.body.out, vals)
+			w.returned(vals, v.Span)
 			return
 		}
+		w.stmtAt = outer
+		w.use(vals, v.Span)
 		set := w.st.yields[inf.TargetID]
 		w.addTo(&set, vals)
 		w.st.yields[inf.TargetID] = set
 	case *ast.VarStmt:
-		vals := w.expr(v.Value)
+		each := w.unpacked(v.Value, v.IsUnpack, len(w.bm.UnpackVarSymbols[v]))
+		vals := each[0]
 		if v.FallbackUnwind != nil {
 			w.stmt(v.FallbackUnwind)
 		}
 		if v.IsUnpack {
-			for _, s := range w.bm.UnpackVarSymbols[v] {
-				w.assignVar(s, vals, v.Span)
+			for i, s := range w.bm.UnpackVarSymbols[v] {
+				w.assignVar(s, each[min(i, len(each)-1)], v.Span)
 			}
 			return
 		}
@@ -918,13 +1111,26 @@ func (w *linkWalk) stmt(s ast.Stmt) {
 	}
 }
 
+// unpacked walks the value e of a statement. For an `unpack` of a tuple literal into n targets it returns
+// what each element holds, and otherwise one value for everything.
+func (w *linkWalk) unpacked(e ast.Expr, unpack bool, n int) []links {
+	if t, ok := e.(*ast.TupleLit); ok && unpack && len(t.Elems) == n && n > 0 {
+		var each []links
+		for _, x := range t.Elems {
+			each = append(each, w.expr(x))
+		}
+		return each
+	}
+	return []links{w.expr(e)}
+}
+
 func (w *linkWalk) assign(v *ast.AssignStmt) {
-	vals := w.expr(v.Value)
+	each := w.unpacked(v.Value, v.IsUnpack, len(v.UnpackTargets))
 	targets := v.UnpackTargets
 	if !v.IsUnpack {
 		targets = []ast.Expr{v.Target}
 	}
-	for _, t := range targets {
+	for i, t := range targets {
 		w.expr(t)
 		if ie, ok := unwrapExprWrappers(t).(*ast.IndexExpr); ok {
 			if c := w.info(ie).IndexAssignCall; c != nil {
@@ -932,7 +1138,8 @@ func (w *linkWalk) assign(v *ast.AssignStmt) {
 				continue
 			}
 		}
-		w.store(w.place(t), vals, v.Span, "")
+		w.changedAt(t, v.Span)
+		w.store(w.place(t), each[min(i, len(each)-1)], v.Span, "")
 	}
 	if fi := w.info(v.Target).OpMethod; fi != nil {
 		w.opCall(fi, v.Span, v.Target, v.Value)
@@ -1070,15 +1277,18 @@ func (w *linkWalk) own(e ast.Expr) links {
 			w.unsafe++
 			defer func() { w.unsafe-- }()
 		}
-		w.block(func() {
+		w.block(v, v.Span, func() {
 			for _, s := range v.Stmts {
 				w.stmt(s)
 			}
 			out = w.expr(v.Tail)
+			if v.Tail != nil {
+				w.use(out, v.Tail.GetSpan())
+			}
 		})
 		return w.yielded(inf, out)
 	case *ast.StmtBodyExpr:
-		w.block(func() { w.stmt(v.Stmt) })
+		w.block(v, v.Stmt.GetSpan(), func() { w.stmt(v.Stmt) })
 	case *ast.IfExpr:
 		return w.yielded(inf, w.ifExpr(v))
 	case *ast.MatchExpr:
@@ -1088,14 +1298,15 @@ func (w *linkWalk) own(e ast.Expr) links {
 	case *ast.ForExpr:
 		if u := w.bm.ComptimeForUnrolls[v]; u != nil {
 			var out links
+			w.repeats(v.Span)
 			for _, it := range u.Iters {
 				out = join(out, w.expr(it.Body))
 			}
 			return w.yielded(inf, out)
 		}
-		return w.yielded(inf, w.loop(v.Kind, v.CondOrIter, v.RangeEnd, w.bm.ForSymbols[v], v.Body, v.Else))
+		return w.yielded(inf, w.loop(v, v.Kind, v.CondOrIter, v.RangeEnd, w.bm.ForSymbols[v], v.Body, v.Else))
 	case *ast.WhileExpr:
-		return w.yielded(inf, w.loop(v.Kind, v.CondOrIter, v.RangeEnd, w.bm.WhileSymbols[v], v.Body, v.Else))
+		return w.yielded(inf, w.loop(v, v.Kind, v.CondOrIter, v.RangeEnd, w.bm.WhileSymbols[v], v.Body, v.Else))
 	}
 	return nil
 }
@@ -1104,9 +1315,10 @@ func (w *linkWalk) yielded(inf *ExprInfo, vals links) links {
 	return join(vals, w.st.yields[inf.TargetID])
 }
 
-func (w *linkWalk) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, body, els ast.Expr) links {
+func (w *linkWalk) loop(v ast.Expr, kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, body, els ast.Expr) links {
 	var out links
-	w.block(func() {
+	w.repeats(v.GetSpan())
+	w.block(v, v.GetSpan(), func() {
 		vals := w.all(iter, end)
 		if kind == ast.ForIter {
 			p := w.base(iter)
@@ -1116,7 +1328,7 @@ func (w *linkWalk) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, b
 				vals = w.reach(vals) // what the type's own iterator gives
 			}
 			for _, s := range syms {
-				w.bind(s, p, vals, iter.GetSpan())
+				w.bind(s, p, vals)
 			}
 		}
 		out = w.expr(body)
@@ -1138,7 +1350,10 @@ func (w *linkWalk) ifExpr(v *ast.IfExpr) links {
 	}
 	vals := w.expr(v.Cond)
 	var out links
-	w.block(func() {
+	if v.Else != nil {
+		w.arms(v.Then.GetSpan(), v.Else.GetSpan())
+	}
+	w.block(v, v.Then.GetSpan(), func() {
 		if s := w.bm.IfUnwrapSyms[v]; s != nil {
 			var p linkPlace
 			if v.Cond != nil {
@@ -1146,7 +1361,7 @@ func (w *linkWalk) ifExpr(v *ast.IfExpr) links {
 			} else if orig := w.bm.IfOriginSyms[v]; orig != nil {
 				p = linkPlace{vars: map[*Symbol]bool{orig: true}}
 			}
-			w.bind(s, p, join(vals, w.load(p)), v.Span)
+			w.bind(s, p, join(vals, w.load(p)))
 		}
 		out = w.expr(v.Then)
 	})
@@ -1167,11 +1382,14 @@ func (w *linkWalk) match(v *ast.MatchExpr) links {
 	}
 	chosen, comptime := w.bm.ComptimeMatchArm[v]
 	var out links
-	for i, arm := range arms {
+	var spans []diag.Span
+	for i := range arms {
+		arm := &arms[i]
 		if comptime && i != chosen {
 			continue
 		}
-		w.block(func() {
+		spans = append(spans, arm.Body.GetSpan())
+		w.block(arm, arm.Body.GetSpan(), func() {
 			for _, c := range arm.Cases {
 				for j, pat := range c.Patterns {
 					if j < len(vals) {
@@ -1184,6 +1402,7 @@ func (w *linkWalk) match(v *ast.MatchExpr) links {
 			out = join(out, w.expr(arm.Body))
 		})
 	}
+	w.arms(spans...)
 	return out
 }
 
@@ -1201,7 +1420,7 @@ func (w *linkWalk) pattern(pat ast.Pattern, p linkPlace, vals links) {
 		}
 	case *ast.VariantPattern:
 		for _, s := range w.bm.PatternSyms[v] {
-			w.bind(s, p, vals, v.Span)
+			w.bind(s, p, vals)
 		}
 	}
 }
@@ -1209,10 +1428,11 @@ func (w *linkWalk) pattern(pat ast.Pattern, p linkPlace, vals links) {
 func (w *linkWalk) lock(v *ast.LockExpr) links {
 	vals := w.expr(v.Subject)
 	var out links
-	w.block(func() {
+	w.block(v, v.Span, func() {
 		if li := w.bm.Locks[v]; li != nil {
 			p := w.base(v.Subject)
-			w.bind(li.Var, p, join(vals, w.load(p)), v.Span)
+			p.held = true
+			w.bind(li.Var, p, join(vals, w.load(p)))
 		}
 		w.all(v.When, v.Timeout)
 		out = w.expr(v.Body)
@@ -1227,20 +1447,22 @@ func (w *linkWalk) closure(v *ast.FuncLit, li *LambdaInfo) links {
 	key := litKey{w.bm, v}
 	b := w.st.lits[key]
 	if b == nil {
-		b = &linkBody{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params, body: v.Body, bm: li.BodyMaps, state: w.st, out: links{}}
+		b = &linkBody{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params, body: v.Body, bm: li.BodyMaps, scope: &linkScope{outer: w.scope, span: v.Span}, state: w.st, out: links{}}
+		b.scope.body = b
 		if b.bm == nil {
 			b.bm = w.bm
 		}
 		w.st.lits[key] = b
 		w.grew = true
 	}
-	inner := &linkWalk{linker: w.linker, st: w.st, body: b, bm: b.bm, scope: &linkScope{outer: w.scope, body: b}}
+	inner := &linkWalk{linker: w.linker, st: w.st, body: b, bm: b.bm, scope: b.scope, unsafe: w.unsafe, stmtAt: v.Body.GetSpan()}
 	for _, s := range b.syms {
 		inner.declare(s)
 	}
+	w.repeats(v.Span)
 	prev := w.a.curBM
 	w.a.curBM = b.bm
-	w.addTo(&b.out, inner.expr(v.Body))
+	inner.returned(inner.expr(v.Body), v.Body.GetSpan())
 	w.a.curBM = prev
 	return links{link{kind: linkCode, code: b}: true}
 }
@@ -1372,7 +1594,7 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 
 func (w *linkWalk) arg(e ast.Expr, p types.FuncParam) linkArg {
 	inner := stripArg(e)
-	arg := linkArg{par: p, vals: w.expr(inner)}
+	arg := linkArg{par: p, vals: w.expr(inner), path: strings.Join(w.path(inner), "."), expr: e}
 	if p.Mode == types.ModeOwn {
 		return arg
 	}
@@ -1401,7 +1623,7 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		}
 	case CallInterfaceMethod:
 		if m := inf.InterfaceMeth; m != nil {
-			params = append([]types.FuncParam{{Mode: m.RecvMode, Pin: m.RecvPin}}, m.Params...)
+			params = append([]types.FuncParam{{Mode: m.RecvMode}}, m.Params...)
 		}
 	case CallClosureValue:
 		if sig, _ := types.Rep(w.info(callee).OwnType()).(*types.Func); sig != nil {
@@ -1417,14 +1639,14 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		if known && len(params) > 0 {
 			p, off = params[0], 1
 		}
-		arg := linkArg{par: p, vals: w.expr(recv)}
+		arg := linkArg{par: p, vals: w.expr(recv), path: strings.Join(w.path(recv), "."), expr: recv}
 		arg.at = w.base(recv)
 		if !arg.at.empty() {
 			arg.vals = join(arg.vals, w.load(arg.at))
 		}
 		args = append(args, arg)
 	} else if mem, ok := callee.(*ast.MemberExpr); ok && !known && w.info(mem.Base).Type != types.TypeInvalid && w.info(mem).Sym == nil {
-		args = append(args, linkArg{par: types.FuncParam{Mode: inf.MethodRecvMode, Type: w.info(mem.Base).Type}, vals: w.expr(mem.Base), at: w.base(mem.Base)})
+		args = append(args, linkArg{par: types.FuncParam{Mode: inf.MethodRecvMode, Type: w.info(mem.Base).Type}, vals: w.expr(mem.Base), at: w.base(mem.Base), expr: mem.Base})
 	}
 	for i, e := range v.Args {
 		p := types.FuncParam{Type: w.info(stripArg(e)).OwnType()}
@@ -1438,6 +1660,25 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		}
 		args = append(args, w.arg(e, p))
 	}
+	from, _ := calledSources(inf, func() types.Type { return w.info(callee).OwnType() })
+	for i := range args {
+		args[i].source = from.Has(i) && !inf.Loan
+		for k := range args {
+			if args[i].par.KeptBy.Has(k) {
+				w.keep(args[k].at, args[k].path, args[i].vals, v.Span)
+			}
+		}
+		if args[i].par.Mode == types.ModeMut {
+			w.changedAt(args[i].expr, v.Span)
+		}
+	}
+	out := w.callWith(v, inf, callee, args)
+	w.use(out, v.Span)
+	return out
+}
+
+// callWith makes the call v, whose arguments are known.
+func (w *linkWalk) callWith(v *ast.CallExpr, inf *ExprInfo, callee ast.Expr, args []linkArg) links {
 	switch inf.CallKind {
 	case CallDirectFunc:
 		if inf.TargetFunc != nil {
@@ -1472,7 +1713,7 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		}
 		return out
 	}
-	return w.callUnknown("", args, inf.OwnType(), false, nil, v.Span)
+	return w.callUnknown("", args, inf.OwnType(), nil, v.Span)
 }
 
 // matters reports whether a call with these arguments can do anything to links.
@@ -1491,6 +1732,13 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 	}
 	f := w.a.fieldFacts[fi]
 	if fi.Body == nil || fi.BodyMaps == nil || f == nil || f.unsafe {
+		args = slices.Clone(args)
+		for i := range args {
+			args[i].source = fi.Sig.From.Has(i) && !fi.Sig.Loan
+		}
+		if st := w.fns[fi]; st != nil {
+			w.applyStores(st, args, map[linkHome]links{}, span) // as far as it can be known
+		}
 		var changes []*changeCause
 		if f != nil && w.followsRefs(fi) {
 			for _, k := range sortedKeys(f.changes) {
@@ -1499,36 +1747,34 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 				}
 			}
 		}
-		return w.callUnknown(fi.Name, args, ret, fi.Sig.ScopedRet, &unknownCode{changes: changes, follows: w.followsRefs(fi)}, span)
+		return w.callUnknown(fi.Name, args, ret, &unknownCode{changes: changes, follows: w.followsRefs(fi)}, span)
 	}
 	return w.apply(w.stateOf(fi), args, ret, span)
 }
 
 // apply does what the function of st does to args, and returns its result.
 func (w *linkWalk) apply(st *linkState, args []linkArg, ret types.Type, span diag.Span) links {
-	name := st.fn.name
 	results := map[linkHome]links{}
-	sub := func(l link) links { return w.substitute(l, args, results) }
-	subAll := func(ls links) links {
-		var out links
-		for l := range ls {
-			out = join(out, sub(l))
-		}
-		return out
-	}
 	for callee, c := range st.calls {
 		var with []linkArg
 		for _, a := range c.args {
-			b := linkArg{par: a.par, vals: subAll(a.vals)}
-			b.at = w.substitutePlace(st, a.at, args, sub)
+			b := linkArg{par: a.par, source: a.source, vals: w.substituteAll(st, a.vals, args, results)}
+			b.at = w.substitutePlace(st, a.at, args, results)
 			with = append(with, b)
 		}
-		if fns := sub(callee); len(fns) > 0 {
+		if fns := w.substitute(st, callee, args, results); len(fns) > 0 {
 			results[callee.home] = join(results[callee.home], w.callValue(fns, with, c.ret, span))
 		}
 	}
+	w.applyStores(st, args, results, span)
+	return w.fit(w.substituteAll(st, st.fn.out, args, results), ret)
+}
+
+// applyStores stores in args what the function of st stores there.
+func (w *linkWalk) applyStores(st *linkState, args []linkArg, results map[linkHome]links, span diag.Span) {
+	name := st.fn.name
 	for k := range st.stores {
-		into, val := sub(k[0]), sub(k[1])
+		into, val := w.substitute(st, k[0], args, results), w.substitute(st, k[1], args, results)
 		if len(into) > 0 && len(val) > 0 {
 			w.store(linkPlace{in: into}, val, span, name)
 		}
@@ -1539,64 +1785,80 @@ func (w *linkWalk) apply(st *linkState, args []linkArg, ret types.Type, span dia
 		}
 		added := links{}
 		for v := range st.vars[s] {
-			if v.kind != linkValue || v.home.kind != homeBehind || v.home.idx != i {
+			if v.kind != linkValue || v.home.kind != homeBehind || v.home.idx != i || v.via != "" {
 				added[v] = true
 			}
 		}
-		w.store(args[i].at, subAll(added), span, name)
+		w.store(args[i].at, w.substituteAll(st, added, args, results), span, name)
 	}
-	return w.fit(subAll(st.fn.out), ret)
 }
 
-// substitute returns what l, seen from inside a function called with args, is here.
-func (w *linkWalk) substitute(l link, args []linkArg, results map[linkHome]links) links {
+func (w *linkWalk) substituteAll(st *linkState, ls links, args []linkArg, results map[linkHome]links) links {
+	var out links
+	for l := range ls {
+		out = join(out, w.substitute(st, l, args, results))
+	}
+	return out
+}
+
+// substitute returns what l, seen from inside the function of st called with args, is here.
+func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map[linkHome]links) links {
 	if l.kind == linkCode {
 		return links{l: true}
 	}
-	if l.home.kind == homeVar || l.home.idx >= len(args) {
-		return nil // a local variable of the function; reported there
+	if l.home.kind == homeVar || l.home.kind == homeNowhere || l.home.idx >= len(args) {
+		return nil // it ends with the function; reported there
 	}
 	arg := args[l.home.idx]
-	pick := func(vals links) links {
+	pick := func(vals links, typ string) links {
 		out := links{}
 		for v := range vals {
-			if l.typ == "" || v.typ == l.typ || v.typ == "" && v.kind != linkCode || l.typ == linkFn && v.kind == linkCode {
+			if typ == "" || v.typ == typ || v.typ == "" && v.kind != linkCode || typ == linkFn && v.kind == linkCode {
 				out[v] = true
 			}
 		}
 		return out
 	}
 	if l.kind == linkResult {
-		return pick(w.reach(results[l.home]))
+		return pick(w.reach(results[l.home]), l.typ)
 	}
-	switch l.home.kind {
-	case homeArg:
-		out := links{}
-		for h := range w.homes(arg.at) {
-			n := link{home: h, typ: l.typ}
-			out[n] = true
+	if l.home.kind == homeArg {
+		var out links
+		for _, p := range st.partsOf(l) {
+			out = join(out, w.made(arg.at, l.typ, joinPath(arg.path, p)))
 		}
 		return out
-	case homeBehind:
-		return pick(arg.vals)
 	}
-	var next links
-	for v := range arg.vals {
-		next = join(next, w.contents(v))
+	vals := arg.vals
+	if l.home.kind == homeDeep {
+		var next links
+		for v := range arg.vals {
+			next = join(next, w.contents(v))
+		}
+		vals = w.reach(next)
 	}
-	return pick(w.reach(next))
+	switch l.via {
+	case "":
+		return pick(vals, l.typ)
+	case linkAny:
+	default:
+		vals = pick(vals, l.via)
+	}
+	return w.made(linkPlace{in: vals}, l.typ, "")
 }
 
-func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, sub func(link) links) linkPlace {
-	var out linkPlace
+func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, results map[linkHome]links) linkPlace {
+	in := links{}
+	out := linkPlace{in: in, held: p.held}
 	for s := range p.vars {
 		if i, ok := st.params[s]; ok && i < len(args) {
 			out = out.with(args[i].at)
+		} else if !ok {
+			in[link{home: linkHome{kind: homeNowhere}, typ: typeKey(s.Type)}] = true // it ends with the function
 		}
 	}
-	in := links{}
 	for l := range p.in {
-		for v := range sub(l) {
+		for v := range w.substitute(st, l, args, results) {
 			in[v] = true
 		}
 	}
@@ -1611,12 +1873,12 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 		case f.kind == linkCode && f.code.fi != nil:
 			out = join(out, w.callFunc(f.code.fi, args, ret, span))
 		case f.kind == linkCode && f.code.state == w.st:
-			w.giveArgs(f.code, args, span)
-			out = join(out, w.fit(f.code.out, ret))
+			w.giveArgs(f.code, args)
+			out = join(out, w.fit(w.closureResult(f.code, args), ret))
 		case f.kind == linkCode:
 			// A closure that another function made.
 			with := append(args[:len(args):len(args)], linkArg{vals: w.contents(f)})
-			out = join(out, w.callUnknown("", with, ret, false, w.closureCode(f.code.lit.Sig), span))
+			out = join(out, w.callUnknown("", with, ret, w.closureCode(f.code.lit.Sig), span))
 		case (f.typ == "" || f.typ == linkFn) && f.home.kind != homeVar:
 			c := w.st.calls[f]
 			if c == nil {
@@ -1625,7 +1887,7 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 				w.grew = true
 			}
 			for i := range min(len(args), len(c.args)) {
-				c.args[i].par = args[i].par
+				c.args[i].par, c.args[i].source = args[i].par, args[i].source
 				w.addTo(&c.args[i].vals, args[i].vals)
 				old := c.args[i].at
 				if sum := old.with(w.known(args[i].at)); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) {
@@ -1694,7 +1956,24 @@ func (w *linkWalk) localsTo(args []linkArg, span diag.Span) {
 	w.link(args, changes, "", span)
 }
 
-func (w *linkWalk) giveArgs(code *linkBody, args []linkArg, span diag.Span) {
+// closureResult returns what a call of the closure code, which is in this function, returns.
+func (w *linkWalk) closureResult(code *linkBody, args []linkArg) links {
+	var out links
+	for v := range code.out {
+		if v.within == nil || !v.within.within(code.scope) {
+			out = join(out, links{v: true})
+			continue
+		}
+		for i, a := range args {
+			if code.lit.Sig.From.Has(i) {
+				out = join(out, w.made(a.at, v.typ, a.path))
+			}
+		}
+	}
+	return out
+}
+
+func (w *linkWalk) giveArgs(code *linkBody, args []linkArg) {
 	for i, s := range code.syms {
 		if s == nil || i >= len(args) {
 			continue
@@ -1751,7 +2030,7 @@ func (w *linkWalk) link(args []linkArg, changes []*changeCause, name string, spa
 }
 
 // callUnknown calls code of which only the signature is known: a built-in, or a function with `unsafe`.
-func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, scoped bool, code *unknownCode, span diag.Span) links {
+func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code *unknownCode, span diag.Span) links {
 	if !w.matters(args) {
 		return nil
 	}
@@ -1798,29 +2077,33 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, scop
 		}
 	}
 	w.link(args, code.changes, name, span)
-	if !scoped {
-		return w.fit(all, ret)
-	}
 
-	// The result refers to something in the arguments it is scoped to.
-	var out links
+	// A `scoped` result refers to something in the arguments that it is borrowed from.
 	made := links{}
-	for i, a := range args {
-		if !a.par.Pin && (i > 0 || a.par.Mode == types.ModeOwn) {
+	scoped := false
+	for _, a := range args {
+		if !a.source {
 			continue
 		}
-		for h := range w.homes(a.at) {
-			for _, k := range w.pointees(ret).keys() {
-				if k != "" && k != linkFn {
-					n := link{home: h, typ: k}
-					made[n] = true
-					if a.par.Mode == types.ModeRead && !a.par.Pin {
-						w.st.inside[n] = w.st.inside[n].with(w.known(a.at))
-					}
+		scoped = true
+		for _, k := range w.pointees(ret).keys() {
+			if k == linkFn {
+				continue
+			}
+			for n := range w.made(a.at, k, a.path) {
+				made[n] = true
+				old := w.st.inside[n]
+				if sum := old.with(w.known(a.at)); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) {
+					w.st.inside[n] = sum
+					w.grew = true
 				}
 			}
 		}
 	}
+	if !scoped {
+		return w.fit(all, ret)
+	}
+	var out links
 	for _, a := range args {
 		if a.par.Mode == types.ModeOwn && a.par.Type != nil {
 			// An owned value goes into what the result refers to, as in `Arena.alloc`.
@@ -1834,9 +2117,6 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, scop
 				w.store(linkPlace{in: in}, a.vals, span, "")
 				continue
 			}
-		}
-		if a.par.Pin || a.at.empty() && a.par.Mode != types.ModeOwn {
-			continue
 		}
 		out = join(out, w.fit(a.vals, ret))
 	}
@@ -1861,6 +2141,7 @@ func (w *linkWalk) places(args []linkArg, skip int) linkPlace {
 			out = out.with(a.at)
 		}
 	}
+	out.held = !out.empty() // for the call
 	return out
 }
 

@@ -12,20 +12,21 @@ import (
 func TestScopedClosuresBorrowCallerLocals(t *testing.T) {
 	t.Parallel()
 	const src = `
+import "std/raw"
 define Crew struct [
 	ran: int,
 ]
 bind Crew.new = fn() Crew: Crew[ran: 0]
-bind Crew.spawn = fn(pin &self, task: scoped own cl()): task()
+bind Crew.spawn = fn(self, task: scoped own cl()): task()
 
 // Keeper stores its tasks in unsafe code and runs them when destroyed, like a scope joining (§7.7).
 define Keeper struct [
-	tasks: [cl()],
+	tasks: raw.Cell[[cl()]],
 ]
-bind Keeper.new = fn() Keeper: Keeper[tasks: []]
-bind Keeper.spawn = fn(pin &self, task: scoped own cl()): unsafe { self.tasks.push(own task) }
-bind Keeper.drop = fn(&self): {
-	for(t in self.tasks): t()
+bind Keeper.new = fn() Keeper: Keeper[tasks: raw.Cell[[cl()]].new([])]
+bind Keeper.spawn = fn(self, task: scoped own cl()): unsafe { (*self.tasks.get()).push(own task) }
+bind Keeper.drop = fn(&self): unsafe {
+	for(t in *self.tasks.get()): t()
 }
 
 bind run = fn(f: scoped cl()): f()

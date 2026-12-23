@@ -721,29 +721,27 @@ func BuiltinMethodsForType(recvTy types.Type, isOptChain bool) []BuiltinMethodDo
 	}
 
 	// Universal `.copy()` and `.to_string()` when supported
-	if !types.IsArena(recvTy) {
-		if st, isSt := recvTy.(*types.Struct); !isSt || !st.HasCustomDrop {
-			add(BuiltinMethodDoc{
-				Name:       "copy",
-				RecvMode:   "self",
-				Signature:  fmt.Sprintf("(self) %s", recvTy.String()),
-				ReturnType: recvTy.String(),
-				Snippet:    "copy()",
-				Summary:    "Creates a deep, independent owned copy of `self`.",
-			})
-		}
-		if _, isSt := recvTy.(*types.Struct); !isSt {
-			if _, isFn := recvTy.(*types.Func); !isFn {
-				if _, isPtr := recvTy.(*types.Ptr); !isPtr {
-					add(BuiltinMethodDoc{
-						Name:       "to_string",
-						RecvMode:   "self",
-						Signature:  "(self) string",
-						ReturnType: "string",
-						Snippet:    "to_string()",
-						Summary:    "Formats `self` as a new owned `string` (`Printable`).",
-					})
-				}
+	if st, isSt := recvTy.(*types.Struct); !isSt || !st.HasCustomDrop {
+		add(BuiltinMethodDoc{
+			Name:       "copy",
+			RecvMode:   "self",
+			Signature:  fmt.Sprintf("(self) %s", recvTy.String()),
+			ReturnType: recvTy.String(),
+			Snippet:    "copy()",
+			Summary:    "Creates a deep, independent owned copy of `self`.",
+		})
+	}
+	if _, isSt := recvTy.(*types.Struct); !isSt {
+		if _, isFn := recvTy.(*types.Func); !isFn {
+			if _, isPtr := recvTy.(*types.Ptr); !isPtr {
+				add(BuiltinMethodDoc{
+					Name:       "to_string",
+					RecvMode:   "self",
+					Signature:  "(self) string",
+					ReturnType: "string",
+					Snippet:    "to_string()",
+					Summary:    "Formats `self` as a new owned `string` (`Printable`).",
+				})
 			}
 		}
 	}

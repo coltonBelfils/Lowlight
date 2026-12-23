@@ -95,7 +95,7 @@ bind Sq.area = fn(self) int: self.s * self.s
 define E enum [a, b: string]
 define H[T] struct [v: raw.Cell[T]]
 bind H[T].new = fn(v: own T) H[T]: H[T][v: raw.Cell[T].new(own v)]
-bind H[T].get = fn(pin self) scoped Ref[T]: unsafe raw.ref_at(self.v.get())
+bind H[T].get = fn(self) scoped Ref[T]: unsafe raw.ref_at(self.v.get())
 bind first = fn(v: Ref[[string]]) int: v[0].len()
 define W struct [v: Ref[P], n: int]
 define D (Ref[P])

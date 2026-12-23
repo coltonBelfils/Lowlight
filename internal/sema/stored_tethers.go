@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/types"
@@ -23,8 +24,47 @@ func (s *Symbol) origin() *Symbol {
 	return s
 }
 
+// keepLent keeps parameters lent when vals, of tether depth ad, leave their block for one of the given
+// depth. What a function makes from a parameter it can return may leave every block in it, while a lend ends
+// with its own block:
+//
+//	let v = { self.view() }
+//	self.clear()               // `v` would dangle
+//
+// It isn't known which of the lends vals come from, so all of them last longer. The links follow references.
+func (fc *funcChecker) keepLent(depth, ad int, vals ...ast.Expr) {
+	if ad == 0 || fc.probing > 0 || !slices.ContainsFunc(vals, func(v ast.Expr) bool { return !fc.a.onlyRefs(fc.a.infoFor(v).OwnType()) }) {
+		return
+	}
+	for sym, ls := range fc.lent {
+		if !sym.origin().isParam() || fc.madeDepth(sym.origin()) > ad {
+			continue
+		}
+		longer := append([]lendState(nil), ls...)
+		for i, l := range ls {
+			if l.depth > depth && l.binding == "" && !l.task && !l.keeps {
+				longer[i].depth = depth
+			}
+		}
+		fc.lent[sym] = longer
+	}
+}
+
+// depthLeaving returns the tether depth of e, the body of a block or branch. If used, its value goes on to a
+// block of the given depth.
+func (fc *funcChecker) depthLeaving(e ast.Expr, depth int, used bool) int {
+	ad := fc.arenaDepthOfExpr(e)
+	if used {
+		fc.keepLent(depth, ad, e)
+	}
+	return ad
+}
+
 // noteStored records that a value with tether depth ad now lives somewhere under sym.
 func (fc *funcChecker) noteStored(sym *Symbol, ad int, vals ...ast.Expr) {
+	if o := sym.origin(); o != nil {
+		fc.keepLent(max(o.ScopeDepth, 1), ad, vals...)
+	}
 	outer := 0
 	for lf := fc.frameAt(ad); lf != nil; lf = fc.frameAt(ad) {
 		outer = 0
@@ -126,11 +166,12 @@ func (a *Analyzer) storesBehind(t types.Type) bool {
 }
 
 // holdsCellOfBorrowing reports whether a borrowing value can be stored behind a read-only t: t
-// contains a `raw.Cell` whose value may borrow, directly or behind a raw pointer.
+// contains a `raw.Cell` whose value may borrow, directly or behind a raw pointer, or may be of any type,
+// as in an arena.
 func holdsCellOfBorrowing(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
 		st, ok := t.(*types.Struct)
-		return ok && st.Lang == "raw_cell" && len(st.TypeArgs) == 1 && typeMayHoldArenaRef(st.TypeArgs[0])
+		return ok && st.Lang == "raw_cell" && len(st.TypeArgs) == 1 && (typeMayHoldArenaRef(st.TypeArgs[0]) || destroysAny(st.TypeArgs[0]))
 	})
 }
 

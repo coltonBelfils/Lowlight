@@ -18,8 +18,8 @@ import (
 // findGlobalKeeps follows those records from callee to caller, and calls that give such a parameter a
 // borrow are reported.
 
-// callerDepth is the tether depth of `pin` and `scoped` parameters, which can't be kept at all.
-// Values from other parameters have depth 1.
+// callerDepth is the tether depth of `scoped` closures and of references made from a parameter, which
+// can't be kept at all, unless what keeps them is another parameter. Values from other parameters have depth 1.
 const callerDepth = 2
 
 // globalKeep says that a function keeps parameter `to`, if only() holds.
@@ -38,13 +38,13 @@ func plainDepth(ad int) int {
 
 // tetherFuncParams tethers the parameters of fi, the function being checked, to its caller.
 func (fc *funcChecker) tetherFuncParams(fi *FuncInstance) {
-	fc.base = &lambdaFrame{paramDepth: 1, params: fi.ParamSyms, sig: fi.Sig.Params}
+	fc.base = &lambdaFrame{paramDepth: 1, params: fi.ParamSyms, sig: fi.Sig.Params, from: fi.Sig.From}
 	for i, sym := range fi.ParamSyms {
 		p := fi.Sig.Params[i]
 		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc {
 			p = recvParam(p)
 		}
-		if !p.Pin && !p.Scoped && !sendsAway(p) && typeMayHoldArenaRef(p.Type) {
+		if !p.Scoped && !sendsAway(p) && typeMayHoldArenaRef(p.Type) {
 			sym.ArenaDepth = 1
 		}
 	}
@@ -87,12 +87,13 @@ func (a *Analyzer) keptAt(slot closureSlot) bool {
 	return false
 }
 
-// checkGlobalKeep checks giving arg to the parameter p that slot names.
-func (fc *funcChecker) checkGlobalKeep(slot closureSlot, p types.FuncParam, arg ast.Expr) {
+// checkGlobalKeep checks giving arg to the parameter p that slot names. source says that the result is
+// borrowed from it.
+func (fc *funcChecker) checkGlobalKeep(slot closureSlot, p types.FuncParam, source bool, arg ast.Expr) {
 	if arg == nil || fc.unsafeDepth > 0 || p.Scoped && !returnsBorrowing(p.Type) || sendsAway(p) {
 		return
 	}
-	ad := fc.anchoredDepth(arg, p.Pin)
+	ad := fc.anchoredDepth(arg, source)
 	if ad == 0 {
 		return
 	}
@@ -116,8 +117,8 @@ func (fc *funcChecker) checkGlobalKeep(slot closureSlot, p types.FuncParam, arg 
 // checkOperatorKeep checks the operands of an operator that calls fi.
 func (fc *funcChecker) checkOperatorKeep(fi *FuncInstance, left, right ast.Expr) {
 	if fc.probing == 0 && len(fi.Sig.Params) == 2 {
-		fc.checkGlobalKeep(closureSlot{fn: fi}, recvParam(fi.Sig.Params[0]), left)
-		fc.checkGlobalKeep(closureSlot{fn: fi, param: 1}, fi.Sig.Params[1], right)
+		fc.checkGlobalKeep(closureSlot{fn: fi}, recvParam(fi.Sig.Params[0]), fi.Sig.From.Has(0), left)
+		fc.checkGlobalKeep(closureSlot{fn: fi, param: 1}, fi.Sig.Params[1], fi.Sig.From.Has(1), right)
 	}
 }
 
@@ -136,7 +137,7 @@ func (fc *funcChecker) funcValue(e ast.Expr) *FuncInstance {
 func (fc *funcChecker) funcAsClosure(e ast.Expr, fi *FuncInstance) *LambdaInfo {
 	li, a := &LambdaInfo{}, fc.a
 	for i, p := range fi.Sig.Params {
-		if p.Scoped || sendsAway(p) || !p.Pin && !typeMayHoldArenaRef(p.Type) {
+		if p.Scoped || sendsAway(p) || !fi.Sig.From.Has(i) && !typeMayHoldArenaRef(p.Type) {
 			continue
 		}
 		slot := closureSlot{fn: fi, param: i}

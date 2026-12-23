@@ -14,8 +14,8 @@ define E enum [ one: Ref[L], two: string, ]
 define G struct [ a: Arena, ]
 define Printer struct [ n: int, ]
 
-bind node = fn(a: pin &Arena, name: string) scoped Ref[L]: a.alloc(L[name: name.copy(), next?: none, kids: []])
-bind before = fn(a: pin &Arena, next: Ref[L]) scoped Ref[L]: a.alloc(L[name: "n", next?: next, kids: []])
+bind node = fn(a: Arena, name: string) scoped(a) Ref[L]: a.alloc(L[name: name.copy(), next?: none, kids: []])
+bind before = fn(a: Arena, next: Ref[L]) scoped(a) Ref[L]: a.alloc(L[name: "n", next?: next, kids: []])
 
 bind back = fn(n: Ref[L], me: Ref[L]): { if(n.next? as x): { x.next? = me } }
 bind back_deep = fn(n: Ref[L], me: Ref[L]): back(n, me)
@@ -30,11 +30,11 @@ bind with_next = fn(n: Ref[L], f: cl(Ref[L])): { if(n.next? as x): f(x) }
 bind Linker.visit = fn(&self, n: Ref[L]): { let m = n; m.next? = self.to }
 bind Printer.visit = fn(&self, n: Ref[L]): { self.n += 1; println(n.name) }
 bind visit_next = fn(v: &Visitor, n: Ref[L]): { if(n.next? as x): v.visit(x) }
-bind kin = fn(a: pin &Arena, of: Ref[L]) scoped Ref[Kin]: a.alloc(Kin[of: of, n: 1])
+bind kin = fn(a: Arena, of: Ref[L]) scoped(a) Ref[Kin]: a.alloc(Kin[of: of, n: 1])
 bind next_with = fn(f: fn(Ref[L], Ref[L]), n: Ref[L], m: Ref[L]): { if(n.next? as x): f(x, m) }
 bind Host.run = fn(&self, n: Ref[L]): { if(n.next? as x): self.v.visit(x) }
 bind two = fn(n: Ref[L]) +[?Ref[L], int]: +[n.next?, 1]
-bind G.node = fn(pin &self, x: Ref[L]) scoped Ref[L]: before(&self.a, x)
+bind G.node = fn(self, x: Ref[L]) scoped Ref[L]: before(self.a, x)
 bind sneaky = fn(x: Ref[L], y: Ref[L]): unsafe { let z = x; if(z.next? as w): { let u = w; u.next? = y } }
 bind rename = fn(n: Ref[L], to: string): { let m = n; m.name = to.copy() }
 `
@@ -43,12 +43,12 @@ bind rename = fn(n: Ref[L], to: string): { let m = n; m.name = to.copy() }
 // itself found through a reference (§7.6).
 func TestLinks(t *testing.T) {
 	const longer = "which lives longer"
-	const pre = `let a = Arena.new(); let q = node(&a, "outer"); { let b = Arena.new(); let n = before(&b, q); let m = node(&b, "inner"); `
+	const pre = `let a = Arena.new(); let q = node(a, "outer"); { let b = Arena.new(); let n = before(b, q); let m = node(b, "inner"); `
 	for _, c := range []struct{ name, body, want string }{
 		{"direct", `if(n.next? as x): { x.next? = m }`, longer},
 		{"the node itself", `if(n.next? as x): { x.next? = n }`, longer},
 		{"through a variable", `if(n.next? as x): { let y = x; y.next? = m }`, longer},
-		{"later store", `let c = node(&b, "c"); if(c.next? as x): { x.next? = m }; c.next? = q`, longer},
+		{"later store", `let c = node(b, "c"); if(c.next? as x): { x.next? = m }; c.next? = q`, longer},
 		{"list", `let xs = [q, m]; xs[0].next? = m`, longer},
 		{"list in a loop", `let xs = [q, m]; for(x in xs): { let y = x; y.next? = m }`, longer},
 		{"list by push", `let xs: [Ref[L]] = []; xs.push(m); xs.push(q); for(x in xs): { let y = x; y.next? = m }`, longer},
@@ -74,8 +74,8 @@ func TestLinks(t *testing.T) {
 		{"interface", `let v = Linker[to: m]; visit_next(&v, n)`, longer},
 		{"loop", `let l = n; for(i in 0..9): { let t? = l.next?; if(t? as x): { l = x } }; l.next? = m`, longer},
 
-		{"result, used at once", `kin(&b, q).of.kids.push(m)`, longer},
-		{"result, by variable", `let y = kin(&b, q).of; y.kids.push(m)`, longer},
+		{"result, used at once", `kin(b, q).of.kids.push(m)`, longer},
+		{"result, by variable", `let y = kin(b, q).of; y.kids.push(m)`, longer},
 		{"function value", `let f = add_child; if(n.next? as x): f(x, m)`, longer},
 		{"function value, passed on", `next_with(add_child, n, m)`, longer},
 		{"interface in a field", `let h = Host[v: Linker[to: m]]; h.run(n)`, longer},
@@ -90,8 +90,8 @@ func TestLinks(t *testing.T) {
 		{"function with unsafe", `sneaky(n, m)`, longer},
 
 		{"a wrapped arena, inwards", `let g = G[a: Arena.new()]; let r = g.node(q); r.kids.push(q); r.kids.push(r); r.kids.push(m)`, ""},
-		{"three arenas", `let c = Arena.new(); let t = before(&c, m); m.kids.push(q); t.kids.push(m.kids[0]); t.kids[0].kids.push(q)`, ""},
-		{"three arenas, outwards", `let c = Arena.new(); let t = before(&c, m); m.kids.push(q); t.kids.push(m.kids[0]); t.kids[0].kids.push(t)`, longer},
+		{"three arenas", `let c = Arena.new(); let t = before(c, m); m.kids.push(q); t.kids.push(m.kids[0]); t.kids[0].kids.push(q)`, ""},
+		{"three arenas, outwards", `let c = Arena.new(); let t = before(c, m); m.kids.push(q); t.kids.push(m.kids[0]); t.kids[0].kids.push(t)`, longer},
 		{"inner to outer", `m.next? = q; n.next? = q; m.kids.push(q)`, ""},
 		{"inner to inner", `m.next? = n; n.next? = m; add_child(m, n); add_child(n, m)`, ""},
 		{"inner to inner by list", `let xs = [m, n]; xs[0].next? = m`, ""},
@@ -106,16 +106,16 @@ func TestLinks(t *testing.T) {
 	}
 
 	for _, c := range []struct{ name, body, want string }{
-		{"one arena", `let a = Arena.new(); let p = node(&a, "p"); let q = before(&a, p); if(q.next? as x): { x.next? = q }; back(q, p); last(p).next? = q`, ""},
-		{"loop with an arena each time", `let a = Arena.new(); let q = node(&a, "q"); for(i in 0..3): { let b = Arena.new(); let n = before(&b, q); println(n.name) }`, ""},
-		{"loop that keeps something", `let a = Arena.new(); let q = node(&a, "q"); for(i in 0..3): { let b = Arena.new(); let n = before(&b, q); back(n, n) }`, longer},
-		{"parallel arenas", `let a = Arena.new(); let b = Arena.new(); let p = node(&a, "p"); let q = before(&b, p); if(q.next? as x): { x.next? = q }`, ""},
+		{"one arena", `let a = Arena.new(); let p = node(a, "p"); let q = before(a, p); if(q.next? as x): { x.next? = q }; back(q, p); last(p).next? = q`, ""},
+		{"loop with an arena each time", `let a = Arena.new(); let q = node(a, "q"); for(i in 0..3): { let b = Arena.new(); let n = before(b, q); println(n.name) }`, ""},
+		{"loop that keeps something", `let a = Arena.new(); let q = node(a, "q"); for(i in 0..3): { let b = Arena.new(); let n = before(b, q); back(n, n) }`, longer},
+		{"parallel arenas", `let a = Arena.new(); let b = Arena.new(); let p = node(a, "p"); let q = before(b, p); if(q.next? as x): { x.next? = q }`, ""},
 	} {
 		runPropCase(t, "blocks: "+c.name, linkDecls, c.body, c.want)
 	}
 
 	// What a function is given comes from outside it.
-	const local = `let b = Arena.new(); let n = before(&b, q); `
+	const local = `let b = Arena.new(); let n = before(b, q); `
 	for _, c := range []struct{ name, body, want string }{
 		{"direct", local + `if(n.next? as x): x.kids.push(n)`, longer},
 		{"function", local + `back(n, n)`, longer},
@@ -138,27 +138,27 @@ bind Defer.drop = fn(&self): self.f()
 bind D.drop = fn(&self): { if(self.next? as n): println(n.name) }
 bind Plain.drop = fn(&self): println(self.name)
 bind Hold.drop = fn(&self): { self.at.n -= 1 }
-bind d = fn(a: pin &Arena, next?: ?Ref[D]) scoped Ref[D]: a.alloc(D[name: "d", next?: next?])
-bind p = fn(a: pin &Arena) scoped Ref[P]: a.alloc(P[name: "p", n: 0])
+bind d = fn(a: Arena, next?: ?Ref[D]) scoped(a) Ref[D]: a.alloc(D[name: "d", next?: next?])
+bind p = fn(a: Arena) scoped(a) Ref[P]: a.alloc(P[name: "p", n: 0])
 `
 	const drop = "follows its references when it is destroyed"
 	for _, c := range []struct{ name, body, want string }{
-		{"same arena", `let a = Arena.new(); let x = d(&a, none); let y = d(&a, x)`, drop},
-		{"itself", `let a = Arena.new(); let x = d(&a, none); x.next? = x`, drop},
-		{"later arena", `let a = Arena.new(); let b = Arena.new(); let x = d(&a, none); let y = d(&b, none); x.next? = y`, drop},
-		{"earlier arena", `let a = Arena.new(); let b = Arena.new(); let x = d(&a, none); let y = d(&b, x)`, ""},
-		{"inner arena", `let a = Arena.new(); let x = d(&a, none); { let b = Arena.new(); let y = d(&b, x) }`, ""},
+		{"same arena", `let a = Arena.new(); let x = d(a, none); let y = d(a, x)`, drop},
+		{"itself", `let a = Arena.new(); let x = d(a, none); x.next? = x`, drop},
+		{"later arena", `let a = Arena.new(); let b = Arena.new(); let x = d(a, none); let y = d(b, none); x.next? = y`, drop},
+		{"earlier arena", `let a = Arena.new(); let b = Arena.new(); let x = d(a, none); let y = d(b, x)`, ""},
+		{"inner arena", `let a = Arena.new(); let x = d(a, none); { let b = Arena.new(); let y = d(b, x) }`, ""},
 		{"drop without references", `let a = Arena.new(); let x = a.alloc(Plain[name: "x", next?: none]); let y = a.alloc(Plain[name: "y", next?: x])`, ""},
-		{"guard after", `let a = Arena.new(); let x = p(&a); let g = Hold[at: x]; println(x.name)`, ""},
-		{"guard in the arena", `let a = Arena.new(); let x = p(&a); let g = a.alloc(Hold[at: x])`, drop},
-		{"guard in a struct in the arena", `let a = Arena.new(); let x = p(&a); let g = a.alloc(Outer[g: Hold[at: x]])`, drop},
-		{"list of guards", `let a = Arena.new(); let x = p(&a); let gs = [Hold[at: x], Hold[at: x]]`, ""},
-		{"list declared before", `let gs: [Hold] = []; let a = Arena.new(); let x = p(&a); gs.push(Hold[at: x])`, drop},
-		{"optional declared before", `let g?: ?Hold = none; let a = Arena.new(); let x = p(&a); g? = Hold[at: x]`, drop},
-		{"closure declared before", `let g = Defer[f: cl(): println("")]; let a = Arena.new(); let x = p(&a); g.f = cl(): println(x.name)`, drop},
-		{"closure", `let a = Arena.new(); let x = p(&a); let g = Defer[f: cl(): println(x.name)]`, ""},
-		{"arena in a loop", `let a = Arena.new(); let x = p(&a); let gs = [Hold[at: x]]; for(i in 0..2): { let b = Arena.new(); let h = Hold[at: p(&b)]; println(h.at.name) }`, ""},
-		{"list of references", `let a = Arena.new(); let x = p(&a); let gs = a.alloc([x, x])`, ""},
+		{"guard after", `let a = Arena.new(); let x = p(a); let g = Hold[at: x]; println(x.name)`, ""},
+		{"guard in the arena", `let a = Arena.new(); let x = p(a); let g = a.alloc(Hold[at: x])`, drop},
+		{"guard in a struct in the arena", `let a = Arena.new(); let x = p(a); let g = a.alloc(Outer[g: Hold[at: x]])`, drop},
+		{"list of guards", `let a = Arena.new(); let x = p(a); let gs = [Hold[at: x], Hold[at: x]]`, ""},
+		{"list declared before", `let gs: [Hold] = []; let a = Arena.new(); let x = p(a); gs.push(Hold[at: x])`, drop},
+		{"optional declared before", `let g?: ?Hold = none; let a = Arena.new(); let x = p(a); g? = Hold[at: x]`, drop},
+		{"closure declared before", `let g = Defer[f: cl(): println("")]; let a = Arena.new(); let x = p(a); g.f = cl(): println(x.name)`, drop},
+		{"closure", `let a = Arena.new(); let x = p(a); let g = Defer[f: cl(): println(x.name)]`, ""},
+		{"arena in a loop", `let a = Arena.new(); let x = p(a); let gs = [Hold[at: x]]; for(i in 0..2): { let b = Arena.new(); let h = Hold[at: p(b)]; println(h.at.name) }`, ""},
+		{"list of references", `let a = Arena.new(); let x = p(a); let gs = a.alloc([x, x])`, ""},
 	} {
 		runPropCase(t, c.name, decls, c.body, c.want)
 	}

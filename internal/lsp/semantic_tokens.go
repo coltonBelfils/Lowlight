@@ -598,9 +598,6 @@ func (c *semTokCollector) visitTypeExpr(te ast.TypeExpr) {
 		c.visitTypeExpr(v.Elem)
 	case *ast.OwnType:
 		c.visitTypeExpr(v.Elem)
-	case *ast.PinType:
-		c.emitFirstIdentInSpan(v.Span, "pin", semTokKeyword, 0)
-		c.visitTypeExpr(v.Elem)
 	case *ast.ScopedType:
 		c.emitFirstIdentInSpan(v.Span, "scoped", semTokKeyword, 0)
 		for _, src := range v.Sources {
@@ -1270,13 +1267,11 @@ func (c *semTokCollector) modAliasOfBase(e ast.Expr) (*sema.Module, bool) {
 func paramModifiers(te ast.TypeExpr) uint32 {
 	mods := uint32(semModDeclaration)
 	for {
-		if pt, ok := te.(*ast.PinType); ok {
-			te = pt.Elem
-		} else if st, ok := te.(*ast.ScopedType); ok {
-			te = st.Elem
-		} else {
+		st, ok := te.(*ast.ScopedType)
+		if !ok {
 			break
 		}
+		te = st.Elem
 	}
 	if _, isMut := te.(*ast.MutBorrowType); !isMut {
 		if _, isOwn := te.(*ast.OwnType); !isOwn {

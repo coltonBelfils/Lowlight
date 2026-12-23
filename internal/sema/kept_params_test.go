@@ -27,7 +27,7 @@ func TestKeptParams(t *testing.T) {
 		{"local closure", `let o = Cell[V].new(k); let f = cl(x: V): o.put(x); { let s = C.new(); f(s.view()) }`, bad},
 		{"local closure given", `let o = Cell[V].new(k); let f = cl(x: V): o.put(x); give(f)`, bad},
 		{"stored closure", `let o = Cell[V].new(k); let h = H[f: cl(x: V): o.put(x)]; { let s = C.new(); let f = h.f.copy(); f(s.view()) }`, bad},
-		{"pinned arena", `let o: [Ref[N]] = []; with_arena(cl(a: pin &Arena): (&o).push(a.alloc(N[x: 1]))); println(o.len())`, bad},
+		{"made from its parameter", `let o: [Ref[N]] = []; with_arena(cl(a: Arena): (&o).push(a.alloc(N[x: 1]))); println(o.len())`, "cannot escape into \"o\""},
 		{"closure parameter", `let o = Cell[[cl()]].new([]); give_cl(cl(g: own cl()): o.put([own g]))`, bad},
 		{"inner block's value", `let o: [V] = []; { let s = C.new(); pass(s.view(), cl(y: V): (&o).push(y)) }; println(o.len())`, bad},
 		{"captured borrow with a parameter", `let o: [[V]] = []; { let s = C.new(); let v = s.view(); pass(k, cl(y: V): (&o).push([v, y])) }; println(o.len())`, "tied to an"},
@@ -55,7 +55,7 @@ func TestKeptParams(t *testing.T) {
 		{"owned closures", `let o = Cell[[cl()]].new([]); give_owned(cl(g: own cl()): o.put([own g]))`, ""},
 		{"local closure, same block", `let s = C.new(); let o = Cell[V].new(k); let f = cl(x: V): o.put(x); f(s.view())`, ""},
 		{"stored harmless closure", `let h = H[f: cl(x: V): println(x.len())]; { let s = C.new(); let f = h.f.copy(); f(s.view()) }`, ""},
-		{"arena used", `with_arena(cl(a: pin &Arena): { let o = [a.alloc(N[x: 1])]; println(o.len()) })`, ""},
+		{"arena used", `with_arena(cl(a: Arena): { let o = [a.alloc(N[x: 1])]; println(o.len()) })`, ""},
 		{"harmless interface", `let p: Show = Len[n: 1]; show_local(p)`, ""},
 		{"interface, same block", `let s = C.new(); let p: Put = Keep.new(); p.put(s.view())`, ""},
 		{"recursive visitor", `let n = 0; visit(3, cl(i: int, f: scoped cl(int)): { &n += i; if(i > 0): f(i - 1) }); println(n)`, ""},
@@ -67,7 +67,7 @@ import "std/raw"
 define N struct [x: int]
 define C struct [c: raw.Cell[[int]]]
 bind C.new = fn() C: C[c: raw.Cell[[int]].new([1])]
-bind C.view = fn(pin self) scoped V: unsafe raw.ref_at(self.c.get())
+bind C.view = fn(self) scoped V: unsafe raw.ref_at(self.c.get())
 define Cell[T] struct [c: raw.Cell[T]]
 bind Cell[T].new = fn(v: own T) Cell[T]: Cell[T][c: raw.Cell[T].new(own v)]
 bind Cell[T].put = fn(self, v: own T): unsafe { *self.c.get() = own v }
@@ -81,7 +81,7 @@ bind pass = fn(v: V, f: scoped cl(V)): f(v)
 bind apply_local[T] = fn(f: scoped cl(V) T): { let s = C.new(); let _ = f(s.view()) }
 bind each[T] = fn(xs: [T], f: scoped cl(T)): for(x in xs): f(x)
 bind map_local = fn(f: scoped cl(V) V): { let s = C.new(); println(f(s.view()).len()) }
-bind with_arena = fn(f: scoped cl(pin &Arena)): { let a = Arena.new(); f(&a) }
+bind with_arena = fn(f: scoped cl(p: Arena)): { let a = Arena.new(); f(a) }
 bind give_cl = fn(f: scoped cl(own cl())): { let s = C.new(); let v = s.view(); f(cl(): println(v.len())) }
 bind give_scoped = fn(f: scoped cl(scoped cl())): { let s = C.new(); let v = s.view(); f(cl(): println(v.len())) }
 bind give_owned = fn(f: scoped cl(own cl())): { let s = [1]; f(cl(): println(s.len())) }

@@ -76,9 +76,7 @@ type funcChecker struct {
 	activeBorrows      map[*Symbol]int
 	scopedMoves        []diag.Span                 // where scoped closures only one thread may run were moved (sendable_scoped.go)
 	wholeBorrows       map[*Symbol]int             // the part of activeBorrows that only holds a pointer to the whole variable (reentry.go)
-	pinUse             bool                        // the place being checked for mutation is for a `pin` receiver or parameter
-	pins               map[*Symbol][]pinEntry      // pinned places under each root, each until the end of a scope depth (§7.6)
-	lent               map[*Symbol][]lendState     // places lent to a `scoped` result of a non-`pin` method (or a pin task), by root
+	lent               map[*Symbol][]lendState     // places lent to a `scoped` result, a binding or a kept closure, by root (§7.6)
 	heldLocks          []heldLock                  // `lock` expressions being checked, innermost last (lock.go)
 	borrowingParam     *Symbol                     // a parameter that may bring a borrow other threads can use (detached_sends.go)
 	inLockCond         bool                        // checking a `when` condition
@@ -97,7 +95,6 @@ type funcChecker struct {
 	lendCallDepth      map[*ast.CallExpr]int       // tether depth of a lending call's result: the block the lend ends with
 	scopedLits         map[*ast.FuncLit]bool       // closure literals passed directly to a `scoped` parameter
 	loanVar            *loanVar                    // the `let scoped` variable whose value is being checked
-	pendingScopedLits  []scopedLitUse              // scoped closures among the arguments of the call just checked
 	placeMarked        bool                        // the place being checked for mutation carries an explicit `&` (§7.7)
 	allowOptChainPlace bool                        // true while checking the `&self` receiver of a `?.` method call
 	checkedMarks       map[*ast.MemberExpr]bool    // `(&x)` / `(own x)` marks already checked
@@ -109,7 +106,7 @@ type funcChecker struct {
 	comptimeMinScope   int // minimum ScopeDepth of non-const locals visible inside a `comptime` block
 	unrolledStmts      int // cumulative unrolled statements in this function (H15)
 	funcDepth          int
-	scopedReturnOK     bool // the function may return tethered values: it has a `pin` parameter and a `scoped` result
+	scopedReturnOK     bool // the function may return what it borrows from some of its parameters: it has a `scoped` result
 	nextLocalID        int
 
 	// For lambda capture tracking: stack of active lambda frames
@@ -357,25 +354,18 @@ type lambdaFrame struct {
 	ownSyms   map[*Symbol]bool // captures the body takes with an `own` mark (`own x`, `(own x).m()`)
 
 	ownChanged map[*Symbol]bool // captures in ownSyms whose own copy the body changes (`(own x).push(v)`)
-	unpinned   map[*Symbol]bool // captures the body changes other than through `pin` methods and parameters
 
 	// See reentry.go.
 	reenter   bool        // a parameter may hold a way back to this closure
 	leadsBack []diag.Span // uses of locals that may hold one
 	reentries []reentry
 
-	// See kept_params.go. Values from `pin` and `scoped` parameters have depth paramDepth+1.
+	// See kept_params.go. `scoped` closures and what the result may be borrowed from have depth paramDepth+1.
 	paramDepth int
 	params     []*Symbol
 	sig        []types.FuncParam
+	from       types.ParamSet // the parameters that its result is borrowed from
 	keeps      []keptParam
-}
-
-// scopedLitUse is a scoped closure literal checked as an argument of the current call, and the
-// borrows it holds (§7.7). A `pin` call keeps them until its anchor's block ends.
-type scopedLitUse struct {
-	lit  *ast.FuncLit
-	caps []Capture
 }
 
 func (a *Analyzer) runBodyChecking() {
@@ -587,10 +577,6 @@ func (fc *funcChecker) probeArgType(arg ast.Expr) types.Type {
 	for k, v := range fc.activeBorrows {
 		savedBorrows[k] = v
 	}
-	savedPinned := make(map[*Symbol][]pinEntry, len(fc.pins))
-	for k, v := range fc.pins {
-		savedPinned[k] = append([]pinEntry(nil), v...)
-	}
 	savedLent := make(map[*Symbol][]lendState, len(fc.lent))
 	for k, v := range fc.lent {
 		savedLent[k] = append([]lendState(nil), v...)
@@ -600,7 +586,6 @@ func (fc *funcChecker) probeArgType(arg ast.Expr) types.Type {
 	fc.probing--
 	fc.moves = savedMoves
 	fc.activeBorrows = savedBorrows
-	fc.pins = savedPinned
 	fc.lent = savedLent
 	fc.a.Rep = savedRep
 	if trialRep.HasErrors() {
@@ -772,7 +757,6 @@ func (a *Analyzer) newFuncChecker(mod *Module, subst map[string]types.Type) *fun
 		subst:           subst,
 		moves:           make(map[*Symbol]MoveState),
 		activeBorrows:   make(map[*Symbol]int),
-		pins:            make(map[*Symbol][]pinEntry),
 		lent:            make(map[*Symbol][]lendState),
 		readPaths:       make(map[*ast.IdentExpr][]string),
 		lendCallDepth:   make(map[*ast.CallExpr]int),
@@ -886,7 +870,6 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		if bkind != BindOwned {
 			sym.ScopeDepth = 0
 		}
-		fc.declarePinParam(sym, fp, i == 0 && fi.IsMethod && !fi.IsStaticAssoc)
 		sym.IsLendAnchor = fi.Sig.From.Has(i)
 		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc {
 			fc.noteParam(sym, recvParam(fp))
@@ -1009,7 +992,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 				fc.a.Rep.ErrorWithHint(
 					body.GetSpan(),
 					fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
-					"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
+					scopedResultHint,
 				)
 			}
 			fc.consumeValue(body, expRet, false)
@@ -1063,7 +1046,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 			fc.a.Rep.ErrorWithHint(
 				body.GetSpan(),
 				fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
-				"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
+				scopedResultHint,
 			)
 		}
 		fc.consumeValue(body, inferred, false)
@@ -1130,19 +1113,6 @@ func (fc *funcChecker) popScope() {
 		fc.a.localTypeScopes = fc.a.localTypeScopes[:len(fc.a.localTypeScopes)-1]
 	}
 	cur := fc.curDepth()
-	for sym, entries := range fc.pins {
-		kept := entries[:0:0]
-		for _, e := range entries {
-			if e.depth <= cur {
-				kept = append(kept, e)
-			}
-		}
-		if len(kept) == 0 {
-			delete(fc.pins, sym)
-		} else {
-			fc.pins[sym] = kept
-		}
-	}
 	for sym, ls := range fc.lent {
 		var kept []lendState
 		for _, l := range ls {
@@ -1158,16 +1128,9 @@ func (fc *funcChecker) popScope() {
 	}
 }
 
-// pinEntry is one pinned place under a root variable: `path` is its field path from the root (empty for
-// the whole variable; "[]" stands for any element, "*" for an unknown step), pinned until the end of
-// scope depth `depth`.
-type pinEntry struct {
-	path  []string
-	depth int
-}
-
-// pinPathsOverlap reports whether two places under the same root overlap: one is a prefix of the other.
-func pinPathsOverlap(a, b []string) bool {
+// pathsOverlap reports whether two places under the same root overlap: one is a prefix of the other. A step
+// is a field, "[]" for any element, or "*" if it isn't known.
+func pathsOverlap(a, b []string) bool {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
@@ -1246,103 +1209,6 @@ func placeName(root *Symbol, path []string) string {
 		}
 	}
 	return b.String()
-}
-
-// pinPlace pins the place `path` under owned variable `sym` until the end of scope depth `depth`.
-func (fc *funcChecker) pinPlace(sym *Symbol, path []string, depth int) {
-	if sym == nil || sym.BindKind != BindOwned {
-		return
-	}
-	if depth < sym.ScopeDepth {
-		depth = sym.ScopeDepth
-	}
-	entries := fc.pins[sym]
-	for i, e := range entries {
-		if strings.Join(e.path, ".") == strings.Join(path, ".") {
-			if depth < e.depth {
-				updated := append([]pinEntry(nil), entries...)
-				updated[i].depth = depth
-				fc.pins[sym] = updated
-			}
-			return
-		}
-	}
-	fc.pins[sym] = append(append([]pinEntry(nil), entries...), pinEntry{path: path, depth: depth})
-}
-
-// pinArenaAt pins the whole variable `sym`.
-func (fc *funcChecker) pinArenaAt(sym *Symbol, depth int) {
-	fc.pinPlace(sym, nil, depth)
-}
-
-func (fc *funcChecker) lowerPinnedArenasTo(targetDepth int) {
-	fc.lowerOtherPinnedArenasTo(nil, targetDepth)
-}
-
-func (fc *funcChecker) lowerOtherPinnedArenasTo(exclude *Symbol, targetDepth int) {
-	for sym, entries := range fc.pins {
-		if sym == exclude {
-			continue
-		}
-		var updated []pinEntry
-		for i, e := range entries {
-			if e.depth > targetDepth {
-				if updated == nil {
-					updated = append([]pinEntry(nil), entries...)
-				}
-				newD := targetDepth
-				if newD < sym.ScopeDepth {
-					newD = sym.ScopeDepth
-				}
-				updated[i].depth = newD
-			}
-		}
-		if updated != nil {
-			fc.pins[sym] = updated
-		}
-	}
-}
-
-// isArenaPinned reports whether anything under `sym` is pinned: whole-variable operations (moving,
-// reassigning) conflict with every pinned place under it.
-func (fc *funcChecker) isArenaPinned(sym *Symbol) bool {
-	if sym == nil {
-		return false
-	}
-	return len(fc.pins[sym]) > 0
-}
-
-// pinnedOverlap reports whether the place `path` under `sym` overlaps a pinned place.
-func (fc *funcChecker) pinnedOverlap(sym *Symbol, path []string) bool {
-	if sym == nil {
-		return false
-	}
-	for _, e := range fc.pins[sym] {
-		if pinPathsOverlap(e.path, path) {
-			return true
-		}
-	}
-	return false
-}
-
-// pinnedDesc describes why the place `path` under `sym` is blocked: "it is pinned" when the place itself
-// is pinned, otherwise names the overlapping pinned place (`"desk" is pinned`).
-func (fc *funcChecker) pinnedDesc(sym *Symbol, path []string) string {
-	for _, e := range fc.pins[sym] {
-		if pinPathsOverlap(e.path, path) {
-			if strings.Join(e.path, ".") == strings.Join(path, ".") {
-				return "it is pinned"
-			}
-			return fmt.Sprintf("%q is pinned", placeName(sym, e.path))
-		}
-	}
-	return "it is pinned"
-}
-
-// pinnedPlace reports whether the place expression `e` overlaps a pinned place, with its root and path.
-func (fc *funcChecker) pinnedPlace(e ast.Expr) (*Symbol, []string, bool) {
-	root, path := fc.placePath(e)
-	return root, path, fc.pinnedOverlap(root, path)
 }
 
 func typeMayHoldArenaRef(t types.Type) bool {
@@ -1511,7 +1377,7 @@ func (fc *funcChecker) checkSymReadableAt(sym *Symbol, span diag.Span, path []st
 		return
 	}
 	if checkLent {
-		fc.noteLoopUse(loopUse{sym: sym, path: path, span: span, action: "use", lends: lendsExclusive})
+		fc.noteUse(varUse{sym: sym, path: path, span: span, action: "use", lends: lendsExclusive})
 		if l, ok := fc.lentAt(sym, path, true); ok {
 			fc.reportLent(sym, l, span, "use")
 		}
@@ -1554,8 +1420,8 @@ func (fc *funcChecker) checkConsumeTopLevelSym(sym *Symbol, expr ast.Expr, ty ty
 
 // checkPartialMoveFrom checks moving part of owned local baseSym (a field, element, payload, or
 // underlying value) out through place, reporting at expr. Like moving the whole variable, it needs
-// baseSym to be alive and not captured by a closure, borrowed, lent, or pinned. It returns
-// false after reporting an error.
+// baseSym to be alive and not captured by a closure, borrowed or lent. It returns false after reporting an
+// error.
 func (fc *funcChecker) checkPartialMoveFrom(baseSym *Symbol, place, expr ast.Expr) bool {
 	if fc.capturedByLambda(baseSym) {
 		fc.a.Rep.ErrorWithHint(expr.GetSpan(),
@@ -1572,13 +1438,9 @@ func (fc *funcChecker) checkPartialMoveFrom(baseSym *Symbol, place, expr ast.Exp
 		return false
 	}
 	_, path := fc.placePath(place)
-	fc.noteLoopUse(loopUse{sym: baseSym, path: path, span: expr.GetSpan(), action: "move a part of", lends: lendsAny, pins: true})
+	fc.noteUse(varUse{sym: baseSym, path: path, span: expr.GetSpan(), action: "move a part of", lends: lendsAny})
 	if l, ok := fc.lentAt(baseSym, path, false); ok {
 		fc.reportLent(baseSym, l, expr.GetSpan(), "move a part of")
-		return false
-	}
-	if fc.isArenaPinned(baseSym) {
-		fc.a.Rep.Errorf(expr.GetSpan(), "cannot move part of %q while it is pinned: values from its `pin` methods may still be live", baseSym.Name)
 		return false
 	}
 	return true
@@ -1684,17 +1546,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			fc.a.Rep.Errorf(expr.GetSpan(), "cannot move %q while it is actively borrowed", sym.Name)
 			return
 		}
-		fc.noteLoopUse(loopUse{sym: sym, span: expr.GetSpan(), action: "move", lends: lendsAny, pins: true})
+		fc.noteUse(varUse{sym: sym, span: expr.GetSpan(), action: "move", lends: lendsAny})
 		if l, ok := fc.lentAt(sym, nil, false); ok && !l.exclusive {
 			fc.reportLent(sym, l, expr.GetSpan(), "move")
-			return
-		}
-		if fc.isArenaPinned(sym) {
-			fc.a.Rep.ErrorWithHint(
-				expr.GetSpan(),
-				fmt.Sprintf("cannot move %q while it is pinned: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", sym.Name),
-				"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before the move",
-			)
 			return
 		}
 		if requireExplicitOwnOnVar && !hasOwnMarker {
@@ -1935,34 +1789,7 @@ func typeHasCustomDrop(t types.Type) bool {
 }
 
 func (fc *funcChecker) checkMutablePlaceForAssign(place ast.Expr, action string) *Symbol {
-	root := fc.checkMutablePlaceImpl(place, action, false)
-	fc.checkAssignIntoPinned(root, place)
-	return root
-}
-
-// checkAssignIntoPinned rejects assigning to a field or element of a pinned anchor (§7.6): like a
-// non-`pin` `&self` method, it could invalidate values that depend on the anchor. Reassigning the whole
-// variable is checked by checkReassignPinned.
-func (fc *funcChecker) checkAssignIntoPinned(root *Symbol, place ast.Expr) {
-	if _, whole := place.(*ast.IdentExpr); whole || root == nil {
-		return
-	}
-	pRoot, path, pinned := fc.pinnedPlace(place)
-	if pRoot == root {
-		fc.noteLoopUse(loopUse{sym: root, path: path, span: place.GetSpan(), action: "assign into", pins: true})
-	}
-	if !pinned || pRoot != root {
-		return
-	}
-	if root.IsPinParam {
-		fc.a.Rep.ErrorWithHint(place.GetSpan(),
-			fmt.Sprintf("cannot assign into `pin` parameter %q: the caller holds values that depend on it", root.Name),
-			"only read-only and `pin` methods may change a pinned anchor")
-		return
-	}
-	fc.a.Rep.ErrorWithHint(place.GetSpan(),
-		fmt.Sprintf("cannot assign into %q while %s: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", placeName(root, path), fc.pinnedDesc(root, path)),
-		"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before changing it")
+	return fc.checkMutablePlaceImpl(place, action, false)
 }
 
 func (fc *funcChecker) checkMutablePlace(place ast.Expr, action string) *Symbol {
@@ -1980,9 +1807,7 @@ func (fc *funcChecker) checkMarkedPlace(place ast.Expr, action string) *Symbol {
 
 // checkRecvPlace is checkMutablePlace for the receiver of a `&self` method call, which may carry a
 // `(&x)` or `(own x)` mark (§7.7).
-func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, pin bool, isOptChain bool) *Symbol {
-	defer func(prev bool) { fc.pinUse = prev }(fc.pinUse)
-	fc.pinUse = pin
+func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, isOptChain bool) *Symbol {
 	defer func(prev bool) { fc.allowOptChainPlace = prev }(fc.allowOptChainPlace)
 	fc.allowOptChainPlace = isOptChain
 	action := fmt.Sprintf("call `&self` method `%s` on", mem.Member)
@@ -2021,7 +1846,7 @@ func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, chec
 	}
 	if root != nil {
 		if _, ppath := fc.placePath(place); true {
-			fc.noteLoopUse(loopUse{sym: root, path: ppath, span: place.GetSpan(), action: action, lends: lendsAny})
+			fc.noteUse(varUse{sym: root, path: ppath, span: place.GetSpan(), action: action, lends: lendsAny})
 			if l, ok := fc.lentAt(root, ppath, false); ok {
 				fc.reportLent(root, l, place.GetSpan(), action)
 				return nil
@@ -2170,7 +1995,6 @@ func (fc *funcChecker) analyzeOwnCapture(e ast.Expr) (root *Symbol, isLval bool,
 		return sym, true, false, fmt.Sprintf("deeply immutable `bind` variable %q", sym.Name)
 	}
 	lf.ownChanged[sym] = true
-	lf.unpinned[sym] = lf.unpinned[sym] || !fc.pinUse
 	return sym, true, true, ""
 }
 
@@ -2377,63 +2201,28 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 			return fc.arenaDepthOfExpr(inf.MethodRecv)
 		}
 		calleeExpr := fc.a.resolvedCallee(v)
-		// A `scoped` result is tethered to the call's `pin` anchors (§7.6), and a result that may hold a
-		// `Ref[T]` carries the tether depth of its callee (a closure value's captures) and of every
-		// argument: the deepest one wins.
-		pins := fc.callPinShape(v, inf)
-		if pins.scopedRet || typeMayHoldArenaRef(inf.Type) {
-			maxD := fc.arenaDepthOfExpr(calleeExpr)
-			anchorDepth := func(e ast.Expr) (d int) {
-				defer func() { d = fc.cut(d) }()
-				if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-					e = u.Operand
-				}
-				if root := fc.rootSymbolOfExpr(e); root != nil {
-					if root.BindKind == BindOwned {
-						return root.ScopeDepth
-					}
-					// The caller's anchor: its dependents may leave this function only as a `scoped` result.
-					if root.IsPinParam {
-						return fc.pinParamDepth(root)
-					}
-				}
-				return 0
-			}
-			if inf.MethodRecv != nil {
-				if pins.recvPin {
-					if d := anchorDepth(inf.MethodRecv); d > maxD {
-						maxD = d
-					}
-				}
-				if d := fc.arenaDepthOfExpr(inf.MethodRecv); d > maxD {
-					maxD = d
-				}
-			}
-			if lent, ok := fc.lendCallDepth[v]; ok {
-				// What the result is borrowed from is held until the end of the block, so the result can't
-				// leave it, unless that is something this function's own result is borrowed from.
-				for _, s := range fc.callSources(v) {
-					for _, root := range fc.roots(s.arg) {
-						d := lent
-						if root.BindKind != BindOwned && (root.IsLendAnchor || root.IsPinParam) && fc.scopedReturnOK {
-							d = fc.pinParamDepth(root)
-						}
-						maxD = max(maxD, fc.cut(d))
-					}
-				}
-			}
-			for i, arg := range v.Args {
-				if i < len(pins.argPins) && pins.argPins[i] {
-					if d := anchorDepth(arg); d > maxD {
-						maxD = d
-					}
-				}
-				if d := fc.arenaDepthOfExpr(arg); d > maxD {
-					maxD = d
-				}
-			}
-			return maxD
+		// A `scoped` result is tethered to what it is borrowed from (§7.6), and a result that may hold a borrow
+		// carries the tether depth of its callee (a closure value's captures) and of every argument: the
+		// deepest one wins.
+		sources := fc.callSources(v)
+		if len(sources) == 0 && !typeMayHoldArenaRef(inf.Type) {
+			return 0
 		}
+		maxD := fc.arenaDepthOfExpr(calleeExpr)
+		if inf.MethodRecv != nil {
+			maxD = max(maxD, fc.arenaDepthOfExpr(inf.MethodRecv))
+		}
+		for _, arg := range v.Args {
+			maxD = max(maxD, fc.arenaDepthOfExpr(arg))
+		}
+		if lent, ok := fc.lendCallDepth[v]; ok {
+			for _, s := range sources {
+				for _, root := range fc.roots(s.arg) {
+					maxD = max(maxD, fc.cut(fc.sourceDepth(v, s, root, lent)))
+				}
+			}
+		}
+		return maxD
 	case *ast.StructLit:
 		maxD := 0
 		for _, f := range v.Fields {
@@ -2757,15 +2546,13 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 			fc.verifyAssignable(tailTy, blkExp, b.Tail, b.Tail.GetSpan(), "block expression")
 			tailAd := fc.arenaDepthOfExpr(b.Tail)
 			if tailAd >= blockScopeDepth {
-				fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
+				fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in")
 			}
 			if tailAd > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = tailAd
 			}
+			fc.keepLent(blockScopeDepth-1, tailAd, b.Tail)
 			inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-			if typeMayHoldArenaRef(blkExp) || inf.YieldArenaDepth > 0 {
-				fc.lowerPinnedArenasTo(outerDepth)
-			}
 			fc.consumeValue(b.Tail, blkExp, false)
 			inf.Type = blkExp
 			return blkExp
@@ -2795,16 +2582,14 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 		}
 		tailAd := fc.arenaDepthOfExpr(b.Tail)
 		if tailAd >= blockScopeDepth {
-			fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in")
+			fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in")
 		}
 		if tailAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = tailAd
 		}
+		fc.keepLent(blockScopeDepth-1, tailAd, b.Tail)
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
 		resTy := unifyYieldTypes(append(tgt.yieldTypes, tailTy))
-		if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-			fc.lowerPinnedArenasTo(outerDepth)
-		}
 		fc.consumeValue(b.Tail, resTy, false)
 		inf.Type = resTy
 		return resTy
@@ -2828,9 +2613,6 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 			fc.a.Rep.Errorf(b.Span, "not all execution paths in value-producing block yield a value")
 		}
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-		if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-			fc.lowerPinnedArenasTo(outerDepth)
-		}
 		inf.Type = resTy
 		return resTy
 	}
@@ -3366,9 +3148,9 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		if mapTy, isMap := types.CollView(baseTy).(*types.Map); isMap {
 			fc.a.requireCollMethod(baseTy, "insert", idx.Span)
 			if s.MutMark {
-				fc.checkAssignIntoPinned(fc.checkMarkedPlace(idx.Base, "insert into"), s.Target)
+				fc.checkMarkedPlace(idx.Base, "insert into")
 			} else {
-				fc.checkAssignIntoPinned(fc.checkMutablePlace(idx.Base, "insert into"), s.Target)
+				fc.checkMutablePlace(idx.Base, "insert into")
 			}
 			kTy := fc.checkExprExpect(idx.Index, mapTy.Key, true)
 			fc.verifyAssignable(kTy, mapTy.Key, idx.Index, idx.Index.GetSpan(), "map key")
@@ -3383,7 +3165,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", mapRoot.Name)
 			}
 
-			// Arena escape & pin propagation on `map[k] = v`!
+			// Escape check on `map[k] = v`!
 			kAd := fc.arenaDepthOfExpr(idx.Index)
 			vAd := fc.arenaDepthOfExpr(s.Value)
 			maxAd := kAd
@@ -3407,13 +3189,8 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 					})
 				}
 			}
-			if typeMayHoldArenaRef(mapTy.Key) || typeMayHoldArenaRef(mapTy.Value) {
-				if mapRoot != nil {
-					fc.noteStored(mapRoot, maxAd, idx.Index, s.Value)
-					fc.lowerPinnedArenasTo(mapRoot.origin().ScopeDepth)
-				} else {
-					fc.lowerPinnedArenasTo(1)
-				}
+			if mapRoot != nil && (typeMayHoldArenaRef(mapTy.Key) || typeMayHoldArenaRef(mapTy.Value)) {
+				fc.noteStored(mapRoot, maxAd, idx.Index, s.Value)
 			}
 			return types.TypeVoid
 		}
@@ -3435,7 +3212,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		if sym.IsBind {
 			fc.reportReassignBind(sym, id.Span)
 		}
-		fc.checkReassignPinned(sym, id.Span)
+		fc.checkReassignLent(sym, id.Span)
 		if sym.DeclFuncDepth < fc.funcDepth && !sym.IsTopLevel {
 			prev := fc.placeMarked
 			fc.placeMarked = s.MutMark
@@ -3485,13 +3262,6 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 				fc.escape(valExpr, exprArenaDepth, 0, nil, func() {
 					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 				})
-			}
-		}
-		if typeMayHoldArenaRef(targetTy) || exprArenaDepth > 0 {
-			if placeRoot != nil {
-				fc.lowerPinnedArenasTo(placeRoot.ScopeDepth)
-			} else {
-				fc.lowerPinnedArenasTo(1)
 			}
 		}
 		fc.noteStored(fc.rootSymbolOfExpr(s.Target), exprArenaDepth, valExpr)
@@ -3740,7 +3510,7 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 			if sym.IsBind {
 				fc.reportReassignBind(sym, id.Span)
 			}
-			fc.checkReassignPinned(sym, id.Span)
+			fc.checkReassignLent(sym, id.Span)
 			if fc.activeBorrows[sym] > 0 {
 				fc.a.Rep.Errorf(id.Span, "cannot reassign %q while it is borrowed", sym.Name)
 			}
@@ -3849,11 +3619,6 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 			}
 		}
 		if tTy != nil && (typeMayHoldArenaRef(tTy) || elemDepth > 0) {
-			if placeRoot != nil {
-				fc.lowerPinnedArenasTo(placeRoot.ScopeDepth)
-			} else {
-				fc.lowerPinnedArenasTo(1)
-			}
 			fc.noteStored(fc.rootSymbolOfExpr(tgt), elemDepth, elem)
 			if rSym != nil {
 				rSym.OutlivesCall = false
@@ -4024,17 +3789,15 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 				fc.a.Rep.ErrorWithHint(
 					u.Span,
 					"value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape the function via `func <-`",
-					"allocate into the caller's arena instead: take `arena: pin &Arena` and return a `scoped` result",
+					scopedResultHint,
 				)
 			}
 		} else if !isCont || tgt.isCollecting {
 			if ad > tgt.outerScopeDepth {
-				fc.a.Rep.Errorf(u.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block its anchor is pinned or lent in via `%s`", u.TargetName())
-			} else if ad > tgt.maxYieldArenaDepth {
-				tgt.maxYieldArenaDepth = ad
-			}
-			if typeMayHoldArenaRef(valTy) || ad > 0 {
-				fc.lowerPinnedArenasTo(tgt.outerScopeDepth)
+				fc.a.Rep.Errorf(u.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in via `%s`", u.TargetName())
+			} else {
+				tgt.maxYieldArenaDepth = max(tgt.maxYieldArenaDepth, ad)
+				fc.keepLent(tgt.outerScopeDepth, ad, u.Value)
 			}
 		}
 	}
@@ -6491,8 +6254,6 @@ func matchTypeExprForInference(pat ast.TypeExpr, concrete types.Type, tpNames ma
 		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
 	case *ast.OwnType:
 		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
-	case *ast.PinType:
-		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
 	case *ast.ScopedType:
 		matchTypeExprForInference(p.Elem, concrete, tpNames, out)
 	}
@@ -6521,12 +6282,16 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 	} else {
 		inferRet = true
 	}
+	setKeepers(ps, fl.Params, false)
 	sig := &types.Func{Params: ps, Ret: expRet, ScopedRet: isScopedResult(fl.Ret), From: resultSources(fl.Ret, ps, false),
 		Loan: isLoan(fl.Ret, expRet), Closure: fl.Closure, Extern: fl.Extern}
 	if exp, ok := expected.(*types.Func); ok && fl.Ret == nil && !inferRet && len(exp.Params) == len(ps) {
 		sig.ScopedRet, sig.From, sig.Loan = exp.ScopedRet, exp.From, exp.Loan
 	}
-	fc.a.checkAnchorSignatureOnce(fl, sig, fl.Ret, false, nil, nil, fl.Span)
+	if fc.a.firstCheck(fl) {
+		fc.a.checkScopedParams(ps, fl.Params, false)
+		fc.a.checkSources(fl.Ret, fl.Params, ps, false, fl.Span)
+	}
 
 	// Push lambda boundary & capture tracker!
 	fc.funcDepth++
@@ -6538,14 +6303,13 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 		ownSyms:   make(map[*Symbol]bool),
 
 		ownChanged: make(map[*Symbol]bool),
-		unpinned:   make(map[*Symbol]bool),
 	}
 	for _, fp := range ps {
 		lf.reenter = lf.reenter || lf.scoped && paramMayLeadBack(fp)
 	}
 	fc.lambdaStack = append(fc.lambdaStack, lf)
-	prevMarked, prevPinUse := fc.placeMarked, fc.pinUse
-	fc.placeMarked, fc.pinUse = false, false
+	prevMarked := fc.placeMarked
+	fc.placeMarked = false
 
 	prevHasArena := fc.scopedReturnOK
 	fc.scopedReturnOK = sig.From != 0
@@ -6578,14 +6342,13 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 		if bkind != BindOwned {
 			sym.ScopeDepth = 0
 		}
-		fc.declarePinParam(sym, fp, false)
 		fc.noteParam(sym, fp)
 		sym.IsCallerClosure = closureType(fp.Type) != nil
 		sym.IsLendAnchor = sig.From.Has(idx)
 		paramSyms = append(paramSyms, sym)
 		fc.moves[sym] = MoveAlive
 	}
-	lf.tetherParams(paramSyms, ps)
+	lf.tetherParams(paramSyms, ps, sig.From)
 
 	lamTargetID := fc.a.allocTargetID()
 	lamTarget := &cfTarget{
@@ -6614,7 +6377,7 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 	fc.popScope()
 	fc.scopedReturnOK, fc.borrowingParam = prevHasArena, prevBorrowing
 	fc.lambdaStack = fc.lambdaStack[:len(fc.lambdaStack)-1]
-	fc.placeMarked, fc.pinUse = prevMarked, prevPinUse
+	fc.placeMarked = prevMarked
 	fc.funcDepth--
 	fc.reportReentries(lf)
 
@@ -6640,7 +6403,7 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 		}
 		c.Mut = lf.ownChanged[c.OuterSym]
 		if !c.Type.IsPlain() {
-			fc.noteLoopUse(loopUse{sym: c.OuterSym, span: fl.Span, action: "capture and move", lends: lendsAny, pins: true})
+			fc.noteUse(varUse{sym: c.OuterSym, span: fl.Span, action: "capture and move", lends: lendsAny})
 			if c.OuterSym.BindKind == BindMutBorrow {
 				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture mutable borrow `%s` (closures cannot hold borrowed references)", c.Name)
 			} else if c.OuterSym.BindKind != BindOwned {
@@ -6657,12 +6420,6 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 				fc.a.Rep.Errorf(fl.Span, "lambda cannot capture and move %q while it is actively borrowed", c.Name)
 			} else if l, ok := fc.lentAt(c.OuterSym, nil, false); ok {
 				fc.reportLent(c.OuterSym, l, fl.Span, "capture and move")
-			} else if fc.isArenaPinned(c.OuterSym) {
-				fc.a.Rep.ErrorWithHint(
-					fl.Span,
-					fmt.Sprintf("lambda cannot capture and move %q while it is pinned: values from its `pin` methods may still be live", c.Name),
-					"wrap the phase that uses those values in a `{ ... }` block before moving it",
-				)
 			} else if fc.funcDepth > 0 && c.OuterSym.DeclFuncDepth < fc.funcDepth {
 				fc.a.Rep.Errorf(fl.Span, "nested closure cannot capture and move Resource %q from an enclosing closure", c.Name)
 			} else {
@@ -6736,7 +6493,7 @@ func expectedClosure(expected types.Type) *types.Func {
 }
 
 // checkScopedBorrowCapture turns a scoped closure's capture into a borrow of the outer variable (§7.7):
-// it holds a pointer, mutable for `&name` entries. The variable must not be lent, pinned or moved.
+// it holds a pointer, mutable for `&name` entries. The variable must not be lent or moved.
 func (fc *funcChecker) checkScopedBorrowCapture(c *Capture, mut bool, span diag.Span) {
 	sym := c.OuterSym
 	c.Borrowed = true
@@ -6746,13 +6503,11 @@ func (fc *funcChecker) checkScopedBorrowCapture(c *Capture, mut bool, span diag.
 	if !mut {
 		return
 	}
-	fc.noteLoopUse(loopUse{sym: sym, span: span, action: "capture with `&`", lends: lendsAny, pins: true})
+	fc.noteUse(varUse{sym: sym, span: span, action: "capture with `&`", lends: lendsAny})
 	switch {
 	case sym.BindKind == BindReadBorrow || (sym.BindKind == BindOwned && sym.IsBind):
 		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot capture %q with `&`: it is not mutable", sym.Name),
 			"only a `let` variable or a `&` parameter can be changed by a closure")
-	case fc.isArenaPinned(sym):
-		fc.a.Rep.Errorf(span, "cannot capture %q with `&` while %s: values from its `pin` methods may still be live", sym.Name, fc.pinnedDesc(sym, nil))
 	default:
 		if l, ok := fc.lentAt(sym, nil, false); ok {
 			fc.reportLent(sym, l, span, "capture with `&`")
@@ -6776,7 +6531,6 @@ func (fc *funcChecker) markMutCapture(sym *Symbol) string {
 	for _, lf := range fc.lambdaStack {
 		if sym.DeclFuncDepth < lf.funcDepth {
 			lf.mutSyms[sym] = true
-			lf.unpinned[sym] = lf.unpinned[sym] || !fc.pinUse
 		}
 	}
 	return ""
@@ -7172,7 +6926,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		fc.activeBorrows[lockedOrigin]--
 	}
 	unlock()
-	thenAd := fc.arenaDepthOfExpr(ie.Then)
+	thenAd := fc.depthLeaving(ie.Then, outerDepth, wantValue)
 	if wantValue && thenTy != types.TypeVoid && thenTy != types.TypeNever && thenAd > outerDepth {
 		fc.a.Rep.Errorf(ie.Then.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `if` branch scope")
 	}
@@ -7223,9 +6977,6 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		}
 		resOpt := types.NewOptional(elemTy)
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-		if typeMayHoldArenaRef(resOpt) || inf.YieldArenaDepth > 0 {
-			fc.lowerPinnedArenasTo(outerDepth)
-		}
 		inf.Type = resOpt
 		return resOpt
 	}
@@ -7259,7 +7010,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 			fc.consumeValue(ie.Else, elseTy, false)
 		}
 	}
-	elseAd := fc.arenaDepthOfExpr(ie.Else)
+	elseAd := fc.depthLeaving(ie.Else, outerDepth, wantValue)
 	if wantValue && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseAd > outerDepth {
 		fc.a.Rep.Errorf(ie.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `else` branch scope")
 	}
@@ -7351,9 +7102,6 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		return types.TypeNever
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = resTy
 	return resTy
 }
@@ -7481,7 +7229,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	} else {
 		chosenTy = fc.checkExprExpect(chosenExpr, branchExp, true)
 	}
-	chosenAd := fc.arenaDepthOfExpr(chosenExpr)
+	chosenAd := fc.depthLeaving(chosenExpr, outerDepth, wantValue)
 	fc.popScope()
 
 	if ie.Else == nil {
@@ -7555,9 +7303,6 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 		return types.TypeNever
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = resTy
 	return resTy
 }
@@ -7943,7 +7688,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 			consumeTy = bodyTy
 		}
 		fc.storeValue(fe.Body, consumeTy, false)
-		bodyAd := fc.arenaDepthOfExpr(fe.Body)
+		bodyAd := fc.depthLeaving(fe.Body, outerDepth, wantValue)
 		if bodyAd > outerDepth {
 			fc.a.Rep.Errorf(fe.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `for` loop scope")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
@@ -8076,7 +7821,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		fc.moves = fc.cloneMovesFrom(preLoopMoves)
 		fc.pushScope()
 		elseTy := fc.checkExprExpect(fe.Else, targetColTy, true)
-		elseAd := fc.arenaDepthOfExpr(fe.Else)
+		elseAd := fc.depthLeaving(fe.Else, outerDepth, wantValue)
 		fc.verifyAssignable(elseTy, targetColTy, fe.Else, fe.Else.GetSpan(), "`for ... else` fallback")
 		fc.consumeValue(fe.Else, targetColTy, false)
 		fc.popScope()
@@ -8096,9 +7841,6 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		return types.TypeVoid
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(targetColTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = targetColTy
 	return targetColTy
 }
@@ -8617,7 +8359,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 				}
 				fc.verifyAssignable(bty, expectedItemTy, iterBody, iterBody.GetSpan(), "`comptime for` iteration item")
 				fc.storeValue(iterBody, expectedItemTy, false)
-				bodyAd := fc.arenaDepthOfExpr(iterBody)
+				bodyAd := fc.depthLeaving(iterBody, outerDepth, wantValue)
 				if bodyAd > outerDepth {
 					fc.a.Rep.Errorf(iterBody.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for` loop scope")
 				} else if bodyAd > tgt.maxYieldArenaDepth {
@@ -8705,7 +8447,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 			} else {
 				elseTy = fc.checkExprExpect(fe.Else, expected, true)
 			}
-			elseAd := fc.arenaDepthOfExpr(fe.Else)
+			elseAd := fc.depthLeaving(fe.Else, outerDepth, wantValue)
 			fc.popScope()
 			if allowVoid && len(items) == 0 && (elseTy == types.TypeVoid || elseTy == types.TypeNever) {
 				inf.Type = types.TypeVoid
@@ -8740,7 +8482,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 	} else if fe.Else != nil && collectFixedTy == nil {
 		fc.pushScope()
 		elseTy := fc.checkExprExpect(fe.Else, targetColTy, true)
-		elseAd := fc.arenaDepthOfExpr(fe.Else)
+		elseAd := fc.depthLeaving(fe.Else, outerDepth, wantValue)
 		fc.popScope()
 		fc.verifyAssignable(elseTy, targetColTy, fe.Else, fe.Else.GetSpan(), "`comptime for ... else` fallback")
 		fc.consumeValue(fe.Else, targetColTy, false)
@@ -8770,9 +8512,6 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 		return types.TypeVoid
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(targetColTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = targetColTy
 	return targetColTy
 }
@@ -8905,7 +8644,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 			consumeTy = bodyTy
 		}
 		fc.storeValue(we.Body, consumeTy, false)
-		bodyAd := fc.arenaDepthOfExpr(we.Body)
+		bodyAd := fc.depthLeaving(we.Body, outerDepth, wantValue)
 		if bodyAd > outerDepth {
 			fc.a.Rep.Errorf(we.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while` loop scope")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
@@ -8951,7 +8690,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 			if elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 				fc.consumeValue(we.Else, evalTy, false)
 			}
-			elseAd := fc.arenaDepthOfExpr(we.Else)
+			elseAd := fc.depthLeaving(we.Else, outerDepth, wantValue)
 			if wantValue && elseAd > outerDepth {
 				fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
 			} else if elseAd > tgt.maxYieldArenaDepth {
@@ -8966,9 +8705,6 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 				return types.TypeVoid
 			}
 			inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-			if typeMayHoldArenaRef(evalTy) || inf.YieldArenaDepth > 0 {
-				fc.lowerPinnedArenasTo(outerDepth)
-			}
 			inf.Type = evalTy
 			return evalTy
 		} else {
@@ -8978,9 +8714,6 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 				return types.TypeVoid
 			}
 			inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-			if typeMayHoldArenaRef(evalTy) || inf.YieldArenaDepth > 0 {
-				fc.lowerPinnedArenasTo(outerDepth)
-			}
 			inf.Type = evalTy
 			return evalTy
 		}
@@ -9003,9 +8736,6 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 		}
 		resOpt := types.NewOptional(inferredElem)
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-		if typeMayHoldArenaRef(resOpt) || inf.YieldArenaDepth > 0 {
-			fc.lowerPinnedArenasTo(outerDepth)
-		}
 		inf.Type = resOpt
 		return resOpt
 	}
@@ -9027,7 +8757,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	if elseConsumeTy != nil && elseConsumeTy != types.TypeVoid && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 		fc.consumeValue(we.Else, elseConsumeTy, false)
 	}
-	elseAd := fc.arenaDepthOfExpr(we.Else)
+	elseAd := fc.depthLeaving(we.Else, outerDepth, wantValue)
 	if elseAd > outerDepth {
 		fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
 	} else if elseAd > tgt.maxYieldArenaDepth {
@@ -9051,9 +8781,6 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	}
 	fc.verifyAssignable(elseTy, inferredElem, we.Else, we.Else.GetSpan(), "`while ... else` fallback")
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(inferredElem) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = inferredElem
 	return inferredElem
 }
@@ -9380,7 +9107,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 			fc.activeBorrows[r]--
 		}
 
-		armAd := fc.arenaDepthOfExpr(arm.Body)
+		armAd := fc.depthLeaving(arm.Body, outerDepth, wantValue)
 		if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > outerDepth {
 			fc.a.Rep.Errorf(arm.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `match` arm scope")
 		} else if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > tgt.maxYieldArenaDepth {
@@ -9467,9 +9194,6 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 		return types.TypeNever
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = resTy
 	return resTy
 }
@@ -9747,7 +9471,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	} else {
 		aty = fc.checkExprExpect(chosenArm.Body, armExp, true)
 	}
-	armAd := fc.arenaDepthOfExpr(chosenArm.Body)
+	armAd := fc.depthLeaving(chosenArm.Body, outerDepth, wantValue)
 	fc.popScope()
 
 	if !wantValue {
@@ -9797,9 +9521,6 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 		return types.TypeNever
 	}
 	inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-	if typeMayHoldArenaRef(resTy) || inf.YieldArenaDepth > 0 {
-		fc.lowerPinnedArenasTo(outerDepth)
-	}
 	inf.Type = resTy
 	return resTy
 }
@@ -10942,15 +10663,16 @@ func samePlaceExpr(a, b ast.Expr) (string, bool) {
 	return "", false
 }
 
-// lendState records a receiver lent to the `scoped` result of a non-`pin` method (§7.6): an `&self`
-// lend is exclusive (the receiver may not be used at all), a read-only one is shared (no mutation or
-// move). Both end with the block the call is in.
+// lendState records a place lent to a `scoped` result (§7.6): a lend of a `&` parameter or receiver is
+// exclusive (the place may not be used at all), a read-only one is shared (no mutation or move). Both end
+// with the block the call is in.
 type lendState struct {
-	path      []string // the lent place under the root (pinEntry paths); empty for the whole variable
+	path      []string // the lent place under the root (see placePath); empty for the whole variable
 	depth     int
 	exclusive bool
 	method    string
-	task      bool // borrowed by a scoped closure handed to a `pin` method, not by a `scoped` result
+	task      bool // borrowed by a closure that something keeps, not by a `scoped` result
+	keeps     bool // it keeps such a closure
 	// binding is the `&` binding (`for(&v in xs)`, `if(&x?)`, `when a(&p)`) that borrows it instead,
 	// or the variable of the `lock` that holds it, whose lend is shared.
 	binding string
@@ -11032,7 +10754,7 @@ func (fc *funcChecker) lentAt(sym *Symbol, path []string, exclusiveOnly bool) (l
 		if exclusiveOnly && !l.exclusive {
 			continue
 		}
-		if pinPathsOverlap(l.path, path) {
+		if pathsOverlap(l.path, path) {
 			return l, true
 		}
 	}
@@ -11108,8 +10830,14 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 			borrow = "mutably borrowed"
 		}
 		fc.a.Rep.ErrorWithHint(span,
-			fmt.Sprintf("cannot %s %q: it is %s by a closure passed to `%s` until the end of the anchor's block", action, sym.Name, borrow, l.method),
+			fmt.Sprintf("cannot %s %q: it is %s by a closure passed to `%s` until the end of the block of what keeps that closure", action, sym.Name, borrow, l.method),
 			"the closure may still be running; use it after that block ends")
+		return
+	}
+	if l.keeps {
+		fc.a.Rep.ErrorWithHint(span,
+			fmt.Sprintf("cannot %s %q: it keeps a closure passed to `%s`, which borrows from variables of this function", action, placeName(sym, l.path), l.method),
+			"let it end with its block; the closure can only outlive this if it takes what it uses with `own`")
 		return
 	}
 	fc.a.Rep.ErrorWithHint(span,
@@ -11117,141 +10845,19 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		fmt.Sprintf("use the result of `%s` in an inner `{ ... }` block so the lend ends before this", l.method))
 }
 
-// hasPinParam reports whether any parameter (after the receiver, when present) is `pin`.
-func hasPinParam(ps []types.FuncParam) bool {
-	for _, p := range ps {
-		if p.Pin {
-			return true
-		}
-	}
-	return false
-}
+// scopedResultHint is the hint for a value that can't leave the function that borrowed it.
+const scopedResultHint = "take what it is borrowed from as a parameter, and name that in the result type: `fn(arena: Arena, ...) scoped(arena) Ref[T]`"
 
-// declarePinParam marks a `pin` parameter's symbol: the anchor belongs to the caller, which keeps it
-// pinned for the whole call, so inside the body it counts as pinned throughout. The receiver of a
-// `pin` method is the exception: the anchor's own methods implement its invariants and may change it.
-func (fc *funcChecker) declarePinParam(sym *Symbol, fp types.FuncParam, isReceiver bool) {
-	if sym != nil && fp.Scoped {
-		// A scoped closure may borrow the caller's locals: it is tethered to the call, so it can be
-		// called and passed on to other `scoped` parameters, but not stored, returned or captured.
-		sym.IsScopedParam = true
-		sym.ArenaDepth = callerDepth
-	}
-	if sym == nil || !fp.Pin {
-		return
-	}
-	sym.IsPinParam = true
-	if !isReceiver {
-		fc.pins[sym] = []pinEntry{{depth: 0}}
-	}
-}
-
-// checkReassignPinned rejects assigning a new value to a pinned anchor, which would destroy the old one
-// while values depending on it may still be live.
-func (fc *funcChecker) checkReassignPinned(sym *Symbol, span diag.Span) {
+// checkReassignLent rejects assigning a new value to a variable that is lent, which would destroy the old
+// one.
+func (fc *funcChecker) checkReassignLent(sym *Symbol, span diag.Span) {
 	if sym == nil {
 		return
 	}
-	fc.noteLoopUse(loopUse{sym: sym, span: span, action: "reassign", lends: lendsAny, pins: true})
+	fc.noteUse(varUse{sym: sym, span: span, action: "reassign", lends: lendsAny})
 	if l, ok := fc.lentAt(sym, nil, false); ok {
 		fc.reportLent(sym, l, span, "reassign")
-		return
 	}
-	if !fc.isArenaPinned(sym) {
-		return
-	}
-	if sym.IsPinParam {
-		fc.a.Rep.Errorf(span, "cannot reassign `pin` parameter %q: the caller holds values that depend on it", sym.Name)
-		return
-	}
-	fc.a.Rep.ErrorWithHint(
-		span,
-		fmt.Sprintf("cannot reassign %q while it is pinned: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", sym.Name),
-		"wrap the phase that uses those values in a `{ ... }` block so they go out of scope before replacing it",
-	)
-}
-
-// applyPin pins the anchor place passed to a `pin` parameter or receiver: an owned anchor stays pinned
-// until the end of the current block; a borrowed one must itself be a `pin` parameter, since only then
-// is the caller's anchor pinned for this call.
-func (fc *funcChecker) applyPin(place ast.Expr, span diag.Span, what string) {
-	if call := fc.lentCopy(place); call != nil {
-		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot pass %s to %s: it is only lent", fc.loanName(call), what),
-			"a pinned value has to stay where it is, and a lent one is read through a copy of its bits")
-		return
-	}
-	root, path := fc.placePath(place)
-	if root == nil {
-		fc.a.Rep.ErrorWithHint(span,
-			fmt.Sprintf("cannot pass a temporary value to %s: it is destroyed at the end of the statement while values from it may still be live", what),
-			"bind it to a variable first, for example `let a = ...`, so it lives until the end of the block")
-		return
-	}
-	if root.BindKind == BindOwned {
-		fc.pinPlace(root, path, fc.curDepth())
-		return
-	}
-	if !root.IsPinParam {
-		fc.a.Rep.ErrorWithHint(
-			span,
-			fmt.Sprintf("cannot pass borrowed %q to %s: it must be a `pin` parameter", root.Name, what),
-			fmt.Sprintf("declare it `pin` (for example `%s: pin &%s`) so the caller keeps it pinned while values from it are live", root.Name, typeNameForHint(root.Type)),
-		)
-	}
-}
-
-func typeNameForHint(t types.Type) string {
-	if t == nil {
-		return "T"
-	}
-	return t.String()
-}
-
-// callPinShape describes which operands of a call are `pin` anchors and whether its result is `scoped`.
-type callPinShape struct {
-	recvPin   bool
-	argPins   []bool
-	scopedRet bool
-}
-
-func (fc *funcChecker) callPinShape(call *ast.CallExpr, inf *ExprInfo) callPinShape {
-	var out callPinShape
-	if inf == nil {
-		return out
-	}
-	fromParams := func(ps []types.FuncParam) []bool {
-		pins := make([]bool, len(ps))
-		for i, p := range ps {
-			pins[i] = p.Pin
-		}
-		return pins
-	}
-	switch {
-	case inf.InterfaceMeth != nil:
-		out.recvPin = inf.InterfaceMeth.RecvPin
-		out.argPins = fromParams(inf.InterfaceMeth.Params)
-		out.scopedRet = inf.InterfaceMeth.ScopedRet
-	case inf.TargetFunc != nil && inf.TargetFunc.Sig != nil:
-		ps := inf.TargetFunc.Sig.Params
-		if inf.MethodRecv != nil && inf.TargetFunc.IsMethod && !inf.TargetFunc.IsStaticAssoc && len(ps) > 0 {
-			out.recvPin = ps[0].Pin
-			ps = ps[1:]
-		}
-		out.argPins = fromParams(ps)
-		out.scopedRet = inf.TargetFunc.Sig.ScopedRet
-	default:
-		callee := fc.a.resolvedCallee(call)
-		if callee == nil {
-			return out
-		}
-		if cInf := fc.a.infoFor(callee); cInf != nil {
-			if ft, ok := types.CollView(cInf.Type).(*types.Func); ok {
-				out.argPins = fromParams(ft.Params)
-				out.scopedRet = ft.ScopedRet
-			}
-		}
-	}
-	return out
 }
 
 // typeIsTypeParam reports whether t is an unresolved type parameter, which may be tether-bearing

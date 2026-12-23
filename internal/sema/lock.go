@@ -71,7 +71,7 @@ func (a *Analyzer) lockHooks(t types.Type, acquire, release string) types.Type {
 		}
 		fi := a.LookupMethod(t, name, nil, diag.Span{})
 		if fi == nil || fi.IsStaticAssoc || len(fi.Sig.Params) != 1 || fi.Sig.Params[0].Mode != types.ModeRead ||
-			fi.Sig.Params[0].Pin || fi.Sig.ScopedRet {
+			fi.Sig.ScopedRet {
 			return nil
 		}
 		return a.ensureFuncRetResolved(fi, diag.Span{})
@@ -108,7 +108,7 @@ func (a *Analyzer) canWait(t types.Type) bool {
 	}
 	fi := a.LookupMethod(t, "wait", nil, diag.Span{})
 	return fi != nil && !fi.IsStaticAssoc && len(fi.Sig.Params) == 2 &&
-		fi.Sig.Params[0].Mode == types.ModeRead && !fi.Sig.Params[0].Pin &&
+		fi.Sig.Params[0].Mode == types.ModeRead &&
 		fi.Sig.Params[1].Type == types.TypeInt && a.ensureFuncRetResolved(fi, diag.Span{}) == types.TypeBool
 }
 
@@ -291,14 +291,11 @@ func (fc *funcChecker) checkLockExpr(le *ast.LockExpr, expected types.Type, need
 		}
 	}
 	if needValue && ty != types.TypeVoid && ty != types.TypeNever {
-		ad := fc.arenaDepthOfExpr(le.Body)
+		ad := fc.depthLeaving(le.Body, outerDepth, true)
 		if ad > outerDepth {
 			fc.a.Rep.Errorf(le.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the `lock` body")
 		}
 		inf.YieldArenaDepth = ad
-		if typeMayHoldArenaRef(ty) || ad > 0 {
-			fc.lowerPinnedArenasTo(outerDepth)
-		}
 	}
 	fc.popScope()
 	inf.Type = ty

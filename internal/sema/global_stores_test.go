@@ -66,7 +66,7 @@ define C struct [c: raw.Cell[[int]]]
 @unsafe_guarantee(Pointer, Sendable, Shareable)
 define V scoped struct [at: raw.Ptr[[int]]]
 bind V.target = fn(self) raw.Ptr[[int]]: self.at
-bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
+bind C.view = fn(self) scoped V: V[at: self.c.get()]
 bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])
 bind JOBS = sync.Mutex[[cl() + Sendable]].new([])
@@ -79,7 +79,7 @@ bind keep_any[T] = fn(v: T): { let l = [v]; for(x in l): keep(x) }
 bind put_in = fn(m: sync.Mutex[[V]], v: V): lock(&g in m): g.push(v)
 bind keep_in_arg = fn(v: V): put_in(G, v)
 bind keep_by_closure = fn(v: V): pass(v, cl(x: V): lock(&g in G): g.push(x))
-bind keep_pin = fn(c: pin C) scoped V: { let v = c.view(); lock(&g in G): g.push(v); v }
+bind keep_pin = fn(c: C) scoped(c) V: { let v = c.view(); lock(&g in G): g.push(v); v }
 bind send = fn(v: V): { let tx, rx = unpack channel.unbounded[V](); let _ = tx.send(v); let _ = rx.try_recv() }
 bind pass = fn(v: V, f: scoped cl(V)): f(v)
 bind pass_plain = fn(v: V, f: cl(V)): f(v)
@@ -240,7 +240,7 @@ define C struct [c: raw.Cell[[int]]]
 @unsafe_guarantee(Pointer, Sendable, Shareable)
 define V scoped struct [at: raw.Ptr[[int]]]
 bind V.target = fn(self) raw.Ptr[[int]]: self.at
-bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
+bind C.view = fn(self) scoped V: V[at: self.c.get()]
 define W scoped struct [v: V]
 bind G = sync.Mutex[[V]].new([])
 bind LENS = sync.Mutex[[int]].new([])

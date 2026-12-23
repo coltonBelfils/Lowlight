@@ -171,13 +171,6 @@ func (p *Primitive) IsPlain() bool {
 	return p.Kind != PrimString
 }
 
-// IsArena reports whether `t` is std/core's `Arena` (the `@lang("arena")` struct), whose
-// `Ref[T]` allocations the checker ties to the arena's scope.
-func IsArena(t Type) bool {
-	st, ok := t.(*Struct)
-	return ok && st.Lang == "arena"
-}
-
 func (p *Primitive) IsInteger() bool {
 	switch p.Kind {
 	case PrimI8, PrimI16, PrimI32, PrimI64, PrimU8, PrimU16, PrimU32, PrimU64:
@@ -887,23 +880,20 @@ type FuncParam struct {
 	Name string
 	Mode ParamMode
 	Type Type
-	// Pin marks a `pin` parameter (or `pin self` receiver): the argument, an anchor, is pinned until
-	// the end of the caller's enclosing block (§7.6).
-	Pin bool
-	// Scoped marks a `scoped` parameter: its borrows may not outlive the call, or, on a `pin`
-	// function, the anchor's block.
+	// Scoped marks a `scoped` parameter: a closure whose borrows may not outlive the call, or the
+	// block of what keeps it.
 	Scoped bool
+	// KeptBy is the parameters that keep a `scoped own` closure past the call: those in the list of
+	// `scoped(x) own cl()`, or the receiver of a method if there is no list.
+	KeptBy ParamSet
 	// Opaque marks a parameter whose type is written with type parameters, so the function can't tell
 	// whether its value contains a `+ Sendable` closure. Not part of the function's type.
 	Opaque bool
 }
 
-// Prefix renders the parameter's mode words, e.g. `pin &` or `scoped own `.
+// Prefix renders the parameter's mode words, e.g. `scoped own `.
 func (p FuncParam) Prefix() string {
 	s := ""
-	if p.Pin {
-		s += "pin "
-	}
 	if p.Scoped {
 		s += "scoped "
 	}
@@ -953,19 +943,32 @@ type Func struct {
 
 func (f *Func) String() string {
 	ps := make([]string, len(f.Params))
-	var from []string
+	named := f.From
+	for _, p := range f.Params {
+		named |= p.KeptBy
+	}
+	name := func(i int) string {
+		if n := f.Params[i].Name; n != "" {
+			return n
+		}
+		return fmt.Sprintf("p%d", i+1)
+	}
+	list := func(set ParamSet) string {
+		var names []string
+		for i := range f.Params {
+			if set.Has(i) {
+				names = append(names, name(i))
+			}
+		}
+		return "scoped(" + strings.Join(names, ", ") + ") "
+	}
 	for i, p := range f.Params {
 		ps[i] = p.Prefix() + p.Type.String()
-		if f.From == 0 {
-			continue
+		if p.KeptBy != 0 {
+			ps[i] = list(p.KeptBy) + p.Mode.Prefix() + p.Type.String()
 		}
-		name := p.Name
-		if name == "" {
-			name = fmt.Sprintf("p%d", i+1)
-		}
-		ps[i] = name + ": " + ps[i]
-		if f.From.Has(i) {
-			from = append(from, name)
+		if named != 0 {
+			ps[i] = name(i) + ": " + ps[i]
 		}
 	}
 	kw := "fn"
@@ -978,8 +981,8 @@ func (f *Func) String() string {
 		return kw + "(" + strings.Join(ps, ", ") + ")" + f.Props.suffix()
 	}
 	ret := propParens(f.Ret)
-	if len(from) > 0 {
-		ret = "scoped(" + strings.Join(from, ", ") + ") " + ret
+	if f.From != 0 {
+		ret = list(f.From) + ret
 	} else if f.ScopedRet {
 		ret = "scoped " + ret
 	}
@@ -1007,8 +1010,8 @@ func (f *Func) SameSignature(o *Func) bool {
 		return false
 	}
 	for i := range f.Params {
-		if f.Params[i].Mode != o.Params[i].Mode || f.Params[i].Pin != o.Params[i].Pin ||
-			f.Params[i].Scoped != o.Params[i].Scoped || !f.Params[i].Type.Equals(o.Params[i].Type) {
+		if f.Params[i].Mode != o.Params[i].Mode || f.Params[i].Scoped != o.Params[i].Scoped ||
+			f.Params[i].KeptBy != o.Params[i].KeptBy || !f.Params[i].Type.Equals(o.Params[i].Type) {
 			return false
 		}
 	}
@@ -1031,11 +1034,11 @@ func (f *Func) Mangled() string {
 	}
 	for _, p := range f.Params {
 		sb.WriteByte('_')
-		if p.Pin {
-			sb.WriteString("pin_")
-		}
 		if p.Scoped {
 			sb.WriteString("scoped_")
+		}
+		if p.KeptBy != 0 {
+			fmt.Fprintf(&sb, "kept%x_", uint64(p.KeptBy))
 		}
 		switch p.Mode {
 		case ModeMut:
@@ -1071,7 +1074,6 @@ func (f *Func) IsPlain() bool {
 type InterfaceMethod struct {
 	Name      string
 	RecvMode  ParamMode
-	RecvPin   bool // `pin self` / `pin &self`
 	Params    []FuncParam
 	Ret       Type // may be TypeSelf inside Copyable
 	ScopedRet bool

@@ -19,7 +19,7 @@ define Rack struct [
 ]
 
 bind Rack.new = fn() Rack: Rack[next: 0]
-bind Rack.tag = fn(pin &self) scoped Tag: Tag[id: self.next]
+bind Rack.tag = fn(self) scoped Tag: Tag[id: self.next]
 `
 	for name, body := range map[string]string{
 		"set":  "let keep = { let r = Rack.new(); #[r.tag()] }\n\tprintln(keep.len())",

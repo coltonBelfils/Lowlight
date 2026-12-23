@@ -8,10 +8,9 @@ import (
 	"lowlight/internal/diag"
 )
 
-// A loop body is checked once, so a pin or lend it makes late would never meet a use earlier in the
-// body, though the next iteration runs that use with the pin or lend still held. Each open loop
-// therefore records the uses that could conflict, and checkLoopCarried compares them with the pins and
-// lends the body leaves behind.
+// A loop body is checked once, so a lend it makes late would never meet a use earlier in the body, though
+// the next iteration runs that use with the lend still held. Each open loop therefore records the uses that
+// could conflict, and checkLoopCarried compares them with the lends the body leaves behind.
 
 type lendConflict int
 
@@ -21,34 +20,28 @@ const (
 	lendsAny                    // a change or move
 )
 
-// loopUse is one use of the place `path` under sym, and the pins and lends it conflicts with.
-type loopUse struct {
+// varUse is one use of the place `path` under sym, and the lends it conflicts with.
+type varUse struct {
 	sym    *Symbol
 	path   []string
 	span   diag.Span
 	action string
 	lends  lendConflict
-	pins   bool
 }
 
 type loopFrame struct {
 	index int  // position in fc.loops
 	once  bool // the body never runs a second time
-	uses  []loopUse
-	pins  map[*Symbol][]pinEntry // held before the loop; their conflicts are reported at the use
-	lent  map[*Symbol][]lendState
-	moves map[*Symbol]MoveState // before the header, if the header runs again for every iteration
+	uses  []varUse
+	lent  map[*Symbol][]lendState // held before the loop; their conflicts are reported at the use
+	moves map[*Symbol]MoveState   // before the header, if the header runs again for every iteration
 }
 
 func (fc *funcChecker) openLoop() *loopFrame {
 	lf := &loopFrame{
 		index: len(fc.loops),
-		pins:  make(map[*Symbol][]pinEntry, len(fc.pins)),
 		lent:  make(map[*Symbol][]lendState, len(fc.lent)),
 		moves: fc.cloneMoves(),
-	}
-	for sym, es := range fc.pins {
-		lf.pins[sym] = append([]pinEntry(nil), es...)
 	}
 	for sym, ls := range fc.lent {
 		lf.lent[sym] = append([]lendState(nil), ls...)
@@ -77,9 +70,14 @@ func (lf *loopFrame) headerDone(h loopHeaderInfo) {
 	}
 }
 
-func (fc *funcChecker) noteLoopUse(u loopUse) {
-	if len(fc.loops) == 0 || u.sym == nil {
+// noteUse records a use for the checks that come later: at the end of each open loop, and for changes also
+// once the program is checked (link_holds.go).
+func (fc *funcChecker) noteUse(u varUse) {
+	if u.sym == nil {
 		return
+	}
+	if u.lends == lendsAny && fc.probing == 0 {
+		fc.a.curBM.Changes = append(fc.a.curBM.Changes, u)
 	}
 	for _, lf := range fc.loops {
 		lf.uses = append(lf.uses, u)
@@ -87,7 +85,7 @@ func (fc *funcChecker) noteLoopUse(u loopUse) {
 }
 
 // checkLoopCarried closes lf and, when its body can run again, reports uses in the body that conflict
-// with a pin or lend the body made and that outlives it.
+// with a lend the body made and that outlives it.
 func (fc *funcChecker) checkLoopCarried(lf *loopFrame, repeats bool) {
 	fc.closeLoop(lf)
 	if !repeats {
@@ -109,30 +107,20 @@ func (fc *funcChecker) checkLoopCarried(lf *loopFrame, repeats bool) {
 			if l.exclusive {
 				held = how + held
 			}
-			fc.reportCarried(u, held, "declare the value that holds the borrow inside the loop body, so the borrow ends with each iteration")
-		} else if e, ok := fc.carriedPin(lf, u); ok {
-			reported[u.sym] = true
-			held := "pinned"
-			if len(e.path) > 0 {
-				held = fmt.Sprintf("pinned (%q)", placeName(u.sym, e.path))
-			}
-			fc.reportCarried(u, held, "values from its `pin` methods may still be live; keep them inside the loop body so they end with each iteration")
+			fc.a.Rep.ErrorWithHint(u.span,
+				fmt.Sprintf("cannot %s %q in this loop: an earlier iteration may have left it %s", u.action, placeName(u.sym, u.path), held),
+				"declare the value that holds the borrow inside the loop body, so the borrow ends with each iteration")
 		}
 	}
 }
 
-func (fc *funcChecker) reportCarried(u loopUse, held, hint string) {
-	fc.a.Rep.ErrorWithHint(u.span,
-		fmt.Sprintf("cannot %s %q in this loop: an earlier iteration may have left it %s", u.action, placeName(u.sym, u.path), held), hint)
-}
-
-func (fc *funcChecker) carriedLend(lf *loopFrame, u loopUse) (lendState, bool) {
+func (fc *funcChecker) carriedLend(lf *loopFrame, u varUse) (lendState, bool) {
 	if u.lends == lendsNone {
 		return lendState{}, false
 	}
 next:
 	for _, l := range fc.lent[u.sym] {
-		if (u.lends == lendsExclusive && !l.exclusive) || !pinPathsOverlap(l.path, u.path) {
+		if (u.lends == lendsExclusive && !l.exclusive) || !pathsOverlap(l.path, u.path) {
 			continue
 		}
 		for _, old := range lf.lent[u.sym] {
@@ -143,25 +131,6 @@ next:
 		return l, true
 	}
 	return lendState{}, false
-}
-
-func (fc *funcChecker) carriedPin(lf *loopFrame, u loopUse) (pinEntry, bool) {
-	if !u.pins {
-		return pinEntry{}, false
-	}
-next:
-	for _, e := range fc.pins[u.sym] {
-		if !pinPathsOverlap(e.path, u.path) {
-			continue
-		}
-		for _, old := range lf.pins[u.sym] {
-			if samePath(old.path, e.path) {
-				continue next
-			}
-		}
-		return e, true
-	}
-	return pinEntry{}, false
 }
 
 func samePath(a, b []string) bool {

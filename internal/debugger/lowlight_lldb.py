@@ -473,7 +473,7 @@ STD_TYPES = [
     ("lazy", r"^Lazy\[", ["_cell", "_init"]),
     ("sender", r"^Sender\[", ["_chan"]),
     ("receiver", r"^Receiver\[", ["_chan"]),
-    ("arena", r"^Arena$", ["_chunks", "_start", "_next", "_end", "_done", "_drops", "_first_cap"]),
+    ("arena", r"^Arena$", ["_state"]),
     ("deque", r"^Deque\[", ["_data", "_cap", "_head", "_len"]),
     ("queue", r"^Queue\[", ["_items"]),
     ("priority_queue", r"^PriorityQueue\[", ["_heap", "_order"]),
@@ -662,10 +662,12 @@ def std_summary(value):
             text += ", closed"
         return text
     if kind == "arena":
-        v = raw(value)
-        start, next_free = unsigned(v, "_start"), unsigned(v, "_next")
-        used = unsigned(v, "_done") + (next_free - start if start and next_free >= start else 0)
-        return "%s in %s" % (plural(used, "byte"), plural(length_of(member(value, "_chunks")) or 0, "chunk"))
+        state = cell_value(member(value, "_state"))
+        if state is None:
+            return "<invalid arena>"
+        start, next_free = unsigned(state, "start"), unsigned(state, "next")
+        used = unsigned(state, "done") + (next_free - start if start and next_free >= start else 0)
+        return "%s in %s" % (plural(used, "byte"), plural(length_of(member(state, "chunks")) or 0, "chunk"))
     if kind in ("deque", "queue"):
         items = deque_items(value if kind == "deque" else member(value, "_items"))
         return "<invalid deque>" if items is None else "len %d" % len(items)

@@ -648,7 +648,7 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			mTok := p.expect(token.Ident, "interface method name")
 			p.expect(token.Colon, "after interface method name")
 			p.declFuncKeyword("interface method")
-			recvMode, recvPin, _, params, mEnd := p.parseMethodParams()
+			recvMode, _, params, mEnd := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.canStartSigReturnType(true) {
 				ret = p.parseRetType()
@@ -657,7 +657,6 @@ func (p *Parser) parseDefineDecl() ast.Decl {
 			methods = append(methods, ast.InterfaceMethod{
 				Name:     mTok.Text,
 				RecvMode: recvMode,
-				RecvPin:  recvPin,
 				Params:   params,
 				Ret:      ret,
 				Span:     diag.Span{Start: mTok.Span.Start, End: mEnd},
@@ -972,7 +971,7 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 		// Note: associated functions WITHOUT `self` (like `bind Arena.new = fn() Arena` or `bind Pool[T].new = fn() Pool[T]`)
 		// are also super idiomatic! Let's check if the parameter list starts with `self` / `&self` / `own self`!
 		if p.paramListStartsWithSelf() {
-			recvMode, recvPin, recvExplicitTy, params, _ := p.parseMethodParams()
+			recvMode, recvExplicitTy, params, _ := p.parseMethodParams()
 			var ret ast.TypeExpr
 			if p.cur().Kind != token.Colon && p.canStartHeaderType() {
 				ret = p.parseRetType()
@@ -988,7 +987,6 @@ func (p *Parser) parseTopVarOrMethodDecl() ast.Decl {
 				Name:               mNameTok.Text,
 				TypeParams:         methodTParams,
 				RecvMode:           recvMode,
-				RecvPin:            recvPin,
 				RecvExplicitTy:     recvExplicitTy,
 				Params:             params,
 				Ret:                ret,
@@ -1101,19 +1099,14 @@ func (p *Parser) paramListStartsWithSelf() bool {
 	return false
 }
 
-// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`,
-// each optionally prefixed with the contextual mode word `pin` (`pin self`, `pin &self`).
-func (p *Parser) parseMethodParams() (ast.ReceiverMode, bool, ast.TypeExpr, []ast.Param, diag.Pos) {
+// parseMethodParams parses `(self | &self | own self | self: T | self: &T | self: own T, rest...)`.
+func (p *Parser) parseMethodParams() (ast.ReceiverMode, ast.TypeExpr, []ast.Param, diag.Pos) {
 	openP := p.expect(token.LParen, "opening method parameters `(`")
 	mode := ast.RecvRead
 	var explicitTy ast.TypeExpr
 	var lastEnd diag.Pos
 	hadComma := false
-	pin := false
-	if p.typeModifierAt(0, "pin") {
-		p.advance()
-		pin = true
-	}
+	p.skipPin()
 
 	switch p.cur().Kind {
 	case token.Amp:
@@ -1163,7 +1156,7 @@ func (p *Parser) parseMethodParams() (ast.ReceiverMode, bool, ast.TypeExpr, []as
 
 	closeP := p.expect(token.RParen, "closing method parameters `)`")
 	p.checkTrailingComma(openP, closeP, 1+len(params), lastEnd, hadComma, "parameter list")
-	return mode, pin, explicitTy, params, closeP.Span.End
+	return mode, explicitTy, params, closeP.Span.End
 }
 
 func (p *Parser) parseParamList(requireNames bool) ([]ast.Param, diag.Pos) {
@@ -1278,9 +1271,19 @@ func (p *Parser) canStartHeaderType() bool {
 	}
 }
 
+// skipPin reports and skips the mode word `pin`, which older code writes on parameters.
+func (p *Parser) skipPin() {
+	if !p.typeModifierAt(0, "pin") {
+		return
+	}
+	tk := p.advance()
+	p.rep.ErrorWithHint(tk.Span, "Lowlight has no `pin`: what a `scoped` result is borrowed from can't change while the result is in use",
+		"leave out `pin`, and take `self` or `x: T` if the function only needs to read it, as `Arena.alloc` does")
+}
+
 // typeModifierAt reports whether the token at offset off is the contextual type modifier `word`
-// (`pin` or `scoped`): an identifier with that text followed by something that starts a type.
-// `pin[T]` / `scoped[T]` written without a space are generic type names, not modifiers.
+// (`scoped`, or the old `pin`): an identifier with that text followed by something that starts a type.
+// `scoped[T]` written without a space is a generic type name, not a modifier.
 func (p *Parser) typeModifierAt(off int, word string) bool {
 	t := p.peekAt(off)
 	if t.Kind != token.Ident || t.Text != word {
@@ -1438,11 +1441,7 @@ func (p *Parser) parseTypeCore(suffix bool) ast.TypeExpr {
 	if p.enterNest() {
 		return &ast.NamedType{Name: "<error>", Span: p.cur().Span}
 	}
-	if p.typeModifierAt(0, "pin") {
-		p.advance()
-		elem := p.parseType(suffix)
-		return &ast.PinType{Elem: elem, Span: diag.Span{Start: start, End: elem.GetSpan().End}}
-	}
+	p.skipPin()
 	if p.typeModifierAt(0, "scoped") {
 		p.advance()
 		var sources []ast.SourceName

@@ -5,11 +5,12 @@ import "testing"
 // Scoped closures change the variables they took with `own`, and keep them between calls.
 func TestChangeOwnCapture(t *testing.T) {
 	t.Parallel()
-	runAtomicProgram(t, "own_capture", `import "std/sort"
-define Crew struct [tasks: [cl()]]
-bind Crew.new = fn() Crew: Crew[tasks: []]
-bind Crew.spawn = fn(pin &self, task: scoped own cl() + Sendable): unsafe { self.tasks.push(own task) }
-bind Crew.drop = fn(&self): { for(i in 0..self.tasks.len()): self.tasks[i]() }
+	runAtomicProgram(t, "own_capture", `import "std/raw"
+import "std/sort"
+define Crew struct [tasks: raw.Cell[[cl()]]]
+bind Crew.new = fn() Crew: Crew[tasks: raw.Cell[[cl()]].new([])]
+bind Crew.spawn = fn(self, task: scoped own cl() + Sendable): unsafe { (*self.tasks.get()).push(own task) }
+bind Crew.drop = fn(&self): unsafe { for(t in *self.tasks.get()): t() }
 define Item struct [n: int, tags: [string]]
 bind twice = fn(f: scoped cl()): { f(); f() }
 bind fill = fn(xs: &[string], s: string): xs.push(s.copy())

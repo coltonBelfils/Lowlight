@@ -2859,8 +2859,6 @@ func resolveFallbackTypeExpr(mod *sema.Module, te ast.TypeExpr) types.Type {
 		return resolveFallbackTypeExpr(mod, v.Elem)
 	case *ast.OwnType:
 		return resolveFallbackTypeExpr(mod, v.Elem)
-	case *ast.PinType:
-		return resolveFallbackTypeExpr(mod, v.Elem)
 	case *ast.ScopedType:
 		return resolveFallbackTypeExpr(mod, v.Elem)
 	}
@@ -3076,8 +3074,6 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 		return "&" + formatTypeExprSubst(v.Elem, subst)
 	case *ast.OwnType:
 		return "own " + formatTypeExprSubst(v.Elem, subst)
-	case *ast.PinType:
-		return "pin " + formatTypeExprSubst(v.Elem, subst)
 	case *ast.ScopedType:
 		return v.Word() + " " + formatTypeExprSubst(v.Elem, subst)
 	case *ast.PropType:

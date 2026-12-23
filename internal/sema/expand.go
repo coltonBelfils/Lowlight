@@ -3,6 +3,7 @@ package sema
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -388,6 +389,9 @@ func (ex *astExpander) expandDerivedMethodDecl(md *ast.MethodDecl, fi *FuncInsta
 				}
 			}
 		}
+		if len(fi.Sig.Params) >= argOffset {
+			nameKeepers(fi.Sig.Params[argOffset:], argOffset, cm.Params, expandSynthSpan)
+		}
 	}
 
 	if expanded, ok := ex.expandDerivedMethodBody(fi, cm, cm.RecvMode == ast.ReceiverMode(-1), paramRenames, cm.Ret == nil); ok {
@@ -433,6 +437,7 @@ func (ex *astExpander) buildExpandedDerivedGenericSpec(md *ast.MethodDecl, fi *F
 			Span: expandSynthSpan,
 		})
 	}
+	nameKeepers(fi.Sig.Params, 0, params, expandSynthSpan)
 	var retAST ast.TypeExpr
 	if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 		retAST = scopedResult(fi.Sig.From, 0, params, ex.typeToASTTypeExpr(fi.Sig.Ret), expandSynthSpan)
@@ -476,13 +481,10 @@ func (ex *astExpander) paramTypeToASTTypeExpr(p types.FuncParam) ast.TypeExpr {
 	return wrapParamModeWords(p, pt)
 }
 
-// wrapParamModeWords re-applies a parameter's `scoped` and `pin` words to a synthesized type expression.
+// wrapParamModeWords re-applies a parameter's `scoped` word to a synthesized type expression.
 func wrapParamModeWords(p types.FuncParam, pt ast.TypeExpr) ast.TypeExpr {
 	if p.Scoped {
 		pt = &ast.ScopedType{Elem: pt, Span: expandSynthSpan}
-	}
-	if p.Pin {
-		pt = &ast.PinType{Elem: pt, Span: expandSynthSpan}
 	}
 	return pt
 }
@@ -534,6 +536,7 @@ func (ex *astExpander) buildExpandedFuncSpec(orig *ast.VarDecl, fl *ast.FuncLit,
 					}
 				}
 			}
+			nameKeepers(fi.Sig.Params, 0, cfl.Params, expandSynthSpan)
 			if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 				if retTE := ex.typeToASTTypeExpr(fi.Sig.Ret); retTE != nil {
 					cfl.Ret = scopedResult(fi.Sig.From, 0, cfl.Params, retTE, expandSynthSpan)
@@ -578,6 +581,9 @@ func (ex *astExpander) buildExpandedMethodSpec(orig *ast.MethodDecl, fi *FuncIns
 					cm.Params[i].Type = pte
 				}
 			}
+		}
+		if len(fi.Sig.Params) >= argOffset {
+			nameKeepers(fi.Sig.Params[argOffset:], argOffset, cm.Params, expandSynthSpan)
 		}
 		if fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeVoid {
 			if retTE := ex.typeToASTTypeExpr(fi.Sig.Ret); retTE != nil {
@@ -1417,10 +1423,6 @@ func (ex *astExpander) expandTypeExpr(te ast.TypeExpr) ast.TypeExpr {
 		cp := *v
 		cp.Elem = ex.expandTypeExpr(v.Elem)
 		return &cp
-	case *ast.PinType:
-		cp := *v
-		cp.Elem = ex.expandTypeExpr(v.Elem)
-		return &cp
 	case *ast.ScopedType:
 		cp := *v
 		cp.Sources = append([]ast.SourceName(nil), v.Sources...)
@@ -1873,6 +1875,7 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 		return withPropSuffix(&ast.NamedType{Module: ex.nominalModAlias(v), Name: stripGenericSuffix(v.Name), Span: expandSynthSpan}, v.Props, expandSynthSpan)
 	case *types.Func:
 		params := make([]ast.Param, 0, len(v.Params))
+		kept := slices.ContainsFunc(v.Params, func(p types.FuncParam) bool { return p.KeptBy != 0 })
 		for _, p := range v.Params {
 			pt := ex.typeToASTTypeExpr(p.Type)
 			if pt == nil {
@@ -1886,11 +1889,12 @@ func (ex *astExpander) typeToASTTypeExpr(t types.Type) ast.TypeExpr {
 			}
 			pt = wrapParamModeWords(p, pt)
 			param := ast.Param{Type: pt, Span: expandSynthSpan}
-			if v.From != 0 {
+			if v.From != 0 || kept {
 				param.Name, param.IsOptName = p.Name, strings.HasSuffix(p.Name, "?")
 			}
 			params = append(params, param)
 		}
+		nameKeepers(v.Params, 0, params, expandSynthSpan)
 		var retAST ast.TypeExpr
 		if v.Ret != nil && v.Ret != types.TypeVoid {
 			retAST = ex.typeToASTTypeExpr(v.Ret)

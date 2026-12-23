@@ -11,7 +11,7 @@ define GraphNode struct [
 	edges: [Ref[GraphNode]],
 ]
 
-bind GraphNode.alloc = fn(arena: pin &Arena, id: int, label: string) scoped Ref[GraphNode]:
+bind GraphNode.alloc = fn(arena: Arena, id: int, label: string) scoped(arena) Ref[GraphNode]:
 	arena.alloc(GraphNode[id: id, label: label.copy(), edges: []])
 
 bind connect = fn(from: Ref[GraphNode], to: Ref[GraphNode]): from.edges.push(to)
@@ -44,10 +44,10 @@ bind main = fn(): {
 	// so all Phase 1 `Ref[GraphNode]` handles go out of scope before `arena.reset()`.
 	let phase1_bytes = 0
 	let path_str = {
-		let a = GraphNode.alloc(&arena, 1, "Alpha")
-		let b = GraphNode.alloc(&arena, 2, "Beta")
-		let c = GraphNode.alloc(&arena, 3, "Gamma")
-		let d = GraphNode.alloc(&arena, 4, "Delta")
+		let a = GraphNode.alloc(arena, 1, "Alpha")
+		let b = GraphNode.alloc(arena, 2, "Beta")
+		let c = GraphNode.alloc(arena, 3, "Gamma")
+		let d = GraphNode.alloc(arena, 4, "Delta")
 
 		connect(a, b)
 		connect(b, a) // Direct cycle!
@@ -67,8 +67,8 @@ bind main = fn(): {
 	arena.reset()
 	assert(arena.bytes_used() == 0)
 
-	let n1 = GraphNode.alloc(&arena, 10, "Start")
-	let n2 = GraphNode.alloc(&arena, 20, "Finish")
+	let n1 = GraphNode.alloc(arena, 10, "Start")
+	let n2 = GraphNode.alloc(arena, 20, "Finish")
 	connect(n1, n2)
 	connect(n2, n1)
 

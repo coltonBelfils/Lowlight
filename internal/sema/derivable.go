@@ -658,6 +658,8 @@ func (a *Analyzer) synthesizeDerivedWrapper(
 		params[i] = ast.Param{Name: pname, Type: wrapParamModeWords(ip, pte), Span: attrSpan}
 	}
 
+	nameKeepers(im.Params, 1, params, attrSpan)
+
 	var retExpr ast.TypeExpr
 	if im.Ret != nil && !im.Ret.Equals(types.TypeVoid) {
 		retExpr = scopedResult(im.From, 1, params, a.typeExprFromInterfaceType(im.Ret, selfTypeExpr, attrSpan), attrSpan)
@@ -685,7 +687,6 @@ func (a *Analyzer) synthesizeDerivedWrapper(
 		RecvTypeParams: recvTPs,
 		Name:           im.Name,
 		RecvMode:       recvMode,
-		RecvPin:        im.RecvPin,
 		Params:         params,
 		Ret:            retExpr,
 		Body:           call,
@@ -756,6 +757,7 @@ func (a *Analyzer) typeExprFromInterfaceType(ty types.Type, selfTE ast.TypeExpr,
 			}
 			params[i] = ast.Param{Name: p.Name, IsOptName: strings.HasSuffix(p.Name, "?"), Type: wrapParamModeWords(p, pt), Span: span}
 		}
+		nameKeepers(v.Params, 0, params, span)
 		var ret ast.TypeExpr
 		if v.Ret != nil && v.Ret != types.TypeVoid {
 			ret = scopedResult(v.From, 0, params, a.typeExprFromInterfaceType(v.Ret, selfTE, span), span)

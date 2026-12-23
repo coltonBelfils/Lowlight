@@ -2,13 +2,13 @@ package sema_test
 
 import "testing"
 
-// tasksPrelude declares a Scope shaped like the planned std one: `spawn` keeps a scoped closure until
+// tasksPrelude declares a Scope shaped like the one in std/thread: `spawn` keeps a scoped closure until
 // the Scope is dropped, which is when a real one would join its tasks.
 const tasksPrelude = `
-define Scope struct [tasks: [cl() + Sendable]]
-bind Scope.new = fn() Scope: Scope[tasks: []]
-bind Scope.spawn = fn(pin &self, task: scoped own cl() + Sendable): unsafe { self.tasks.push(own task) }
-bind Scope.drop = fn(&self): { for(t in self.tasks): t() }
+define Scope struct [tasks: raw.Cell[[cl() + Sendable]]]
+bind Scope.new = fn() Scope: Scope[tasks: raw.Cell[[cl() + Sendable]].new([])]
+bind Scope.spawn = fn(self, task: scoped own cl() + Sendable): unsafe { (*self.tasks.get()).push(own task) }
+bind Scope.drop = fn(&self): unsafe { for(t in *self.tasks.get()): t() }
 bind join = fn(a: scoped cl() + Sendable, b: scoped cl() + Sendable): { a(); b() }
 bind twice = fn(f: scoped cl()): { f(); f() }
 bind more = fn() bool: false
@@ -27,7 +27,7 @@ func runTaskCases(t *testing.T, cases []taskCase) {
 	}
 }
 
-// Tasks borrow under the ordinary exclusivity rules until their anchor's block ends.
+// Tasks borrow under the ordinary exclusivity rules until the block of what keeps them ends.
 func TestConcurrencyTasks(t *testing.T) {
 	runTaskCases(t, []taskCase{
 		{"shared reads", `let xs = [1]; let s = Scope.new(); s.spawn(cl(): println(xs.len())); s.spawn(cl(): println(xs.len())); println(xs.len())`, ""},
@@ -38,14 +38,14 @@ func TestConcurrencyTasks(t *testing.T) {
 		{"read while written", `let m = 0; let s = Scope.new(); s.spawn(cl(): { &m += 1 }); println(m)`, `cannot use "m"`},
 		{"write while read", `let xs = [1]; let s = Scope.new(); s.spawn(cl(): println(xs.len())); xs.push(2)`, "borrowed by a closure passed to `.spawn()`"},
 		{"branch keeps the borrow", `let m = 0; let s = Scope.new(); if(more()): { s.spawn(cl(): { &m += 1 }) }; println(m)`, `cannot use "m"`},
-		{"declared after the anchor", `let s = Scope.new(); let xs = [1]; s.spawn(cl(): println(xs.len()))`, `not declared before "s"`},
+		{"declared after the scope", `let s = Scope.new(); let xs = [1]; s.spawn(cl(): println(xs.len()))`, `borrows "xs", so it can't be kept by "s"`},
 		{"join disjoint", `let a = 0; let b = 0; join(cl(): { &a += 1 }, cl(): { &b += 1 }); println(a + b)`, ""},
 		{"join same variable", `let a = 0; join(cl(): { &a += 1 }, cl(): { &a += 1 })`, `"a"`},
 		{"arena stays with its tasks", `let a = Arena.new(); let n = a.alloc(Node[v: 1]); let s = Scope.new(); s.spawn(cl(): println(n.v))`, "Sendable"},
 	})
 }
 
-// A borrow or pin that outlives a loop body is still held when the next iteration starts.
+// A borrow that outlives a loop body is still held when the next iteration starts.
 func TestLoopCarriedBorrows(t *testing.T) {
 	const task = "an earlier iteration"
 	runTaskCases(t, []taskCase{
@@ -56,16 +56,16 @@ func TestLoopCarriedBorrows(t *testing.T) {
 		{"read then writer", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); s.spawn(cl(): { &m += i }) }`, task},
 		{"condition reads", `let m = 0; let s = Scope.new(); while(m < 3): { s.spawn(cl(): { &m += 1 }) }`, task},
 		{"continue path", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); if(i == 0): { s.spawn(cl(): { &m += i }); next <- }; for <- }`, task},
-		{"inner loop, outer anchor", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); for(j in 0..1): { s.spawn(cl(): println(i)) }; s.spawn(cl(): { &m += 1 }) }`, task},
+		{"inner loop, outer scope", `let m = 0; let s = Scope.new(); for(i in 0..3): { println(m); for(j in 0..1): { s.spawn(cl(): println(i)) }; s.spawn(cl(): { &m += 1 }) }`, task},
 		{"comprehension", `let m = 0; let s = Scope.new(); bind ys = for(i in 0..3): { s.spawn(cl(): { &m += i }); <- i }; println(ys.len())`, task},
-		{"arena reset", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a.reset(); if(last? as l): println(l.v); last? = a.alloc(Node[v: i]) }`, task},
-		{"arena reassign", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a = Arena.new(); last? = a.alloc(Node[v: i]) }`, task},
-		{"arena move then break", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { if(i == 2): { eat(own a); for <- }; last? = a.alloc(Node[v: i]) }`, task},
+		{"arena reset", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a.reset(); if(last? as l): println(l.v); last? = a.alloc(Node[v: i]) }`, "\"last?\" may refer to something in it from an earlier run"},
+		{"arena reassign", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { a = Arena.new(); last? = a.alloc(Node[v: i]) }`, "\"last?\" may refer to something in it from an earlier run"},
+		{"arena move then break", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { if(i == 2): { eat(own a); for <- }; last? = a.alloc(Node[v: i]) }`, "\"last?\" may refer to something in it from an earlier run"},
 		{"closure run twice", `let m = 0; let s = Scope.new(); twice(cl(): { (&s).spawn(cl(): { &m += 1 }) })`, "cannot capture with `&` \"m\""},
-		{"closure resets arena", `let a = Arena.new(); let last?: ?Ref[Node] = none; twice(cl(): { (&a).reset(); &last? = (&a).alloc(Node[v: 1]) })`, "cannot capture \"a\" with `&`"},
+		{"closure resets arena", `let a = Arena.new(); let last?: ?Ref[Node] = none; twice(cl(): { (&a).reset(); &last? = (&a).alloc(Node[v: 1]) })`, "cannot capture with `&` \"a\" here: \"last?\" may still refer to something in it"},
 
 		{"readers per iteration", `let xs = [1]; let s = Scope.new(); for(i in 0..3): s.spawn(cl(): println(xs.len() + i))`, ""},
-		{"anchor per iteration", `let m = 0; for(i in 0..3): { let s = Scope.new(); s.spawn(cl(): { &m += i }) }; println(m)`, ""},
+		{"scope per iteration", `let m = 0; for(i in 0..3): { let s = Scope.new(); s.spawn(cl(): { &m += i }) }; println(m)`, ""},
 		{"reads alongside readers", `let xs = [1]; let s = Scope.new(); for(i in 0..3): { println(xs.len()); s.spawn(cl(): println(xs.len())) }`, ""},
 		{"arena reset per phase", `let a = Arena.new(); for(i in 0..3): { a.reset(); let n = a.alloc(Node[v: i]); println(n.v) }`, ""},
 		{"arena grows", `let a = Arena.new(); let last?: ?Ref[Node] = none; for(i in 0..3): { last? = a.alloc(Node[v: i]) }`, ""},

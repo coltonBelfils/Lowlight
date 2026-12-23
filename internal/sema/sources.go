@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -26,18 +27,22 @@ func resultSources(te ast.TypeExpr, ps []types.FuncParam, hasReceiver bool) type
 			from = from.With(i)
 		}
 	}
-	if len(st.Sources) > 0 {
-		return from
-	}
-	for i, p := range ps {
-		if p.Pin {
-			from = from.With(i)
-		}
-	}
-	if from == 0 && hasReceiver {
+	if len(st.Sources) == 0 && hasReceiver {
 		from = from.With(0)
 	}
 	return from
+}
+
+// setKeepers sets KeptBy for the parameters written params, which are the last of ps.
+func setKeepers(ps []types.FuncParam, params []ast.Param, hasReceiver bool) {
+	off := len(ps) - len(params)
+	for i := range params {
+		if st, ok := params[i].Type.(*ast.ScopedType); ok {
+			if _, own := st.Elem.(*ast.OwnType); own {
+				ps[off+i].KeptBy = resultSources(st, ps, hasReceiver && ps[0].Mode != types.ModeOwn)
+			}
+		}
+	}
 }
 
 func paramNamed(ps []types.FuncParam, name string) int {
@@ -51,12 +56,18 @@ func paramNamed(ps []types.FuncParam, name string) int {
 
 // withReceiver returns the parameters of m, a method an interface requires, with its receiver.
 func withReceiver(m ast.InterfaceMethod, ps []types.FuncParam) []types.FuncParam {
-	recv := types.FuncParam{Name: "self", Mode: recvModeToParamMode(m.RecvMode), Pin: m.RecvPin}
+	recv := types.FuncParam{Name: "self", Mode: recvModeToParamMode(m.RecvMode)}
 	return append([]types.FuncParam{recv}, ps...)
 }
 
 func interfaceResultSources(m ast.InterfaceMethod, ps []types.FuncParam) types.ParamSet {
 	return resultSources(m.Ret, withReceiver(m, ps), true)
+}
+
+func setInterfaceKeepers(m ast.InterfaceMethod, ps []types.FuncParam) {
+	all := withReceiver(m, ps)
+	setKeepers(all, m.Params, true)
+	copy(ps, all[1:])
 }
 
 // scopedResult writes ret as the `scoped` result of a function that borrows it from the given parameters.
@@ -67,14 +78,21 @@ func scopedResult(from types.ParamSet, recv int, params []ast.Param, ret ast.Typ
 		return ret
 	}
 	st := &ast.ScopedType{Elem: ret, Span: span}
-	if recv == 1 && from == types.ParamSet(0).With(0) {
-		return st
+	st.Sources = nameSources(from, recv, params, span)
+	return st
+}
+
+// nameSources lists the parameters in set for `scoped(...)`: nothing if that is just the receiver.
+func nameSources(set types.ParamSet, recv int, params []ast.Param, span diag.Span) []ast.SourceName {
+	var names []ast.SourceName
+	if recv == 1 && set == types.ParamSet(0).With(0) {
+		return nil
 	}
-	if recv == 1 && from.Has(0) {
-		st.Sources = append(st.Sources, ast.SourceName{Name: "self", Span: span})
+	if recv == 1 && set.Has(0) {
+		names = append(names, ast.SourceName{Name: "self", Span: span})
 	}
 	for i := range params {
-		if !from.Has(i + recv) {
+		if !set.Has(i + recv) {
 			continue
 		}
 		if params[i].Name == "" {
@@ -84,9 +102,20 @@ func scopedResult(from types.ParamSet, recv int, params []ast.Param, ret ast.Typ
 				params[i].IsOptName = true
 			}
 		}
-		st.Sources = append(st.Sources, ast.SourceName{Name: params[i].Name, Span: span})
+		names = append(names, ast.SourceName{Name: params[i].Name, Span: span})
 	}
-	return st
+	return names
+}
+
+// nameKeepers writes what keeps the closures among ps, whose type expressions are in params, which
+// leaves out the receiver if recv is 1.
+func nameKeepers(ps []types.FuncParam, recv int, params []ast.Param, span diag.Span) {
+	for i := range params {
+		st, ok := params[i].Type.(*ast.ScopedType)
+		if i < len(ps) && ok {
+			st.Sources = nameSources(ps[i].KeptBy, recv, params, span)
+		}
+	}
 }
 
 func isOptionalSyntax(te ast.TypeExpr) bool {
@@ -96,8 +125,6 @@ func isOptionalSyntax(te ast.TypeExpr) bool {
 	case *ast.OwnType:
 		return isOptionalSyntax(v.Elem)
 	case *ast.MutBorrowType:
-		return isOptionalSyntax(v.Elem)
-	case *ast.PinType:
 		return isOptionalSyntax(v.Elem)
 	}
 	return false
@@ -115,7 +142,6 @@ func (a *Analyzer) checkResultSources(te ast.TypeExpr, ps []types.FuncParam, has
 	}
 	if len(st.Sources) == 0 {
 		switch {
-		case hasPinParam(ps):
 		case hasReceiver:
 			if ps[0].Mode == types.ModeOwn {
 				a.reportOwnSelfResult(span)
@@ -133,7 +159,7 @@ func (a *Analyzer) checkResultSources(te ast.TypeExpr, ps []types.FuncParam, has
 		i := paramNamed(ps, s.Name)
 		switch {
 		case seen[s.Name]:
-			a.Rep.Errorf(s.Span, "%q is listed twice", s.Name)
+			a.reportListedTwice(s)
 		case i < 0 && s.Name == "self":
 			a.Rep.ErrorWithHint(s.Span, "there is no `self` here to borrow the result from", nameSourceHint(ps))
 		case i < 0:
@@ -150,16 +176,62 @@ func (a *Analyzer) checkResultSources(te ast.TypeExpr, ps []types.FuncParam, has
 	}
 }
 
+func (a *Analyzer) reportListedTwice(s ast.SourceName) {
+	a.Rep.Errorf(s.Span, "%q is listed twice", s.Name)
+}
+
+// checkKeepers checks the lists of parameters written `scoped(x) own cl()`. params are the last of ps.
+func (a *Analyzer) checkKeepers(params []ast.Param, ps []types.FuncParam, hasReceiver bool) {
+	off := len(ps) - len(params)
+	for i, p := range params {
+		st, ok := p.Type.(*ast.ScopedType)
+		if !ok || len(st.Sources) == 0 {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, s := range st.Sources {
+			j := paramNamed(ps, s.Name)
+			switch {
+			case ps[off+i].Mode != types.ModeOwn:
+				a.Rep.ErrorWithHint(s.Span, fmt.Sprintf("%q can't keep a closure that this function only borrows", s.Name),
+					fmt.Sprintf("write `scoped(%s) own cl(...)` to let %q keep it, or `scoped cl(...)` to use it during the call only", s.Name, s.Name))
+			case seen[s.Name]:
+				a.reportListedTwice(s)
+			case j < 0 && s.Name == "self":
+				a.Rep.Errorf(s.Span, "there is no `self` here to keep the closure")
+			case j < 0:
+				a.Rep.Errorf(s.Span, "there is no parameter %q to keep the closure", s.Name)
+			case j == off+i || ps[j].Scoped:
+				a.Rep.Errorf(s.Span, "%q is a `scoped` closure, which can't keep another one", s.Name)
+			case ps[j].Mode == types.ModeOwn:
+				a.Rep.ErrorWithHint(s.Span, fmt.Sprintf("%q can't keep the closure for the caller: this function takes %q away with `own`", s.Name, s.Name),
+					fmt.Sprintf("write `%s: T` or `%s: &T`, or drop the list to use the closure during the call only", s.Name, s.Name))
+			case j >= types.MaxParamSet:
+				a.Rep.Errorf(s.Span, "only the first %d parameters can keep a closure", types.MaxParamSet)
+			}
+			seen[s.Name] = true
+		}
+	}
+}
+
 // nameSourceHint shows how to name the parameters that a result can be borrowed from.
 func nameSourceHint(ps []types.FuncParam) string {
-	var names []string
+	var names, numbers []string
 	for _, p := range ps {
 		if p.Name == "" {
 			return "name the parameter, as in `fn(users: [User]) scoped(users) User`"
 		}
-		if p.Mode != types.ModeOwn && !p.Scoped {
+		if p.Mode == types.ModeOwn || p.Scoped {
+			continue
+		}
+		if t, ok := p.Type.(*types.Primitive); ok && t.IsPlain() {
+			numbers = append(numbers, p.Name) // hardly what is meant
+		} else {
 			names = append(names, p.Name)
 		}
+	}
+	if len(names) == 0 {
+		names = numbers
 	}
 	if len(names) == 0 {
 		return "drop `scoped` to give the value away"
@@ -175,30 +247,32 @@ func nameSourceHint(ps []types.FuncParam) string {
 type callSource struct {
 	arg  ast.Expr
 	mode types.ParamMode
-	pin  bool
 }
 
-// callSources returns what the result of call is borrowed from: nothing if it isn't `scoped`. typeOf
-// gives the type of the called value.
-func callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []callSource {
-	var from types.ParamSet
-	var ps []types.FuncParam
-	recvPin := false
+// calledSources returns which parameters the result of the call inf is borrowed from, counting a receiver as
+// the first of them, and the parameters without the receiver. typeOf gives the type of the called value.
+func calledSources(inf *ExprInfo, typeOf func() types.Type) (types.ParamSet, []types.FuncParam) {
 	switch {
 	case inf == nil:
-		return nil
 	case inf.CallKind == CallInterfaceMethod && inf.InterfaceMeth != nil:
-		from, ps, recvPin = inf.InterfaceMeth.From, inf.InterfaceMeth.Params, inf.InterfaceMeth.RecvPin
+		return inf.InterfaceMeth.From, inf.InterfaceMeth.Params
 	case inf.CallKind == CallDirectFunc && inf.TargetFunc != nil && inf.TargetFunc.Sig != nil:
-		from, ps = inf.TargetFunc.Sig.From, inf.TargetFunc.Sig.Params
-		if inf.MethodRecv != nil && len(ps) > 0 {
-			ps, recvPin = ps[1:], ps[0].Pin
+		sig := inf.TargetFunc.Sig
+		if inf.MethodRecv != nil && len(sig.Params) > 0 {
+			return sig.From, sig.Params[1:]
 		}
+		return sig.From, sig.Params
 	case inf.CallKind == CallClosureValue:
 		if sig, ok := types.CollView(typeOf()).(*types.Func); ok {
-			from, ps = sig.From, sig.Params
+			return sig.From, sig.Params
 		}
 	}
+	return 0, nil
+}
+
+// callSources returns what the result of call is borrowed from: nothing if it isn't `scoped`.
+func callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []callSource {
+	from, ps := calledSources(inf, typeOf)
 	if from == 0 {
 		return nil
 	}
@@ -207,12 +281,12 @@ func callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []
 	if inf.MethodRecv != nil {
 		off = 1
 		if from.Has(0) {
-			out = append(out, callSource{inf.MethodRecv, inf.MethodRecvMode, recvPin})
+			out = append(out, callSource{inf.MethodRecv, inf.MethodRecvMode})
 		}
 	}
 	for i, arg := range call.Args {
 		if i < len(ps) && from.Has(i+off) {
-			out = append(out, callSource{stripArg(arg), ps[i].Mode, ps[i].Pin})
+			out = append(out, callSource{stripArg(arg), ps[i].Mode})
 		}
 	}
 	return out
@@ -323,9 +397,6 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 		return
 	}
 	for _, s := range fc.callSources(call) {
-		if s.pin {
-			continue // checkPinReceiverRules, applyPin
-		}
 		places := fc.places(s.arg)
 		if len(places) == 0 && fc.isNew(s.arg) {
 			// A temporary is destroyed at the end of the statement, so nothing may depend on it.
@@ -371,4 +442,102 @@ func calleeName(callee ast.Expr) string {
 		return calleeName(v.Base) + "." + v.Member
 	}
 	return ""
+}
+
+func (sym *Symbol) isParam() bool { return sym.ScopeDepth == 0 && !sym.IsTopLevel }
+
+// sourceDepth is the tether depth of the result of call, which is borrowed from s in the variable root.
+// lent is the block that root is lent in for it.
+func (fc *funcChecker) sourceDepth(call *ast.CallExpr, s callSource, root *Symbol, lent int) int {
+	refs := s.mode == types.ModeRead && fc.a.onlyRefs(fc.a.infoFor(call).OwnType()) && !fc.isThroughRef(s.arg)
+	switch {
+	case root.isParam() && root.IsLendAnchor && (refs || root.DeclFuncDepth == fc.funcDepth):
+		return fc.madeDepth(root) // the function's own result may be borrowed from it
+	case refs && (root.isParam() || root.BindKind == BindOwned):
+		return fc.madeDepth(root) // the links say how long root has to stay as it is (link_holds.go)
+	}
+	return lent
+}
+
+// madeDepth is the tether depth of what is made from the variable sym, if nothing but the end of sym
+// limits it.
+func (fc *funcChecker) madeDepth(sym *Symbol) int {
+	if !sym.isParam() {
+		if sym.BindKind == BindOwned {
+			return sym.ScopeDepth
+		}
+		return 0
+	}
+	for _, lf := range fc.lambdaStack {
+		if lf.funcDepth == sym.DeclFuncDepth {
+			if sym.IsLendAnchor {
+				return lf.paramDepth + 1
+			}
+			return lf.paramDepth + 2
+		}
+	}
+	if sym.IsLendAnchor {
+		return 1
+	}
+	return callerDepth
+}
+
+// onlyRefs reports whether a t can borrow, and does so only through pointers such as `Ref[T]`. The links
+// (links.go) follow those, wherever they go.
+func (a *Analyzer) onlyRefs(t types.Type) bool {
+	refs, seen := false, map[string]bool{}
+	var ok func(t types.Type) bool
+	all := func(ts ...types.Type) bool {
+		return !slices.ContainsFunc(ts, func(t types.Type) bool { return !ok(t) })
+	}
+	ok = func(t types.Type) bool {
+		if t == nil || t == types.TypeInvalid || seen[typeKey(t)] {
+			return true
+		}
+		if a.pointerType(t) != nil {
+			refs = refs || typeMayHoldArenaRef(t)
+			return true
+		}
+		seen[typeKey(t)] = true
+		switch v := types.CollView(t).(type) {
+		case *types.Interface, *types.TypeParamVar, *types.SelfPlaceholder:
+			return false
+		case *types.Func:
+			return !v.Closure
+		case *types.Ptr:
+			return ok(v.Elem)
+		case *types.Optional:
+			return ok(v.Elem)
+		case *types.Vector:
+			return ok(v.Elem)
+		case *types.StackArray:
+			return ok(v.Elem)
+		case *types.Set:
+			return ok(v.Elem)
+		case *types.Map:
+			return all(v.Key, v.Value)
+		case *types.Distinct:
+			return ok(v.Base)
+		case *types.Tuple:
+			return all(v.Elems...)
+		case *types.Enum:
+			return !slices.ContainsFunc(v.Variants, func(vr types.EnumVariant) bool { return !ok(vr.Payload) })
+		case *types.Struct:
+			return !slices.ContainsFunc(v.Fields, func(f types.StructField) bool {
+				_, raw := f.Type.(*types.Ptr)
+				return raw && v.Borrowing || !ok(f.Type)
+			})
+		}
+		return true
+	}
+	return ok(t) && refs
+}
+
+// followed reports whether the links follow everything that val borrows.
+func (fc *funcChecker) followed(val ast.Expr) bool {
+	if t, ok := val.(*ast.TupleLit); ok {
+		return !slices.ContainsFunc(t.Elems, func(e ast.Expr) bool { return fc.arenaDepthOfExpr(e) > 0 && !fc.followed(e) })
+	}
+	t := fc.a.infoFor(stripArg(val)).OwnType()
+	return t != nil && fc.a.onlyRefs(t)
 }

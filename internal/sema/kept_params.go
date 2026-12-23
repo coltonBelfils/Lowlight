@@ -92,13 +92,13 @@ func closureType(t types.Type) *types.Func {
 }
 
 // tetherParams tethers the parameters of the closure lf to its caller.
-func (lf *lambdaFrame) tetherParams(syms []*Symbol, params []types.FuncParam) {
-	lf.params, lf.sig = syms, params
+func (lf *lambdaFrame) tetherParams(syms []*Symbol, params []types.FuncParam, from types.ParamSet) {
+	lf.params, lf.sig, lf.from = syms, params, from
 	for i, sym := range syms {
 		switch p := params[i]; {
 		case p.Scoped:
 			sym.ArenaDepth = lf.paramDepth + 1
-		case !p.Pin && !sendsAway(p) && typeMayHoldArenaRef(p.Type):
+		case !sendsAway(p) && typeMayHoldArenaRef(p.Type):
 			sym.ArenaDepth = lf.paramDepth
 		}
 	}
@@ -171,6 +171,9 @@ func (fc *funcChecker) escape(val ast.Expr, ad, depth int, dest *Symbol, report 
 }
 
 func (fc *funcChecker) escapeKept(val ast.Expr, ad int, k keptParam, report func()) {
+	if ad == callerDepth && (k.depth == 1 || k.dest != nil && k.dest.isParam() && k.dest.DeclFuncDepth == 0) && fc.followed(val) {
+		return // a reference made from a parameter, stored in another one: up to the caller (links.go)
+	}
 	for ad > k.depth {
 		lf := fc.frameAt(ad)
 		if lf == nil {
@@ -193,7 +196,7 @@ func (lf *lambdaFrame) paramsIn(sym *Symbol) []int {
 	}
 	var all []int
 	for i, p := range lf.sig {
-		if p.Pin || p.Scoped || typeMayHoldArenaRef(p.Type) {
+		if p.Scoped || lf.from.Has(i) || typeMayHoldArenaRef(p.Type) {
 			all = append(all, i)
 		}
 	}
@@ -308,7 +311,7 @@ func (fc *funcChecker) flushClosures() {
 	for _, e := range exprs {
 		use := fc.pendingClosures[e]
 		for i, p := range use.sig.Params {
-			if !p.Pin && !isBorrowType(p.Type) {
+			if !use.sig.From.Has(i) && !isBorrowType(p.Type) {
 				if use.slot != nil {
 					use.slot.arg = i
 					fc.a.storedSlots[*use.slot] = true
@@ -345,30 +348,14 @@ func (fc *funcChecker) keptOrLent(k keptParam, why string) {
 	}
 }
 
-// anchoredDepth is the tether depth of what a function can make from arg.
-func (fc *funcChecker) anchoredDepth(arg ast.Expr, pin bool) int {
+// anchoredDepth is the tether depth of what a function can keep of arg. source says that its result is
+// borrowed from arg, so it can also keep what it makes from arg.
+func (fc *funcChecker) anchoredDepth(arg ast.Expr, source bool) int {
 	ad := fc.arenaDepthOfExpr(arg)
-	if pin {
-		if sym := fc.rootSymbolOfExpr(arg); sym != nil && sym.BindKind == BindOwned {
-			ad = max(ad, sym.ScopeDepth)
-		} else if sym != nil && sym.IsPinParam {
-			ad = max(ad, fc.pinParamDepth(sym))
-		}
+	if sym := fc.rootSymbolOfExpr(arg); source && sym != nil {
+		ad = max(ad, fc.madeDepth(sym))
 	}
 	return ad
-}
-
-// pinParamDepth is the tether depth of values from the `pin` parameter sym.
-func (fc *funcChecker) pinParamDepth(sym *Symbol) int {
-	for _, lf := range fc.lambdaStack {
-		if lf.funcDepth == sym.DeclFuncDepth {
-			return lf.paramDepth + 1
-		}
-	}
-	if fc.scopedReturnOK {
-		return 1 // may leave the function
-	}
-	return callerDepth
 }
 
 // giveKept checks giving arg, of tether depth ad, to a closure that keeps it as k says.
@@ -405,6 +392,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 		delete(fc.pendingClosures, callee)
 	}
 	var params []types.FuncParam
+	var from types.ParamSet
 	slot, follows := closureSlot{}, true
 	off := 0
 	if inf.MethodRecv != nil {
@@ -412,7 +400,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 	}
 	switch {
 	case inf.CallKind == CallDirectFunc && inf.TargetFunc != nil:
-		slot.fn, params = inf.TargetFunc, inf.TargetFunc.Sig.Params
+		slot.fn, params, from = inf.TargetFunc, inf.TargetFunc.Sig.Params, inf.TargetFunc.Sig.From
 	case inf.CallKind == CallInterfaceMethod && inf.InterfaceMeth != nil:
 		m := inf.InterfaceMeth
 		t := fc.a.infoFor(inf.MethodRecv).Type
@@ -425,16 +413,16 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 			return
 		}
 		slot.method = m.Name
-		params = append([]types.FuncParam{{Mode: m.RecvMode, Pin: m.RecvPin}}, m.Params...)
+		params, from = append([]types.FuncParam{{Mode: m.RecvMode}}, m.Params...), m.From
 		if m.RecvMode == types.ModeRead {
-			fc.checkInterfaceKeeps(slot.ifc, inf.MethodRecv, m.Params, call.Args)
+			fc.checkInterfaceKeeps(slot.ifc, inf.MethodRecv, m, call.Args)
 		}
 	case inf.CallKind == CallClosureValue:
 		sig, ok := fc.a.infoFor(callee).Type.(*types.Func)
 		if !ok {
 			return
 		}
-		params, follows = sig.Params, false
+		params, from, follows = sig.Params, sig.From, false
 		fc.checkClosureKeeps(callee, sig, call.Args)
 	default:
 		return
@@ -448,12 +436,12 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 			if slot.fn != nil {
 				p = recvParam(p)
 			}
-			fc.checkGlobalKeep(slot, p, recv)
+			fc.checkGlobalKeep(slot, p, from.Has(0), recv)
 		}
 		for i, arg := range call.Args {
 			at := slot
 			at.param = i + off
-			fc.checkGlobalKeep(at, params[i+off], arg)
+			fc.checkGlobalKeep(at, params[i+off], from.Has(i+off), arg)
 		}
 	}
 
@@ -470,7 +458,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 		delete(fc.pendingClosures, e)
 		slot.param = i + off
 		for j, p := range sig.Params {
-			if !p.Pin && !p.Scoped && !typeMayHoldArenaRef(p.Type) {
+			if !p.Scoped && !sig.From.Has(j) && !typeMayHoldArenaRef(p.Type) {
 				continue
 			}
 			at := slot
@@ -505,11 +493,11 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 					}
 					// The function may also call it with what the other arguments hold.
 					if inf.MethodRecv != nil {
-						fc.giveKept(k, inf.MethodRecv, fc.anchoredDepth(inf.MethodRecv, params[0].Pin))
+						fc.giveKept(k, inf.MethodRecv, fc.anchoredDepth(inf.MethodRecv, from.Has(0)))
 					}
 					for o, other := range call.Args {
 						if op := params[o+off]; o != i && (!op.Scoped || returnsBorrowing(op.Type)) {
-							fc.giveKept(k, other, fc.anchoredDepth(other, op.Pin))
+							fc.giveKept(k, other, fc.anchoredDepth(other, from.Has(o+off)))
 						}
 					}
 				}
@@ -530,7 +518,7 @@ func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args 
 	}
 	for i, arg := range args {
 		p := sig.Params[i]
-		ad := fc.anchoredDepth(arg, p.Pin)
+		ad := fc.anchoredDepth(arg, sig.From.Has(i))
 		switch {
 		case ad == 0:
 		case use.lit != nil:
@@ -548,7 +536,7 @@ func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args 
 					fc.escape(arg, ad, lf.paramDepth-1, sym, func() {})
 				}
 			}
-		case fc.unsafeDepth == 0 && !p.Pin && !p.Scoped && !isBorrowType(p.Type):
+		case fc.unsafeDepth == 0 && !p.Scoped && !sig.From.Has(i) && !isBorrowType(p.Type):
 			a, only := fc.a, fc.a.storedKeeper(sig, i)
 			fc.escapeKept(arg, ad, keptParam{span: arg.GetSpan(), call: -1, only: only}, func() {
 				a.atEnd = append(a.atEnd, func() {
@@ -564,13 +552,14 @@ func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args 
 
 // checkInterfaceKeeps checks the arguments of a read-only interface method: a value behind the
 // interface may keep them in a cell, or behind a reference it holds.
-func (fc *funcChecker) checkInterfaceKeeps(ifc *types.Interface, recv ast.Expr, params []types.FuncParam, args []ast.Expr) {
+func (fc *funcChecker) checkInterfaceKeeps(ifc *types.Interface, recv ast.Expr, m *types.InterfaceMethod, args []ast.Expr) {
+	params := m.Params
 	if fc.unsafeDepth > 0 || len(params) != len(args) {
 		return
 	}
 	root, recvAd := fc.storeRoot(recv), fc.arenaDepthOfExpr(recv)
 	for i, arg := range args {
-		ad := fc.anchoredDepth(arg, params[i].Pin)
+		ad := fc.anchoredDepth(arg, m.From.Has(i+1))
 		if ad == 0 || params[i].Scoped && !returnsBorrowing(params[i].Type) {
 			continue
 		}

@@ -51,20 +51,20 @@ When the arena is destroyed (or `reset()`), every value in it is destroyed, in r
 
 ### How references stay valid
 
-A `Ref[T]` must never outlive its arena. `alloc` is declared `fn(pin &self, value: own T) scoped Ref[T]`, and the compiler enforces three rules for every such **anchor**:
+A `Ref[T]` must never outlive its arena. The word `scoped` in a signature is all the compiler needs for that. `alloc` is declared `fn(self, value: own T) scoped Ref[T]`: the result is borrowed from the arena, so it is **scoped to** it.
 
-1. Allocating from an arena **pins** it until the end of that block: it can't be reset, reassigned, or moved while references from that block might exist.
-2. A `Ref[T]` can't leave the block its arena is pinned in: it can't be returned or stored in a longer-lived value.
-3. A function can take references, store them in its result, and return them: `fn(up: Ref[Node]) Node`. A function that takes the arena as a `pin &Arena` parameter may return references allocated from it as a `scoped` result, because the caller owns the arena and keeps it pinned:
+1. While a reference may be in use, its arena is lent to it. You can keep allocating, which only reads the arena, but you can't reset, reassign, or move it.
+2. A reference can't leave the block its arena was declared in: it can't be returned or stored in something that lives longer.
+3. A function can take references, store them in its result, and return them without any extra word: `fn(up: Ref[Node]) Node`. A function that allocates in an arena it was given names the arena in its result, because the caller owns it:
 
 ```lowlight fragment
-bind Node.make = fn(arena: pin &Arena, name: string) scoped Ref[Node]:
+bind Node.make = fn(arena: Arena, name: string) scoped(arena) Ref[Node]:
 	arena.alloc(Node[name: name.copy(), edges: []])
 ```
 
-Your own types can use the same rules: any method declared `fn(pin &self, ...) scoped T` makes its type an anchor in the same way.
+Nothing here is special to `Arena`, which is ordinary Lowlight code. Any method of your own with a `scoped` result follows the same rules.
 
-Use nested blocks to delimit phases. After the block that allocated, the arena is unpinned and can be reset for the next phase.
+Use nested blocks to delimit phases. After the block that allocated, no reference is left, and the arena can be reset for the next phase.
 
 ## Pools
 

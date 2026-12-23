@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"lowlight/internal/ast"
@@ -22,16 +23,28 @@ import (
 
 // reentry is a use of a closure-holding local while captured variable sym was borrowed.
 type reentry struct {
-	sym    *Symbol
-	via    string // the local that may lead back to the closure
-	span   diag.Span
-	pinned bool // sym is only pinned: `pin` methods are still allowed
+	sym  *Symbol
+	via  string // the local that may lead back to the closure
+	span diag.Span
 }
 
 // mayHoldChangingClosure reports whether a value of type t may hold a closure that changes its
-// captures. A `+ Shareable` closure or interface value can't.
-func mayHoldChangingClosure(t types.Type) bool {
-	return mayHoldChangingClosureVisited(t, make(map[types.Type]bool))
+// captures. A `+ Shareable` closure or interface value can't. If the value can be changed, that also goes
+// for what it runs to destroy values of any type, as an arena does when it is reset.
+func mayHoldChangingClosure(t types.Type, changeable bool) bool {
+	return mayHoldChangingClosureVisited(t, make(map[types.Type]bool)) || changeable && destroysAny(t)
+}
+
+// destroysAny reports whether t holds functions that take a raw pointer. Values of any type can be stored
+// behind those, with the function to destroy them.
+func destroysAny(t types.Type) bool {
+	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		f, ok := t.(*types.Func)
+		return ok && !f.Closure && slices.ContainsFunc(f.Params, func(p types.FuncParam) bool {
+			_, raw := p.Type.(*types.Ptr)
+			return raw
+		})
+	})
 }
 
 func mayHoldChangingClosureVisited(t types.Type, seen map[types.Type]bool) bool {
@@ -75,9 +88,6 @@ func mayHoldChangingClosureVisited(t types.Type, seen map[types.Type]bool) bool 
 			}
 		}
 	case *types.Struct:
-		if types.IsArena(v) {
-			return true // resetting it runs the destructors of whatever it holds
-		}
 		seen[v] = true
 		for _, f := range v.Fields {
 			if any(f.Type) {
@@ -120,17 +130,16 @@ func changesInPlace(t types.Type) bool {
 	return false
 }
 
-// paramMayLeadBack reports whether a closure could be handed a way back to itself through p. A
-// `pin` arena can only be allocated from, which runs no destructors.
+// paramMayLeadBack reports whether a closure could be handed a way back to itself through p.
 func paramMayLeadBack(p types.FuncParam) bool {
-	return !(p.Pin && types.IsArena(p.Type)) && mayHoldChangingClosure(p.Type)
+	return mayHoldChangingClosure(p.Type, p.Mode != types.ModeRead)
 }
 
 // mayLeadBackTo reports whether local sym may hold a way back to lf's closure. Captured variables
 // can't: they existed before the closure, and a scoped closure can't be stored in them.
 func (lf *lambdaFrame) mayLeadBackTo(sym *Symbol) bool {
 	return lf.reenter && !sym.IsTopLevel && sym.DeclFuncDepth >= lf.funcDepth &&
-		!(sym.IsPinParam && types.IsArena(sym.Type)) && mayHoldChangingClosure(sym.Type)
+		mayHoldChangingClosure(sym.Type, !sym.IsBind)
 }
 
 // noteReentry records that sym is used here, for every enclosing closure it may lead back to.
@@ -140,24 +149,19 @@ func (fc *funcChecker) noteReentry(sym *Symbol, span diag.Span) {
 			continue
 		}
 		lf.leadsBack = append(lf.leadsBack, span)
-		note := func(s *Symbol, pinned bool) {
+		note := func(s *Symbol) {
 			if !s.IsTopLevel && s.DeclFuncDepth < lf.funcDepth {
-				lf.reentries = append(lf.reentries, reentry{sym: s, via: sym.Name, span: span, pinned: pinned})
+				lf.reentries = append(lf.reentries, reentry{sym: s, via: sym.Name, span: span})
 			}
 		}
 		for s, n := range fc.activeBorrows {
 			if n > fc.wholeBorrows[s] {
-				note(s, false)
+				note(s)
 			}
 		}
 		for s, ls := range fc.lent {
 			if len(ls) > 0 {
-				note(s, false)
-			}
-		}
-		for s, ps := range fc.pins {
-			if len(ps) > 0 {
-				note(s, true)
+				note(s)
 			}
 		}
 	}
@@ -195,7 +199,7 @@ func (fc *funcChecker) noteReentrantCall(call *ast.CallExpr) {
 			if u, ok := e.(*ast.UnaryExpr); ok {
 				e = u.Operand
 			}
-			if !mayHoldChangingClosure(fc.a.infoFor(e).Type) {
+			if !mayHoldChangingClosure(fc.a.infoFor(e).Type, true) {
 				return false
 			}
 			sp := e.GetSpan()
@@ -249,11 +253,7 @@ func (fc *funcChecker) reportReentries(lf *lambdaFrame) {
 	})
 	seen := make(map[*Symbol]bool)
 	for _, r := range lf.reentries {
-		changed := lf.mutSyms[r.sym] || lf.ownChanged[r.sym]
-		if r.pinned {
-			changed = lf.unpinned[r.sym]
-		}
-		if !changed || seen[r.sym] || changesInPlace(r.sym.Type) {
+		if !lf.mutSyms[r.sym] && !lf.ownChanged[r.sym] || seen[r.sym] || changesInPlace(r.sym.Type) {
 			continue
 		}
 		seen[r.sym] = true

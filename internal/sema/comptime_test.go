@@ -569,7 +569,7 @@ bind main = fn(): {
 
 	assertComptimeError(t, "reject Arena in empty crossing list", `
 const A_LIST: [Arena] = []
-`, "Arena` cannot cross")
+`, "struct Arena with custom `Drop` cannot cross")
 
 	assertComptimeError(t, "reject ptr in empty crossing list", `
 import "std/raw"
@@ -1996,7 +1996,7 @@ const check_all_kinds = fn() bool: {
 	assert(comp.kind_of[extern fn(int) int]() == comp.TypeKind.extern_fn_kind)
 	assert(comp.kind_of[raw.Ptr[u8]]() == comp.TypeKind.ptr_kind)
 	assert(comp.kind_of[Ref[Record]]() == comp.TypeKind.struct_kind)
-	assert(comp.kind_of[Arena]() == comp.TypeKind.arena_kind)
+	assert(comp.kind_of[Arena]() == comp.TypeKind.struct_kind)
 	assert(comp.kind_of[Range[int]]() == comp.TypeKind.range_kind)
 	true
 }

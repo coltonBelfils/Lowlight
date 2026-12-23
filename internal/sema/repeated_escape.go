@@ -18,22 +18,19 @@ import (
 
 // repeatState is the part of a funcChecker that checking an expression changes.
 type repeatState struct {
-	moves             map[*Symbol]MoveState
-	borrows, whole    map[*Symbol]int
-	pins              map[*Symbol][]pinEntry
-	lent              map[*Symbol][]lendState
-	scopedMoves       []diag.Span
-	pendingScopedLits []scopedLitUse
-	inferVoidOrValue  bool
-	unrolledStmts     int
-	targets           []cfTarget
+	moves            map[*Symbol]MoveState
+	borrows, whole   map[*Symbol]int
+	lent             map[*Symbol][]lendState
+	scopedMoves      []diag.Span
+	inferVoidOrValue bool
+	unrolledStmts    int
+	targets          []cfTarget
 }
 
 func (fc *funcChecker) repeatState() repeatState {
 	s := repeatState{
-		moves: fc.moves, borrows: fc.activeBorrows, whole: fc.wholeBorrows, pins: fc.pins, lent: fc.lent,
-		scopedMoves: fc.scopedMoves, pendingScopedLits: fc.pendingScopedLits,
-		inferVoidOrValue: fc.inferVoidOrValue, unrolledStmts: fc.unrolledStmts,
+		moves: fc.moves, borrows: fc.activeBorrows, whole: fc.wholeBorrows, lent: fc.lent,
+		scopedMoves: fc.scopedMoves, inferVoidOrValue: fc.inferVoidOrValue, unrolledStmts: fc.unrolledStmts,
 	}
 	for _, t := range fc.cfStack {
 		s.targets = append(s.targets, *t)
@@ -44,21 +41,18 @@ func (fc *funcChecker) repeatState() repeatState {
 // clone copies what checking changes in place.
 func (s repeatState) clone() repeatState {
 	s.moves, s.borrows, s.whole = maps.Clone(s.moves), maps.Clone(s.borrows), maps.Clone(s.whole)
-	s.pins, s.lent = maps.Clone(s.pins), maps.Clone(s.lent)
-	for sym, es := range s.pins {
-		s.pins[sym] = slices.Clone(es)
-	}
+	s.lent = maps.Clone(s.lent)
 	for sym, ls := range s.lent {
 		s.lent[sym] = slices.Clone(ls)
 	}
-	s.scopedMoves, s.pendingScopedLits = slices.Clone(s.scopedMoves), slices.Clone(s.pendingScopedLits)
+	s.scopedMoves = slices.Clone(s.scopedMoves)
 	return s
 }
 
 // setRepeatState restores s, except that a value leaving an open construct keeps its highest tether.
 func (fc *funcChecker) setRepeatState(s repeatState) {
-	fc.moves, fc.activeBorrows, fc.wholeBorrows, fc.pins, fc.lent = s.moves, s.borrows, s.whole, s.pins, s.lent
-	fc.scopedMoves, fc.pendingScopedLits = s.scopedMoves, s.pendingScopedLits
+	fc.moves, fc.activeBorrows, fc.wholeBorrows, fc.lent = s.moves, s.borrows, s.whole, s.lent
+	fc.scopedMoves = s.scopedMoves
 	fc.inferVoidOrValue, fc.unrolledStmts = s.inferVoidOrValue, s.unrolledStmts
 	for i, t := range fc.cfStack {
 		depth := max(t.maxYieldArenaDepth, s.targets[i].maxYieldArenaDepth)

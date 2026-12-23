@@ -119,7 +119,7 @@ func sameType(a, b types.Type) bool {
 
 // sameRoot reports whether p and q overlap if they start at the same value.
 func (p fieldPlace) sameRoot(q fieldPlace) bool {
-	return sameType(p.root(), q.root()) && pinPathsOverlap(p.steps, q.steps)
+	return sameType(p.root(), q.root()) && pathsOverlap(p.steps, q.steps)
 }
 
 // placesOverlap reports whether p and q can be the same memory, or one can be inside the other.
@@ -130,7 +130,7 @@ func (a *Analyzer) placesOverlap(p, q fieldPlace) bool {
 // reaches reports whether q can start somewhere on p's path, or inside p.
 func (a *Analyzer) reaches(p, q fieldPlace) bool {
 	for i, t := range p.typs {
-		if sameType(t, q.root()) && pinPathsOverlap(p.steps[i:], q.steps) {
+		if sameType(t, q.root()) && pathsOverlap(p.steps[i:], q.steps) {
 			return true
 		}
 	}

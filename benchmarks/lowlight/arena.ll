@@ -7,10 +7,10 @@ define Node struct [
 	right?: ?Ref[Node],
 ]
 
-bind build = fn(arena: pin &Arena, depth: int, value: int) scoped Ref[Node]: {
+bind build = fn(arena: Arena, depth: int, value: int) scoped(arena) Ref[Node]: {
 	if(depth == 0): func <- arena.alloc(Node[value: value, left?: none, right?: none])
-	let left = build(&arena, depth - 1, value * 2)
-	let right = build(&arena, depth - 1, value * 2 + 1)
+	let left = build(arena, depth - 1, value * 2)
+	let right = build(arena, depth - 1, value * 2 + 1)
 	arena.alloc(Node[value: value, left?: left, right?: right])
 }
 
@@ -23,7 +23,7 @@ bind sum = fn(n: Ref[Node]) int: {
 
 bind main = fn(): {
 	let arena = Arena.new()
-	let root = build(&arena, 19, 1)
+	let root = build(arena, 19, 1)
 	let total = 0
 	for(_ in 0..10): total += sum(root)
 	println("arena(19) = $total")

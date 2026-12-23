@@ -370,19 +370,17 @@ bind main = fn(): {}
 }
 
 // =============================================================================
-// 2. Arena Pinning (Borrow-Locking) & Escape Hole Fixes
+// 2. References Into Arenas
 // =============================================================================
 
-func TestArenaScopedPinningPositive(t *testing.T) {
-	t.Parallel()
-	src := `
+const arenaAccepted = `
 define Node struct [
     id: int,
     name: string,
     edges: [Ref[Node]],
 ]
 
-bind alloc_helper = fn(a: pin &Arena, id: int, name: string) scoped Ref[Node]: {
+bind alloc_helper = fn(a: Arena, id: int, name: string) scoped(a) Ref[Node]: {
     a.alloc(Node[id: id, name: name.copy(), edges: []])
 }
 
@@ -391,14 +389,14 @@ bind main = fn(): {
 
     // Phase 1: allocate and wire nodes inside a block, extract Plain/String summary
     let phase1_summary = {
-        let n1 = alloc_helper(&arena, 1, "alpha")
+        let n1 = alloc_helper(arena, 1, "alpha")
         let n2 = arena.alloc(Node[id: 2, name: "beta", edges: []])
         n1.edges.push(n2)
         "${n1.name}->${n1.edges[0].name}:${n1.edges[0].id}"
     }
     assert(phase1_summary == "alpha->beta:2")
 
-    // Block exited -> arena is unpinned! reset(), reassignment, and own-move are legal again!
+    // Nothing refers to the arena after the block, so it can be reset, reassigned and moved again.
     arena.reset()
 
     // Phase 2: reuse reset arena in another block
@@ -409,27 +407,26 @@ bind main = fn(): {
     }
     arena.reset()
 
-    // Reassign and own-move when unpinned
+    // Reassign and move it.
     arena = Arena.new()
     let consume = fn(a: own Arena): {}
     consume(own arena)
 }
 `
+
+func TestArenaReferencesAccepted(t *testing.T) {
+	t.Parallel()
 	for _, release := range []bool{false, true} {
-		runInlineStrict(t, "arena_scoped_pinning_ok", src, release)
+		runInlineStrict(t, "arena_references_ok", arenaAccepted, release)
 	}
 }
 
-func TestArenaPinningAndEscapeHolesNegative(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name        string
-		src         string
-		wantErrPart string
-	}{
-		{
-			name: "reset_while_pinned_in_same_scope",
-			src: `
+type rejectedProgram struct{ name, src, wantErrPart string }
+
+var arenaRejected = []rejectedProgram{
+	{
+		name: "reset_while_lent",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let arena = Arena.new()
@@ -438,11 +435,11 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "cannot call `.reset()`",
-		},
-		{
-			name: "reassign_while_pinned",
-			src: `
+		wantErrPart: "cannot call `&self` method `reset` on \"arena\"",
+	},
+	{
+		name: "reassign_while_lent",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let arena = Arena.new()
@@ -451,11 +448,11 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "cannot reassign",
-		},
-		{
-			name: "move_own_arena_while_pinned",
-			src: `
+		wantErrPart: "cannot reassign",
+	},
+	{
+		name: "move_while_lent",
+		src: `
 define Node struct [val: int]
 bind drop_arena = fn(a: own Arena): {}
 bind main = fn(): {
@@ -465,11 +462,11 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "cannot move",
-		},
-		{
-			name: "closure_capture_move_arena_while_pinned",
-			src: `
+		wantErrPart: "cannot move",
+	},
+	{
+		name: "closure_takes_lent_arena",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let arena = Arena.new()
@@ -480,11 +477,11 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "cannot capture and move",
-		},
-		{
-			name: "inner_alloc_pushed_to_outer_vec_keeps_arena_pinned",
-			src: `
+		wantErrPart: "cannot capture and move",
+	},
+	{
+		name: "reference_kept_in_an_outer_list",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let arena = Arena.new()
@@ -493,36 +490,36 @@ bind main = fn(): {
         let r = arena.alloc(Node[val: 99])
         keep.push(r)
     }
-    // keep is still alive in outer scope, so arena MUST remain pinned here!
+    // keep still refers to the node.
     arena.reset()
     println(keep[0].val)
 }
 `,
-			wantErrPart: "cannot call `.reset()`",
-		},
-		{
-			name: "borrowed_mut_arena_param_reset_forbidden",
-			src: `
-bind wipe = fn(a: pin &Arena): {
+		wantErrPart: "cannot call `&self` method `reset` on \"arena\" here: \"keep\" may still refer to something in it",
+	},
+	{
+		name: "read_only_param_reset",
+		src: `
+bind wipe = fn(a: Arena): {
     a.reset()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot call `.reset()` on `pin` parameter",
-		},
-		{
-			name: "borrowed_mut_arena_param_reassign_forbidden",
-			src: `
-bind swap_out = fn(a: pin &Arena): {
+		wantErrPart: "cannot call `&self` method `reset` on read-only borrowed variable \"a\"",
+	},
+	{
+		name: "read_only_param_reassign",
+		src: `
+bind swap_out = fn(a: Arena): {
     a = Arena.new()
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot reassign `pin` parameter",
-		},
-		{
-			name: "pinned_arena_passed_to_plain_borrow_forbidden",
-			src: `
+		wantErrPart: "cannot reassign deeply immutable `bind` variable \"a\"",
+	},
+	{
+		name: "pass_to_a_function_that_resets",
+		src: `
 define Node struct [val: int]
 bind wipe = fn(a: &Arena): {
     a.reset()
@@ -534,11 +531,11 @@ bind main = fn(): {
     println(n.val)
 }
 `,
-			wantErrPart: "as `&` to non-`pin` parameter \"a\" while it is pinned",
-		},
-		{
-			name: "unwind_escape_from_block_with_local_arena",
-			src: `
+		wantErrPart: "cannot mutably borrow \"arena\"",
+	},
+	{
+		name: "unwind_escape_from_block_with_local_arena",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let escaped = {
@@ -549,23 +546,23 @@ bind main = fn(): {
     println(escaped.val)
 }
 `,
-			wantErrPart: "cannot escape",
-		},
-		{
-			name: "return_local_arena_ref_even_when_unrelated_arena_param_exists",
-			src: `
+		wantErrPart: "cannot escape",
+	},
+	{
+		name: "return_local_arena_ref_even_when_unrelated_arena_param_exists",
+		src: `
 define Node struct [val: int]
-bind sneaky = fn(caller_arena: pin &Arena) scoped Ref[Node]: {
+bind sneaky = fn(caller_arena: Arena) scoped(caller_arena) Ref[Node]: {
     let local_arena = Arena.new()
     local_arena.alloc(Node[val: 42])
 }
 bind main = fn(): {}
 `,
-			wantErrPart: "cannot escape",
-		},
-		{
-			name: "closure_capturing_inner_arena_ref_escaping_block",
-			src: `
+		wantErrPart: "cannot escape",
+	},
+	{
+		name: "closure_capturing_inner_arena_ref_escaping_block",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let reader = {
@@ -576,11 +573,11 @@ bind main = fn(): {
     println(reader())
 }
 `,
-			wantErrPart: "cannot escape",
-		},
-		{
-			name: "map_index_assign_inner_arena_escape",
-			src: `
+		wantErrPart: "cannot escape",
+	},
+	{
+		name: "map_index_assign_inner_arena_escape",
+		src: `
 define Node struct [val: int]
 bind main = fn(): {
     let a1 = Arena.new()
@@ -591,11 +588,11 @@ bind main = fn(): {
     }
 }
 `,
-			wantErrPart: "cannot escape",
-		},
-		{
-			name: "mutating_method_on_outer_ref_field_inner_arena_escape",
-			src: `
+		wantErrPart: "cannot escape",
+	},
+	{
+		name: "mutating_method_on_outer_ref_field_inner_arena_escape",
+		src: `
 define Node struct [val: int, edges: [Ref[Node]]]
 bind main = fn(): {
     let a1 = Arena.new()
@@ -607,11 +604,11 @@ bind main = fn(): {
     }
 }
 `,
-			wantErrPart: "cannot escape",
-		},
-		{
-			name: "helper_call_mixing_outer_and_inner_arena_refs",
-			src: `
+		wantErrPart: "cannot escape",
+	},
+	{
+		name: "helper_call_mixing_outer_and_inner_arena_refs",
+		src: `
 define Node struct [val: int, edges: [Ref[Node]]]
 bind connect = fn(parent: Ref[Node], child: Ref[Node]): {
     parent.edges.push(child)
@@ -626,25 +623,30 @@ bind main = fn(): {
     }
 }
 `,
-			wantErrPart: "cannot be passed alongside outer",
-		},
-	}
+		wantErrPart: "cannot be passed alongside outer",
+	},
+}
 
+func TestArenaReferencesRejected(t *testing.T) {
+	t.Parallel()
+	for _, tc := range arenaRejected {
+		t.Run(tc.name, func(t *testing.T) { runRejected(t, tc) })
+	}
+}
+
+func runRejected(t *testing.T, tc rejectedProgram) {
+	t.Helper()
 	root := projectRoot(t)
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := driver.Check(driver.Options{
-				EntryPath:   filepath.Join(root, tc.name+".ll"),
-				SrcOverride: tc.src,
-				ProjectRoot: root,
-			})
-			if err == nil {
-				t.Fatalf("expected compile error containing %q, but check succeeded", tc.wantErrPart)
-			}
-			if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErrPart)) {
-				t.Fatalf("expected error containing %q, got:\n%s", tc.wantErrPart, err.Error())
-			}
-		})
+	_, _, err := driver.Check(driver.Options{
+		EntryPath:   filepath.Join(root, tc.name+".ll"),
+		SrcOverride: tc.src,
+		ProjectRoot: root,
+	})
+	if err == nil {
+		t.Fatalf("expected compile error containing %q, but check succeeded", tc.wantErrPart)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.wantErrPart)) {
+		t.Fatalf("expected error containing %q, got:\n%s", tc.wantErrPart, err.Error())
 	}
 }
 

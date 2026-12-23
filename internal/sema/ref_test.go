@@ -89,7 +89,7 @@ bind Node.up = fn(self) ?Ref[Node]: self.parent?
 bind same = fn(n: Ref[Node]) Ref[Node]: n
 bind pair = fn(n: Ref[Node]) [Ref[Node]]: [n, n]
 define Tree struct [arena: Arena]
-bind Tree.add = fn(pin &self, n: own Node) scoped Ref[Node]: self.arena.alloc(own n)
+bind Tree.add = fn(self, n: own Node) scoped Ref[Node]: self.arena.alloc(own n)
 `
 
 // A function passes on the references it is given without a word in its signature. The result is
@@ -105,11 +105,11 @@ func TestRefResults(t *testing.T) {
 		{"early return", "bind f = fn(n: Ref[Node]) Ref[Node]: { if(n.kids.len() > 0): func <- n.kids[0]; n }\n" + main + "println(f(l).name) }", ""},
 		{"inferred result", "bind f = fn(n: Ref[Node]): n\n" + main + "println(f(l).name) }", ""},
 		{"closures", main + `let f = fn(n: Ref[Node]) Ref[Node]: n; let g = cl() Ref[Node]: l; println(f(g()).name) }`, ""},
-		{"new borrow", "bind f = fn(a: pin &Arena, up: Ref[Node]) scoped Ref[Node]: a.alloc(leaf(\"m\", up))\n" + main + "println(f(&a, l).name) }", ""},
+		{"new borrow", "bind f = fn(a: Arena, up: Ref[Node]) scoped(a) Ref[Node]: a.alloc(leaf(\"m\", up))\n" + main + "println(f(a, l).name) }", ""},
 		{"method", "bind main = fn(): { let t = Tree[arena: Arena.new()]; let n = t.add(root()); println(t.add(leaf(\"k\", n)).name) }", ""},
 
-		{"new borrow without scoped", "bind f = fn(a: pin &Arena) Ref[Node]: a.alloc(root())\nbind main = fn(): {}", escape},
-		{"method without scoped", "bind Tree.bad = fn(pin &self) Ref[Node]: self.arena.alloc(root())\nbind main = fn(): {}", escape},
+		{"new borrow without scoped", "bind f = fn(a: Arena) Ref[Node]: a.alloc(root())\nbind main = fn(): {}", escape},
+		{"method without scoped", "bind Tree.bad = fn(self) Ref[Node]: self.arena.alloc(root())\nbind main = fn(): {}", escape},
 		{"local", "bind f = fn() Ref[Node]: { let a = Arena.new(); a.alloc(root()) }\nbind main = fn(): {}", escape},
 		{"local passed on", "bind f = fn() Ref[Node]: { let a = Arena.new(); same(a.alloc(root())) }\nbind main = fn(): {}", escape},
 		{"local in a list", "bind f = fn() [Ref[Node]]: { let a = Arena.new(); pair(a.alloc(root())) }\nbind main = fn(): {}", escape},
@@ -118,8 +118,8 @@ func TestRefResults(t *testing.T) {
 		{"local, inferred result", "bind f = fn(): { let a = Arena.new(); a.alloc(root()) }\nbind main = fn(): println(f().name)", escape},
 		{"local in a closure", "bind main = fn(): { let f = cl() Ref[Node]: { let a = Arena.new(); a.alloc(root()) }; println(f().name) }", escape},
 		{"out of a block", "bind main = fn(): { let o?: ?Ref[Node] = none; { let a = Arena.new(); o? = same(a.alloc(root())) }; println(o?.name ?? \"\") }", escape},
-		{"reset", "bind main = fn(): { let a = Arena.new(); let r = same(a.alloc(root())); a.reset(); println(r.name) }", "cannot call `.reset()`"},
-		{"reset after a field", main + "let p? = l.up(); a.reset(); println(p?.name ?? \"\") }", "cannot call `.reset()`"},
+		{"reset", "bind main = fn(): { let a = Arena.new(); let r = same(a.alloc(root())); a.reset(); println(r.name) }", "cannot call `&self` method `reset` on \"a\""},
+		{"reset after a field", main + "let p? = l.up(); a.reset(); println(p?.name ?? \"\") }", "cannot call `&self` method `reset` on \"a\""},
 
 		// LOW-749: collections and cells of values that hold references.
 		{"out through a list", "define N struct [kids: [Ref[Node]]]\nbind main = fn(): { let o = [N[kids: []]]; { let a = Arena.new(); o[0].kids.push(a.alloc(root())) }; println(o[0].kids[0].name) }", escape},

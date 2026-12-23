@@ -191,7 +191,6 @@ const (
 type InterfaceMethod struct {
 	Name     string
 	RecvMode ReceiverMode
-	RecvPin  bool // `pin self` / `pin &self`
 	Params   []Param
 	Ret      TypeExpr // nil for void
 	Doc      string
@@ -230,7 +229,6 @@ type MethodDecl struct {
 	Name               string
 	TypeParams         []TypeParam
 	RecvMode           ReceiverMode
-	RecvPin            bool     // `pin self` / `pin &self`
 	RecvExplicitTy     TypeExpr // optional explicit type in `(self: Point)`
 	Params             []Param
 	Ret                TypeExpr // nil for void
@@ -346,16 +344,6 @@ type OwnType struct {
 
 func (*OwnType) typeNode()            {}
 func (t *OwnType) GetSpan() diag.Span { return t.Span }
-
-// PinType: `pin T` or `pin &T`, a parameter mode prefix: the argument (an anchor) is pinned until
-// the end of the caller's enclosing block.
-type PinType struct {
-	Elem TypeExpr
-	Span diag.Span
-}
-
-func (*PinType) typeNode()            {}
-func (t *PinType) GetSpan() diag.Span { return t.Span }
 
 // ScopedType: `scoped T` or `scoped(a, b) T` on a parameter or return type. The value is borrowed from
 // the parameters in the list, or from the receiver if there is no list.

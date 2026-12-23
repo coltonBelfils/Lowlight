@@ -12,7 +12,7 @@ define C struct [c: raw.Cell[[int]]]
 @unsafe_guarantee(Pointer, Sendable, Shareable)
 define V scoped struct [at: raw.Ptr[[int]]]
 bind V.target = fn(self) raw.Ptr[[int]]: self.at
-bind C.view = fn(pin self) scoped V: V[at: self.c.get()]
+bind C.view = fn(self) scoped V: V[at: self.c.get()]
 bind later = fn(f: own cl() + Sendable): {}
 bind twice = fn(f: scoped cl()): { f(); f() }
 bind main = fn(): {}

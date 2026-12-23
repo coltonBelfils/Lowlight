@@ -111,10 +111,10 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 ## Task 5: no more `pin`
 
-- [ ] **5a.** A `scoped own cl()` parameter of a method is kept by its receiver, and `scoped(x) own cl()` by the parameter `x`.
-- [ ] **5b.** `Arena`, `Scope` and `TryScope` take `self`, with their state in a `raw.Cell`. `Arena` loses `@lang("arena")`, and every `IsArena` and `isArenaRef` check goes away.
-- [ ] **5c.** `pin` leaves the grammar, checker, formatter, language server and editors. Writing it gives an error that says what to use.
-- [ ] **5d.** Tests: the programs of LOW-743 are rejected; the arena of section 8.2 lives in `tests/` and passes `Arena`'s tests.
+- [x] **5a.** A `scoped own cl()` parameter of a method is kept by its receiver, and `scoped(x) own cl()` by the parameter `x`.
+- [x] **5b.** `Arena`, `Scope` and `TryScope` take `self`, with their state in a `raw.Cell`. `Arena` loses `@lang("arena")`, and every `IsArena` and `isArenaRef` check goes away.
+- [x] **5c.** `pin` leaves the grammar, checker, formatter, language server and editors. Writing it gives an error that says what to use.
+- [x] **5d.** Tests: the programs of LOW-743 are rejected; the arena of section 8.2 lives in `tests/` and passes `Arena`'s tests.
 
 ## Task 6: `&x` in a variable, and `SliceRef`
 

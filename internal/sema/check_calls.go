@@ -206,6 +206,7 @@ func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) ty
 	fc.borrowSources(call)
 	fc.noteReentrantCall(call)
 	fc.followClosures(call)
+	fc.keepClosures(call)
 	if mem, ok := call.Callee.(*ast.MemberExpr); ok && mem.BaseMark != 0 {
 		// Calls that don't go through a method lookup (built-in methods) still get their mark checked;
 		// their receiver mode isn't known here, so no "doesn't change it" warning.
@@ -811,9 +812,9 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	}
 
 	// Unwrap `Ref[T]` when calling methods on an arena-allocated value (`node_ref.sum()`)!
-	isArenaRef, through := false, ""
+	throughRef, through := false, ""
 	if at := fc.through(mBase, actualRecvTy, fc.methodIsOwn(mem.Member, len(call.Args))); at != actualRecvTy {
-		through, actualRecvTy, isArenaRef = actualRecvTy.String(), at, true
+		through, actualRecvTy, throughRef = actualRecvTy.String(), at, true
 	}
 
 	if !inMatchPattern {
@@ -910,7 +911,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			fc.a.Prog.StructDistinctInfo != nil && stRecv == fc.a.Prog.StructDistinctInfo:
 			switch mem.Member {
 			case "has_attr", "attr", "implements", "payload_implements":
-				ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+				ret := fc.checkBuiltinMethodCall(actualRecvTy, throughRef, isOptChain, inMatchPattern, mem, call)
 				if isOptChain && inf.MethodRecvMode != types.ModeMut && ret != types.TypeInvalid {
 					fc.clearPendingOptChainErr(mBase)
 				}
@@ -943,7 +944,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 				}
 			}
 			if dispatchRefl {
-				ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+				ret := fc.checkBuiltinMethodCall(actualRecvTy, throughRef, isOptChain, inMatchPattern, mem, call)
 				if isOptChain && inf.MethodRecvMode != types.ModeMut && ret != types.TypeInvalid {
 					fc.clearPendingOptChainErr(mBase)
 				}
@@ -951,7 +952,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 			}
 		} else if len(call.Args) == 0 && mem.Member == "underlying" {
 			if _, isDt := actualRecvTy.(*types.Distinct); isDt && fc.curFn != nil && fc.funcDepth == 0 && (fc.curFn.DeriveTarget != nil || fc.curFn.IsDerived) {
-				ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+				ret := fc.checkBuiltinMethodCall(actualRecvTy, throughRef, isOptChain, inMatchPattern, mem, call)
 				if isOptChain && inf.MethodRecvMode != types.ModeMut && ret != types.TypeInvalid {
 					fc.clearPendingOptChainErr(mBase)
 				}
@@ -964,7 +965,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	var mTypeArgs []types.Type
 	gtmpl := fc.a.lookupGenericMethodTemplate(actualRecvTy, mem.Member)
 	if gtmpl != nil && gtmpl.Intrinsic != "" {
-		ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+		ret := fc.checkBuiltinMethodCall(actualRecvTy, throughRef, isOptChain, inMatchPattern, mem, call)
 		if isOptChain {
 			fc.clearPendingOptChainErr(mBase)
 		}
@@ -1063,10 +1064,10 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		} else {
 			switch recvMode {
 			case types.ModeMut:
-				mutRecvRoot = fc.checkRecvPlace(mem, mBase, fi.Sig.Params[0].Pin, isOptChain)
+				mutRecvRoot = fc.checkRecvPlace(mem, mBase, isOptChain)
 				defer fc.holdWhole(mBase, mutRecvRoot)()
 			case types.ModeOwn:
-				if isArenaRef {
+				if throughRef {
 					fc.a.Rep.Errorf(call.Span, "cannot call consuming `own self` method %q through %s", mem.Member, through)
 				} else {
 					fc.consumeValue(mBase, actualRecvTy, false)
@@ -1084,10 +1085,9 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 		unlock()
 		if !inMatchPattern {
 			fc.checkSentAway(mBase, recvParam(fi.Sig.Params[0]))
-			fc.checkPinReceiverRules(fi.Sig.Params[0], mem, call, mutRecvRoot)
 		}
 		if !inMatchPattern && (recvMode == types.ModeMut || recvMode == types.ModeRead && holdsCellOfBorrowing(actualRecvTy)) {
-			fc.checkMutatingMethodRecvEscape(mBase, fi.Sig.Params[0].Pin, fi.Sig.Params[1:], call.Args, call.Span)
+			fc.checkMethodRecvEscape(mBase, fi.Sig.Params[1:], call.Args, call.Span)
 		} else if !inMatchPattern && recvMode == types.ModeRead && fc.a.storesBehind(actualRecvTy) {
 			fc.checkStoresBehindRecv(mBase, actualRecvTy, fi.Sig.Params[1:], call.Args)
 		}
@@ -1109,77 +1109,11 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 	}
 
 	// 3c. Built-in Methods (`.copy()`, `.to_string()`, `string.*`, `char.*`, `arr.*`, `Arena.*`)
-	ret := fc.checkBuiltinMethodCall(actualRecvTy, isArenaRef, isOptChain, inMatchPattern, mem, call)
+	ret := fc.checkBuiltinMethodCall(actualRecvTy, throughRef, isOptChain, inMatchPattern, mem, call)
 	if isOptChain && inf.MethodRecvMode != types.ModeMut && (ret != types.TypeInvalid || mem.Member == "copy") {
 		fc.clearPendingOptChainErr(mBase)
 	}
 	return ret
-}
-
-// checkPinReceiverRules applies the anchor rules (§7.6) to a method call (after its arguments are
-// checked): a `pin` method pins its receiver until the end of the block, and cannot be handed the
-// anchor itself; any other `&self` method is refused while the receiver is pinned (it could
-// invalidate values that depend on it, as `Arena.reset` would).
-func (fc *funcChecker) checkPinReceiverRules(recv types.FuncParam, mem *ast.MemberExpr, call *ast.CallExpr, mutRecv *Symbol) {
-	sym := mutRecv
-	if sym == nil {
-		sym = fc.rootSymbolOfExpr(fc.a.resolvedMemberBase(mem))
-	}
-	if sym == nil {
-		// A temporary receiver is destroyed at the end of the statement, so nothing may depend on it.
-		if recv.Pin {
-			fc.a.Rep.ErrorWithHint(call.Span,
-				fmt.Sprintf("cannot call `.%s()` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live", mem.Member),
-				"bind it to a variable first, for example `let a = ...`, so it lives until the end of the block")
-		}
-		return
-	}
-	if recv.Pin {
-		recvRoot, recvPath := fc.placePath(fc.a.resolvedMemberBase(mem))
-		for _, arg := range call.Args {
-			operand := arg
-			if u, ok := arg.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) {
-				operand = u.Operand
-			}
-			// A disjoint sibling field (`h.arena.alloc(h.count)`) is fine; the pinned place itself,
-			// anything inside it, or anything containing it is not.
-			argRoot, argPath := fc.placePath(operand)
-			if argRoot == nil || argRoot != sym {
-				continue
-			}
-			if recvRoot != sym || pinPathsOverlap(argPath, recvPath) {
-				fc.a.Rep.Errorf(arg.GetSpan(), "cannot pass %q into its own `pin` method `%s`", placeName(argRoot, argPath), mem.Member)
-			}
-		}
-		fc.applyPin(fc.a.resolvedMemberBase(mem), call.Span, fmt.Sprintf("`pin` method `%s`", mem.Member))
-		uses := fc.pendingScopedLits
-		fc.pendingScopedLits = nil
-		fc.holdScopedTasks(sym, uses, mem.Member, true)
-		return
-	}
-	fc.pendingScopedLits = nil
-	if recv.Mode != types.ModeMut {
-		return
-	}
-	pRoot, path, pinned := fc.pinnedPlace(fc.a.resolvedMemberBase(mem))
-	if pRoot != sym {
-		path, pinned = nil, fc.isArenaPinned(sym)
-	}
-	fc.noteLoopUse(loopUse{sym: sym, path: path, span: call.Span, action: fmt.Sprintf("call `.%s()` on", mem.Member), pins: true})
-	if !pinned {
-		return
-	}
-	if sym.IsPinParam {
-		fc.a.Rep.ErrorWithHint(call.Span,
-			fmt.Sprintf("cannot call `.%s()` on `pin` parameter %q: the caller holds values that depend on it", mem.Member, sym.Name),
-			"only read-only and `pin` methods may be called on a pinned anchor")
-		return
-	}
-	fc.a.Rep.ErrorWithHint(
-		call.Span,
-		fmt.Sprintf("cannot call `.%s()` on %q while %s: values from its `pin` methods (such as `Ref[T]` from `alloc`) may still be live", mem.Member, placeName(sym, path), fc.pinnedDesc(sym, path)),
-		fmt.Sprintf("wrap the phase that uses those values in a `{ ... }` block so they go out of scope before calling `.%s()`", mem.Member),
-	)
 }
 
 func (fc *funcChecker) checkEnumMemberCall(en *types.Enum, genEn *GenericEnumTemplate, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
@@ -1609,7 +1543,7 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 		if inMatchPattern {
 			fc.a.Rep.Errorf(call.Span, "method `%s.%s` in `match` pattern must take read-only `self` (got `&self`)", ifc.Name, mem.Member)
 		} else {
-			mutRoot = fc.checkRecvPlace(mem, mBase, false, isOptChain)
+			mutRoot = fc.checkRecvPlace(mem, mBase, isOptChain)
 			defer fc.holdWhole(mBase, mutRoot)()
 		}
 	} else if !inMatchPattern && found.RecvMode == types.ModeRead {
@@ -1618,11 +1552,8 @@ func (fc *funcChecker) checkInterfaceMethodCall(ifc *types.Interface, mem *ast.M
 	unlock := fc.lock(readRecv)
 	fc.checkSignatureArgs(found.Params, call.Args, fc.changedRecv(mBase, mutRoot), call.Span)
 	unlock()
-	if !inMatchPattern {
-		fc.checkPinReceiverRules(types.FuncParam{Name: "self", Mode: found.RecvMode, Pin: found.RecvPin}, mem, call, mutRoot)
-	}
 	if !inMatchPattern && found.RecvMode == types.ModeMut {
-		fc.checkMutatingMethodRecvEscape(mBase, found.RecvPin, found.Params, call.Args, call.Span)
+		fc.checkMethodRecvEscape(mBase, found.Params, call.Args, call.Span)
 	}
 	inf.CallKind = CallInterfaceMethod
 	inf.InterfaceMeth = found
@@ -1739,18 +1670,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 	var readRoots []readEntry
 
 	// Scoped closure arguments (§7.7) borrow the caller's variables for the call: their captures join the
-	// call's borrow-exclusivity checks, and a `pin` call holds them on (checkPinReceiverRules / holdScopedTasks).
-	var scopedUses []scopedLitUse
-	var pinArgAnchors []*Symbol
-	var pinArgNames []string
-	defer func() {
-		// Every `pin` anchor of the call holds the scoped closures; a `pin` receiver, checked after
-		// the arguments (checkPinReceiverRules), takes them from pendingScopedLits and clears it.
-		for i, anchor := range pinArgAnchors {
-			fc.holdScopedTasks(anchor, scopedUses, pinArgNames[i], false)
-		}
-		fc.pendingScopedLits = scopedUses
-	}()
+	// call's borrow-exclusivity checks. keepClosures handles those that something keeps past the call.
 	addScopedLit := func(arg ast.Expr) {
 		lit, ok := arg.(*ast.FuncLit)
 		if !ok {
@@ -1760,7 +1680,6 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 		if li == nil {
 			return
 		}
-		scopedUses = append(scopedUses, scopedLitUse{lit: lit, caps: li.Captures})
 		for _, c := range li.Captures {
 			if !c.Borrowed {
 				continue
@@ -1832,25 +1751,8 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			if dupMut {
 				continue
 			}
-			prevPinUse := fc.pinUse
-			fc.pinUse = param.Pin
 			mroot := fc.checkMarkedPlace(u.Operand, "mutably borrow")
-			fc.pinUse = prevPinUse
 			defer fc.holdWhole(u.Operand, mroot)()
-			if pRoot, ppath := fc.placePath(u.Operand); !param.Pin && mroot != nil && pRoot == mroot {
-				fc.noteLoopUse(loopUse{sym: mroot, path: ppath, span: arg.GetSpan(), action: "mutably borrow", pins: true})
-			}
-			if param.Pin {
-				fc.applyPin(u.Operand, arg.GetSpan(), fmt.Sprintf("`pin` parameter %q", param.Name))
-				if mroot != nil {
-					pinArgAnchors = append(pinArgAnchors, mroot)
-					pinArgNames = append(pinArgNames, param.Name)
-				}
-			} else if pRoot, ppath, pinned := fc.pinnedPlace(u.Operand); mroot != nil && pRoot == mroot && pinned {
-				fc.a.Rep.ErrorWithHint(arg.GetSpan(),
-					fmt.Sprintf("cannot pass %q as `&` to non-`pin` parameter %q while %s: values from its `pin` methods may still be live", placeName(mroot, ppath), param.Name, fc.pinnedDesc(mroot, ppath)),
-					"declare the parameter `pin &T`, or finish using those values in an inner `{ ... }` block first")
-			}
 			mutRoots = append(mutRoots, mutEntry{sym: mroot, expr: u.Operand, throughRef: fc.isThroughRef(u.Operand), span: arg.GetSpan()})
 			lockSym(mroot)
 
@@ -1884,13 +1786,6 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				addScopedLit(arg)
 			} else {
 				fc.checkKeepScoped(arg, param.Type, fmt.Sprintf("passed to parameter %q", param.Name))
-			}
-			if param.Pin {
-				fc.applyPin(arg, arg.GetSpan(), fmt.Sprintf("`pin` parameter %q", param.Name))
-				if r := fc.rootSymbolOfExpr(arg); r != nil {
-					pinArgAnchors = append(pinArgAnchors, r)
-					pinArgNames = append(pinArgNames, param.Name)
-				}
 			}
 			for _, r := range fc.roots(arg) {
 				isPlain := aty != nil && aty.IsPlain()
@@ -1935,26 +1830,12 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			continue
 		}
 		// Arena escape check: prevent storing a `Ref[T]` from an inner Arena into an outer mutable container (`escaped.push(r)`)!
-		hasRefBearingArg := false
-		anyTethered := false
 		for i, arg := range args {
 			ad := fc.arenaDepthOfExpr(arg)
 			if i < len(params) && params[i].Scoped && !returnsBorrowing(params[i].Type) {
-				continue // a scoped closure cannot outlive the call or its anchor
-			}
-			if plainDepth(ad) > 0 && !(i < len(params) && params[i].Pin) {
-				anyTethered = true
-			}
-			if i < len(params) && params[i].Pin {
-				if asym := fc.rootSymbolOfExpr(arg); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > ad {
-					ad = asym.ScopeDepth
-				}
-				hasRefBearingArg = true
-			} else if i < len(params) && typeMayHoldArenaRef(params[i].Type) {
-				hasRefBearingArg = true
+				continue // what keeps a scoped closure is in its type
 			}
 			if ad > 0 {
-				hasRefBearingArg = hasRefBearingArg || plainDepth(ad) > 0
 				defer fc.noteStored(mr.sym, ad, arg)
 				recvAd := fc.arenaDepthOfExpr(mr.expr)
 				if fc.unsafeDepth > 0 {
@@ -1972,51 +1853,12 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				}
 			}
 		}
-		if hasRefBearingArg {
-			var targetTy types.Type
-			if mr.expr != nil {
-				if eInf := fc.a.infoFor(mr.expr); eInf != nil {
-					targetTy = eInf.Type
-				}
-			}
-			if targetTy == nil && mr.sym != nil {
-				targetTy = mr.sym.Type
-			}
-			destDepth := 1
-			if mr.sym != nil && mr.sym.origin().ScopeDepth > 0 {
-				destDepth = mr.sym.origin().ScopeDepth
-			}
-			if types.IsArena(targetTy) {
-				fc.lowerOtherPinnedArenasTo(mr.sym, destDepth)
-			} else if typeMayHoldArenaRef(targetTy) || anyTethered {
-				fc.lowerPinnedArenasTo(destDepth)
-			}
-		}
-	}
-
-	// Pin owned `&Arena` arguments whenever any sibling parameter (or mutable receiver) may store `Ref[T]`,
-	// and forbid passing an inner-arena `Ref[T]` (or `&Arena`) alongside an outer interior-mutable `Ref[Node]`!
-	otherMayHoldRef := recv != nil && typeMayHoldArenaRef(recv.root.Type)
-	for _, p := range params {
-		if !p.Pin && typeMayHoldArenaRef(p.Type) {
-			otherMayHoldRef = true
-			break
-		}
-	}
-	if otherMayHoldRef {
-		for i, p := range params {
-			if p.Pin {
-				if asym, apath := fc.placePath(args[i]); asym != nil && asym.BindKind == BindOwned {
-					fc.pinPlace(asym, apath, fc.curDepth())
-				}
-			}
-		}
 	}
 
 	if fc.unsafeDepth == 0 {
 		for i, p := range params {
-			// A `scoped` parameter can't be kept past the call (or, on a `pin` call, the anchor's
-			// block) in safe code, so nothing passed alongside it can be stored through it.
+			// Safe code can keep a `scoped` parameter past the call only where its type says, so nothing passed
+			// alongside it can be stored through it.
 			if p.Scoped || !(fc.a.leadsToBorrowSlot(p.Type, map[types.Type]bool{}) || holdsCellOfBorrowing(p.Type)) {
 				continue
 			}
@@ -2036,11 +1878,6 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				if shared && adJ > 0 {
 					fc.escape(argJ, adJ, 0, fc.storeRoot(args[i]), func() { fc.reportSharedStore(argJ, p.Type) })
 					continue
-				}
-				if j < len(params) && params[j].Pin {
-					if asym := fc.rootSymbolOfExpr(argJ); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > adJ {
-						adJ = asym.ScopeDepth
-					}
 				}
 				if adJ > targetAd {
 					dest, depth := fc.storeRoot(args[i]), targetAd
@@ -2115,7 +1952,7 @@ func (fc *funcChecker) checkStoresBehindRecv(recv ast.Expr, recvTy types.Type, p
 		if i < len(params) && params[i].Scoped && !returnsBorrowing(params[i].Type) || !fitsBehind(fc.a.infoFor(arg).OwnType(), recvTy) {
 			continue
 		}
-		if ad := fc.anchoredDepth(arg, i < len(params) && params[i].Pin); ad > recvAd {
+		if ad := fc.arenaDepthOfExpr(arg); ad > recvAd {
 			fc.escape(arg, ad, recvAd, fc.storeRoot(recv), func() {
 				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
 			})
@@ -2123,24 +1960,19 @@ func (fc *funcChecker) checkStoresBehindRecv(recv ast.Expr, recvTy types.Type, p
 	}
 }
 
-func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool, params []types.FuncParam, args []ast.Expr, span diag.Span) {
+// checkMethodRecvEscape checks the arguments of a method of recv that can store them in recv.
+func (fc *funcChecker) checkMethodRecvEscape(recv ast.Expr, params []types.FuncParam, args []ast.Expr, span diag.Span) {
 	if recv == nil || fc.unsafeDepth > 0 {
 		return
 	}
 	recvAd := fc.arenaDepthOfExpr(recv)
 	placeRoot := fc.storeRoot(recv)
 	shared := fc.a.sharesBorrowSlot(fc.a.infoFor(recv).OwnType())
-	anyTethered := false
 	for i, arg := range args {
 		if i < len(params) && params[i].Scoped && !returnsBorrowing(params[i].Type) {
-			continue // held by holdScopedTasks, not stored as a value
+			continue // see keepClosures
 		}
 		ad := fc.arenaDepthOfExpr(arg)
-		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.Amp && i < len(params) && params[i].Pin {
-			if asym := fc.rootSymbolOfExpr(u.Operand); asym != nil && asym.BindKind == BindOwned && asym.ScopeDepth > ad {
-				ad = asym.ScopeDepth
-			}
-		}
 		if ad <= 0 {
 			continue
 		}
@@ -2148,7 +1980,6 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool
 			fc.escape(arg, ad, 0, placeRoot, func() { fc.reportSharedStore(arg, fc.a.infoFor(recv).Type) })
 			continue
 		}
-		anyTethered = anyTethered || plainDepth(ad) > 0
 		fc.noteStored(fc.rootSymbolOfExpr(recv), ad, arg)
 		if fc.unsafeDepth > 0 {
 			// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
@@ -2163,28 +1994,6 @@ func (fc *funcChecker) checkMutatingMethodRecvEscape(recv ast.Expr, recvPin bool
 				fc.a.Rep.Errorf(span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
 			})
 		}
-	}
-	destDepth := 1
-	if placeRoot != nil && placeRoot.ScopeDepth > 0 {
-		destDepth = placeRoot.ScopeDepth
-	}
-	recvTy := fc.a.infoFor(recv).Type
-	if recvPin {
-		hasRefArg := false
-		for i, arg := range args {
-			if i < len(params) && params[i].Scoped {
-				continue
-			}
-			if aInf := fc.a.infoFor(arg); aInf != nil && aInf.Type != nil && (typeMayHoldArenaRef(aInf.Type) || (i < len(params) && params[i].Pin)) {
-				hasRefArg = true
-				break
-			}
-		}
-		if hasRefArg {
-			fc.lowerOtherPinnedArenasTo(placeRoot, destDepth)
-		}
-	} else if typeMayHoldArenaRef(recvTy) || anyTethered {
-		fc.lowerPinnedArenasTo(destDepth)
 	}
 }
 
@@ -2345,7 +2154,7 @@ func (fc *funcChecker) evalComptimeArg(arg ast.Expr) (types.Type, *ctVal, bool) 
 	return aty, cv, ok
 }
 
-func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, isArenaRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
+func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, throughRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
 	if len(call.TypeArgs) > 0 {
 		fc.a.Rep.Errorf(call.Span, "`%s.field` does not take type arguments", st.String())
 	}
@@ -2425,7 +2234,7 @@ func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, isArenaRef, isO
 		fc.a.Rep.Errorf(call.Span, "cannot clone Resource field %q (%s) through optional `?.field(...)`: type does not implement `Copyable`", sf.Name, sf.Type.String())
 	}
 
-	if isArenaRef {
+	if throughRef {
 		inf.DerefStructPtr = true
 	} else if baseTy := fc.a.infoFor(fc.a.resolvedMemberBase(mem)).Type; baseTy != nil {
 		if optB, isOpt := baseTy.(*types.Optional); isOpt && optB.IsBoxed() {
@@ -2438,7 +2247,7 @@ func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, isArenaRef, isO
 	return wrapRet(sf.Type)
 }
 
-func (fc *funcChecker) checkGenericElemAccess(recvTy types.Type, isArenaRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
+func (fc *funcChecker) checkGenericElemAccess(recvTy types.Type, throughRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
 	if len(call.TypeArgs) > 0 {
 		fc.a.Rep.Errorf(call.Span, "`%s.elem` does not take type arguments", recvTy.String())
 	}
@@ -2505,7 +2314,7 @@ func (fc *funcChecker) checkGenericElemAccess(recvTy types.Type, isArenaRef, isO
 	if isOptChain && !elemTy.IsPlain() && !fc.a.supportsCopy(elemTy) {
 		fc.a.Rep.Errorf(call.Span, "cannot clone Resource element %d (%s) through optional `?.elem(...)`: type does not implement `Copyable`", idx, elemTy.String())
 	}
-	if isArenaRef {
+	if throughRef {
 		inf.DerefStructPtr = true
 	}
 	inf.BuiltinName = "seq.elem"
@@ -2622,7 +2431,7 @@ func (fc *funcChecker) checkEnumIsVariant(en *types.Enum, mem *ast.MemberExpr, c
 	return wrapRet(types.TypeBool)
 }
 
-func (fc *funcChecker) checkEnumPayloadAccess(en *types.Enum, isArenaRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
+func (fc *funcChecker) checkEnumPayloadAccess(en *types.Enum, throughRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
 	_ = mem
 	if len(call.TypeArgs) > 0 {
 		fc.a.Rep.Errorf(call.Span, "`%s.payload` does not take type arguments", en.String())
@@ -2655,7 +2464,7 @@ func (fc *funcChecker) checkEnumPayloadAccess(en *types.Enum, isArenaRef, isOptC
 	if isOptChain && !vr.Payload.IsPlain() && !fc.a.supportsCopy(vr.Payload) {
 		fc.a.Rep.Errorf(call.Span, "cannot clone Resource payload of variant %q (%s) through optional `?.payload(...)`: type does not implement `Copyable`", vr.Name, vr.Payload.String())
 	}
-	if isArenaRef {
+	if throughRef {
 		inf.DerefStructPtr = true
 	}
 	inf.BuiltinName = "enum.payload"
@@ -2741,7 +2550,7 @@ func (fc *funcChecker) checkDescriptorImplementsMethod(descType, prefix string, 
 	return wrapRet(types.TypeBool)
 }
 
-func (fc *funcChecker) checkDistinctUnderlyingAccess(dt *types.Distinct, isArenaRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
+func (fc *funcChecker) checkDistinctUnderlyingAccess(dt *types.Distinct, throughRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {
 	_ = mem
 	if len(call.TypeArgs) > 0 {
 		fc.a.Rep.Errorf(call.Span, "`%s.underlying` does not take type arguments", dt.String())
@@ -2764,7 +2573,7 @@ func (fc *funcChecker) checkDistinctUnderlyingAccess(dt *types.Distinct, isArena
 	if isOptChain && !dt.Base.IsPlain() && !fc.a.supportsCopy(dt.Base) {
 		fc.a.Rep.Errorf(call.Span, "cannot clone Resource underlying value of %s (%s) through optional `?.underlying()`: type does not implement `Copyable`", dt.Name, dt.Base.String())
 	}
-	if isArenaRef {
+	if throughRef {
 		inf.DerefStructPtr = true
 	}
 	inf.BuiltinName = "distinct.underlying"
@@ -2772,7 +2581,7 @@ func (fc *funcChecker) checkDistinctUnderlyingAccess(dt *types.Distinct, isArena
 	return wrapRet(dt.Base)
 }
 
-func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isOptChain, inMatchPattern bool, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
+func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, throughRef, isOptChain, inMatchPattern bool, mem *ast.MemberExpr, call *ast.CallExpr) types.Type {
 	inf := fc.a.infoFor(call)
 	mBase := fc.a.resolvedMemberBase(mem)
 	inf.CallKind = CallBuiltinMethod
@@ -2863,13 +2672,13 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isO
 			}
 		}
 		if mem.Member == "field" && isFieldInspectableStruct(stRecv) {
-			return fc.checkGenericFieldAccess(stRecv, isArenaRef, isOptChain, mem, call, inf, wrapRet)
+			return fc.checkGenericFieldAccess(stRecv, throughRef, isOptChain, mem, call, inf, wrapRet)
 		}
 	}
 	if mem.Member == "elem" {
 		switch recvTy.(type) {
 		case *types.Tuple, *types.StackArray:
-			return fc.checkGenericElemAccess(recvTy, isArenaRef, isOptChain, mem, call, inf, wrapRet)
+			return fc.checkGenericElemAccess(recvTy, throughRef, isOptChain, mem, call, inf, wrapRet)
 		}
 	}
 	if enRecv, isEn := recvTy.(*types.Enum); isEn {
@@ -2877,13 +2686,13 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, isArenaRef, isO
 		case "is_variant":
 			return fc.checkEnumIsVariant(enRecv, mem, call, inf, wrapRet)
 		case "payload":
-			return fc.checkEnumPayloadAccess(enRecv, isArenaRef, isOptChain, mem, call, inf, wrapRet)
+			return fc.checkEnumPayloadAccess(enRecv, throughRef, isOptChain, mem, call, inf, wrapRet)
 		case "as_variant":
 			return fc.checkEnumAsVariant(enRecv, isOptChain, mem, call, inf, wrapRet)
 		}
 	}
 	if dtRecv, isDt := recvTy.(*types.Distinct); isDt && mem.Member == "underlying" {
-		return fc.checkDistinctUnderlyingAccess(dtRecv, isArenaRef, isOptChain, mem, call, inf, wrapRet)
+		return fc.checkDistinctUnderlyingAccess(dtRecv, throughRef, isOptChain, mem, call, inf, wrapRet)
 	}
 
 	// `string` built-in primitive representation methods (higher-level string & char methods live in `std/core.ll`)
@@ -3658,113 +3467,14 @@ func (a *Analyzer) isCoreErrorType(t types.Type) bool {
 	return mod != nil && mod.Pkg != nil && mod.Pkg.IsCore
 }
 
-// holdScopedTasks applies the `pin` half of scoped closures (§7.7): closures passed to a `pin` call
-// keep their borrows until the anchor's block ends, so they may only borrow variables declared before
-// the anchor, which stay lent until then. A value moved in with `own` that borrows from an anchor
-// extends that anchor's pin or lend to the same block (an anchor declared later is an error).
 // reportAnchorEscape reports storing value, which is tied to an anchor, into variable dest declared
 // in an outer scope. A scoped closure parameter gets a hint: only `unsafe` code may keep one (§7.7).
 func (fc *funcChecker) reportAnchorEscape(value ast.Expr, span diag.Span, dest string) {
 	msg := fmt.Sprintf("value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", dest)
 	if r := fc.rootSymbolOfExpr(value); r != nil && r.IsScopedParam {
 		fc.a.Rep.ErrorWithHint(span, msg,
-			"a `scoped` closure may borrow the caller's variables; only `unsafe` code may keep it, and must not let it outlive the anchor (as std's Scope does)")
+			"a `scoped` closure may borrow the caller's variables; pass it to something that keeps closures, such as `thread.Scope`, or take a closure that isn't `scoped`")
 		return
 	}
 	fc.a.Rep.Errorf(span, "%s", msg)
-}
-
-func (fc *funcChecker) holdScopedTasks(anchor *Symbol, uses []scopedLitUse, what string, method bool) {
-	if anchor == nil || len(uses) == 0 {
-		return
-	}
-	label := what
-	if !method {
-		label = fmt.Sprintf("parameter %s", what)
-	}
-	anchorDepth := anchor.ScopeDepth
-	// The task may run until the anchor is destroyed (a Scope joins its tasks then), so the anchor
-	// stays pinned until the end of its own block: it can't be moved or returned with its borrows.
-	fc.pinPlace(anchor, nil, anchorDepth)
-	declaredBefore := func(sym *Symbol) bool {
-		if sym == anchor {
-			return false
-		}
-		if sym.IsTopLevel {
-			return true
-		}
-		// A `pin` parameter is the caller's anchor and outlives this whole call, so no other
-		// parameter (all sit at depth 0, whatever their order) or local is declared before it.
-		if anchorDepth == 0 {
-			return false
-		}
-		if sym.ScopeDepth != anchorDepth {
-			return sym.ScopeDepth < anchorDepth
-		}
-		return sym.Span.Start.File == anchor.Span.Start.File && sym.Span.Start.Offset < anchor.Span.Start.Offset
-	}
-	for _, use := range uses {
-		for _, c := range use.caps {
-			sym := c.OuterSym
-			if sym == nil {
-				continue
-			}
-			if c.Borrowed {
-				if !declaredBefore(sym) {
-					fc.a.Rep.ErrorWithHint(use.lit.Span,
-						fmt.Sprintf("the closure passed to `%s` borrows %q, which is not declared before %q: it could be destroyed while the closure still runs", label, sym.Name, anchor.Name),
-						fmt.Sprintf("declare %q before %q, or move it into the closure by marking a use `own %s`", sym.Name, anchor.Name, sym.Name))
-					continue
-				}
-				fc.addLend(sym, lendState{depth: anchorDepth, exclusive: c.Mut, method: "." + what + "()", task: true})
-				continue
-			}
-			// Moved or copied in: a borrowing value keeps its anchors' pins and lends.
-			if plainDepth(sym.ArenaDepth) == 0 || sym.ArenaDepth < anchorDepth {
-				continue
-			}
-			// The moved value is tethered to anchors pinned or lent in blocks that end before this one.
-			d := sym.ArenaDepth
-			for asym, ls := range fc.lent {
-				if asym == anchor {
-					continue
-				}
-				for i, l := range ls {
-					if l.binding == "" && l.depth >= anchorDepth && l.depth <= d {
-						if !declaredBefore(asym) {
-							fc.reportTaskOutlivesAnchor(use.lit, label, sym, asym, anchor)
-							continue
-						}
-						updated := append([]lendState(nil), ls...)
-						updated[i].depth = anchorDepth
-						fc.lent[asym] = updated
-						ls = updated
-					}
-				}
-			}
-			for asym, entries := range fc.pins {
-				if asym == anchor {
-					continue
-				}
-				for i, e := range entries {
-					if e.depth >= anchorDepth && e.depth <= d {
-						if !declaredBefore(asym) {
-							fc.reportTaskOutlivesAnchor(use.lit, label, sym, asym, anchor)
-							continue
-						}
-						updated := append([]pinEntry(nil), entries...)
-						updated[i].depth = anchorDepth
-						fc.pins[asym] = updated
-						entries = updated
-					}
-				}
-			}
-		}
-	}
-}
-
-func (fc *funcChecker) reportTaskOutlivesAnchor(lit *ast.FuncLit, label string, moved, from, anchor *Symbol) {
-	fc.a.Rep.ErrorWithHint(lit.Span,
-		fmt.Sprintf("the closure passed to `%s` takes %q, which borrows from %q; %q is destroyed before %q's block ends, while the closure may still run", label, moved.Name, from.Name, from.Name, anchor.Name),
-		fmt.Sprintf("declare %q before %q", from.Name, anchor.Name))
 }

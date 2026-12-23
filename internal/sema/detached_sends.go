@@ -76,7 +76,7 @@ func isSentClosure(t types.Type) bool {
 
 // sendsAway reports whether the function may hand what it gets for p to a detached thread.
 func sendsAway(p types.FuncParam) bool {
-	return !p.Scoped && !p.Pin && !p.Opaque && anyPart(p.Type, map[types.Type]bool{}, isSentClosure)
+	return !p.Scoped && !p.Opaque && anyPart(p.Type, map[types.Type]bool{}, isSentClosure)
 }
 
 // recvParam is fi's receiver as sendsAway sees it: in `List[T].push`, what T holds is not the
@@ -108,6 +108,11 @@ func maySendBorrow(t types.Type) bool {
 
 // noteParam records what the function being checked knows about its parameter sym.
 func (fc *funcChecker) noteParam(sym *Symbol, p types.FuncParam) {
+	if p.Scoped {
+		// It may borrow the caller's variables, so it can be called and passed on to other `scoped`
+		// parameters, but not stored, returned or captured.
+		sym.IsScopedParam, sym.KeptBy, sym.ArenaDepth = true, p.KeptBy, callerDepth
+	}
 	if sendsAway(p) {
 		_, sym.OutlivesCall = p.Type.(*types.Func)
 	} else if !p.Scoped && maySendBorrow(p.Type) {
@@ -179,8 +184,6 @@ func isOpaqueParam(te ast.TypeExpr, subst map[string]types.Type) bool {
 		case *ast.MutBorrowType:
 			walk(v.Elem)
 		case *ast.OwnType:
-			walk(v.Elem)
-		case *ast.PinType:
 			walk(v.Elem)
 		case *ast.ScopedType:
 			walk(v.Elem)

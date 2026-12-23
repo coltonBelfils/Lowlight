@@ -107,7 +107,7 @@ define Holds2 struct [v: process.Kept[[int]]]
 @unsafe_guarantee(Pointer, Sendable, Shareable)
 define V scoped struct [at: raw.Ptr[int]]
 bind V.target = fn(self) raw.Ptr[int]: self.at
-bind view = fn(xs: pin [int]) scoped V: V[at: unsafe raw.addr_of(xs[0])]
+bind view = fn(xs: [int]) scoped(xs) V: V[at: unsafe raw.addr_of(xs[0])]
 bind main = fn(): {
 	`+c.body+"\n}\n")
 			if c.want == "" && rep.HasErrors() || !strings.Contains(rep.Format(), c.want) {

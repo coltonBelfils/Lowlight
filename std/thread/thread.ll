@@ -135,50 +135,60 @@ define _Task struct [
 // assert(total.load() == 6)
 // ```
 define Scope struct [
-	_source: sync.CancelSource,
-	_tasks: [raw.Ptr[_Task]],
+	// In a cell, so that `spawn` can take a read-only `self`, and so that the tasks can point into it
+	// when the scope moves.
+	_state: raw.Cell[_ScopeState],
+]
+
+define _ScopeState struct [
+	source: sync.CancelSource,
+	tasks: [raw.Ptr[_Task]],
 	// Finished tasks are joined once this many have piled up.
-	_sweep_at: int,
+	sweep_at: int,
 ]
 
 // Creates a scope with no tasks.
-bind Scope.new = fn() Scope: Scope[_source: sync.CancelSource.new(), _tasks: [], _sweep_at: 16]
+bind Scope.new = fn() Scope: _new_scope(sync.CancelSource.new())
 
 // Creates a scope that is also cancelled when `parent` is, for use inside another scope's task.
-bind Scope.child_of = fn(parent: sync.CancelToken) Scope:
-	Scope[_source: sync.CancelSource.child_of(parent), _tasks: [], _sweep_at: 16]
+bind Scope.child_of = fn(parent: sync.CancelToken) Scope: _new_scope(sync.CancelSource.child_of(parent))
+
+bind _new_scope = fn(source: own sync.CancelSource) Scope:
+	Scope[_state: raw.Cell[_ScopeState].new(_ScopeState[source: own source, tasks: [], sweep_at: 16])]
 
 // Starts a thread that runs `task`. Panics if the system refuses to start another thread.
+//
+// What `task` borrows stays borrowed until the end of the scope's block.
 @track_caller
-bind Scope.spawn = fn(pin &self, task: scoped own cl(sync.CancelToken) + Sendable): unsafe self._spawn(own task)
+bind Scope.spawn = fn(self, task: scoped own cl(sync.CancelToken) + Sendable): unsafe (*self._state.get()).spawn(own task)
 
 @track_caller
-bind Scope._spawn = fn(&self, task: own cl(sync.CancelToken)): unsafe {
-	if(self._tasks.len() >= self._sweep_at): {
-		self._join(true)
-		self._sweep_at = max(16, self._tasks.len() * 2)
+bind _ScopeState.spawn = fn(&self, task: own cl(sync.CancelToken)): unsafe {
+	if(self.tasks.len() >= self.sweep_at): {
+		self.join(true)
+		self.sweep_at = max(16, self.tasks.len() * 2)
 	}
 	let t = raw.alloc[_Task](1)
-	t.write(_Task[run: own task, token: self.token(), done: sync.Atomic[bool].new(false), handle: raw.null[u8]()])
+	t.write(_Task[run: own task, token: self.source.token(), done: sync.Atomic[bool].new(false), handle: raw.null[u8]()])
 	(*t).handle = _start(cl(): unsafe {
 		(*t).run((*t).token)
 		(*t).done.store(true)
 	}, "")
-	self._tasks.push(t)
+	self.tasks.push(t)
 }
 
 // Asks every task to stop, through its token.
-bind Scope.cancel = fn(self): self._source.cancel()
+bind Scope.cancel = fn(self): unsafe (*self._state.get()).source.cancel()
 
 // Returns a handle to the token the tasks get.
-bind Scope.token = fn(self) sync.CancelToken: self._source.token()
+bind Scope.token = fn(self) sync.CancelToken: unsafe (*self._state.get()).source.token()
 
 // Waits for every task started so far.
-bind Scope.wait = fn(pin &self): self._join(false)
+bind Scope.wait = fn(self): unsafe (*self._state.get()).join(false)
 
-bind Scope._join = fn(&self, only_done: bool): unsafe {
+bind _ScopeState.join = fn(&self, only_done: bool): unsafe {
 	let left: [raw.Ptr[_Task]] = []
-	for(t in self._tasks): {
+	for(t in self.tasks): {
 		if(only_done and not (*t).done.load()): {
 			left.push(t)
 			next <-
@@ -187,10 +197,10 @@ bind Scope._join = fn(&self, only_done: bool): unsafe {
 		{ let _ = t.read() }
 		raw.free(t)
 	}
-	self._tasks = own left
+	self.tasks = own left
 }
 
-bind Scope.drop = fn(&self): self._join(false)
+bind Scope.drop = fn(&self): self.wait()
 
 // A [`Scope`] whose tasks can fail. The first failure cancels the other tasks, and
 // [`TryScope.wait`] returns it.
@@ -204,26 +214,31 @@ bind Scope.drop = fn(&self): self._join(false)
 // ```
 define TryScope struct [
 	_scope: Scope,
-	_failure: sync.Mutex[[Error]],
+	// In a cell, because the tasks point to it.
+	_failure: raw.Cell[sync.Mutex[[Error]]],
 ]
 
 // Creates a scope with no tasks.
-bind TryScope.new = fn() TryScope: TryScope[_scope: Scope.new(), _failure: sync.Mutex[[Error]].new([])]
+bind TryScope.new = fn() TryScope: _new_try_scope(Scope.new())
 
 // Creates a scope that is also cancelled when `parent` is.
-bind TryScope.child_of = fn(parent: sync.CancelToken) TryScope:
-	TryScope[_scope: Scope.child_of(parent), _failure: sync.Mutex[[Error]].new([])]
+bind TryScope.child_of = fn(parent: sync.CancelToken) TryScope: _new_try_scope(Scope.child_of(parent))
+
+bind _new_try_scope = fn(scope: own Scope) TryScope:
+	TryScope[_scope: own scope, _failure: raw.Cell[sync.Mutex[[Error]]].new(sync.Mutex[[Error]].new([]))]
 
 // Starts a thread that runs `task`. Panics if the system refuses to start another thread.
+//
+// What `task` borrows stays borrowed until the end of the scope's block.
 @track_caller
-bind TryScope.spawn = fn(pin &self, task: scoped own cl(sync.CancelToken) Status + Sendable): unsafe {
-	let failure = raw.addr_of(self._failure)
-	let source = raw.addr_of(self._scope._source)
+bind TryScope.spawn = fn(self, task: scoped own cl(sync.CancelToken) Status + Sendable): unsafe {
+	let failure = self._failure.get()
+	let state = self._scope._state.get()
 	let run: cl(sync.CancelToken) Status = own task
-	self._scope._spawn(cl(tok: sync.CancelToken): unsafe {
+	(*state).spawn(cl(tok: sync.CancelToken): unsafe {
 		run(tok): default err(own e): {
 			lock(&f in *failure): { if(f.is_empty()): f.push(own e) }
-			(*source).cancel()
+			(*state).source.cancel()
 		}
 	})
 }
@@ -235,14 +250,14 @@ bind TryScope.cancel = fn(self): self._scope.cancel()
 bind TryScope.token = fn(self) sync.CancelToken: self._scope.token()
 
 // Waits for every task started so far. Returns the first failure since the last call, if any.
-bind TryScope.wait = fn(pin &self) Status: {
-	self._scope._join(false)
-	let failed? = lock(&f in self._failure): f.pop()
+bind TryScope.wait = fn(self) Status: unsafe {
+	self._scope.wait()
+	let failed? = lock(&f in *self._failure.get()): f.pop()
 	let e = failed? ?? func <- !.value
 	!.err(own e)
 }
 
-bind TryScope.drop = fn(&self): self._scope._join(false)
+bind TryScope.drop = fn(&self): self._scope.wait()
 
 @test("spawn returns a result")
 bind test_spawn = fn(): {

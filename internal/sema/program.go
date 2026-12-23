@@ -85,9 +85,9 @@ type Symbol struct {
 	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
 	Lit           *LambdaInfo // the closure literal a local variable was declared with
 	IsCallerClosure bool // a closure parameter of a closure, or a variable declared with one
-	IsPinParam    bool // a `pin` parameter or `pin self` receiver: the caller's anchor, pinned for the whole body
-	IsLendAnchor  bool // the non-`pin` receiver of a method with a `scoped` result: values lent from it may be returned
+	IsLendAnchor  bool // a parameter that the `scoped` result is borrowed from: values lent from it may be returned
 	IsScopedParam bool // a `scoped` closure parameter: it may borrow the caller's locals, so it cannot escape the call
+	KeptBy        types.ParamSet // for a `scoped own` closure parameter: the parameters that keep it
 	HoldsScoped   bool // a local that a `scoped` `+ Sendable` closure was moved into (sendable_scoped.go)
 	OutlivesCall  bool // a closure parameter whose argument holds no borrow (detached_sends.go)
 	DeclFuncDepth int // function/lambda nesting level where declared
@@ -261,6 +261,8 @@ type BodyMaps struct {
 	ComptimeMatchArm map[*ast.MatchExpr]int
 	// ComptimeForUnrolls holds the statically unrolled iterations for `comptime for`.
 	ComptimeForUnrolls map[*ast.ForExpr]*UnrolledFor
+	// Changes are the changes and moves of variables, for link_holds.go.
+	Changes []varUse
 }
 
 // NewBodyMaps allocates a fresh set of per-body AST side tables.
@@ -384,7 +386,7 @@ const (
 	CallTypeConvert                     // `float(x)`, `u8(x)`, `int(Status.Pending)`, `UserID(42)`
 	CallInterfaceBox                    // `Shape(my_circle)` -> owned boxed interface value
 	CallBuiltinFunc                     // `print`, `println`, `eprint`, `eprintln`, `panic`, `assert`, `parse_int`, etc.
-	CallBuiltinMethod                   // built-in method on primitive/string/vec/array/set/map/Arena/enum/struct
+	CallBuiltinMethod                   // built-in method on primitive/string/vec/array/set/map/enum/struct
 	CallInterfaceMethod                 // dynamic dispatch through interface fat pointer vtable
 	CallIntrinsic                       // `type.size_of`, `forget`, `raw.alloc`, etc.
 	CallEnumVariant                     // tuple-payload enum variant constructor (`Result.Ok(42)`)
@@ -688,7 +690,6 @@ type CheckedProgram struct {
 	GenStructPtr         *GenericStructTemplate // std/raw's declaration of `Ptr[T]`, for its methods
 	GenStructMap         *GenericStructTemplate
 	GenStructRange       *GenericStructTemplate
-	StructArena          *types.Struct // std/core's `@lang("arena")` Arena
 	EnumTargetOs         *types.Enum   // std/core's `@lang("target_os")` TargetOs
 	EnumTargetArch       *types.Enum   // std/core's `@lang("target_arch")` TargetArch
 	EnumEndian           *types.Enum   // std/core's `@lang("target_endian")` Endian
@@ -738,8 +739,8 @@ type CheckOptions struct {
 
 // Analyzer orchestrates all semantic passes.
 type Analyzer struct {
-	// anchorSigChecked records declarations whose `pin` / `scoped` signature rules were checked.
-	anchorSigChecked map[any]bool
+	// sigChecked records declarations whose `scoped` rules were checked.
+	sigChecked map[any]bool
 	Rep             *diag.Reporter
 	ProjectRoot     string
 	StdDir          string

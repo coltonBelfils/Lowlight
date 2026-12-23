@@ -18,7 +18,7 @@ bind with_safe = fn(f: scoped cl(cl() + Shareable)): {}
 bind with_hook = fn(f: scoped cl(own Hook)): {}
 bind with_runner = fn(f: scoped cl(Runner)): {}
 bind with_err = fn(f: scoped cl(Err)): f(Err[msg: "x"])
-bind with_arena = fn(f: scoped cl(pin &Arena)): {}
+bind with_arena = fn(f: scoped cl(p: Arena)): {}
 bind with_list = fn(f: scoped cl([cl()])): {}
 bind with_gen[T] = fn(v: T, f: scoped cl(T)): f(v)
 bind once = fn(f: scoped cl()): f()
@@ -49,7 +49,7 @@ bind visit = fn(n: Node, f: scoped cl(Node, scoped cl(Node))) void: f(n, cl(k: N
 		{"captured closure with parameter", xs + `let g = cl(): println("a"); with(cl(h: scoped cl()): { for(&x in xs): { g(); x.push("b") }; h() })`, ""},
 		{"shareable parameter", xs + `with_safe(cl(g: cl() + Shareable): { for(&x in xs): { g(); x.push("b") } })`, ""},
 		{"data parameter", xs + `with_err(cl(e: Err): { for(&x in xs): x.push(e.msg) })`, ""},
-		{"pin arena", xs + `with_arena(cl(a: pin &Arena): { for(&x in xs): { let n = a.alloc(Err[msg: x.copy()]); x.push(n.msg) } })`, ""},
+		{"pin arena", xs + `with_arena(cl(a: Arena): { for(&x in xs): { let n = a.alloc(Err[msg: x.copy()]); x.push(n.msg) } })`, ""},
 		{"arena nodes", `let a = Arena.new(); with(cl(g: scoped cl()): { let n = (&a).alloc(Err[msg: "a"]); g(); println(n.msg) })`, ""},
 		{"generic data", xs + `with_gen(3, cl(n: int): { for(&x in xs): x.push("$n") })`, ""},
 

@@ -880,8 +880,6 @@ func formatTypeStr(t ast.TypeExpr) string {
 		return "&" + formatTypeStr(v.Elem)
 	case *ast.OwnType:
 		return "own " + formatTypeStr(v.Elem)
-	case *ast.PinType:
-		return "pin " + formatTypeStr(v.Elem)
 	case *ast.ScopedType:
 		return v.Word() + " " + formatTypeStr(v.Elem)
 	case *ast.PropType:

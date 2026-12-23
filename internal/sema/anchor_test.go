@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Anchor syntax (`pin` / `scoped`, §7.6): signatures that type-check, and the signature rules.
+// `scoped` in signatures (§7.6): signatures that type-check, and the signature rules.
 
 func TestAnchorSignaturesAccepted(t *testing.T) {
 	rep := checkSrc(`
@@ -17,33 +17,30 @@ define Grant scoped struct [
 	n: int,
 ]
 
-bind Pool.take = fn(pin &self) scoped Grant: {
-	self.n += 1
-	Grant[n: self.n]
-}
+bind Pool.take = fn(self) scoped Grant: Grant[n: self.n]
 
-bind Pool.peek = fn(pin self) int: self.n
+bind Pool.peek = fn(self) int: self.n
 
 bind Pool.lend = fn(&self) scoped Grant: Grant[n: self.n]
 
-bind take_from = fn(p: pin &Pool) scoped Grant: p.take()
+bind take_from = fn(p: Pool) scoped(p) Grant: p.take()
 
 define Taker interface [
-	take: fn(pin &self) scoped Grant,
+	take: fn(self) scoped Grant,
 ]
 
-bind use_taker[T: Taker] = fn(t: pin &T) scoped Grant: t.take()
+bind use_taker[T: Taker] = fn(t: T) scoped(t) Grant: t.take()
 
-// pin and scoped are contextual: ordinary names elsewhere.
+// scoped is contextual: an ordinary name elsewhere. So is pin, which older code writes as a mode.
 bind pin = fn(scoped: int) int: scoped
 
 bind main = fn(): {
 	let p = Pool[n: 0]
 	println(p.take().n)
-	println(take_from(&p).n)
-	println(use_taker(&p).n)
+	println(take_from(p).n)
+	println(use_taker(p).n)
 	println(pin(2))
-	let f: fn(pin &Pool) scoped Grant = take_from
+	let f: fn(p: Pool) scoped(p) Grant = take_from
 }
 `)
 	if rep.HasErrors() {
@@ -55,25 +52,25 @@ func TestAnchorSignatureRules(t *testing.T) {
 	cases := []struct {
 		name, src, want string
 	}{
-		{"two_pins_scoped_result", `
-define Pool struct [n: int]
-bind f = fn(a: pin &Pool, b: pin &Pool) scoped int: 1
-bind main = fn(): {}
-`, "at most one `pin` parameter"},
 		{"scoped_result_without_anchor", `
 bind f = fn(x: int) scoped int: x
 bind main = fn(): {}
 `, "this `scoped` result doesn't say which parameter it is borrowed from"},
-		{"pin_own_param", `
+		{"pin_param", `
 define Pool struct [n: int]
-bind f = fn(p: pin own Pool): {}
+bind f = fn(p: pin &Pool): {}
 bind main = fn(): {}
-`, "cannot combine `pin` and `own`"},
-		{"pin_own_receiver", `
+`, "Lowlight has no `pin`"},
+		{"pin_receiver", `
 define Pool struct [n: int]
-bind Pool.f = fn(pin own self): {}
+bind Pool.f = fn(pin &self): {}
 bind main = fn(): {}
-`, "cannot combine `pin` and `own` on the receiver"},
+`, "Lowlight has no `pin`"},
+		{"pin_in_function_type", `
+define Pool struct [n: int]
+bind f = fn(g: fn(pin &Pool)): {}
+bind main = fn(): {}
+`, "Lowlight has no `pin`"},
 		{"scoped_param_not_closure", `
 bind f = fn(g: scoped int): {}
 bind main = fn(): {}
@@ -82,7 +79,7 @@ bind main = fn(): {}
 define Pool struct [n: int]
 define Holder struct [p: pin Pool]
 bind main = fn(): {}
-`, "`pin` is a parameter passing mode"},
+`, "Lowlight has no `pin`"},
 		{"scoped_in_value_position", `
 bind main = fn(): {
 	let x: scoped int = 1
@@ -90,14 +87,14 @@ bind main = fn(): {
 `, "`scoped` is only valid on a function parameter or return type"},
 		{"scoped_void", `
 define Pool struct [n: int]
-bind Pool.f = fn(pin &self) scoped void: {}
+bind Pool.f = fn(self) scoped void: {}
 bind main = fn(): {}
 `, "`scoped void` is not a type"},
-		{"interface_needs_pin", `
+		{"interface_needs_read_only_receiver", `
 define Pool struct [n: int]
 bind Pool.take = fn(&self) int: self.n
 define Taker interface [
-	take: fn(pin &self) scoped int,
+	take: fn(self) scoped int,
 ]
 bind use[T: Taker] = fn(t: &T) int: t.take()
 bind main = fn(): {
@@ -129,8 +126,10 @@ bind main = fn(): {
 	}
 }
 
-// A user-defined anchor gets the same rules as Arena: nothing about them is Arena-specific.
+// A type of the user's own that lends values gets the same rules as Arena.
 const userAnchorPrelude = `
+import "std/raw"
+
 define Ticket scoped struct [
 	id: int,
 ]
@@ -138,15 +137,14 @@ define Ticket scoped struct [
 define Desk struct [
 	next: int,
 	log: [int],
+	issued: raw.Cell[int],
 ]
 
-bind Desk.new = fn() Desk: Desk[next: 0, log: []]
+bind Desk.new = fn() Desk: Desk[next: 0, log: [], issued: raw.Cell[int].new(0)]
 
-// The anchor's own pin method may change self freely.
-bind Desk.issue = fn(pin &self) scoped Ticket: {
-	self.next += 1
-	self.log.push(self.next)
-	Ticket[id: self.next]
+bind Desk.issue = fn(self) scoped Ticket: unsafe {
+	*self.issued.get() += 1
+	Ticket[id: *self.issued.get()]
 }
 
 bind Desk.count = fn(self) int: self.next
@@ -162,19 +160,21 @@ bind touch = fn(d: &Desk): {}
 
 func TestUserAnchorRulesAccepted(t *testing.T) {
 	rep := checkSrc(userAnchorPrelude + `
-bind issue_two = fn(d: pin &Desk) scoped Ticket: {
-	let _ = d.issue()
+bind issue_two = fn(d: Desk) scoped(d) Ticket: {
+	d.issue()
 	d.issue()
 }
+
+bind sneak = fn(d: &Desk) int: d.issue().id
 
 bind main = fn(): {
 	let desk = Desk.new()
 	{
 		let t = desk.issue()
-		let u = issue_two(&desk)
+		let u = issue_two(desk)
 		println(t.id + u.id + desk.count())
 	}
-	// The block ended, so desk is no longer pinned.
+	// The block ended, so desk is no longer lent.
 	desk.next = 1
 	desk.log[0] = 2
 	desk.clear()
@@ -192,34 +192,34 @@ func TestUserAnchorRulesRejected(t *testing.T) {
 	cases := []struct {
 		name, body, want string
 	}{
-		{"mut_method_while_pinned", `
+		{"mut_method_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.clear()
 	println(t.id)
-}`, "cannot call `.clear()` on \"desk\" while it is pinned"},
-		{"move_while_pinned", `
+}`, "cannot call `&self` method `clear` on \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"move_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	consume(own desk)
 	println(t.id)
-}`, "cannot move \"desk\" while it is pinned"},
-		{"reassign_while_pinned", `
+}`, "cannot move \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"reassign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk = Desk.new()
 	println(t.id)
-}`, "cannot reassign \"desk\" while it is pinned"},
-		{"pinned_to_non_pin_mut_param", `
+}`, "cannot reassign \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"lent_to_mut_param", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	touch(&desk)
 	println(t.id)
-}`, "cannot pass \"desk\" as `&` to non-`pin` parameter"},
+}`, "cannot mutably borrow \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
 		{"scoped_value_escapes_block", `
 bind main = fn(): {
 	let t = {
@@ -237,49 +237,46 @@ bind main = fn(): {
 	}
 	println(keep.len())
 }`, "cannot escape"},
-		{"pin_method_on_borrowed_non_pin_param", `
-bind sneak = fn(d: &Desk) int: d.issue().id
-bind main = fn(): {}`, "it must be a `pin` parameter"},
-		{"mut_method_on_pin_param", `
-bind wipe = fn(d: pin &Desk): d.clear()
-bind main = fn(): {}`, "cannot call `.clear()` on `pin` parameter \"d\""},
+		{"mut_method_on_param", `
+bind wipe = fn(d: Desk): d.clear()
+bind main = fn(): {}`, "cannot call `&self` method `clear` on read-only borrowed variable \"d\""},
 		{"scoped_value_returned_without_scoped_result", `
-bind leak = fn(d: pin &Desk) Ticket: d.issue()
+bind leak = fn(d: Desk) Ticket: d.issue()
 bind main = fn(): {}`, "cannot escape"},
-		{"field_assign_while_pinned", `
+		{"field_assign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.next = 0
 	println(t.id)
-}`, "cannot assign into \"desk.next\" while \"desk\" is pinned"},
-		{"compound_assign_while_pinned", `
+}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"compound_assign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.next += 1
 	println(t.id)
-}`, "cannot assign into \"desk.next\" while \"desk\" is pinned"},
-		{"element_assign_while_pinned", `
+}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"element_assign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.log[0] = 5
 	println(t.id)
-}`, "cannot assign into \"desk.log[..]\" while \"desk\" is pinned"},
-		{"field_assign_into_pin_param", `
-bind wipe = fn(d: pin &Desk): { d.next = 0 }
-bind main = fn(): {}`, "cannot assign into `pin` parameter \"d\""},
-		{"reassign_pin_param", `
-bind swap = fn(d: pin &Desk): { d = Desk.new() }
-bind main = fn(): {}`, "cannot reassign `pin` parameter \"d\""},
-		{"own_into_own_pin_method", `
+}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+		{"field_assign_into_param", `
+bind wipe = fn(d: Desk): { d.next = 0 }
+bind main = fn(): {}`, "cannot mutate read-only borrowed variable \"d\""},
+		{"reassign_param", `
+bind swap = fn(d: Desk): { d = Desk.new() }
+bind main = fn(): {}`, "cannot reassign deeply immutable `bind` variable \"d\""},
+		{"own_into_own_method", `
 define Bag struct [items: [Bag]]
-bind Bag.keep = fn(pin &self, b: own Bag) scoped Ticket: Ticket[id: 0]
+bind Bag.keep = fn(self, b: own Bag) scoped Ticket: Ticket[id: 0]
 bind main = fn(): {
 	let b = Bag[items: []]
 	let _ = b.keep(own b)
-}`, "into its own `pin` method"},
+}`, "cannot move \"b\" while it is actively borrowed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -291,7 +288,7 @@ bind main = fn(): {
 	}
 }
 
-// Lending (§7.6): a `scoped` result of a non-`pin` method lends the receiver until the end of the
+// Lending (§7.6): a `scoped` result of a method lends the receiver until the end of the
 // block, exclusively for `&self` and shared for `self`.
 const lendPrelude = `
 define View scoped struct [
@@ -520,8 +517,8 @@ bind main = fn(): {
 	}
 }
 
-// Field-precise pinning: pinning `h.arena` leaves the other fields of `h` free to change.
-const fieldPinPrelude = `
+// Lending `h.arena` leaves the other fields of `h` free to change.
+const fieldArenaPrelude = `
 define Node struct [
 	value: int,
 ]
@@ -538,8 +535,8 @@ bind wipe = fn(a: &Arena): a.reset()
 bind consume_holder = fn(h: own Holder): {}
 `
 
-func TestFieldPinAccepted(t *testing.T) {
-	rep := checkSrc(fieldPinPrelude + `
+func TestFieldArenaLendAccepted(t *testing.T) {
+	rep := checkSrc(fieldArenaPrelude + `
 bind main = fn(): {
 	let h = Holder.new()
 	{
@@ -560,55 +557,55 @@ bind main = fn(): {
 	}
 }
 
-func TestFieldPinRejected(t *testing.T) {
+func TestFieldArenaLendRejected(t *testing.T) {
 	cases := []struct {
 		name, body, want string
 	}{
-		{"non_pin_method_on_pinned_field", `
+		{"mut_method_on_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	h.arena.reset()
 	println(n.value)
-}`, "cannot call `.reset()` on \"h.arena\" while it is pinned"},
-		{"assign_pinned_field", `
+}`, "cannot call `&self` method `reset` on \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+		{"assign_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	h.arena = Arena.new()
 	println(n.value)
-}`, "cannot assign into \"h.arena\" while it is pinned"},
-		{"pass_pinned_field_as_plain_borrow", `
+}`, "cannot mutate \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+		{"pass_lent_field_as_mut_borrow", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	wipe(&h.arena)
 	println(n.value)
-}`, "cannot pass \"h.arena\" as `&` to non-`pin` parameter"},
-		{"reassign_root_of_pinned_field", `
+}`, "cannot mutably borrow \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+		{"reassign_root_of_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	h = Holder.new()
 	println(n.value)
-}`, "cannot reassign \"h\" while it is pinned"},
-		{"move_root_of_pinned_field", `
+}`, "cannot reassign \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+		{"move_root_of_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	consume_holder(own h)
 	println(n.value)
-}`, "cannot move \"h\" while it is pinned"},
-		{"pass_whole_root_into_field_pin_method", `
+}`, "cannot move \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+		{"pass_whole_root_into_field_method", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(own h)
 	println(n.count)
-}`, "cannot pass \"h\" into its own `pin` method `alloc`"},
+}`, "cannot move \"h\" while it is actively borrowed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rep := checkSrc(fieldPinPrelude + tc.body)
+			rep := checkSrc(fieldArenaPrelude + tc.body)
 			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
 				t.Fatalf("expected error containing %q, got:\n%s", tc.want, rep.Format())
 			}
@@ -635,9 +632,9 @@ define Holder enum [
 	held: Ticket,
 	empty,
 ]
-bind take_desk = fn(d: pin Desk) scoped Ticket: Ticket[id: d.next]
+bind take_desk = fn(d: Desk) scoped(d) Ticket: Ticket[id: d.next]
 bind Shelf.make_desk = fn(self) Desk: Desk.new()
-bind Desk.issue_held = fn(pin &self) scoped Holder: Holder.held(Ticket[id: self.next])
+bind Desk.issue_held = fn(self) scoped Holder: Holder.held(Ticket[id: self.next])
 `
 
 func TestReviewTetheringRejected(t *testing.T) {
@@ -649,30 +646,30 @@ bind main = fn(): {
 	let v = Shelf.new().view()
 	println(v.first)
 }`, "cannot call `.view()` on a temporary value"},
-		{"pin_method_on_temporary", `
+		{"read_only_method_on_temporary", `
 bind main = fn(): {
 	let t = Desk.new().issue()
 	println(t.id)
 }`, "cannot call `.issue()` on a temporary value"},
-		{"pin_param_given_temporary", `
+		{"param_given_temporary", `
 bind main = fn(): {
 	let n = take_desk(Desk.new())
 	println(n.id)
-}`, "cannot pass a temporary value to `pin` parameter"},
-		{"pin_param_given_method_temporary", `
+}`, "this is a temporary value: it is destroyed at the end of the statement"},
+		{"param_given_method_temporary", `
 bind main = fn(): {
 	let s = Shelf.new()
 	let n = take_desk(s.make_desk())
 	println(n.id)
-}`, "cannot pass a temporary value to `pin` parameter"},
-		{"pin_kept_after_inner_block_yield", `
+}`, "this is a temporary value: it is destroyed at the end of the statement"},
+		{"yield_from_inner_block", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = { desk.issue() }
 	desk.clear()
 	println(t.id)
-}`, "cannot call `.clear()` on \"desk\" while it is pinned"},
-		{"pin_kept_after_inner_block_store", `
+}`, "cannot escape"},
+		{"store_from_inner_block", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let keep: [Ticket] = []
@@ -681,8 +678,8 @@ bind main = fn(): {
 	}
 	desk.clear()
 	println(keep.len())
-}`, "cannot call `.clear()` on \"desk\" while it is pinned"},
-		{"pin_kept_after_inner_block_assign", `
+}`, "cannot escape"},
+		{"assign_from_inner_block", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = Ticket[id: 0]
@@ -691,7 +688,7 @@ bind main = fn(): {
 	}
 	desk.clear()
 	println(t.id)
-}`, "cannot call `.clear()` on \"desk\" while it is pinned"},
+}`, "cannot escape"},
 		{"unpacked_scoped_escapes_block", `
 bind main = fn(): {
 	let keep = {
@@ -736,7 +733,7 @@ func TestReviewTetheringAccepted(t *testing.T) {
 bind main = fn(): {
 	let desk = Desk.new()
 	{
-		let t = { desk.issue() }
+		let t = desk.issue()
 		let s = Shelf.new()
 		let a, b = unpack s.views()
 		let s2 = Shelf.new()
@@ -847,15 +844,17 @@ bind main = fn(): {
 }
 
 // Scoped closure parameters (§7.7, LOW-323, LOW-354): captures borrow unless a use is marked `own`;
-// a use marked `&` changes the caller's variable; a closure passed to a `pin` method holds its borrows
-// until the anchor's block ends.
+// a use marked `&` changes the caller's variable; a closure that a method takes as `scoped own` keeps its
+// borrows until the receiver's block ends.
 const scopedClosurePrelude = `
+import "std/raw"
+
 define Crew struct [
 	n: int,
 	tag: string,
 ]
 bind Crew.new = fn() Crew: Crew[n: 0, tag: ""]
-bind Crew.spawn = fn(pin &self, task: scoped own cl()): task()
+bind Crew.spawn = fn(self, task: scoped own cl()): task()
 
 define Part scoped struct [
 	i: int,
@@ -879,11 +878,11 @@ bind add = fn(n: &int, by: int): { n += by }
 bind take = fn(s: own string): println(s)
 
 define Keeper struct [
-	tasks: [cl()],
+	tasks: raw.Cell[[cl()]],
 ]
-bind Keeper.new = fn() Keeper: Keeper[tasks: []]
-bind Keeper.drop = fn(&self): {
-	for(t in self.tasks): t()
+bind Keeper.new = fn() Keeper: Keeper[tasks: raw.Cell[[cl()]].new([])]
+bind Keeper.drop = fn(&self): unsafe {
+	for(t in *self.tasks.get()): t()
 }
 `
 
@@ -891,7 +890,7 @@ func TestScopedClosuresAccepted(t *testing.T) {
 	rep := checkSrc(scopedClosurePrelude + `
 bind bump = fn(n: &int): run(cl(): { &n += 1 })
 bind forward = fn(f: scoped cl()): run(f)
-bind Keeper.spawn = fn(pin &self, task: scoped own cl()): unsafe { self.tasks.push(own task) }
+bind Keeper.spawn = fn(self, task: scoped own cl()): unsafe { (*self.tasks.get()).push(own task) }
 
 bind main = fn(): {
 	let total = 0
@@ -1020,27 +1019,29 @@ bind main = fn(): {}`, "cannot escape"},
 bind f = fn(x: scoped int): {}
 bind main = fn(): {}`, "a `scoped` parameter must be a closure"},
 		{"store_scoped_param_outside_unsafe", `
-bind Keeper.spawn = fn(pin &self, task: scoped own cl()): self.tasks.push(own task)
-bind main = fn(): {}`, "only `unsafe` code may keep it"},
+define Chest struct [tasks: [cl()]]
+bind Chest.spawn = fn(&self, task: scoped own cl()): self.tasks.push(own task)
+bind main = fn(): {}`, "cannot escape into \"self\""},
 		{"store_scoped_param_by_assignment", `
-bind Keeper.spawn = fn(pin &self, task: scoped own cl()): {
+define Chest struct [tasks: [cl()]]
+bind Chest.spawn = fn(&self, task: scoped own cl()): {
 	self.tasks = [own task]
 }
 bind main = fn(): {}`, "cannot escape into \"self\""},
-		{"pin_task_borrows_later_variable", `
+		{"task_borrows_later_variable", `
 bind main = fn(): {
 	let crew = Crew.new()
 	let late = 3
 	crew.spawn(cl(): { &late += 1 })
-}`, "borrows \"late\", which is not declared before \"crew\""},
-		{"pin_task_borrow_held_to_block_end", `
+}`, "borrows \"late\", so it can't be kept by \"crew\", which lives longer than what it borrows"},
+		{"task_borrow_held_to_block_end", `
 bind main = fn(): {
 	let names = ["a"]
 	let crew = Crew.new()
 	crew.spawn(cl(): println(names[0]))
 	names.push("b")
-}`, "it is borrowed by a closure passed to `.spawn()` until the end of the anchor's block"},
-		{"pin_task_anchor_pinned_to_its_own_block", `
+}`, "it is borrowed by a closure passed to `.spawn()` until the end of the block of what keeps that closure"},
+		{"task_keeper_lent_to_its_own_block", `
 bind give = fn(c: own Crew): {}
 bind main = fn(): {
 	let names = ["a"]
@@ -1049,7 +1050,7 @@ bind main = fn(): {
 		crew.spawn(cl(): println(names[0]))
 	}
 	give(own crew)
-}`, "cannot move \"crew\" while it is pinned"},
+}`, "cannot move \"crew\": it keeps a closure passed to `.spawn()`"},
 		{"moved_view_keeps_lend_to_anchor_block", `
 bind main = fn(): {
 	let data = Data.new()
@@ -1073,6 +1074,47 @@ bind main = fn(): {
 			rep := checkSrc(scopedClosurePrelude + tc.body)
 			if !rep.HasErrors() || !strings.Contains(rep.Format(), tc.want) {
 				t.Fatalf("expected error containing %q, got:\n%s", tc.want, rep.Format())
+			}
+		})
+	}
+}
+
+// A value made from a parameter can leave the block it was made in, since the function may return it. The
+// parameter then stays lent for as long (LOW-776).
+func TestLentParamLeavesBlock(t *testing.T) {
+	const prelude = `
+define View scoped struct [ n: int, ]
+define Box struct [ l: [int], n: int, ]
+bind Box.view = fn(self) scoped View: View[n: self.l.len()]
+bind Box.clear = fn(&self): self.l.clear()
+bind yes = fn() bool: true
+bind main = fn(): {}
+`
+	const lent = "it is lent to the `scoped` result of `.view()`"
+	const loop = "an earlier iteration may have left it lent"
+	for _, c := range []struct{ name, body, want string }{
+		{"block", `let v = { b.view() }; b.clear(); v`, lent},
+		{"assignment", `let v?: ?View = none; { v? = b.view() }; b.clear(); v? ?? b.view()`, lent},
+		{"through a variable", `let v?: ?View = none; { let x = b.view(); v? = x }; b.clear(); v? ?? b.view()`, lent},
+		{"push", `let v: [View] = []; if(yes()): { v.push(b.view()) }; b.clear(); v[0].copy()`, lent},
+		{"if", `let v = if(yes()): b.view() else: b.view(); b.clear(); v`, lent},
+		{"if with blocks", `let v = if(yes()): { b.view() } else: { b.view() }; b.clear(); v`, lent},
+		{"match", `let v = match(b.n): when 0: b.view() default: { let x = b.view(); x }; b.clear(); v`, lent},
+		{"label", `let v = out: { if(yes()): { let x = b.view(); out <- x }; b.view() }; b.clear(); v`, lent},
+		{"list", `let v = for(i in 0..3): { let x = b.view(); <- x }; b.clear(); v[0].copy()`, lent},
+		{"closure", `let f = cl(): println("x"); { let x = b.view(); f = cl(): println(x.n) }; b.clear(); f(); b.view()`, lent},
+		{"next iteration", `let v?: ?View = none; for(i in 0..3): { if(v? as x): println(x.n); if(i == 1): b.clear(); v? = b.view() }; b.view()`, loop},
+
+		{"used in the block", `{ let v = b.view(); println(v.n) }; b.clear(); b.view()`, ""},
+		{"number from it", `let n = { let v = b.view(); v.n }; b.n = n; b.view()`, ""},
+		{"return in a loop", `for(i in 0..3): { let v = b.view(); if(v.n > i): func <- v }; b.clear(); b.view()`, ""},
+		{"result of a branch", `if(yes()): { let v = b.view(); println(v.n) }; b.n += 1; if(yes()): b.view() else: { let v = b.view(); v }`, ""},
+		{"change in each iteration", `for(i in 0..3): { b.n += 1; let v = b.view(); println(v.n) }; b.view()`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rep := checkSrc(prelude + "bind f = fn(b: &Box) scoped(b) View: { " + c.body + " }\n")
+			if c.want == "" && rep.HasErrors() || !strings.Contains(rep.Format(), c.want) {
+				t.Fatalf("want %q, got:\n%s", c.want, rep.Format())
 			}
 		})
 	}

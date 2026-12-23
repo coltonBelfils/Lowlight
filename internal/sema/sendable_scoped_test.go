@@ -10,8 +10,8 @@ define RS struct [f: cl() + Sendable + Shareable]
 define S struct [f: cl()]
 define E enum [a: cl() + Sendable, b]
 define D (cl() + Sendable)
-define Crew struct [tasks: [cl() + Sendable]]
-bind Crew.spawn = fn(pin &self, task: scoped own cl() + Sendable): unsafe { self.tasks.push(own task) }
+define Crew struct [tasks: raw.Cell[[cl() + Sendable]]]
+bind Crew.spawn = fn(self, task: scoped own cl() + Sendable): unsafe { (*self.tasks.get()).push(own task) }
 bind join = fn(a: scoped cl() + Sendable, b: scoped cl() + Sendable): { a(); b() }
 bind join_all = fn(a: scoped cl() + Sendable + Shareable, b: scoped cl() + Sendable + Shareable): join(a, b)
 bind mix = fn(a: scoped cl() + Sendable, b: scoped cl()): { a(); b() }
@@ -36,7 +36,7 @@ bind feed = fn(g: scoped cl(scoped cl() + Sendable), f: scoped cl() + Sendable):
 		{"local", `let g = own f; join(g, h)`, ""},
 		{"local wrapper", `let g: cl() + Sendable = cl(): f(); join(g, h)`, ""},
 		{"move on", `take_scoped(own f)`, ""},
-		{"spawn", `let c = Crew[tasks: []]; c.spawn(own f); c.spawn(own h)`, ""},
+		{"spawn", `let c = Crew[tasks: raw.Cell[[cl() + Sendable]].new([])]; c.spawn(own f); c.spawn(own h)`, ""},
 		{"take in literal", `join(cl(): (own f)(), h)`, ""},
 		{"store as plain", `let p = S[f: own f]; let q: cl() = own h; both(p.f, p.f); q()`, ""},
 		{"lend as plain", `lend_plain(f)`, ""},

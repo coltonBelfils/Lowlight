@@ -1181,10 +1181,6 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 						if a.Prog.GenStructRange != nil {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"range\")")
 						}
-					case "arena":
-						if a.Prog.StructArena != nil {
-							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"arena\")")
-						}
 					case "target_info":
 						if existing, ok := mod.Types[td.Name].(*types.Struct); ok && existing == a.Prog.StructTarget && existing != nil {
 							continue
@@ -1264,7 +1260,7 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				}
 				continue
 			}
-			if langItem != "" && langItem != "arena" && !isCompStructLangItem(langItem) {
+			if langItem != "" && !isCompStructLangItem(langItem) {
 				a.Rep.Errorf(td.Span, "struct lang item @lang(%q) must be a generic struct", langItem)
 			}
 			if a.checkDupType(mod, td.Name, td.Span) {
@@ -1286,10 +1282,7 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				Doc:       td.Doc,
 			}
 			a.checkAttributes(td.Attributes, st, td.Span, "struct")
-			if langItem == "arena" {
-				st.Lang = "arena"
-				a.Prog.StructArena = st
-			} else if isCompStructLangItem(langItem) {
+			if isCompStructLangItem(langItem) {
 				st.Lang = langItem
 				st.CompNamespaceOnly = true
 				a.Prog.CompTypes[td.Name] = st
@@ -1947,11 +1940,11 @@ func (a *Analyzer) resolveInterfaces(mod *Module) {
 					ifc.UsesSelf = true
 				}
 			}
-			a.checkInterfaceResult(m, fparams)
+			setInterfaceKeepers(m, fparams)
+			a.checkInterfaceSources(m, fparams)
 			ifc.Methods = append(ifc.Methods, types.InterfaceMethod{
 				Name:      m.Name,
 				RecvMode:  recvModeToParamMode(m.RecvMode),
-				RecvPin:   m.RecvPin,
 				ScopedRet: isScopedResult(m.Ret),
 				From:      interfaceResultSources(m, fparams),
 				Loan:      isLoan(m.Ret, ret),
@@ -2182,25 +2175,8 @@ func (a *Analyzer) checkResultIdentRule(name string, ty types.Type, span diag.Sp
 // while rejecting nested references like `&&T` or `&own T`.
 func (a *Analyzer) resolveParamType(mod *Module, te ast.TypeExpr, subst map[string]types.Type, allowSelf bool) (types.ParamMode, types.Type) {
 	switch v := te.(type) {
-	case *ast.PinType:
-		switch v.Elem.(type) {
-		case *ast.OwnType:
-			a.Rep.ErrorWithHint(v.Span, "cannot combine `pin` and `own` on the same parameter",
-				"a pinned anchor stays with its owner: write `pin &T` or `pin T`")
-			return types.ModeOwn, types.TypeInvalid
-		case *ast.PinType:
-			a.Rep.Errorf(v.Span, "duplicate `pin` on the same parameter")
-			return types.ModeRead, types.TypeInvalid
-		case *ast.ScopedType:
-			a.Rep.Errorf(v.Span, "cannot combine `pin` and `scoped` on the same parameter")
-			return types.ModeRead, types.TypeInvalid
-		}
-		return a.resolveParamType(mod, v.Elem, subst, allowSelf)
 	case *ast.ScopedType:
 		switch v.Elem.(type) {
-		case *ast.PinType:
-			a.Rep.Errorf(v.Span, "cannot combine `scoped` and `pin` on the same parameter")
-			return types.ModeRead, types.TypeInvalid
 		case *ast.ScopedType:
 			a.Rep.Errorf(v.Span, "duplicate `scoped` on the same parameter")
 			return types.ModeRead, types.TypeInvalid
@@ -2284,7 +2260,7 @@ func isRealStructType(st *types.Struct) bool {
 		return false
 	}
 	switch st.Lang {
-	case "list", "array", "set", "map", "range", "arena":
+	case "list", "array", "set", "map", "range":
 		return false
 	}
 	return true
@@ -2312,8 +2288,6 @@ func isDirectSubstTypeParam(te ast.TypeExpr, subst map[string]types.Type) bool {
 		case *ast.MutBorrowType:
 			te = v.Elem
 		case *ast.OwnType:
-			te = v.Elem
-		case *ast.PinType:
 			te = v.Elem
 		case *ast.ScopedType:
 			te = v.Elem
@@ -2356,10 +2330,6 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 
 	case *ast.OwnType:
 		a.Rep.Errorf(v.Span, "`own` is a parameter passing mode and is only valid on function/method parameters")
-		return types.TypeInvalid
-
-	case *ast.PinType:
-		a.Rep.Errorf(v.Span, "`pin` is a parameter passing mode and is only valid on function/method parameters")
 		return types.TypeInvalid
 
 	case *ast.ScopedType:
@@ -2477,6 +2447,7 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 			}
 			ps = append(ps, newFuncParam(p.Name, pm, pt, p.Type, nil))
 		}
+		setKeepers(ps, v.Params, false)
 		ret := types.Type(types.TypeVoid)
 		if v.Ret != nil {
 			ret = a.resolveReturnType(mod, v.Ret, subst, allowSelf)
@@ -2485,12 +2456,8 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		if v.Extern {
 			a.checkCSignature(ft, v.Span)
 		}
-		if ft.ScopedRet && !a.anchorSigChecked[v] {
-			if a.anchorSigChecked == nil {
-				a.anchorSigChecked = make(map[any]bool)
-			}
-			a.anchorSigChecked[v] = true
-			a.checkResultSources(v.Ret, ps, false, v.Span)
+		if a.firstCheck(v) {
+			a.checkSources(v.Ret, v.Params, ps, false, v.Span)
 		}
 		return ft
 
@@ -3398,11 +3365,11 @@ func (a *Analyzer) instantiateInterface(tmpl *GenericInterfaceTemplate, typeArgs
 				inst.UsesSelf = true
 			}
 		}
-		a.checkInterfaceResult(m, fparams)
+		setInterfaceKeepers(m, fparams)
+		a.checkInterfaceSources(m, fparams)
 		inst.Methods = append(inst.Methods, types.InterfaceMethod{
 			Name:      m.Name,
 			RecvMode:  recvModeToParamMode(m.RecvMode),
-			RecvPin:   m.RecvPin,
 			ScopedRet: isScopedResult(m.Ret),
 			From:      interfaceResultSources(m, fparams),
 			Loan:      isLoan(m.Ret, ret),
@@ -4032,8 +3999,8 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 			for _, p := range decl.Params {
 				pm, pt := a.resolveParamType(mod, p.Type, nil, false)
 				a.checkOptionalIdentRule(p.Name, p.IsOptName, pt, p.Span, "extern parameter")
-				if pin, scoped := paramModeWords(p.Type); pin || scoped {
-					a.Rep.Errorf(p.Span, "`pin` and `scoped` are not allowed on `extern` function parameters")
+				if _, scoped := p.Type.(*ast.ScopedType); scoped {
+					a.Rep.Errorf(p.Span, "`scoped` is not allowed on `extern` function parameters")
 				}
 				ps = append(ps, types.FuncParam{Name: p.Name, Mode: pm, Type: pt})
 			}
@@ -4351,11 +4318,15 @@ func (a *Analyzer) buildFuncInstanceFromLit(mod *Module, name string, fl *ast.Fu
 	} else if tag := a.moduleTag(mod); tag != "" {
 		cname = fmt.Sprintf("ll_fn_%s_%s", tag, sanitizeSymbolName(name))
 	}
+	setKeepers(ps, fl.Params, false)
 	sig := &types.Func{Params: ps, Ret: ret, ScopedRet: isScopedResult(fl.Ret), From: resultSources(fl.Ret, ps, false), Loan: isLoan(fl.Ret, ret), Extern: fl.Extern}
 	if fl.Extern {
 		a.checkCSignature(sig, fl.Span)
 	}
-	a.checkAnchorSignatureOnce(fl, sig, fl.Ret, false, pnames, pspans, fl.Span)
+	if a.firstCheck(fl) {
+		a.checkScopedParams(ps, fl.Params, false)
+		a.checkSources(fl.Ret, fl.Params, ps, false, fl.Span)
+	}
 	return &FuncInstance{
 		Name:        name,
 		CName:       cname,
@@ -4386,7 +4357,6 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 			Name: "self",
 			Mode: recvModeToParamMode(decl.RecvMode),
 			Type: recvTy,
-			Pin:  decl.RecvPin,
 		})
 		pnames = append(pnames, "self")
 		pspans = append(pspans, decl.Span)
@@ -4401,6 +4371,7 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		pnames = append(pnames, p.Name)
 		pspans = append(pspans, p.Span)
 	}
+	setKeepers(ps, decl.Params, !isStatic)
 	ret := types.Type(types.TypeVoid)
 	retInferred := false
 	if decl.Ret != nil {
@@ -4448,7 +4419,10 @@ func (a *Analyzer) buildMethodInstance(mod *Module, recvTy types.Type, decl *ast
 		fi.DeriveIfaceName = deriveInfoEntry.Iface
 	}
 	a.checkAttributes(decl.Attributes, fi, decl.Span, "method")
-	a.checkAnchorSignatureOnce(decl, fi.Sig, decl.Ret, !isStatic, pnames, pspans, decl.Span)
+	if a.firstCheck(decl) {
+		a.checkScopedParams(ps, decl.Params, !isStatic)
+		a.checkSources(decl.Ret, decl.Params, ps, !isStatic, decl.Span)
+	}
 	if deriveInfoEntry != nil && fi.IsConst && fi.Sig != nil && types.FindComptimeOnlyType(fi.Sig) != nil {
 		fi.ComptimeOnly = true
 	}
@@ -5188,13 +5162,13 @@ func (a *Analyzer) ImplementsInterface(concrete types.Type, ifc *types.Interface
 		if fi.IsStaticAssoc || len(fi.Sig.Params) != len(req.Params)+1 {
 			return false
 		}
-		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.Params[0].Pin != req.RecvPin || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.From != req.From || fi.Sig.Loan != req.Loan {
+		if fi.Sig.Params[0].Mode != req.RecvMode || fi.Sig.ScopedRet != req.ScopedRet || fi.Sig.From != req.From || fi.Sig.Loan != req.Loan {
 			return false
 		}
 		for pi, rp := range req.Params {
 			fp := fi.Sig.Params[pi+1]
 			expected := a.substituteSelf(rp.Type, concrete)
-			if fp.Mode != rp.Mode || fp.Pin != rp.Pin || fp.Scoped != rp.Scoped || !fp.Type.Equals(expected) {
+			if fp.Mode != rp.Mode || fp.Scoped != rp.Scoped || fp.KeptBy != rp.KeptBy || !fp.Type.Equals(expected) {
 				return false
 			}
 		}
@@ -5282,7 +5256,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 		params := make([]types.FuncParam, len(v.Params))
 		for i, p := range v.Params {
 			sub := a.substituteSelf(p.Type, concrete)
-			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Pin: p.Pin, Scoped: p.Scoped, Opaque: p.Opaque}
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Scoped: p.Scoped, KeptBy: p.KeptBy, Opaque: p.Opaque}
 			if sub != p.Type {
 				changed = true
 			}
@@ -5650,84 +5624,34 @@ func (a *Analyzer) checkCReturn(ret types.Type, span diag.Span) {
 	}
 }
 
-// paramModeWords reports the `pin` and `scoped` words written on a parameter type expression.
-func paramModeWords(te ast.TypeExpr) (pin, scoped bool) {
-	for {
-		switch v := te.(type) {
-		case *ast.PinType:
-			pin = true
-			te = v.Elem
-		case *ast.ScopedType:
-			scoped = true
-			te = v.Elem
-		default:
-			return
-		}
-	}
-}
-
 // isScopedResult reports whether a return type expression is written `scoped T`.
 func isScopedResult(te ast.TypeExpr) bool {
 	_, ok := te.(*ast.ScopedType)
 	return ok
 }
 
-// newFuncParam builds a FuncParam carrying the `pin` / `scoped` words written on te.
+// newFuncParam builds a FuncParam for a parameter written te; setKeepers completes it.
 func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeExpr, subst map[string]types.Type) types.FuncParam {
-	pin, scoped := paramModeWords(te)
-	return types.FuncParam{Name: name, Mode: mode, Type: ty, Pin: pin, Scoped: scoped, Opaque: isOpaqueParam(te, subst)}
+	_, scoped := te.(*ast.ScopedType)
+	return types.FuncParam{Name: name, Mode: mode, Type: ty, Scoped: scoped, Opaque: isOpaqueParam(te, subst)}
 }
 
-// checkAnchorSignature applies the signature rules for `pin` and `scoped` (§7.6): a `pin` parameter
-// is read-only or `&`; a `scoped` result is tied to exactly one anchor (the single `pin` parameter,
-// or else the receiver it lends out); `scoped` parameters are not implemented yet.
-func (a *Analyzer) checkAnchorSignature(sig *types.Func, ret ast.TypeExpr, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
-	if sig == nil {
-		return
-	}
-	at := func(i int) diag.Span {
-		if i < len(spans) && spans[i].Start.File != "" {
-			return spans[i]
+// checkScopedParams checks the types of the `scoped` parameters among params, which are the last of ps.
+func (a *Analyzer) checkScopedParams(ps []types.FuncParam, params []ast.Param, hasReceiver bool) {
+	off := len(ps) - len(params)
+	for i, p := range ps[off:] {
+		if !p.Scoped || p.Type == nil || p.Type == types.TypeInvalid {
+			continue
 		}
-		return span
-	}
-	name := func(i int) string {
-		if i < len(names) && names[i] != "" {
-			return names[i]
-		}
-		return fmt.Sprintf("#%d", i+1)
-	}
-	pins := 0
-	for i, p := range sig.Params {
-		if p.Pin {
-			pins++
-			// Ordinary parameters report `pin own T` while resolving their type; only the receiver
-			// (`pin own self`) reaches here.
-			if p.Mode == types.ModeOwn && hasReceiver && i == 0 {
-				a.Rep.ErrorWithHint(at(i), "cannot combine `pin` and `own` on the receiver",
-					"a pinned anchor stays with its owner: write `pin &self` or `pin self`")
-			}
-		}
-		if p.Scoped {
-			fnTy, isFn := types.UnwrapDistinct(p.Type).(*types.Func)
-			switch {
-			case p.Pin:
-				a.Rep.Errorf(at(i), "parameter %q cannot be both `pin` and `scoped`", name(i))
-			case p.Type == nil || p.Type == types.TypeInvalid:
-			case !isFn || fnTy.Extern:
-				a.Rep.ErrorWithHint(at(i), fmt.Sprintf("a `scoped` parameter must be a closure, but %q has type %s", name(i), p.Type.String()),
-					"write `scoped cl(...)`: a closure passed there may borrow the caller's variables")
-			case p.Mode == types.ModeMut:
-				a.Rep.Errorf(at(i), "a `scoped` closure parameter is read-only or `own`, not `&` (parameter %q)", name(i))
-			}
+		fnTy, isFn := types.UnwrapDistinct(p.Type).(*types.Func)
+		switch {
+		case !isFn || fnTy.Extern:
+			a.Rep.ErrorWithHint(params[i].Span, fmt.Sprintf("a `scoped` parameter must be a closure, but %q has type %s", p.Name, p.Type.String()),
+				"write `scoped cl(...)`: a closure passed there may borrow the caller's variables")
+		case p.Mode == types.ModeMut:
+			a.Rep.Errorf(params[i].Span, "a `scoped` closure parameter is read-only or `own`, not `&` (parameter %q)", p.Name)
 		}
 	}
-	if st, ok := ret.(*ast.ScopedType); ok && pins > 1 && len(st.Sources) == 0 {
-		a.Rep.ErrorWithHint(span, "a function with a `scoped` result may take at most one `pin` parameter",
-			"the result would need to say which anchor it is tied to, which takes lifetime annotations; split the function")
-		return
-	}
-	a.checkResultSources(ret, sig.Params, hasReceiver, span)
 }
 
 func (a *Analyzer) reportOwnSelfResult(span diag.Span) {
@@ -5735,27 +5659,29 @@ func (a *Analyzer) reportOwnSelfResult(span diag.Span) {
 		"write `self` or `&self`, or drop `scoped` to give the value away")
 }
 
-// checkInterfaceResult is checkAnchorSignature for a method that an interface requires.
-func (a *Analyzer) checkInterfaceResult(m ast.InterfaceMethod, ps []types.FuncParam) {
-	if !isScopedResult(m.Ret) || a.anchorSigChecked[m.Span] {
-		return
-	}
-	if a.anchorSigChecked == nil {
-		a.anchorSigChecked = make(map[any]bool)
-	}
-	a.anchorSigChecked[m.Span] = true
-	a.checkResultSources(m.Ret, withReceiver(m, ps), true, m.Span)
+// checkSources checks the lists of `scoped(...)` in a signature: in its result, written ret, and in its
+// parameters.
+func (a *Analyzer) checkSources(ret ast.TypeExpr, params []ast.Param, ps []types.FuncParam, hasReceiver bool, span diag.Span) {
+	a.checkResultSources(ret, ps, hasReceiver, span)
+	a.checkKeepers(params, ps, hasReceiver)
 }
 
-// checkAnchorSignatureOnce runs checkAnchorSignature once per declaration, however many generic
-// instances are built from it.
-func (a *Analyzer) checkAnchorSignatureOnce(key any, sig *types.Func, ret ast.TypeExpr, hasReceiver bool, names []string, spans []diag.Span, span diag.Span) {
-	if a.anchorSigChecked == nil {
-		a.anchorSigChecked = make(map[any]bool)
+// checkInterfaceSources is checkSources for a method that an interface requires.
+func (a *Analyzer) checkInterfaceSources(m ast.InterfaceMethod, ps []types.FuncParam) {
+	if a.firstCheck(m.Span) {
+		a.checkSources(m.Ret, m.Params, withReceiver(m, ps), true, m.Span)
 	}
-	if a.anchorSigChecked[key] {
-		return
+}
+
+// firstCheck reports whether the declaration key is seen for the first time, so that its signature is
+// checked once however many generic instances are built from it.
+func (a *Analyzer) firstCheck(key any) bool {
+	if a.sigChecked[key] {
+		return false
 	}
-	a.anchorSigChecked[key] = true
-	a.checkAnchorSignature(sig, ret, hasReceiver, names, spans, span)
+	if a.sigChecked == nil {
+		a.sigChecked = make(map[any]bool)
+	}
+	a.sigChecked[key] = true
+	return true
 }

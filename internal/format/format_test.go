@@ -865,24 +865,21 @@ func TestWrappedGenericMethodChain(t *testing.T) {
 	}
 }
 
-func TestFormatPinAndScoped(t *testing.T) {
+func TestFormatScoped(t *testing.T) {
 	src := `define Pool struct [
 	n: int,
 ]
 
-bind Pool.take = fn(pin &self) scoped int: {
-	self.n += 1
-	self.n
-}
+bind Pool.take = fn(self) scoped int: self.n
 
-bind Pool.peek = fn(pin self) int: self.n
+bind Pool.keep = fn(self, other: Pool, f: scoped( self,other )  own cl()): f()
 
-bind take_from = fn(p: pin &Pool) scoped int: p.take()
+bind take_from = fn(p: Pool, q: Pool) scoped( p,q ) int: p.take()
 
-bind as_value = fn(f: fn(pin &Pool) scoped int) int: 0
+bind as_value = fn(f: fn(p: Pool) scoped(p) int) int: 0
 `
 	out := mustFormat(t, src, format.Options{})
-	for _, want := range []string{"fn(pin &self) scoped int", "fn(pin self) int", "fn(p: pin &Pool) scoped int", "fn(f: fn(pin &Pool) scoped int) int"} {
+	for _, want := range []string{"fn(self) scoped int", "f: scoped(self, other) own cl())", "fn(p: Pool, q: Pool) scoped(p, q) int", "fn(f: fn(p: Pool) scoped(p) int) int"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("formatted output lost %q:\n%s", want, out)
 		}

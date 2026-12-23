@@ -94,12 +94,12 @@ define ParserState struct [
 
 bind ParserState.peek = fn(self) TokKind: self.tokens[self.pos].kind
 
-bind parse_expr = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
-	let lhs = parse_term(&arena, &st)
+bind parse_expr = fn(arena: Arena, st: &ParserState) scoped(arena) Ref[ExprNode]: {
+	let lhs = parse_term(arena, &st)
 	for(st.peek() == TokKind.plus or st.peek() == TokKind.minus): {
 		let op = st.peek()
 		st.pos += 1
-		let rhs = parse_term(&arena, &st)
+		let rhs = parse_term(arena, &st)
 		lhs = arena.alloc(ExprNode[
 			kind: NodeKind.bin,
 			op: op,
@@ -112,12 +112,12 @@ bind parse_expr = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: 
 	lhs
 }
 
-bind parse_term = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
-	let lhs = parse_unary(&arena, &st)
+bind parse_term = fn(arena: Arena, st: &ParserState) scoped(arena) Ref[ExprNode]: {
+	let lhs = parse_unary(arena, &st)
 	for(st.peek() == TokKind.star or st.peek() == TokKind.slash): {
 		let op = st.peek()
 		st.pos += 1
-		let rhs = parse_unary(&arena, &st)
+		let rhs = parse_unary(arena, &st)
 		lhs = arena.alloc(ExprNode[
 			kind: NodeKind.bin,
 			op: op,
@@ -130,10 +130,10 @@ bind parse_term = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: 
 	lhs
 }
 
-bind parse_unary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
+bind parse_unary = fn(arena: Arena, st: &ParserState) scoped(arena) Ref[ExprNode]: {
 	if(st.peek() == TokKind.minus): {
 		st.pos += 1
-		let sub = parse_unary(&arena, &st)
+		let sub = parse_unary(arena, &st)
 		func <- arena.alloc(ExprNode[
 			kind: NodeKind.neg,
 			op: TokKind.minus,
@@ -143,10 +143,10 @@ bind parse_unary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]:
 			right?: none,
 		])
 	}
-	parse_primary(&arena, &st)
+	parse_primary(arena, &st)
 }
 
-bind parse_primary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode]: {
+bind parse_primary = fn(arena: Arena, st: &ParserState) scoped(arena) Ref[ExprNode]: {
 	let k = st.peek()
 	if(k == TokKind.num): {
 		let v = st.tokens[st.pos].num
@@ -174,7 +174,7 @@ bind parse_primary = fn(arena: pin &Arena, st: &ParserState) scoped Ref[ExprNode
 	}
 	if(k == TokKind.l_paren): {
 		st.pos += 1
-		let inner = parse_expr(&arena, &st)
+		let inner = parse_expr(arena, &st)
 		assert(st.peek() == TokKind.r_paren, "expected closing ')'")
 		st.pos += 1
 		func <- inner
@@ -205,7 +205,7 @@ bind eval_node = fn(node: Ref[ExprNode], env: #[string: float]) float:
 bind evaluate = fn(src: string, env: #[string: float]) float: {
 	let arena = Arena.new()
 	let st = ParserState[tokens: tokenize(src), pos: 0]
-	let root = parse_expr(&arena, &st)
+	let root = parse_expr(arena, &st)
 	assert(st.peek() == TokKind.end, "unexpected trailing tokens")
 	eval_node(root, env)
 }

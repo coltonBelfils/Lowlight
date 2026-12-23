@@ -1127,7 +1127,7 @@ func (p *printer) printInterfaceDecl(v *ast.InterfaceDecl) {
 		p.writeIndent()
 		p.write(m.Name)
 		p.write(": fn")
-		p.printMethodParamList(m.RecvMode, m.RecvPin, nil, m.Params)
+		p.printMethodParamList(m.RecvMode, nil, m.Params)
 		if m.Ret != nil {
 			p.write(" ")
 			p.printTypeCore(m.Ret)
@@ -1144,13 +1144,10 @@ func (p *printer) printInterfaceDecl(v *ast.InterfaceDecl) {
 	p.write("]")
 }
 
-func (p *printer) printMethodParamList(mode ast.ReceiverMode, pin bool, explicitTy ast.TypeExpr, params []ast.Param) {
+func (p *printer) printMethodParamList(mode ast.ReceiverMode, explicitTy ast.TypeExpr, params []ast.Param) {
 	var parts []string
 	if mode != ast.ReceiverMode(-1) {
 		var recv strings.Builder
-		if pin {
-			recv.WriteString("pin ")
-		}
 		if explicitTy != nil {
 			recv.WriteString("self: ")
 			switch mode {
@@ -1203,7 +1200,7 @@ func (p *printer) printMethodDecl(v *ast.MethodDecl) {
 	p.write(v.Name)
 	p.printTypeParams(v.TypeParams)
 	p.write(" = fn")
-	p.printMethodParamList(v.RecvMode, v.RecvPin, v.RecvExplicitTy, v.Params)
+	p.printMethodParamList(v.RecvMode, v.RecvExplicitTy, v.Params)
 	if v.Ret != nil {
 		p.write(" ")
 		p.printTypeCore(v.Ret)
@@ -1309,9 +1306,6 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 		p.printTypeExpr(v.Elem)
 	case *ast.OwnType:
 		p.write("own ")
-		p.printTypeExpr(v.Elem)
-	case *ast.PinType:
-		p.write("pin ")
 		p.printTypeExpr(v.Elem)
 	case *ast.ScopedType:
 		p.write(v.Word() + " ")

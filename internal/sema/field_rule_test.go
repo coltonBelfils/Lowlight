@@ -24,7 +24,7 @@ define Counter struct [ n: int, ]
 define Handle scoped struct [ _at: raw.Ptr[Node], ]
 bind Handle.target = fn(self) raw.Ptr[Node]: self._at
 
-bind node = fn(a: pin &Arena) scoped Ref[Node]: a.alloc(Node[
+bind node = fn(a: Arena) scoped(a) Ref[Node]: a.alloc(Node[
 	name: "n", depth: 0, pos: Pos[x: 1, label: "l"], e: E.s("x"),
 	kids: [], items: ["a", "b"], things: [], note?: "n", parent?: none,
 ])
@@ -51,7 +51,7 @@ bind set_name = fn(n: Ref[Node], to: string): { let q = n; q.name = to.copy(); p
 bind visit_items = fn(v: &Visitor, n: Ref[Node]): for(x in n.items): { v.visit(); println(x) }
 bind twice = fn(f: cl()): { f(); f() }
 `
-	const pre = `let a = Arena.new(); let l = node(&a); let m = l; `
+	const pre = `let a = Arena.new(); let l = node(a); let m = l; `
 	const same = "may be the same"
 	for _, c := range []struct{ name, body, want string }{
 		// The programs of LOW-715.

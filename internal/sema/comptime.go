@@ -3362,9 +3362,6 @@ func (a *Analyzer) validateCrossTypeOnly(ty types.Type, seen map[types.Type]bool
 		delete(seen, ty)
 		return ""
 	case *types.Struct:
-		if types.IsArena(t) || t.Lang == "arena" {
-			return "`Arena` cannot cross from compile time to runtime"
-		}
 		switch t.Lang {
 		case "map":
 			return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
@@ -3508,9 +3505,6 @@ func (a *Analyzer) validateCrossVal(val *ctVal, ty types.Type, seen map[types.Ty
 		}
 		return ""
 	case *types.Struct:
-		if types.IsArena(t) || t.Lang == "arena" {
-			return "`Arena` cannot cross from compile time to runtime"
-		}
 		switch t.Lang {
 		case "map":
 			return fmt.Sprintf("map type %s cannot cross from compile time to runtime (mark `@comptime_only` or convert to a list/plain table)", ty.String())
@@ -10815,8 +10809,6 @@ func (s *ctState) evalCompKindOf(ty types.Type, span diag.Span) (*ctVal, ctSigna
 			variantName = "map_kind"
 		case "range":
 			variantName = "range_kind"
-		case "arena":
-			variantName = "arena_kind"
 		default:
 			variantName = "struct_kind"
 		}

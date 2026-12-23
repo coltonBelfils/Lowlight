@@ -1076,7 +1076,7 @@ bind main = fn(): {
 	a2.reset()
 }
 `,
-			want: "cannot call `.reset()`",
+			want: "cannot call `&self` method `reset` on \"a2\" here: \"a1\" may still refer to something in it",
 		},
 	}
 
@@ -3017,7 +3017,7 @@ define Node struct [v: int]
 bind main = fn(): {
 	let a1 = Arena.new()
 	let outer = a1.alloc(Node[v: 1])
-	let pick = cl(x: pin Ref[Node]) scoped Ref[Node]: { let _ = outer; x }
+	let pick = cl(x: Ref[Node]) scoped(x) Ref[Node]: { let _ = outer; x }
 	let escaped = {
 		let a2 = Arena.new()
 		let inner = a2.alloc(Node[v: 2])

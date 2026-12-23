@@ -38,9 +38,9 @@ bind Dir.all = fn(self) scoped [User]: self.users
 bind Dir.with = fn(&self, u: User): { self.users.clear(); println(u.name) }
 bind two = fn(a: string, n: int): println(a)
 bind two_mut = fn(a: User, b: &Dir): b.users.clear()
-bind User.vtags = fn(pin self) scoped Ref[[Tag]]: unsafe raw.ref_at(raw.addr_of(self.tags))
+bind User.vtags = fn(self) scoped Ref[[Tag]]: unsafe raw.ref_at(raw.addr_of(self.tags))
 bind User.scan = fn(self) scoped W: W[u: self.tags.len()]
-bind h = fn(u: pin User) scoped Ref[[Tag]]: u.vtags()
+bind h = fn(u: User) scoped(u) Ref[[Tag]]: u.vtags()
 define W scoped struct [ u: int, ]
 define E enum [ a: User, b, ]
 define H struct [ e: E, ]
@@ -54,8 +54,9 @@ func TestLoanUses(t *testing.T) {
 		{`view of temp loan`, `let v = mk().owner_of().vtags(); println(v.len())`, "cannot call `.vtags()` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live"},
 		{`scoped struct from a loan`, `let v = d.owner_of().scan(); d.touch(); println(v.u)`, "it is lent to the `scoped` result"},
 		{`struct of loan arg`, `println(d.owner_of().scan().u); d.count = 1`, "it is lent to the `scoped` result"},
-		{`pin method on a field`, `let v = d.owner.vtags(); println(v.len())`, ``},
-		{`pin argument`, `let v = h(d.owner_of()); println(v.len())`, "cannot pass `d.owner_of()` to `pin` parameter \"u\": it is only lent"},
+		{`reference from a field`, `let v = d.owner.vtags(); println(v.len())`, ``},
+		{`reference from a loan`, `let v = h(d.owner_of()); println(v.len())`, ``},
+		{`change under a reference from a loan`, `let v = h(d.owner_of()); d.touch(); println(v.len())`, "it is lent"},
 		{`let with a slice copies`, `let v = d.owner_of().tags[0..]; d.touch(); println(v.len())`, ``},
 		{`slice of a temporary copies`, `let v = mk().owner_of().tags[0..]; println(v.len())`, ``},
 		{`inside a scoped closure`, `srun(cl(): println(d.owner_of().name)); d.touch()`, ``},
@@ -124,7 +125,9 @@ func TestLoanUses(t *testing.T) {
 // `let scoped` borrows until the end of the block (section 6.2).
 func TestLoanVariables(t *testing.T) {
 	for _, c := range []struct{ name, body, want string }{
-		{`pin method on a loan variable`, `let scoped u = d.owner_of(); let v = u.vtags(); println(v.len())`, "cannot pass borrowed \"u\" to `pin` method `vtags`: it must be a `pin` parameter"},
+		{`reference from a loan variable`, `let scoped u = d.owner_of(); let v = u.vtags(); println(v.len())`, ``},
+		{`change under a reference from a loan variable`, `let scoped u = d.owner_of(); let v = u.vtags(); d.touch(); println(v.len())`, "here"},
+		{`reference from a loan variable leaves the block`, `let v = d.owner.vtags(); { let e = mk(); let scoped u = e.owner_of(); v = u.vtags() }; println(v.len())`, "escape"},
 		{`scoped lit mut`, `let scoped u = d.owner_of(); srun(cl(): println(d.touch())); println(u.name)`, "without a `&` mark"},
 		{`alias let scoped`, `let scoped t = d.owner_of().tags; d.owner.tags.clear(); println(t.len())`, `here: it is borrowed by "t"`},
 		{`alias let scoped elem`, `let scoped t = d.owner_of().tags[0]; d.owner.tags.clear(); println(t.text)`, `here: it is borrowed by "t"`},
@@ -298,7 +301,7 @@ func TestLoanSources(t *testing.T) {
 		{"unknown name", "bind f = fn(a: User) scoped(b) User: a", "there is no parameter \"b\" to borrow the result from"},
 		{"twice", "bind f = fn(a: User) scoped(a, a) User: a", "\"a\" is listed twice"},
 		{"own", "bind f = fn(a: own User) scoped(a) User: a", "the result is borrowed from \"a\", but this function takes \"a\" away with `own`"},
-		{"no name", "bind f = fn(a: User, b: int) scoped User: a", "this `scoped` result doesn't say which parameter it is borrowed from"},
+		{"no name", "bind f = fn(a: User, b: int) scoped User: a", "hint: name the parameter: `scoped(a) ...`\n"},
 		{"no parameters", "bind f = fn() scoped User: user(\"a\")", "a `scoped` result is borrowed from a parameter, but this function has none"},
 		{"self in a function", "bind f = fn(a: User) scoped(self) User: a", "there is no `self` here to borrow the result from"},
 		{"nothing named", "bind f = fn(a: User) scoped() User: a", "`scoped()` doesn't say what the value is borrowed from"},

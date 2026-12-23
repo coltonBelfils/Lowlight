@@ -513,8 +513,6 @@ func (s *Server) hoverInTypeExpr(prog *sema.CheckedProgram, mod *sema.Module, te
 		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.OwnType:
 		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
-	case *ast.PinType:
-		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.ScopedType:
 		return s.hoverInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.VectorType:
@@ -1978,8 +1976,6 @@ func definitionSpanInTypeExpr(prog *sema.CheckedProgram, mod *sema.Module, te as
 	case *ast.MutBorrowType:
 		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.OwnType:
-		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)
-	case *ast.PinType:
 		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)
 	case *ast.ScopedType:
 		return definitionSpanInTypeExpr(prog, mod, v.Elem, offset, tok)

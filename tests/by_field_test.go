@@ -8,7 +8,7 @@ func TestByField(t *testing.T) {
 	t.Parallel()
 	const src = `
 define Node struct [ name: string, depth: int, kids: [Ref[Node]], items: [string], parent?: ?Ref[Node], note?: ?string, ]
-bind node = fn(a: pin &Arena, name: string, parent?: ?Ref[Node]) scoped Ref[Node]: a.alloc(Node[
+bind node = fn(a: Arena, name: string, parent?: ?Ref[Node]) scoped(a) Ref[Node]: a.alloc(Node[
 	name: name + "!", depth: 0, kids: [], items: [name + "1", name + "2"], parent?: parent?, note?: "note " + name,
 ])
 bind link = fn(p: Ref[Node], c: Ref[Node]): { p.kids.push(c); c.parent? = p }
@@ -18,9 +18,9 @@ bind root_of = fn(n: Ref[Node]) Ref[Node]: { let c = n; for(i in 0..99): { if(c.
 
 bind main = fn(): {
 	let a = Arena.new()
-	let r = node(&a, "r", none)
-	let m = node(&a, "m", none)
-	let l = node(&a, "l", none)
+	let r = node(a, "r", none)
+	let m = node(a, "m", none)
+	let l = node(a, "l", none)
 	link(r, m)
 	link(m, l)
 	r.deepen(0)
@@ -51,8 +51,8 @@ bind main = fn(): {
 	// Two arenas.
 	{
 		let b = Arena.new()
-		let n = node(&b, "n", r)
-		let o = node(&b, "o", n)
+		let n = node(b, "n", r)
+		let o = node(b, "o", n)
 		n.kids.push(o)
 		o.kids.push(r)
 		println("${o.count()} ${root_of(o).name} ${n.kids[0].name}")

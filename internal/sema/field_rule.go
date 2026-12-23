@@ -710,7 +710,7 @@ func eitherPlace(p fieldPlace, okP bool, q fieldPlace, okQ bool) (fieldPlace, bo
 
 // arg describes an argument e for a parameter p.
 func (w *fieldWalker) arg(e ast.Expr, p types.FuncParam) fieldArg {
-	arg := fieldArg{span: e.GetSpan(), mut: p.Mode == types.ModeMut && !p.Pin}
+	arg := fieldArg{span: e.GetSpan(), mut: p.Mode == types.ModeMut}
 	inner := stripArg(e)
 	t := w.info(inner).Type
 	if ft, ok := types.Rep(p.Type).(*types.Func); ok {
@@ -817,7 +817,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	case CallInterfaceMethod:
 		if m := inf.InterfaceMeth; m != nil {
 			c.name = m.Name
-			params = append([]types.FuncParam{{Mode: m.RecvMode, Pin: m.RecvPin, Type: types.TypeInvalid}}, m.Params...)
+			params = append([]types.FuncParam{{Mode: m.RecvMode, Type: types.TypeInvalid}}, m.Params...)
 			t := w.info(inf.MethodRecv).Type
 			if o, ok := t.(*types.Optional); ok {
 				t = o.Elem
@@ -1035,7 +1035,7 @@ func (a *Analyzer) summarize(f *fieldFacts) bool {
 	}
 	if f.unsafe {
 		for i, s := range f.syms {
-			if s != nil && i < len(f.sig) && f.sig[i].Mode == types.ModeMut && !f.sig[i].Pin {
+			if s != nil && i < len(f.sig) && f.sig[i].Mode == types.ModeMut {
 				p := newPlace(baseParam, s.Type)
 				p.param = s
 				f.params[p.key()] = &changeCause{place: p, span: s.Span}

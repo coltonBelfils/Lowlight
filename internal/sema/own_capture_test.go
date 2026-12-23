@@ -7,7 +7,7 @@ func TestChangeOwnCapture(t *testing.T) {
 	const decls = `
 define Crew struct [n: int]
 bind Crew.new = fn() Crew: Crew[n: 0]
-bind Crew.spawn = fn(pin &self, task: scoped own cl() + Sendable): task()
+bind Crew.spawn = fn(self, task: scoped own cl() + Sendable): task()
 bind Crew.drop = fn(&self): {}
 define Item struct [n: int, tags: [string]]
 bind call = fn(f: scoped cl()): f()
