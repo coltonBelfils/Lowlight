@@ -18,16 +18,16 @@ import (
 )
 
 const (
-	defaultComptimeStepLimit    = 1_000_000
-	defaultComptimeMaxDepth     = 1024
-	defaultComptimeMaxMem       = 64 * 1024 * 1024 // 64 MB
+	defaultComptimeStepLimit      = 1_000_000
+	defaultComptimeMaxDepth       = 1024
+	defaultComptimeMaxMem         = 64 * 1024 * 1024 // 64 MB
 	defaultIDEComptimeStepLimit   = 100_000
 	defaultIDEComptimeMaxMem      = 8 * 1024 * 1024 // 8 MB
 	defaultIDEComptimeMaxUnroll   = 256
 	defaultIDEComptimeWallTimeout = 250 * time.Millisecond
-	maxComptimeGoDepth          = 8192
-	maxComptimeValueDepth       = 256
-	ctValMemCost                = 232
+	maxComptimeGoDepth            = 8192
+	maxComptimeValueDepth         = 256
+	ctValMemCost                  = 232
 )
 
 type ctKind int
@@ -291,6 +291,7 @@ type ctFrame struct {
 type ctState struct {
 	a                 *Analyzer
 	own               ast.Expr // a pointer that is evaluated next for itself (comptime_pointer.go)
+	void              ast.Expr // the block, `if`, `for` or `match` evaluated next, if nothing uses its value
 	rootMod           *Module
 	stepLimit         int
 	explicitStepLimit bool
@@ -310,6 +311,7 @@ type ctState struct {
 	frames            []ctFrame
 	// scopeStack tracks local symbols whose custom Drop needs to run on block exit.
 	dropScopes [][]dropEntry
+	temps      []ctTemp // what running statements drop when they end (comptime_temps.go)
 }
 
 type dropEntry struct {
@@ -620,6 +622,21 @@ func (s *ctState) infoFor(e ast.Expr) *ExprInfo {
 		}
 	}
 	return nil
+}
+
+// resolvedMemberBase and resolvedCallee are the Analyzer's, but for the body that is being evaluated.
+func (s *ctState) resolvedMemberBase(m *ast.MemberExpr) ast.Expr {
+	if inf := s.infoFor(m); inf != nil && inf.ResolvedBase != nil {
+		return inf.ResolvedBase
+	}
+	return m.Base
+}
+
+func (s *ctState) resolvedCallee(call *ast.CallExpr) ast.Expr {
+	if inf := s.infoFor(call); inf != nil && inf.ResolvedCallee != nil {
+		return inf.ResolvedCallee
+	}
+	return call.Callee
 }
 
 func (s *ctState) varSymFor(vs *ast.VarStmt) *Symbol {
@@ -2712,6 +2729,20 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 		}
 		return s.dropValue(dt.Base, val, span)
 	}
+	if val.kind == ctFn && val.lambda != nil {
+		for i := len(val.lambda.Captures) - 1; i >= 0; i-- {
+			c := val.lambda.Captures[i]
+			sl := val.captures[c.OuterSym]
+			if c.Borrowed || sl == nil || sl.moved {
+				continue
+			}
+			sl.moved = true
+			if sig := s.dropValue(sl.ty, sl.val, span); sig.kind != sigNone {
+				return sig
+			}
+		}
+		return okSig()
+	}
 	switch t := ty.(type) {
 	case *types.Primitive:
 		if t.Kind == types.PrimString && val.kind == ctString && val.sAlloc != nil && !val.sAlloc.freed && !val.sAlloc.readOnly && val.sCap > 0 && val.sOff == 0 {
@@ -2772,6 +2803,9 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 			}
 		}
 	case *types.Vector:
+		if val.kind == ctStruct && val.st != nil && val.st.ty != nil {
+			return s.dropValue(val.st.ty, val, span)
+		}
 		if val.kind == ctList && val.list != nil && !t.Elem.IsPlain() {
 			for i := len(val.list.elems) - 1; i >= 0; i-- {
 				if sig := s.dropValue(t.Elem, val.list.elems[i], span); sig.kind != sigNone {
@@ -2803,134 +2837,6 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 		}
 	}
 	return okSig()
-}
-
-func collectCtRefsDepth(v *ctVal, vals map[*ctVal]bool, allocs map[*ctHeapAlloc]bool, depth int) {
-	if v == nil || depth >= maxComptimeValueDepth {
-		return
-	}
-	vals[v] = true
-	switch v.kind {
-	case ctString:
-		if v.sAlloc != nil && !v.sAlloc.freed {
-			allocs[v.sAlloc] = true
-		}
-	case ctPointer:
-		if v.ptrVal != nil && v.ptrVal.alloc != nil && !v.ptrVal.alloc.freed {
-			allocs[v.ptrVal.alloc] = true
-		}
-	case ctOpt:
-		if v.hasOpt {
-			collectCtRefsDepth(v.optElem, vals, allocs, depth+1)
-		}
-	case ctEnum:
-		collectCtRefsDepth(v.payload, vals, allocs, depth+1)
-	case ctTuple:
-		if v.tup != nil {
-			for _, el := range v.tup.elems {
-				collectCtRefsDepth(el, vals, allocs, depth+1)
-			}
-		}
-	case ctArray:
-		if v.arr != nil {
-			for _, el := range v.arr.elems {
-				collectCtRefsDepth(el, vals, allocs, depth+1)
-			}
-		}
-	case ctList:
-		if v.list != nil {
-			for _, el := range v.list.elems {
-				collectCtRefsDepth(el, vals, allocs, depth+1)
-			}
-		}
-	case ctSet:
-		if v.set != nil {
-			for _, el := range v.set.elems {
-				collectCtRefsDepth(el, vals, allocs, depth+1)
-			}
-		}
-	case ctMap:
-		if v.m != nil {
-			for _, ent := range v.m.entries {
-				collectCtRefsDepth(ent.key, vals, allocs, depth+1)
-				collectCtRefsDepth(ent.val, vals, allocs, depth+1)
-			}
-		}
-	case ctStruct:
-		if v.st != nil {
-			for _, fv := range v.st.fields {
-				collectCtRefsDepth(fv, vals, allocs, depth+1)
-			}
-		}
-	}
-}
-
-func ctValSharesRefsDepth(v *ctVal, liveVals map[*ctVal]bool, liveAllocs map[*ctHeapAlloc]bool, depth int) bool {
-	if v == nil || depth >= maxComptimeValueDepth {
-		return false
-	}
-	if liveVals[v] {
-		return true
-	}
-	switch v.kind {
-	case ctString:
-		return v.sAlloc != nil && !v.sAlloc.freed && liveAllocs[v.sAlloc]
-	case ctPointer:
-		return v.ptrVal != nil && v.ptrVal.alloc != nil && !v.ptrVal.alloc.freed && liveAllocs[v.ptrVal.alloc]
-	case ctOpt:
-		return v.hasOpt && ctValSharesRefsDepth(v.optElem, liveVals, liveAllocs, depth+1)
-	case ctEnum:
-		return ctValSharesRefsDepth(v.payload, liveVals, liveAllocs, depth+1)
-	case ctTuple:
-		if v.tup != nil {
-			for _, el := range v.tup.elems {
-				if ctValSharesRefsDepth(el, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	case ctArray:
-		if v.arr != nil {
-			for _, el := range v.arr.elems {
-				if ctValSharesRefsDepth(el, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	case ctList:
-		if v.list != nil {
-			for _, el := range v.list.elems {
-				if ctValSharesRefsDepth(el, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	case ctSet:
-		if v.set != nil {
-			for _, el := range v.set.elems {
-				if ctValSharesRefsDepth(el, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	case ctMap:
-		if v.m != nil {
-			for _, ent := range v.m.entries {
-				if ctValSharesRefsDepth(ent.key, liveVals, liveAllocs, depth+1) || ctValSharesRefsDepth(ent.val, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	case ctStruct:
-		if v.st != nil {
-			for _, fv := range v.st.fields {
-				if ctValSharesRefsDepth(fv, liveVals, liveAllocs, depth+1) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func collectCtAllocRefsDepth(v *ctVal, allocs map[*ctHeapAlloc]bool, depth int) {
@@ -3121,27 +3027,6 @@ func (s *ctState) dropTargetBeforeOverwrite(tgt ast.Expr, pl ctPlace, incoming *
 	return s.prepareOverwriteAndDropOld(tgtTy, oldV, incoming, span)
 }
 
-func (s *ctState) sharesLiveSlotAlloc(val *ctVal) bool {
-	if val == nil {
-		return false
-	}
-	liveVals := make(map[*ctVal]bool)
-	liveAllocs := make(map[*ctHeapAlloc]bool)
-	for i := range s.frames {
-		for _, sl := range s.frames[i].locals {
-			if sl != nil && !sl.moved && sl.refPlace == nil && sl.val != nil {
-				collectCtRefsDepth(sl.val, liveVals, liveAllocs, 0)
-			}
-		}
-		for _, sl := range s.frames[i].captures {
-			if sl != nil && !sl.moved && sl.refPlace == nil && sl.val != nil {
-				collectCtRefsDepth(sl.val, liveVals, liveAllocs, 0)
-			}
-		}
-	}
-	return ctValSharesRefsDepth(val, liveVals, liveAllocs, 0)
-}
-
 // -----------------------------------------------------------------------------
 // Evaluation Entrypoints
 // -----------------------------------------------------------------------------
@@ -3233,7 +3118,7 @@ func (a *Analyzer) evalComptimeTopVar(tv *TopVarInit) (*ctVal, bool) {
 	var localAttempted []string
 	a.activeTopVarEmbeds = &localEmbeds
 	a.activeTopVarAttempted = &localAttempted
-	val, sig := st.evalExpr(tv.Decl.Value)
+	val, sig := st.evalWhole(tv.Decl.Value)
 	a.activeTopVarEmbeds = prevEmbeds
 	a.activeTopVarAttempted = prevAttempted
 	if prevEmbeds != nil && len(localEmbeds) > 0 {
@@ -3615,7 +3500,7 @@ func (a *Analyzer) evalComptimeExprInChecker(fc *funcChecker, expr ast.Expr, ste
 		return nil, false
 	}
 	st := a.newCheckerCtState(fc, expr.GetSpan(), stepLimit)
-	val, sig := st.evalExpr(expr)
+	val, sig := st.evalWhole(expr)
 	if sig.kind == sigAbort {
 		st.reportAbort(sig, expr.GetSpan())
 		return nil, false
@@ -3634,7 +3519,7 @@ func (a *Analyzer) evalComptimeMatchSelect(fc *funcChecker, me *ast.MatchExpr, s
 	st := a.newCheckerCtState(fc, me.Span, 0)
 	scruts := make([]*ctVal, len(scrutExprs))
 	for i, sc := range scrutExprs {
-		sv, sig := st.evalExpr(sc)
+		sv, sig := st.evalWhole(sc)
 		if sig.kind == sigAbort {
 			st.reportAbort(sig, sc.GetSpan())
 			return -1, nil, false
@@ -3643,7 +3528,7 @@ func (a *Analyzer) evalComptimeMatchSelect(fc *funcChecker, me *ast.MatchExpr, s
 			a.Rep.Errorf(sc.GetSpan(), "cannot unwind out of `comptime match` scrutinee")
 			return -1, nil, false
 		}
-		scruts[i] = sv
+		scruts[i] = sv.clone() // a pattern may move the payload out
 	}
 	arms := me.Arms
 	if a.curBM != nil {
@@ -3656,7 +3541,7 @@ func (a *Analyzer) evalComptimeMatchSelect(fc *funcChecker, me *ast.MatchExpr, s
 			return idx, nil, true
 		}
 		for _, mc := range arm.Cases {
-			matched, bindings, sig := st.matchCase(scruts, mc)
+			matched, sig := st.matchCase(scruts, mc)
 			if sig.kind == sigAbort {
 				st.reportAbort(sig, mc.Span)
 				return -1, nil, false
@@ -3666,11 +3551,14 @@ func (a *Analyzer) evalComptimeMatchSelect(fc *funcChecker, me *ast.MatchExpr, s
 				return -1, nil, false
 			}
 			if matched {
-				out := make(map[*Symbol]*ctVal, len(bindings))
-				for sym, sl := range bindings {
-					if sl != nil {
-						out[sym] = sl.val
+				out := make(map[*Symbol]*ctVal)
+				for _, b := range st.payloads(scruts, mc) {
+					v, sig := b.slot.getVal(mc.Span, b.sym.Name)
+					if sig.kind != sigNone {
+						st.reportAbort(sig, mc.Span)
+						return -1, nil, false
 					}
+					out[b.sym] = v
 				}
 				return idx, out, true
 			}
@@ -3818,7 +3706,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 
 	switch fe.Kind {
 	case ast.ForRange:
-		loV, sig := st.evalExpr(fe.CondOrIter)
+		loV, sig := st.evalWhole(fe.CondOrIter)
 		if sig.kind != sigNone {
 			if sig.kind == sigAbort {
 				st.reportAbort(sig, fe.CondOrIter.GetSpan())
@@ -3827,7 +3715,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 			}
 			return nil, false
 		}
-		hiV, sig := st.evalExpr(fe.RangeEnd)
+		hiV, sig := st.evalWhole(fe.RangeEnd)
 		if sig.kind != sigNone {
 			if sig.kind == sigAbort {
 				st.reportAbort(sig, fe.RangeEnd.GetSpan())
@@ -3844,7 +3732,7 @@ func (a *Analyzer) evalComptimeForItems(fc *funcChecker, fe *ast.ForExpr, sym1, 
 		return items, true
 
 	case ast.ForIter:
-		colV, sig := st.evalExpr(fe.CondOrIter)
+		colV, sig := st.evalWhole(fe.CondOrIter)
 		if sig.kind != sigNone {
 			if sig.kind == sigAbort {
 				st.reportAbort(sig, fe.CondOrIter.GetSpan())
@@ -4064,7 +3952,7 @@ func (a *Analyzer) evalConstIntWithState(mod *Module, e ast.Expr, subst map[stri
 		locals:   make(map[*Symbol]*ctSlot),
 		alive:    newFrameAlive(),
 	}}
-	val, sig := st.evalExpr(e)
+	val, sig := st.evalWhole(e)
 	if caller != nil {
 		caller.steps += st.steps
 		caller.memBytes += st.memBytes
@@ -4480,7 +4368,10 @@ func (s *ctState) lookupSlot(sym *Symbol) (*ctSlot, bool) {
 }
 
 func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
-	if inf := s.infoFor(e); inf != nil && inf.through() && !inf.Pointer.Raw {
+	if inf := s.infoFor(e); inf != nil && inf.Pointer != nil && !inf.Pointer.Raw {
+		if inf.Pointer.Opt {
+			return s.followedOpt(e, inf.Pointer)
+		}
 		return s.followed(e, inf.Pointer)
 	}
 	switch v := e.(type) {
@@ -4547,7 +4438,7 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 		}, okSig()
 
 	case *ast.MemberExpr:
-		mBase := s.a.resolvedMemberBase(v)
+		mBase := s.resolvedMemberBase(v)
 		mName := MemberFieldName(v, s.infoFor(v))
 		baseInf := s.infoFor(mBase)
 		if baseInf != nil {
@@ -4755,8 +4646,8 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 	case *ast.CallExpr:
 		inf := s.infoFor(v)
 		if inf != nil && !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
-			if mem, isMem := s.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
-				basePlace, sig := s.evalDerefBasePlace(s.a.resolvedMemberBase(mem), v.Span)
+			if mem, isMem := s.resolvedCallee(v).(*ast.MemberExpr); isMem {
+				basePlace, sig := s.evalDerefBasePlace(s.resolvedMemberBase(mem), v.Span)
 				if sig.kind != sigNone {
 					return ctPlace{}, sig
 				}
@@ -5014,9 +4905,16 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 
 	inf := s.infoFor(e)
 	var expectedTy types.Type
+	void := s.void == e
+	s.void = nil
+	own := s.own == e
 	if inf != nil {
-		if inf.Pointer != nil && s.own != e {
-			return s.evalPointer(e, inf.Pointer)
+		if inf.Pointer != nil && !own {
+			val, sig := s.evalPointer(e, inf.Pointer)
+			if sig.kind == sigNone && inf.WrapOptional && val != nil && val.kind != ctOpt {
+				val = newCtSome(types.NewOptional(val.ty), val)
+			}
+			return val, sig
 		}
 		s.own = nil
 		expectedTy = inf.OwnType()
@@ -5029,7 +4927,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 					sl.moved = true
 				}
 			}
-			if inf.WrapOptional && val != nil && val.kind != ctOpt {
+			if inf.WrapOptional && !own && val != nil && val.kind != ctOpt {
 				return newCtSome(types.NewOptional(val.ty), val)
 			}
 		}
@@ -5068,7 +4966,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		for i, seg := range v.Segments {
 			sb.WriteString(seg)
 			if i < len(v.Exprs) {
-				sub, sig := s.evalExpr(v.Exprs[i])
+				sub, sig := s.read(v.Exprs[i])
 				if sig.kind != sigNone {
 					return nil, sig
 				}
@@ -5300,6 +5198,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 					return nil, sig
 				}
 				caps[capInfo.OuterSym] = &ctSlot{val: val.clone(), ty: capInfo.Type}
+				sl.moved = sl.moved || capInfo.Moved
 			}
 		}
 		var fnTy *types.Func
@@ -5315,7 +5214,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 
 	case *ast.UnsafeExpr:
 		if s.allowStdUnsafe() {
-			val, sig := s.evalExpr(v.Expr)
+			val, sig := s.evalUsed(v.Expr, void)
 			if sig.kind != sigNone {
 				return nil, sig
 			}
@@ -5324,14 +5223,14 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return nil, abortSig(v.Span, "`unsafe` is not allowed in compile-time evaluation")
 
 	case *ast.ComptimeExpr:
-		val, sig := s.evalExpr(v.Expr)
+		val, sig := s.evalUsed(v.Expr, void)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
 		return wrap(val), okSig()
 
 	case *ast.BlockExpr:
-		val, sig := s.evalBlock(v)
+		val, sig := s.evalBlock(v, void)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5345,7 +5244,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return wrap(val), okSig()
 
 	case *ast.IfExpr:
-		val, sig := s.evalIf(v, inf)
+		val, sig := s.evalIf(v, inf, void)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5365,6 +5264,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 			elseExpr:   v.Else,
 			span:       v.Span,
 			isFor:      true,
+			void:       void,
 		}, inf)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -5385,6 +5285,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 			elseExpr:   v.Else,
 			span:       v.Span,
 			isFor:      false,
+			void:       void,
 		}, inf)
 		if sig.kind != sigNone {
 			return nil, sig
@@ -5392,7 +5293,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return wrap(val), okSig()
 
 	case *ast.MatchExpr:
-		val, sig := s.evalMatch(v, inf)
+		val, sig := s.evalMatch(v, inf, void)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5414,11 +5315,11 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 			}
 			return wrap(val), okSig()
 		}
-		bv, sig := s.evalExpr(v.Base)
+		bv, sig := s.read(v.Base)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		iv, sig := s.evalExpr(v.Index)
+		iv, sig := s.read(v.Index)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5429,7 +5330,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 		return wrap(val), okSig()
 
 	case *ast.SliceExpr:
-		bv, sig := s.evalExpr(v.Base)
+		bv, sig := s.read(v.Base)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5567,7 +5468,7 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 			}
 		}
 	}
-	mBase := s.a.resolvedMemberBase(m)
+	mBase := s.resolvedMemberBase(m)
 	hasBaseTypeArgs := len(m.BaseTypeArgs) > 0 && mBase == m.Base
 
 	// Handle `comp.TARGET` directly (including in Pass 1A / top-level `comptime if` conditions).
@@ -5613,11 +5514,26 @@ func (s *ctState) evalMember(m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal
 		}
 	}
 
-	bv, sig := s.evalExpr(mBase)
+	if inf != nil && inf.MovesField {
+		whole, sig := s.takeWhole(mBase)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		part, sig := s.extractMember(whole, m, inf)
+		if sig.kind != sigNone {
+			return nil, sig
+		}
+		return s.takePart(whole, part, m.Span)
+	}
+	bv, sig := s.read(mBase)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
-	return s.extractMember(bv, m, inf)
+	val, sig := s.extractMember(bv, m, inf)
+	if sig.kind == sigNone && inf != nil && inf.IsOptChain && s.fresh(m, false) {
+		return s.copyOf(val, m.Span) // as at run time
+	}
+	return val, sig
 }
 
 func (s *ctState) extractMember(bv *ctVal, m *ast.MemberExpr, inf *ExprInfo) (*ctVal, ctSignal) {
@@ -5628,7 +5544,7 @@ func (s *ctState) extractMember(bv *ctVal, m *ast.MemberExpr, inf *ExprInfo) (*c
 		if !bv.hasOpt {
 			return newCtNone(inf.Type), okSig()
 		}
-		res, sig := s.extractMember(bv.optElem, &ast.MemberExpr{Base: s.a.resolvedMemberBase(m), Member: m.Member, Span: m.Span}, &ExprInfo{
+		res, sig := s.extractMember(bv.optElem, &ast.MemberExpr{Base: s.resolvedMemberBase(m), Member: m.Member, Span: m.Span}, &ExprInfo{
 			Type:          inf.Type,
 			TupleFieldIdx: inf.TupleFieldIdx,
 			ResolvedField: inf.ResolvedField,
@@ -5878,11 +5794,20 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 		return nil, abortSig(b.Span, "invalid operand to `??` at compile time")
 	}
 
-	lv, sig := s.evalExpr(b.Left)
+	evalLeft, evalRight := s.read, s.read
+	if inf != nil && inf.OpMethod != nil && inf.OpMethod.Sig != nil && len(inf.OpMethod.Sig.Params) == 2 {
+		if inf.OpMethod.Sig.Params[0].Mode == types.ModeOwn {
+			evalLeft = s.evalExpr
+		}
+		if inf.OpMethod.Sig.Params[1].Mode == types.ModeOwn {
+			evalRight = s.evalExpr
+		}
+	}
+	lv, sig := evalLeft(b.Left)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
-	rv, sig := s.evalExpr(b.Right)
+	rv, sig := evalRight(b.Right)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
@@ -6205,7 +6130,7 @@ func (s *ctState) popDropScope(span diag.Span) ctSignal {
 	return okSig()
 }
 
-func (s *ctState) evalBlock(blk *ast.BlockExpr) (*ctVal, ctSignal) {
+func (s *ctState) evalBlock(blk *ast.BlockExpr, void bool) (*ctVal, ctSignal) {
 	s.pushDropScope()
 	var res *ctVal = newCtVoid()
 	var sig ctSignal
@@ -6217,7 +6142,7 @@ func (s *ctState) evalBlock(blk *ast.BlockExpr) (*ctVal, ctSignal) {
 		}
 	}
 	if sig.kind == sigNone && blk.Tail != nil {
-		res, sig = s.evalExpr(blk.Tail)
+		res, sig = s.evalResult(blk.Tail, void)
 	}
 
 	dropSig := s.popDropScope(blk.Span)
@@ -6242,6 +6167,12 @@ func (s *ctState) evalBlock(blk *ast.BlockExpr) (*ctVal, ctSignal) {
 }
 
 func (s *ctState) evalStmt(st ast.Stmt) (*ctVal, ctSignal) {
+	mark := len(s.temps)
+	val, sig := s.runStmt(st, mark)
+	return s.endTemps(mark, val, sig)
+}
+
+func (s *ctState) runStmt(st ast.Stmt, mark int) (*ctVal, ctSignal) {
 	if st == nil {
 		return newCtVoid(), okSig()
 	}
@@ -6256,7 +6187,7 @@ func (s *ctState) evalStmt(st ast.Stmt) (*ctVal, ctSignal) {
 	case *ast.VarStmt:
 		return s.evalVarStmt(v)
 	case *ast.AssignStmt:
-		return s.evalAssignStmt(v)
+		return s.evalAssignStmt(v, mark)
 	case *ast.UnwindStmt:
 		uwi := s.unwindInfoFor(v)
 		var val *ctVal
@@ -6284,16 +6215,7 @@ func (s *ctState) evalStmt(st ast.Stmt) (*ctVal, ctSignal) {
 	case *ast.DeclStmt:
 		return newCtVoid(), okSig()
 	case *ast.ExprStmt:
-		val, sig := s.evalExpr(v.Expr)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		if val != nil && !s.isCtLvalueExpr(v.Expr) && !s.sharesLiveSlotAlloc(val) {
-			if dsig := s.dropValue(val.ty, val, v.Span); dsig.kind != sigNone {
-				return nil, dsig
-			}
-		}
-		return newCtVoid(), okSig()
+		return s.evalVoid(v.Expr)
 	}
 	return newCtVoid(), okSig()
 }
@@ -6404,7 +6326,7 @@ func unwrapFallbackOrUnwind(val *ctVal, _ *ast.UnwindStmt, _ *ctState) (*ctVal, 
 	return val, true
 }
 
-func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
+func (s *ctState) evalAssignStmt(as *ast.AssignStmt, mark int) (*ctVal, ctSignal) {
 	// `c[k] = v` on a user-defined, interface-typed, or generic container is the checker's
 	// `c.must_set(k, own v)` / `c.insert(own k, own v)` call.
 	if idx, isIdx := as.Target.(*ast.IndexExpr); isIdx {
@@ -6419,15 +6341,15 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 			if baseInf := s.infoFor(idx.Base); baseInf != nil {
 				if _, isMap := types.CollView(baseInf.Type).(*types.Map); isMap {
 					if insFn := s.a.LookupMethod(baseInf.Type, "insert", nil, as.Span); insFn != nil {
-						pl, sig := s.evalPlace(idx.Base)
-						if sig.kind != sigNone {
-							return nil, sig
-						}
 						kv, sig := s.evalExpr(idx.Index)
 						if sig.kind != sigNone {
 							return nil, sig
 						}
 						vv, sig := s.evalExpr(as.Value)
+						if sig.kind != sigNone {
+							return nil, sig
+						}
+						pl, sig := s.evalPlace(idx.Base) // last: the others may move the map
 						if sig.kind != sigNone {
 							return nil, sig
 						}
@@ -6455,6 +6377,9 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		}
 		if val.kind != ctTuple || val.tup == nil {
 			return nil, abortSig(as.Span, "cannot unpack non-tuple value at compile time")
+		}
+		if sig := s.dropTemps(mark); sig.kind != sigNone {
+			return nil, sig
 		}
 		for i, tgt := range as.UnpackTargets {
 			if id, isId := tgt.(*ast.IdentExpr); isId && id.Name == "_" {
@@ -6488,7 +6413,13 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 	}
 
 	// The right side runs first, then the target.
-	val, sig := s.evalExpr(as.Value)
+	evalValue := s.evalExpr
+	if as.Op != token.Assign && as.FallbackUnwind == nil {
+		if inf := s.infoFor(as.Target); inf == nil || inf.OpMethod == nil || inf.OpMethod.Sig.Params[1].Mode == types.ModeRead {
+			evalValue = s.read
+		}
+	}
+	val, sig := evalValue(as.Value)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
@@ -6498,6 +6429,11 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		if !ok {
 			_, uwSig := s.evalStmt(as.FallbackUnwind)
 			return nil, uwSig
+		}
+	}
+	if as.Op == token.Assign {
+		if sig := s.dropTemps(mark); sig.kind != sigNone {
+			return nil, sig
 		}
 	}
 	pl, sig := s.evalPlace(as.Target)
@@ -6595,7 +6531,13 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 // Control Flow: `if`, `for`, `while`, `match`
 // -----------------------------------------------------------------------------
 
-func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
+func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo, void bool) (*ctVal, ctSignal) {
+	mark := len(s.temps)
+	val, sig := s.runIf(ie, inf, void, mark)
+	return s.endTemps(mark, val, sig)
+}
+
+func (s *ctState) runIf(ie *ast.IfExpr, inf *ExprInfo, void bool, mark int) (*ctVal, ctSignal) {
 	fr := s.frame()
 	if fr != nil && fr.bm != nil {
 		if branch, ok := fr.bm.ComptimeIfBranch[ie]; ok {
@@ -6604,7 +6546,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 			switch branch {
 			case 0:
 				s.pushDropScope()
-				res, sig = s.evalExpr(ie.Then)
+				res, sig = s.evalResult(ie.Then, void)
 				dsig := s.popDropScope(ie.Then.GetSpan())
 				if sig.kind == sigAbort {
 					return nil, sig
@@ -6615,7 +6557,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 			case 2:
 				if ie.Else != nil {
 					s.pushDropScope()
-					res, sig = s.evalExpr(ie.Else)
+					res, sig = s.evalResult(ie.Else, void)
 					dsig := s.popDropScope(ie.Else.GetSpan())
 					if sig.kind == sigAbort {
 						return nil, sig
@@ -6706,13 +6648,13 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 				tp = *originSlot.refPlace
 			} else {
 				tp = ctPlace{
-					get:        func() (*ctVal, ctSignal) { return originSlot.getVal(ie.Cond.GetSpan(), ie.OptVar) },
+					get:        func() (*ctVal, ctSignal) { return originSlot.getVal(ie.Span, ie.OptVar) },
 					set:        func(nv *ctVal) ctSignal { return originSlot.setVal(nv) },
 					addr:       s.slotAddr(originSlot),
 					frameAlive: originSlot.frameAlive,
 				}
 			}
-			ok, rp, rsig := bindMutUnwrapPlace(tp, ie.OptVar, ie.Cond.GetSpan())
+			ok, rp, rsig := bindMutUnwrapPlace(tp, ie.OptVar, ie.Span)
 			if rsig.kind != sigNone {
 				return nil, rsig
 			}
@@ -6818,7 +6760,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 						variantRefPlace = &rp
 					}
 				} else {
-					bv, sig := s.evalExpr(cInf.MethodRecv)
+					bv, sig := s.header(mark, cInf.MethodRecv)
 					if sig.kind != sigNone {
 						return nil, sig
 					}
@@ -6848,7 +6790,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 				variantRefPlace = rp
 			}
 		} else {
-			condVal, sig := s.evalExpr(ie.Cond)
+			condVal, sig := s.header(mark, ie.Cond)
 			if sig.kind != sigNone {
 				return nil, sig
 			}
@@ -6862,7 +6804,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 		}
 
 	default:
-		condVal, sig := s.evalExpr(ie.Cond)
+		condVal, sig := s.evalWhole(ie.Cond)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -6881,7 +6823,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 				fr.locals[unwrapSym] = &ctSlot{val: boundVal, ty: unwrapSym.Type, frameAlive: fr.alive}
 			}
 		}
-		res, sig = s.evalExpr(ie.Then)
+		res, sig = s.evalResult(ie.Then, void)
 		dsig := s.popDropScope(ie.Then.GetSpan())
 		if sig.kind == sigAbort {
 			return nil, sig
@@ -6891,7 +6833,7 @@ func (s *ctState) evalIf(ie *ast.IfExpr, inf *ExprInfo) (*ctVal, ctSignal) {
 		}
 	} else if ie.Else != nil {
 		s.pushDropScope()
-		res, sig = s.evalExpr(ie.Else)
+		res, sig = s.evalResult(ie.Else, void)
 		dsig := s.popDropScope(ie.Else.GetSpan())
 		if sig.kind == sigAbort {
 			return nil, sig
@@ -6923,6 +6865,7 @@ type loopEval struct {
 	elseExpr   ast.Expr
 	span       diag.Span
 	isFor      bool
+	void       bool // nothing uses its value
 }
 
 func (s *ctState) evalFixedCollectUnrolledFor(le loopEval, uf *UnrolledFor, targetID int, fr *ctFrame) (*ctVal, ctSignal) {
@@ -6974,7 +6917,7 @@ func (s *ctState) evalFixedCollectUnrolledFor(le loopEval, uf *UnrolledFor, targ
 			fr.locals[it.ItemSym] = &ctSlot{val: it.ItemVal.clone(), ty: it.ItemSym.Type, frameAlive: fr.alive}
 		}
 		s.pushDropScope()
-		val, bsig := s.evalExpr(it.Body)
+		val, bsig := s.evalWhole(it.Body)
 		dsig := s.popDropScope(it.Body.GetSpan())
 		if bsig.kind == sigAbort {
 			_ = dropPopulated(it.Body.GetSpan())
@@ -7163,6 +7106,12 @@ func (s *ctState) mutIterItems(e ast.Expr) ([]ctIterItem, ctSignal) {
 }
 
 func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
+	mark := len(s.temps)
+	val, sig := s.runFor(le, inf, mark)
+	return s.endTemps(mark, val, sig)
+}
+
+func (s *ctState) runFor(le loopEval, inf *ExprInfo, mark int) (*ctVal, ctSignal) {
 	fr := s.frame()
 	var syms [2]*Symbol
 	if fr != nil && fr.bm != nil {
@@ -7181,7 +7130,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 	var collected []*ctVal
 	var collectMap *ctMapBox
 	var collectSet *ctSetBox
-	collecting := le.evalType != nil && !le.evalType.Equals(types.TypeVoid) && !le.evalType.Equals(types.TypeNever) && le.isFor
+	collecting := le.evalType != nil && !le.evalType.Equals(types.TypeVoid) && !le.evalType.Equals(types.TypeNever) && le.isFor && !le.void
 	if collecting {
 		switch types.CollView(le.evalType).(type) {
 		case *types.Map:
@@ -7247,7 +7196,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 
 	runBody := func() (broken bool, retVal *ctVal, sig ctSignal) {
 		s.pushDropScope()
-		val, bsig := s.evalExpr(le.body)
+		val, bsig := s.evalResult(le.body, !collecting)
 		dsig := s.popDropScope(le.body.GetSpan())
 		if bsig.kind == sigAbort {
 			return false, nil, bsig
@@ -7286,11 +7235,11 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 			if !broken && isEmpty && le.elseExpr != nil {
 				switch types.CollView(le.evalType).(type) {
 				case *types.Vector, *types.Set, *types.Map:
-					return s.evalExpr(le.elseExpr)
+					return s.evalResult(le.elseExpr, le.void)
 				}
 			}
 			if !broken && le.elseExpr != nil {
-				if _, esig := s.evalExpr(le.elseExpr); esig.kind != sigNone {
+				if _, esig := s.evalResult(le.elseExpr, true); esig.kind != sigNone {
 					return nil, esig
 				}
 			}
@@ -7303,7 +7252,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 			return newCtVoid(), okSig()
 		}
 		if le.elseExpr != nil {
-			return s.evalExpr(le.elseExpr)
+			return s.evalResult(le.elseExpr, le.void)
 		}
 		return newCtVoid(), okSig()
 	}
@@ -7324,7 +7273,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 					fr.locals[it.ItemSym] = &ctSlot{val: it.ItemVal.clone(), ty: it.ItemSym.Type, frameAlive: fr.alive}
 				}
 				s.pushDropScope()
-				val, bsig := s.evalExpr(it.Body)
+				val, bsig := s.evalResult(it.Body, !collecting)
 				dsig := s.popDropScope(it.Body.GetSpan())
 				if bsig.kind == sigAbort {
 					return nil, bsig
@@ -7361,7 +7310,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 			if sig := s.step(le.span); sig.kind != sigNone {
 				return nil, sig
 			}
-			cv, sig := s.evalExpr(le.condOrIter)
+			cv, sig := s.evalWhole(le.condOrIter)
 			if sig.kind != sigNone {
 				return nil, sig
 			}
@@ -7380,11 +7329,11 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 		}
 
 	case ast.ForRange:
-		loV, sig := s.evalExpr(le.condOrIter)
+		loV, sig := s.evalWhole(le.condOrIter)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
-		hiV, sig := s.evalExpr(le.rangeEnd)
+		hiV, sig := s.evalWhole(le.rangeEnd)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -7421,7 +7370,7 @@ func (s *ctState) evalFor(le loopEval, inf *ExprInfo) (*ctVal, ctSignal) {
 			}
 			return finishLoop()
 		}
-		colV, sig := s.evalExpr(le.condOrIter)
+		colV, sig := s.header(mark, le.condOrIter)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -7727,7 +7676,13 @@ func (s *ctState) runIntRangeLoop(
 	return okSig()
 }
 
-func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal) {
+func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo, void bool) (*ctVal, ctSignal) {
+	mark := len(s.temps)
+	val, sig := s.runMatch(me, inf, void, mark)
+	return s.endTemps(mark, val, sig)
+}
+
+func (s *ctState) runMatch(me *ast.MatchExpr, inf *ExprInfo, void bool, mark int) (*ctVal, ctSignal) {
 	fr := s.frame()
 	arms := me.Arms
 	if fr != nil && fr.bm != nil {
@@ -7762,7 +7717,7 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 					}
 				}
 			}
-			res, bsig := s.evalExpr(arm.Body)
+			res, bsig := s.evalResult(arm.Body, void)
 			dsig := s.popDropScope(arm.Body.GetSpan())
 			if bsig.kind == sigAbort {
 				return nil, bsig
@@ -7777,20 +7732,22 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		}
 	}
 
-	scruts := make([]*ctVal, len(me.Scrutinees))
-	for i, sc := range me.Scrutinees {
-		sv, sig := s.evalExpr(sc)
-		if sig.kind != sigNone {
-			return nil, sig
+	subjects := append([]ast.Expr(nil), me.Scrutinees...)
+	for i, e := range subjects {
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.KwOwn {
+			subjects[i] = u.Operand // which stays where it is
 		}
-		scruts[i] = sv
+	}
+	scruts, sig := s.headers(mark, subjects)
+	if sig.kind != sigNone {
+		return nil, sig
 	}
 
 	for _, arm := range arms {
 		if len(arm.Cases) == 0 {
 			// Bare `default:`
 			s.pushDropScope()
-			res, sig := s.evalExpr(arm.Body)
+			res, sig := s.evalResult(arm.Body, void)
 			dsig := s.popDropScope(arm.Body.GetSpan())
 			if sig.kind == sigAbort {
 				return nil, sig
@@ -7804,22 +7761,17 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 			return res, sig
 		}
 		for _, mc := range arm.Cases {
-			matched, bindings, sig := s.matchCase(scruts, mc)
+			matched, sig := s.matchCase(scruts, mc)
 			if sig.kind != sigNone {
 				return nil, sig
 			}
 			if matched {
 				s.pushDropScope()
-				if fr != nil {
-					for sym, sl := range bindings {
-						if sl != nil && sl.frameAlive == nil {
-							sl.frameAlive = fr.alive
-						}
-						fr.locals[sym] = sl
-						s.registerDropLocal(sym, sl, sym.Type)
-					}
+				for _, b := range s.payloads(scruts, mc) {
+					fr.locals[b.sym] = b.slot
+					s.registerDropLocal(b.sym, b.slot, b.ty)
 				}
-				res, bsig := s.evalExpr(arm.Body)
+				res, bsig := s.evalResult(arm.Body, void)
 				dsig := s.popDropScope(arm.Body.GetSpan())
 				if bsig.kind == sigAbort {
 					return nil, bsig
@@ -7837,39 +7789,48 @@ func (s *ctState) evalMatch(me *ast.MatchExpr, inf *ExprInfo) (*ctVal, ctSignal)
 	return nil, abortSig(me.Span, "no matching arm in compile-time `match`")
 }
 
-func (s *ctState) matchCase(scruts []*ctVal, mc ast.MatchCase) (bool, map[*Symbol]*ctSlot, ctSignal) {
-	bindings := make(map[*Symbol]*ctSlot)
+func (s *ctState) matchCase(scruts []*ctVal, mc ast.MatchCase) (bool, ctSignal) {
 	if len(scruts) == 0 {
 		// 0-argument `match` evaluates boolean predicate pattern
 		if len(mc.Patterns) != 1 {
-			return false, nil, okSig()
+			return false, okSig()
 		}
 		if ep, ok := mc.Patterns[0].(*ast.ExprPattern); ok {
-			pv, sig := s.evalExpr(ep.Expr)
+			pv, sig := s.evalWhole(ep.Expr)
 			if sig.kind != sigNone {
-				return false, nil, sig
+				return false, sig
 			}
-			return pv.b, bindings, okSig()
+			return pv.b, okSig()
 		}
-		return false, nil, okSig()
+		return false, okSig()
 	}
 
 	for i, pat := range mc.Patterns {
 		if i >= len(scruts) {
-			return false, nil, okSig()
+			return false, okSig()
 		}
-		ok, sig := s.matchPattern(scruts[i], pat, bindings)
+		ok, sig := s.matchPattern(scruts[i], pat)
 		if sig.kind != sigNone {
-			return false, nil, sig
+			return false, sig
 		}
 		if !ok {
-			return false, nil, okSig()
+			return false, okSig()
 		}
 	}
-	return true, bindings, okSig()
+	return true, okSig()
 }
 
-func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symbol]*ctSlot) (bool, ctSignal) {
+// matchPattern reports whether scrut matches pat. What it evaluates for that ends with it.
+func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern) (bool, ctSignal) {
+	mark := len(s.temps)
+	ok, sig := s.testPattern(scrut, pat)
+	if _, sig = s.endTemps(mark, nil, sig); sig.kind != sigNone {
+		return false, sig
+	}
+	return ok, okSig()
+}
+
+func (s *ctState) testPattern(scrut *ctVal, pat ast.Pattern) (bool, ctSignal) {
 	fr := s.frame()
 	switch p := pat.(type) {
 	case *ast.WildcardPattern:
@@ -7877,11 +7838,11 @@ func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symb
 
 	case *ast.ExprPattern:
 		if re, isRng := p.Expr.(*ast.RangeExpr); isRng {
-			loV, sig := s.evalExpr(re.Low)
+			loV, sig := s.read(re.Low)
 			if sig.kind != sigNone {
 				return false, sig
 			}
-			hiV, sig := s.evalExpr(re.High)
+			hiV, sig := s.read(re.High)
 			if sig.kind != sigNone {
 				return false, sig
 			}
@@ -7895,14 +7856,14 @@ func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symb
 			}
 			return cLo >= 0 && cHi < 0, okSig()
 		}
-		pv, sig := s.evalExpr(p.Expr)
+		pv, sig := s.read(p.Expr)
 		if sig.kind != sigNone {
 			return false, sig
 		}
 		return scrut.equals(s.a, pv), okSig()
 
 	case *ast.ContainsPattern:
-		cv, sig := s.evalExpr(p.Container)
+		cv, sig := s.read(p.Container)
 		if sig.kind != sigNone {
 			return false, sig
 		}
@@ -7920,14 +7881,14 @@ func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symb
 	case *ast.MethodPattern:
 		if fr != nil && fr.bm != nil {
 			if vp := fr.bm.BareVariantPatterns[p]; vp != nil {
-				return s.matchPattern(scrut, vp, bindings)
+				return s.testPattern(scrut, vp)
 			}
 			if mpi := fr.bm.MethodPatterns[p]; mpi != nil && mpi.Call != nil {
 				cInf := s.infoFor(mpi.Call)
 				args := make([]ctArg, 0, 1+len(mpi.Call.Args))
 				args = append(args, ctArg{val: scrut})
 				for _, aExpr := range mpi.Call.Args {
-					av, sig := s.evalExpr(aExpr)
+					av, sig := s.read(aExpr)
 					if sig.kind != sigNone {
 						return false, sig
 					}
@@ -7956,33 +7917,45 @@ func (s *ctState) matchPattern(scrut *ctVal, pat ast.Pattern, bindings map[*Symb
 		if scrut.variantIdx < 0 || scrut.variantIdx >= len(scrut.en.Variants) {
 			return false, okSig()
 		}
-		active := scrut.en.Variants[scrut.variantIdx]
-		if active.Name != varName {
-			return false, okSig()
-		}
-		if len(p.Bindings) > 0 && fr != nil && fr.bm != nil {
-			psyms := fr.bm.PatternSyms[p]
-			if len(psyms) == 1 && psyms[0] != nil {
-				pv := scrut.payload
-				if p.Bindings[0].Mode != ast.PatternBindMut {
-					pv = pv.clone()
-				}
-				bindings[psyms[0]] = &ctSlot{val: pv, ty: psyms[0].Type}
-			} else if len(psyms) > 1 && scrut.payload != nil && scrut.payload.kind == ctTuple && scrut.payload.tup != nil {
-				for i, ps := range psyms {
-					if ps != nil && i < len(scrut.payload.tup.elems) {
-						pv := scrut.payload.tup.elems[i]
-						if p.Bindings[i].Mode != ast.PatternBindMut {
-							pv = pv.clone()
-						}
-						bindings[ps] = &ctSlot{val: pv, ty: ps.Type}
-					}
-				}
-			}
-		}
-		return true, okSig()
+		return scrut.en.Variants[scrut.variantIdx].Name == varName, okSig()
 	}
 	return false, okSig()
+}
+
+// payloads returns the variables that the patterns of mc, which matched scruts, bind.
+func (s *ctState) payloads(scruts []*ctVal, mc ast.MatchCase) (bound []dropEntry) {
+	fr := s.frame()
+	if fr == nil || fr.bm == nil {
+		return nil
+	}
+	for i, pat := range mc.Patterns {
+		if mp, ok := pat.(*ast.MethodPattern); ok && fr.bm.BareVariantPatterns[mp] != nil {
+			pat = fr.bm.BareVariantPatterns[mp]
+		}
+		vp, ok := pat.(*ast.VariantPattern)
+		if !ok || i >= len(scruts) || len(vp.Bindings) != 1 || len(fr.bm.PatternSyms[vp]) != 1 {
+			continue
+		}
+		sym, scrut := fr.bm.PatternSyms[vp][0], scruts[i]
+		if sym == nil || scrut.payload == nil {
+			continue
+		}
+		sl := &ctSlot{ty: sym.Type, frameAlive: fr.alive}
+		switch mode := vp.Bindings[0].Mode; {
+		case mode == ast.PatternBindMut:
+			sl.refPlace = &ctPlace{
+				get:        func() (*ctVal, ctSignal) { return scrut.payload, okSig() },
+				set:        func(nv *ctVal) ctSignal { scrut.payload = nv; return okSig() },
+				frameAlive: fr.alive,
+			}
+		case mode == ast.PatternBindOwn && !sym.Type.IsPlain():
+			sl.val, scrut.payload = scrut.payload, nil
+		default:
+			sl.val = scrut.payload.clone()
+		}
+		bound = append(bound, dropEntry{sym, sl, sym.Type})
+	}
+	return bound
 }
 
 // -----------------------------------------------------------------------------
@@ -8073,7 +8046,11 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 					args = append(args, ctArg{place: &pl})
 				}
 			} else {
-				rv, sig := s.evalExpr(inf.MethodRecv)
+				eval := s.read
+				if inf.MethodRecvMode == types.ModeOwn {
+					eval = s.evalExpr
+				}
+				rv, sig := eval(inf.MethodRecv)
 				if sig.kind != sigNone {
 					return nil, sig
 				}
@@ -8089,19 +8066,9 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				args = append(args, ctArg{val: rv})
 			}
 		}
-		var tempDrops []struct {
-			val  *ctVal
-			span diag.Span
-		}
 		argStart := 0
 		if inf.MethodRecv != nil {
 			argStart = 1
-			if inf.MethodRecvMode == types.ModeRead && len(args) > 0 && args[0].val != nil && !s.isCtLvalueExpr(inf.MethodRecv) {
-				tempDrops = append(tempDrops, struct {
-					val  *ctVal
-					span diag.Span
-				}{val: args[0].val, span: inf.MethodRecv.GetSpan()})
-			}
 		}
 		for i, aExpr := range call.Args {
 			mode := types.ModeRead
@@ -8113,22 +8080,8 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				return nil, sig
 			}
 			args = append(args, av)
-			if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
-				tempDrops = append(tempDrops, struct {
-					val  *ctVal
-					span diag.Span
-				}{val: av.val, span: aExpr.GetSpan()})
-			}
 		}
 		res, sig := s.callFuncInstance(fi, args, call.Span)
-		for _, td := range tempDrops {
-			if s.sharesLiveSlotAlloc(td.val) {
-				continue
-			}
-			if dsig := s.dropValue(td.val.ty, td.val, td.span); dsig.kind != sigNone && sig.kind == sigNone {
-				return nil, dsig
-			}
-		}
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -8138,17 +8091,13 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 		return res, okSig()
 
 	case CallClosureValue:
-		calleeExpr := s.a.resolvedCallee(call)
-		fv, sig := s.evalExpr(calleeExpr)
+		calleeExpr := s.resolvedCallee(call)
+		fv, sig := s.read(calleeExpr)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
 		if fv == nil || fv.kind != ctFn {
 			return nil, abortSig(call.Span, "invalid function value at compile time")
-		}
-		var tempDrops []struct {
-			val  *ctVal
-			span diag.Span
 		}
 		var res *ctVal
 		if fv.fn != nil {
@@ -8166,12 +8115,6 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 					return nil, asig
 				}
 				args[i] = av
-				if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
-					tempDrops = append(tempDrops, struct {
-						val  *ctVal
-						span diag.Span
-					}{val: av.val, span: aExpr.GetSpan()})
-				}
 			}
 			res, sig = s.callFuncInstance(fv.fn, args, call.Span)
 		} else if fv.lambda != nil {
@@ -8186,24 +8129,10 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 					return nil, asig
 				}
 				args[i] = av
-				if mode == types.ModeRead && av.val != nil && !s.isCtLvalueExpr(aExpr) {
-					tempDrops = append(tempDrops, struct {
-						val  *ctVal
-						span diag.Span
-					}{val: av.val, span: aExpr.GetSpan()})
-				}
 			}
 			res, sig = s.callLambda(fv.lambda, fv.captures, args, call.Span)
 		} else {
 			return nil, abortSig(call.Span, "invalid function value at compile time")
-		}
-		for _, td := range tempDrops {
-			if s.sharesLiveSlotAlloc(td.val) {
-				continue
-			}
-			if dsig := s.dropValue(td.val.ty, td.val, td.span); dsig.kind != sigNone && sig.kind == sigNone {
-				return nil, dsig
-			}
 		}
 		if sig.kind != sigNone {
 			return nil, sig
@@ -8214,40 +8143,6 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 	return nil, abortSig(call.Span, "unsupported call kind %v at compile time", inf.CallKind)
 }
 
-func (s *ctState) isCtLvalueExpr(e ast.Expr) bool {
-	for e != nil {
-		switch v := e.(type) {
-		case *ast.ComptimeExpr:
-			e = v.Expr
-		case *ast.UnsafeExpr:
-			e = v.Expr
-		case *ast.IdentExpr, *ast.MemberExpr, *ast.IndexExpr:
-			return true
-		case *ast.UnaryExpr:
-			return v.Op == token.Star || v.Op == token.Amp && (s == nil || s.infoFor(v).RefCall == nil)
-		case *ast.CallExpr:
-			if s != nil {
-				if inf := s.infoFor(v); inf != nil && !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
-					if mem, isMem := s.a.resolvedCallee(v).(*ast.MemberExpr); isMem {
-						mBase := s.a.resolvedMemberBase(mem)
-						if bInf := s.infoFor(mBase); bInf != nil {
-							switch bInf.Type.(type) {
-							case *types.Ptr:
-								return true
-							}
-						}
-						return s.isCtLvalueExpr(mBase)
-					}
-				}
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return false
-}
-
 func (s *ctState) evalCallArg(aExpr ast.Expr, mode types.ParamMode) (ctArg, ctSignal) {
 	if mode == types.ModeMut {
 		pl, sig := s.evalPlace(aExpr)
@@ -8256,7 +8151,11 @@ func (s *ctState) evalCallArg(aExpr ast.Expr, mode types.ParamMode) (ctArg, ctSi
 		}
 		return ctArg{place: &pl}, okSig()
 	}
-	v, sig := s.evalExpr(aExpr)
+	eval := s.evalExpr
+	if mode == types.ModeRead {
+		eval = s.read
+	}
+	v, sig := eval(aExpr)
 	if sig.kind != sigNone {
 		return ctArg{}, sig
 	}
@@ -8392,7 +8291,7 @@ func (s *ctState) callFuncInstance(fi *FuncInstance, argList []ctArg, callSpan d
 			s.registerDropLocal(ps, locals[ps], ps.Type)
 		}
 	}
-	val, sig := s.evalExpr(fi.Body)
+	val, sig := s.evalResult(fi.Body, fi.Sig != nil && fi.Sig.Ret == types.TypeVoid)
 	dsig := s.popDropScope(fi.Body.GetSpan())
 	if sig.kind == sigAbort {
 		if len(sig.trace) == 0 {
@@ -8482,7 +8381,7 @@ func (s *ctState) callLambda(lam *LambdaInfo, captures map[*Symbol]*ctSlot, argL
 			}
 		}
 	}
-	val, sig := s.evalExpr(lam.Lit.Body)
+	val, sig := s.evalResult(lam.Lit.Body, lam.Sig != nil && lam.Sig.Ret == types.TypeVoid)
 	dsig := s.popDropScope(lam.Lit.Body.GetSpan())
 	if sig.kind == sigAbort {
 		if len(sig.trace) == 0 {
@@ -9743,7 +9642,11 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		return nil, abortSig(call.Span, "unsupported mutating builtin method %q", inf.BuiltinName)
 	}
 
-	rv, sig := s.evalExpr(inf.MethodRecv)
+	evalRecv := s.read
+	if inf.MovesField {
+		evalRecv = s.takeWhole
+	}
+	rv, sig := evalRecv(inf.MethodRecv)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
@@ -9764,7 +9667,9 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		if closureCopyPanics(rv) {
 			return nil, abortSig(call.Span, "%s", CopyChangingClosureMsg)
 		}
-		res = rv.clone()
+		if res, sig = s.copyOf(rv, call.Span); sig.kind != sigNone {
+			return nil, sig
+		}
 	case "any.to_string":
 		str, sig := s.valToString(rv, call.Span)
 		if sig.kind != sigNone {
@@ -9780,7 +9685,7 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 	case "string.len":
 		res = newCtSignedInt(int64(len(ctStringStr(rv))), types.TypeInt)
 	case "string.byte_at":
-		iv, s1 := s.evalExpr(call.Args[0])
+		iv, s1 := s.read(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
@@ -9795,7 +9700,7 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 	case "arr.is_empty":
 		res = newCtBool(len(rv.arr.elems) == 0)
 	case "arr.get":
-		iv, s1 := s.evalExpr(call.Args[0])
+		iv, s1 := s.read(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
@@ -9803,9 +9708,13 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		if idx < 0 || idx >= int64(len(rv.arr.elems)) {
 			return newCtNone(inf.Type), okSig()
 		}
-		res = newCtSome(inf.Type, rv.arr.elems[idx].clone())
+		el, s1 := s.copyOf(rv.arr.elems[idx], call.Span)
+		if s1.kind != sigNone {
+			return nil, s1
+		}
+		res = newCtSome(inf.Type, el)
 	case "arr.contains":
-		needle, s1 := s.evalExpr(call.Args[0])
+		needle, s1 := s.read(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
@@ -9821,19 +9730,23 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		}
 		res = newCtBool(found)
 	case "comp_field.has_attr", "comp_variant.has_attr":
-		nv, s1 := s.evalExpr(call.Args[0])
+		nv, s1 := s.read(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
 		_, ok := findCompAttrByName(rv, ctStringStr(nv))
 		res = newCtBool(ok)
 	case "comp_field.attr", "comp_variant.attr":
-		nv, s1 := s.evalExpr(call.Args[0])
+		nv, s1 := s.read(call.Args[0])
 		if s1.kind != sigNone {
 			return nil, s1
 		}
 		if match, ok := findCompAttrByName(rv, ctStringStr(nv)); ok && match != nil {
-			res = newCtSome(inf.Type, match.clone())
+			attr, s1 := s.copyOf(match, call.Span)
+			if s1.kind != sigNone {
+				return nil, s1
+			}
+			res = newCtSome(inf.Type, attr)
 		} else {
 			res = newCtNone(inf.Type)
 		}
@@ -9865,7 +9778,8 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 		if dv == nil {
 			return nil, abortSig(call.Span, "nil value in `distinct.underlying()`")
 		}
-		res = dv.clone()
+		view := *dv // a part of x, like a field
+		res = &view
 		if inf.IntrinsicType != nil {
 			res.ty = inf.IntrinsicType
 		} else if dt, isDt := dv.ty.(*types.Distinct); isDt {
@@ -9910,16 +9824,28 @@ func (s *ctState) evalBuiltinMethodCall(call *ast.CallExpr, inf *ExprInfo) (*ctV
 			return nil, s1
 		}
 		if dv != nil && dv.kind == ctEnum && dv.variantIdx == inf.TupleFieldIdx {
-			if _, isPayOpt := inf.EnumVariant.Payload.(*types.Optional); isPayOpt {
-				res = dv.payload.clone()
-			} else {
-				res = newCtSome(inf.Type, dv.payload.clone())
+			if res, sig = s.copyOf(dv.payload, call.Span); sig.kind != sigNone {
+				return nil, sig
+			}
+			if _, isPayOpt := inf.EnumVariant.Payload.(*types.Optional); !isPayOpt {
+				res = newCtSome(inf.Type, res)
 			}
 		} else {
 			res = newCtNone(inf.Type)
 		}
 	default:
 		return nil, abortSig(call.Span, "unsupported builtin method %q at compile time", inf.BuiltinName)
+	}
+	if inf.MovesField && inf.BuiltinName != "distinct.underlying" {
+		return s.takePart(rv, res, call.Span)
+	}
+	if inf.IsOptChain && s.fresh(call, false) {
+		switch inf.BuiltinName {
+		case "struct.field", "seq.elem", "enum.payload", "distinct.underlying":
+			if res, sig = s.copyOf(res, call.Span); sig.kind != sigNone {
+				return nil, sig
+			}
+		}
 	}
 	if inf.IsOptChain && inf.Type != nil && res != nil && res.kind != ctOpt {
 		return newCtSome(inf.Type, res), okSig()
@@ -10153,6 +10079,8 @@ func (s *ctState) ensureListStructCoW(bv *ctVal, span diag.Span) ctSignal {
 	return okSig()
 }
 
+// evalIndexSet stores nv in an element of bv. Dropping the old value is up to the caller, since this also
+// stores an element of which only a part changed.
 func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 	if bv == nil {
 		return abortSig(span, "nil container in compile-time index assignment")
@@ -10180,15 +10108,7 @@ func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 				return okSig()
 			}
 			if elems, ok := listStructElems(bv); ok {
-				var elemTy types.Type
-				if len(bv.st.ty.TypeArgs) == 1 {
-					elemTy = bv.st.ty.TypeArgs[0]
-				}
-				toStore, sig := s.prepareOverwriteAndDropOld(elemTy, elems[idx], nv, span)
-				if sig.kind != sigNone {
-					return sig
-				}
-				elems[idx] = toStore
+				elems[idx] = nv.clone()
 				return okSig()
 			}
 		}
@@ -10223,22 +10143,14 @@ func (s *ctState) evalIndexSet(bv, iv, nv *ctVal, span diag.Span) ctSignal {
 		if idx < 0 || idx >= int64(len(bv.list.elems)) {
 			return abortSig(span, "compile-time list index %d out of bounds (len %d)", idx, len(bv.list.elems))
 		}
-		toStore, sig := s.prepareOverwriteAndDropOld(bv.list.elemTy, bv.list.elems[idx], nv, span)
-		if sig.kind != sigNone {
-			return sig
-		}
-		bv.list.elems[idx] = toStore
+		bv.list.elems[idx] = nv.clone()
 		return okSig()
 	case ctArray:
 		idx := iv.asInt64()
 		if idx < 0 || idx >= int64(len(bv.arr.elems)) {
 			return abortSig(span, "compile-time array index %d out of bounds (len %d)", idx, len(bv.arr.elems))
 		}
-		toStore, sig := s.prepareOverwriteAndDropOld(bv.arr.elemTy, bv.arr.elems[idx], nv, span)
-		if sig.kind != sigNone {
-			return sig
-		}
-		bv.arr.elems[idx] = toStore
+		bv.arr.elems[idx] = nv.clone()
 		return okSig()
 	}
 	return abortSig(span, "cannot assign index on type %v at compile time", bv.ty)
@@ -10304,7 +10216,11 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 		}
 		elems := make([]*ctVal, hi-lo)
 		for i := lo; i < hi; i++ {
-			elems[i-lo] = bv.list.elems[i].clone()
+			el, sig := s.copyOf(bv.list.elems[i], span)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			elems[i-lo] = el
 		}
 		return &ctVal{kind: ctList, ty: expectedTy, list: &ctListBox{elemTy: bv.list.elemTy, elems: elems}}, okSig()
 	case ctArray:
@@ -10313,7 +10229,11 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 		}
 		elems := make([]*ctVal, hi-lo)
 		for i := lo; i < hi; i++ {
-			elems[i-lo] = bv.arr.elems[i].clone()
+			el, sig := s.copyOf(bv.arr.elems[i], span)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			elems[i-lo] = el
 		}
 		lv, sig := s.makeListStruct(expectedTy, elems, span)
 		if sig.kind == sigNone && borrowAsView && lv != nil && lv.kind == ctStruct && lv.st != nil {
@@ -10363,7 +10283,11 @@ func (s *ctState) evalSlice(bv *ctVal, loPtr, hiPtr *int64, inclusive, borrowAsV
 		}
 		out := make([]*ctVal, hi-lo)
 		for i := lo; i < hi; i++ {
-			out[i-lo] = elems[i].clone()
+			el, sig := s.copyOf(elems[i], span)
+			if sig.kind != sigNone {
+				return nil, sig
+			}
+			out[i-lo] = el
 		}
 		return s.makeListStruct(expectedTy, out, span)
 	}
@@ -10473,13 +10397,13 @@ type StaticData struct {
 	HasRawBytes bool
 	RawBytes    []byte
 	Elems       []*StaticData
-	Fields     map[string]*StaticData
-	VariantIdx int
-	Payload    *StaticData
-	HasOpt     bool
-	OptElem    *StaticData
-	Fn         *FuncInstance
-	Lambda     *LambdaInfo
+	Fields      map[string]*StaticData
+	VariantIdx  int
+	Payload     *StaticData
+	HasOpt      bool
+	OptElem     *StaticData
+	Fn          *FuncInstance
+	Lambda      *LambdaInfo
 }
 
 // ExportStaticData converts a `*ctVal` stored on a Symbol or `BodyMaps` into `*StaticData`.

@@ -118,6 +118,7 @@ func maySendBorrow(t types.Type) bool {
 
 // noteParam records what the function being checked knows about its parameter sym.
 func (fc *funcChecker) noteParam(sym *Symbol, p types.FuncParam) {
+	sym.Written = p.Written
 	if p.Scoped {
 		// It may borrow the caller's variables, so it can be called and passed on to other `scoped`
 		// parameters, but not stored, returned or captured.
@@ -175,10 +176,26 @@ func (fc *funcChecker) outlivesCall(e ast.Expr) bool {
 // isOpaqueParam reports whether te names its value's type only through type parameters, so the
 // function can't tell whether there is a `+ Sendable` closure in it.
 func isOpaqueParam(te ast.TypeExpr, subst map[string]types.Type) bool {
-	if len(subst) == 0 {
-		return false
+	generic, sent := namesTypeParam(te, subst)
+	return generic && !sent
+}
+
+// written returns how te, the type of something, is written.
+func written(te ast.TypeExpr, subst map[string]types.Type) types.Written {
+	if generic, _ := namesTypeParam(te, subst); !generic {
+		return types.WrittenOut
 	}
-	generic, sent := false, false
+	if isDirectSubstTypeParam(te, subst) {
+		return types.WrittenAny
+	}
+	return types.WrittenWithParams
+}
+
+// namesTypeParam reports whether te names a type parameter, and whether it names a property (`+ Sendable`).
+func namesTypeParam(te ast.TypeExpr, subst map[string]types.Type) (generic, sent bool) {
+	if len(subst) == 0 {
+		return false, false
+	}
 	var walk func(te ast.TypeExpr)
 	walk = func(te ast.TypeExpr) {
 		switch v := te.(type) {
@@ -215,5 +232,5 @@ func isOpaqueParam(te ast.TypeExpr, subst map[string]types.Type) bool {
 		}
 	}
 	walk(te)
-	return generic && !sent
+	return generic, sent
 }

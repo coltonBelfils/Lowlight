@@ -384,11 +384,7 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 
 	// 3. Arbitrary expression callee (`get_adder()(1, 2)`, `grid[0][1](x)`)
 	if idxExprArg, idxSpan, okIdx := fc.typeArgsToIndexExpr(call.TypeArgs); okIdx {
-		savedMoves := fc.cloneMoves()
-		fc.probing++
-		baseTy := fc.checkExpr(call.Callee, true)
-		fc.probing--
-		fc.moves = savedMoves
+		baseTy := fc.probe(call.Callee)
 		if fc.isBracketIndexableType(baseTy, call.Span) {
 			inf.ResolvedCallee = &ast.IndexExpr{
 				Base:  call.Callee,
@@ -813,7 +809,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 
 	// Unwrap `Ref[T]` when calling methods on an arena-allocated value (`node_ref.sum()`)!
 	throughRef, through := false, ""
-	if at := fc.through(mBase, actualRecvTy, fc.methodIsOwn(mem.Member, len(call.Args))); at != actualRecvTy {
+	if at := fc.through(mBase, actualRecvTy, fc.methodIsOwn(mBase, mem.Member, len(call.Args))); at != actualRecvTy {
 		through, actualRecvTy, throughRef = actualRecvTy.String(), at, true
 	}
 
@@ -1003,11 +999,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 						continue
 					}
 					fc.markScopedLit(probe, decl.Params[i].Type)
-					savedMoves := fc.cloneMoves()
-					fc.probing++
-					aty := fc.checkExpr(probe, true)
-					fc.probing--
-					fc.moves = savedMoves
+					aty := fc.probe(probe)
 					fc.a.inferFromArg(decl.Params[i].Type, aty, tpNames, inferred)
 				}
 				if expected != nil && decl.Ret != nil {
@@ -1444,12 +1436,7 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 				continue
 			}
 			fc.markScopedLit(probe, fl.Params[i].Type)
-			// Check probe without committing moves yet by saving/restoring move map!
-			savedMoves := fc.cloneMoves()
-			fc.probing++
-			aty := fc.checkExpr(probe, true)
-			fc.probing--
-			fc.moves = savedMoves
+			aty := fc.probe(probe)
 			fc.a.inferFromArg(fl.Params[i].Type, aty, tpNames, inferred)
 		}
 		if expected != nil && fl.Ret != nil {

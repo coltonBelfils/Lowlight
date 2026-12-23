@@ -489,7 +489,7 @@ bind main = fn(): {
 		if !rep.HasErrors() {
 			t.Fatalf("%s: expected error when root moved on RHS of sub-place assignment", tc.name)
 		}
-		if !strings.Contains(rep.Format(), "after it was moved while evaluating the right-hand side") {
+		if !strings.Contains(rep.Format(), "the right side of an assignment runs first, and moves it") {
 			t.Fatalf("%s: unexpected diagnostic:\n%s", tc.name, rep.Format())
 		}
 	}

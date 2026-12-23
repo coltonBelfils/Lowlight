@@ -94,6 +94,9 @@ func (fc *funcChecker) noteUse(u varUse) {
 	for _, lf := range fc.loops {
 		lf.uses = append(lf.uses, u)
 	}
+	for _, uses := range fc.watching {
+		*uses = append(*uses, u)
+	}
 }
 
 // checkLoopCarried closes lf and, when its body can run again, reports uses in the body that conflict
@@ -129,6 +132,11 @@ func (fc *funcChecker) checkLoopCarried(lf *loopFrame, repeats bool) {
 }
 
 func (fc *funcChecker) carriedLend(lf *loopFrame, u varUse) (lendState, bool) {
+	return fc.newLend(lf.lent, u)
+}
+
+// newLend returns a lend that u conflicts with and that is not in before.
+func (fc *funcChecker) newLend(before map[*Symbol][]lendState, u varUse) (lendState, bool) {
 	if u.lends == lendsNone {
 		return lendState{}, false
 	}
@@ -137,7 +145,7 @@ next:
 		if (u.lends == lendsExclusive && !l.exclusive) || !pathsOverlap(l.path, u.path) {
 			continue
 		}
-		for _, old := range lf.lent[u.sym] {
+		for _, old := range before[u.sym] {
 			if old.exclusive == l.exclusive && samePath(old.path, l.path) {
 				continue next
 			}

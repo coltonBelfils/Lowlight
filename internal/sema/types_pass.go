@@ -905,7 +905,7 @@ func (a *Analyzer) speculativeEvalTopConst(mod *Module, vd *ast.VarDecl) (*Symbo
 		locals:   make(map[*Symbol]*ctSlot),
 		alive:    newFrameAlive(),
 	}}
-	val, sig := st.evalExpr(vd.Value)
+	val, sig := st.evalWhole(vd.Value)
 	if sig.kind != sigNone || val == nil || tmpRep.HasErrors() {
 		return nil, nil, false
 	}
@@ -957,7 +957,7 @@ func (a *Analyzer) selectTopComptimeIfBranch(mod *Module, tc *ast.TopComptimeIfD
 			callSpan: cur.Cond.GetSpan(),
 			locals:   make(map[*Symbol]*ctSlot),
 		}}
-		val, sig := st.evalExpr(cur.Cond)
+		val, sig := st.evalWhole(cur.Cond)
 		if sig.kind == sigAbort {
 			st.reportAbort(sig, cur.Cond.GetSpan())
 			return nil, false
@@ -2093,6 +2093,7 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 			Type:       fty,
 			HasDefault: f.Default != nil,
 			ScopedTo:   scopedTo,
+			Written:    written(te, subst),
 			Attributes: astAttrsToTypeAttrs(f.Attributes),
 			Doc:        f.Doc,
 		})
@@ -3016,7 +3017,7 @@ func (a *Analyzer) resolveConstGenericArg(
 		locals:   make(map[*Symbol]*ctSlot),
 		alive:    newFrameAlive(),
 	}}
-	val, sig := st.evalExpr(argExpr)
+	val, sig := st.evalWhole(argExpr)
 	a.curBM = prevBM
 	if sig.kind == sigAbort {
 		st.reportAbort(sig, argExpr.GetSpan())
@@ -5289,7 +5290,7 @@ func (a *Analyzer) substituteSelf(t, concrete types.Type) types.Type {
 		params := make([]types.FuncParam, len(v.Params))
 		for i, p := range v.Params {
 			sub := a.substituteSelf(p.Type, concrete)
-			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Scoped: p.Scoped, KeptBy: p.KeptBy, Opaque: p.Opaque}
+			params[i] = types.FuncParam{Name: p.Name, Mode: p.Mode, Type: sub, Scoped: p.Scoped, KeptBy: p.KeptBy, Opaque: p.Opaque, Written: p.Written}
 			if sub != p.Type {
 				changed = true
 			}
@@ -5666,7 +5667,7 @@ func isScopedResult(te ast.TypeExpr) bool {
 // newFuncParam builds a FuncParam for a parameter written te; setKeepers completes it.
 func newFuncParam(name string, mode types.ParamMode, ty types.Type, te ast.TypeExpr, subst map[string]types.Type) types.FuncParam {
 	_, scoped := te.(*ast.ScopedType)
-	return types.FuncParam{Name: name, Mode: mode, Type: ty, Scoped: scoped, Opaque: isOpaqueParam(te, subst)}
+	return types.FuncParam{Name: name, Mode: mode, Type: ty, Scoped: scoped, Opaque: isOpaqueParam(te, subst), Written: written(te, subst)}
 }
 
 // checkScopedParams checks the types of the `scoped` parameters among params, which are the last of ps.

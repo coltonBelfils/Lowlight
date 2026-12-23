@@ -789,3 +789,40 @@ const loanConvertedWant = "<ada>\n<ada>\n<ada>\n<bob>\n<ada>\n<ada>\n<bob>\ntext
 	"<ada>\na\n" + "block\na\nb\na\nb\nno\n" + "a\nb\nada\nno\nno\nno\n" +
 	"drop di\ndrop cy\ndrop b\ndrop a\n<cy><cy>\ndrop di\ndrop cy\ndrop b\ndrop a\nnone\n" +
 	"drop bob\ndrop ada\ndrop b\ndrop a\n"
+
+// Two function types can differ only in whether they lend: `scoped ?V` lends for every V, and a
+// `scoped ?Node[Ref[int]]` is a new value. They pass the result back in different ways.
+func TestLendingFunctionTypes(t *testing.T) {
+	t.Parallel()
+	got := runInlineStrict(t, "lending_function_types", `define Node[T] struct [name: string, next?: ?Node[T], v: T]
+define Dir[V] struct [a?: ?V, n: int]
+bind first_of[V] = fn(d: Dir[V]) scoped(d) ?V: d.a?
+bind lent[V] = fn(d: Dir[V], f: fn(d: Dir[V]) scoped(d) ?V) bool: if(f(d) as v): true else: false
+bind use[V] = fn(d: Dir[V]) bool: lent(d, fn(e: Dir[V]) scoped(e) ?V: first_of(e))
+bind given = fn(d: Dir[Node[Ref[int]]], f: fn(d: Dir[Node[Ref[int]]]) scoped(d) ?Node[Ref[int]]) string: { let v? = f(d); if(v?): v.name.copy() else: "none" }
+bind make = fn(d: Dir[Node[Ref[int]]]) scoped(d) ?Node[Ref[int]]: if(d.a? as a): Node[Ref[int]][name: "new" + a.name, next?: none, v: a.v] else: none
+bind main = fn(): {
+	let i = 1
+	{
+		let xs = Dir[Node[Ref[int]]][a?: Node[Ref[int]][name: "a" + "b", next?: none, v: &i], n: 1]
+		println("${use(xs)}")
+		println(given(xs, make))
+	}
+}
+`, false)
+	if want := "true\nnewab\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// A lending function that never returns and isn't called still has its result type.
+func TestLendingFunctionNotCalled(t *testing.T) {
+	t.Parallel()
+	if got := runInlineStrict(t, "lending_function_not_called", `define Node struct [name: string, next?: ?Node]
+define Dir struct [n: int]
+bind Dir.first = fn(self) scoped ?Node: panic("no")
+bind main = fn(): println(1)
+`, false); got != "1\n" {
+		t.Errorf("got %q", got)
+	}
+}

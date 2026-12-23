@@ -85,6 +85,7 @@ type funcChecker struct {
 	inLockCond         bool                                     // checking a `when` condition
 	inLockHook         bool                                     // checking the hook calls a `lock` makes
 	loops              []*loopFrame                             // open loops, innermost last (loop_borrows.go)
+	watching           []*[]varUse                              // what the uses of variables are added to as well (assign_order.go)
 	lastLoop           *loopFrame                               // the loop closed last
 	base               *lambdaFrame                             // the function itself, as global_stores.go sees it
 	below              int                                      // > 0: arenaDepthOfExpr ignores tethers of this depth or more
@@ -636,7 +637,7 @@ func (a *Analyzer) checkTopComptimeAsserts() {
 				locals:   make(map[*Symbol]*ctSlot),
 				alive:    newFrameAlive(),
 			}}
-			switch _, sig := st.evalExpr(ad.Call); sig.kind {
+			switch _, sig := st.evalWhole(ad.Call); sig.kind {
 			case sigAbort:
 				st.reportAbort(sig, ad.Call.GetSpan())
 			case sigUnwind:
@@ -1707,6 +1708,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 						if allowMove {
 							if fc.checkPartialMoveFrom(baseSym, inner, expr) {
 								fc.moves[baseSym] = MoveMoved
+								callInf.MovesField = true
 							}
 							return
 						}
@@ -1716,6 +1718,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 							if !baseTy.IsPlain() {
 								fc.consumeValue(baseExpr, baseTy, false)
 							}
+							callInf.MovesField = true
 							return
 						}
 					}
@@ -1944,7 +1947,7 @@ func (fc *funcChecker) ensureDataMutForMutablePlace(e ast.Expr) {
 }
 
 func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMut bool, immutReason string) {
-	if fc.a.infoFor(e).through() {
+	if fc.a.infoFor(e).Pointer != nil {
 		// What a pointer points at can be changed, also when the pointer itself can't.
 		return fc.rootSymbolOfExpr(e), true, true, ""
 	}
@@ -1969,6 +1972,7 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 			}
 			return sym, true, false, fmt.Sprintf("deeply immutable `bind` variable %q", sym.Name)
 		}
+		sym.Changed = true
 		return sym, true, true, ""
 
 	case *ast.MemberExpr:
@@ -2049,7 +2053,7 @@ func (fc *funcChecker) analyzeOwnCapture(e ast.Expr) (root *Symbol, isLval bool,
 	if sym.IsBind {
 		return sym, true, false, fmt.Sprintf("deeply immutable `bind` variable %q", sym.Name)
 	}
-	lf.ownChanged[sym] = true
+	lf.ownChanged[sym], sym.Changed = true, true
 	return sym, true, true, ""
 }
 
@@ -3027,6 +3031,11 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 	}
 
 	sym := fc.declareLocal(s.Name, declTy, s.IsBind || s.IsConst, BindOwned, s.Span)
+	if s.Type != nil {
+		sym.Written = written(s.Type, fc.subst)
+	} else {
+		sym.Written = fc.writtenAs(s.Value)
+	}
 	fc.nameClosure(sym, s.Value)
 	if c := fc.a.takenRef(unwrapExprWrappers(s.Value)); c != nil {
 		fc.refVars[c] = s.Name
@@ -3261,8 +3270,11 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	// Special shorthand: `map[key] = value` (Spec §5.7: shorthand for `map.insert(own k, own v)`)!
 	if idx, isIdx := s.Target.(*ast.IndexExpr); isIdx && s.Op == token.Assign && s.FallbackUnwind == nil {
 		lent := fc.cloneLends()
-		baseTy := fc.checkExpr(idx.Base, true)
-		baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
+		var baseTy types.Type
+		later := fc.later(func() {
+			baseTy = fc.checkExpr(idx.Base, true)
+			baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
+		})
 		if mapTy, isMap := types.CollView(baseTy).(*types.Map); isMap {
 			fc.a.requireCollMethod(baseTy, "insert", idx.Span)
 			if s.MutMark {
@@ -3270,6 +3282,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 			} else {
 				fc.checkMutablePlace(idx.Base, "insert into")
 			}
+			later.beforeValue(fc)
 			kTy := fc.checkExprExpect(idx.Index, mapTy.Key, true)
 			fc.verifyAssignable(kTy, mapTy.Key, idx.Index, idx.Index.GetSpan(), "map key")
 			fc.consumeValue(idx.Index, mapTy.Key, false)
@@ -3279,9 +3292,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 			fc.storeValue(s.Value, mapTy.Value, false)
 
 			mapRoot := fc.rootSymbolOfExpr(idx.Base)
-			if mapRoot != nil && fc.moves[mapRoot] != MoveAlive {
-				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", mapRoot.Name)
-			}
+			fc.checkLater(later, s.Value, false)
 
 			// Escape check on `map[k] = v`!
 			kAd := fc.arenaDepthOfExpr(idx.Index)
@@ -3322,6 +3333,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	// So if `s.Target` is a simple `IdentExpr` and `s.Op == token.Assign`, check mutability WITHOUT failing on `MoveMoved`!
 	var targetTy types.Type
 	var rootSym *Symbol
+	var later laterUses
 	if id, isId := s.Target.(*ast.IdentExpr); isId && s.Op == token.Assign {
 		sym := fc.lookupVar(id.Name)
 		if sym == nil {
@@ -3331,6 +3343,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		if sym.IsBind {
 			fc.reportReassignBind(sym, id.Span)
 		}
+		sym.Changed = true
 		fc.checkReassignLent(sym, id.Span)
 		if sym.DeclFuncDepth < fc.funcDepth && !sym.IsTopLevel {
 			prev := fc.placeMarked
@@ -3353,7 +3366,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		targetTy = sym.Type
 		rootSym = sym
 	} else {
-		targetTy = fc.checkExpr(s.Target, true)
+		later = fc.later(func() { targetTy = fc.checkExpr(s.Target, true) })
 		if u, isUnary := s.Target.(*ast.UnaryExpr); isUnary && u.Op == token.KwOwn {
 			fc.a.Rep.Errorf(s.Target.GetSpan(), "cannot assign to `own` expression: `own` marks a value as taken, so change part of it or call a method on it")
 			return types.TypeVoid
@@ -3398,6 +3411,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		}
 	}
 
+	later.beforeValue(fc)
 	if s.FallbackUnwind != nil {
 		optTy := fc.checkExprExpect(s.Value, types.NewOptional(targetTy), true)
 		fc.checkFallbackUnwindStmt(s.FallbackUnwind)
@@ -3407,15 +3421,10 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 			fc.reportBadFallbackSubject(s.Value.GetSpan(), optTy)
 		}
 		fc.storeValue(s.Value, optTy, false)
+		fc.checkLater(later, s.Value, false)
 		checkTargetArenaEscape(s.Value)
-		if rootSym != nil && s.Op == token.Assign {
-			if _, isId := s.Target.(*ast.IdentExpr); isId {
-				fc.moves[rootSym] = MoveAlive
-			} else if fc.moves[rootSym] != MoveAlive {
-				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
-			}
-		} else if rootSym != nil && fc.moves[rootSym] != MoveAlive {
-			fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
+		if _, isId := s.Target.(*ast.IdentExpr); isId && rootSym != nil && s.Op == token.Assign {
+			fc.moves[rootSym] = MoveAlive
 		}
 		return types.TypeVoid
 	}
@@ -3432,13 +3441,10 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		}
 		fc.verifyAssignable(valTy, targetTy, s.Value, s.Value.GetSpan(), "assignment")
 		fc.storeValue(s.Value, targetTy, false)
+		fc.checkLater(later, s.Value, false)
 		checkTargetArenaEscape(s.Value)
-		if rootSym != nil {
-			if _, isId := s.Target.(*ast.IdentExpr); isId {
-				fc.moves[rootSym] = MoveAlive
-			} else if fc.moves[rootSym] != MoveAlive {
-				fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
-			}
+		if _, isId := s.Target.(*ast.IdentExpr); isId && rootSym != nil {
+			fc.moves[rootSym] = MoveAlive
 		}
 		return types.TypeVoid
 	}
@@ -3452,12 +3458,11 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	if lockLHS {
 		fc.activeBorrows[rootSym]--
 	}
-	if rootSym != nil && fc.moves[rootSym] != MoveAlive {
-		fc.a.Rep.Errorf(s.Span, "cannot assign into %q after it was moved while evaluating the right-hand side", rootSym.Name)
-	}
 	if s.Op == token.PlusEq && targetTy != types.TypeInvalid && valTy != types.TypeInvalid && targetTy.Equals(valTy) {
 		if lp := types.UnderlyingPrimitive(targetTy); lp == nil || !lp.IsNumeric() {
-			if rootSym != nil && !valTy.IsPlain() && fc.rootSymbolOfExpr(s.Value) == rootSym {
+			if rootSym == nil || valTy.IsPlain() || fc.rootSymbolOfExpr(s.Value) != rootSym {
+				fc.checkLater(later, s.Value, true)
+			} else {
 				if fc.a.supportsCopy(targetTy) {
 					fc.a.Rep.ErrorWithHint(
 						s.Value.GetSpan(),
@@ -3489,6 +3494,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 			return types.TypeVoid
 		}
 	}
+	fc.checkLater(later, s.Value, true)
 	fc.checkCompoundAssignTypes(s.Op, targetTy, valTy, s.Span)
 	return types.TypeVoid
 }
@@ -3617,6 +3623,7 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 	rootSyms := make([]*Symbol, len(s.UnpackTargets))
 	allTyped := len(s.UnpackTargets) >= 2
 	anyTyped := false
+	later := make([]laterUses, len(s.UnpackTargets))
 
 	for i, tgt := range s.UnpackTargets {
 		if id, isId := tgt.(*ast.IdentExpr); isId {
@@ -3635,6 +3642,7 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 			if sym.IsBind {
 				fc.reportReassignBind(sym, id.Span)
 			}
+			sym.Changed = true
 			fc.checkReassignLent(sym, id.Span)
 			if fc.activeBorrows[sym] > 0 {
 				fc.a.Rep.Errorf(id.Span, "cannot reassign %q while it is borrowed", sym.Name)
@@ -3649,7 +3657,8 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 				anyTyped = true
 			}
 		} else {
-			tTy := fc.checkExpr(tgt, true)
+			var tTy types.Type
+			later[i] = fc.later(func() { tTy = fc.checkExpr(tgt, true) })
 			rSym := fc.checkMutablePlaceForAssign(tgt, "mutate")
 			targetTypes[i] = tTy
 			rootSyms[i] = rSym
@@ -3670,6 +3679,9 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 		}
 	}
 
+	for i := range later {
+		later[i].beforeValue(fc)
+	}
 	var valTy types.Type
 	var unwrappedTy types.Type
 	if s.FallbackUnwind != nil {
@@ -3719,6 +3731,7 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 		if tupTy != nil && i < len(tupTy.Elems) && tTy != nil && tTy != types.TypeInvalid {
 			fc.verifyAssignable(tupTy.Elems[i], tTy, nil, tgt.GetSpan(), "assignment")
 		}
+		fc.checkLater(later[i], s.Value, false)
 		placeRoot := fc.storeRoot(tgt)
 		targetArenaDepth := fc.arenaDepthOfExpr(tgt)
 		elemDepth, elem := exprArenaDepth, s.Value
@@ -6896,6 +6909,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				if ie.MutUnwrap {
 					bkind = BindMutBorrow
 					isBind = false
+					orig.Changed = true
 				}
 				unwrapSym = &Symbol{
 					Name:          ie.BindName,
@@ -9043,6 +9057,26 @@ func bindsMut(me *ast.MatchExpr, i int, t types.Type) bool {
 	return false
 }
 
+// consumeSubject is consumeValue for the subject of a `match`. The subject stays where it is: only the arm that
+// moves its payload takes something from it.
+func (fc *funcChecker) consumeSubject(e ast.Expr, ty types.Type) {
+	fc.consumeValue(e, ty, false)
+	for {
+		inf := fc.a.infoFor(e)
+		inf.MovedLocal, inf.MovesField = nil, false
+		switch v := e.(type) {
+		case *ast.UnsafeExpr:
+			e = v.Expr
+		case *ast.ComptimeExpr:
+			e = v.Expr
+		case *ast.UnaryExpr:
+			e = v.Operand
+		default:
+			return
+		}
+	}
+}
+
 func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(me)
 	id := fc.a.allocTargetID()
@@ -9070,7 +9104,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 		scrutArenaDepths[i] = fc.arenaDepthOfExpr(s)
 		if u, isOwn := s.(*ast.UnaryExpr); isOwn && u.Op == token.KwOwn {
 			isExplicitOwnScrut[i] = true
-			fc.consumeValue(s, st, false)
+			fc.consumeSubject(s, st)
 		} else if st != nil && st != types.TypeInvalid && (!st.IsPlain() || bindsMut(me, i, st)) {
 			rest, unlock := unlockScruts, fc.lock(scrutRoots[i])
 			unlockScruts = func() { unlock(); rest() }
@@ -9206,7 +9240,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 						} else if enumScrut[i] != nil && enumScrut[i].HasCustomDrop {
 							fc.a.Rep.Errorf(arm.Span, "cannot move `own` payload out of enum %s because it implements custom `Drop`", enumScrut[i].String())
 						} else if !isExplicitOwnScrut[i] {
-							fc.consumeValue(me.Scrutinees[i], scrutTys[i], false)
+							fc.consumeSubject(me.Scrutinees[i], scrutTys[i])
 						}
 					}
 					for _, r := range scrutRoots[i] {

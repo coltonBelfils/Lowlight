@@ -9,7 +9,6 @@ import (
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
 	"lowlight/internal/sema"
-	"lowlight/internal/types"
 )
 
 func TestFormatSpanPosRelativeAndFallback(t *testing.T) {
@@ -105,102 +104,126 @@ bind inspect = fn(b: Box) int: {
 	}
 }
 
+// callsOf returns the calls in ins of functions whose name contains target.
+func callsOf(ins []Instr, target string) []*ExprCall {
+	var calls []*ExprCall
+	var expr func(e Expr)
+	expr = func(e Expr) {
+		switch v := e.(type) {
+		case *ExprField:
+			expr(v.Base)
+		case *ExprIndex:
+			expr(v.Base)
+			expr(v.Index)
+		case *ExprDeref:
+			expr(v.Ptr)
+		case *ExprAddrOf:
+			expr(v.Place)
+		case *ExprBinary:
+			expr(v.Left)
+			expr(v.Right)
+		case *ExprUnary:
+			expr(v.Operand)
+		case *ExprCast:
+			expr(v.Val)
+		case *ExprCall:
+			if ref, ok := v.Callee.(*ExprFuncRef); ok && strings.Contains(ref.Name, target) {
+				calls = append(calls, v)
+			}
+			expr(v.Callee)
+			for _, a := range v.Args {
+				expr(a)
+			}
+		}
+	}
+	var instrs func(ins []Instr)
+	instrs = func(ins []Instr) {
+		for _, in := range ins {
+			switch v := in.(type) {
+			case *InstrAssign:
+				expr(v.Dst)
+				expr(v.Expr)
+			case *InstrCompoundAssign:
+				expr(v.Dst)
+				expr(v.Expr)
+			case *InstrExpr:
+				expr(v.Expr)
+			case *InstrIf:
+				expr(v.Cond)
+				instrs(v.Then)
+				instrs(v.Else)
+			case *InstrWhile:
+				expr(v.Cond)
+				instrs(v.Body)
+			case *InstrBlock:
+				instrs(v.Body)
+			case *InstrReturn:
+				expr(v.Expr)
+			}
+		}
+	}
+	instrs(ins)
+	return calls
+}
+
+// `b[i]` is the call `b.must_get(i)`, which gets the place of `b[i]` if must_get is `@track_caller`: its own
+// file, line and column, or those of the caller in a function that is `@track_caller` itself.
 func TestIndexExprTrackCaller(t *testing.T) {
-	span := diag.Span{Start: diag.Pos{File: "idx_track.ll", Line: 42, Col: 9}}
-	targetFI := &sema.FuncInstance{
-		Name:        "must_get",
-		CName:       "ll_fn_Box_must_get",
-		TrackCaller: true,
-		Sig: &types.Func{
-			Params: []types.FuncParam{
-				{Name: "self", Type: types.TypeInt, Mode: types.ModeRead},
-				{Name: "idx", Type: types.TypeInt, Mode: types.ModeRead},
-			},
-			Ret: types.TypeInt,
-		},
+	src := `
+define Box struct [items: [int]]
+bind Box.len = fn(self) int: self.items.len()
+bind Box.get = fn(self, i: int) ?int: self.items.get(i)
+@track_caller
+bind Box.must_get = fn(self, i: int) int: self.items[i]
+
+bind direct = fn(b: Box) int:
+	b[1]
+
+@track_caller
+bind forwards = fn(b: Box) int:
+	b[1]
+`
+	rep := diag.NewReporter()
+	prog := sema.Check("idx_track.ll", src, "", rep)
+	if rep.HasErrors() {
+		t.Fatalf("unexpected sema errors:\n%s", rep.Format())
+	}
+	irp := Lower(prog, false, false)
+
+	// callerArgs returns the last three arguments of the call of Box.must_get that fn returns.
+	callerArgs := func(name string) []Expr {
+		t.Helper()
+		for _, f := range irp.Funcs {
+			if !strings.HasSuffix(f.Name, name) {
+				continue
+			}
+			for _, call := range callsOf(f.Body, "must_get") {
+				if ref := call.Callee.(*ExprFuncRef); ref.TargetFunc == nil || ref.FuncType != ref.TargetFunc.Sig {
+					t.Fatalf("%s: the call doesn't name its target: %+v", name, ref)
+				}
+				if len(call.Args) != 5 {
+					t.Fatalf("%s: %d arguments, want 2 and the 3 for the place", name, len(call.Args))
+				}
+				return call.Args[2:]
+			}
+		}
+		t.Fatalf("no call of must_get in %s", name)
+		return nil
 	}
 
-	makeIndexExpr := func() *ast.IndexExpr {
-		return &ast.IndexExpr{
-			Base:  &ast.IntLit{Val: 1, Span: span},
-			Index: &ast.IntLit{Val: 7, Span: span},
-			Span:  span,
+	at := callerArgs("direct")
+	if file, ok := at[0].(*ExprLitString); !ok || file.Val != "idx_track.ll" {
+		t.Errorf("direct: file = %#v", at[0])
+	}
+	for i, want := range []uint64{9, 2} {
+		if lit, ok := at[i+1].(*ExprLitInt); !ok || lit.Val != want {
+			t.Errorf("direct: argument %d = %#v, want %d", i+1, at[i+1], want)
 		}
 	}
-
-	makeLowerer := func(callerTrack bool) (*funcLowerer, *sema.BodyMaps) {
-		bm := &sema.BodyMaps{
-			ExprInfos: make(map[ast.Expr]*sema.ExprInfo),
+	for i, a := range callerArgs("forwards") {
+		if loc, ok := a.(*ExprLocal); !ok || !strings.HasPrefix(loc.Local.CName, "_ll_caller_") {
+			t.Errorf("forwards: argument %d = %#v, want the caller's", i, a)
 		}
-		currFunc := &sema.FuncInstance{
-			Name:        "caller",
-			CName:       "ll_fn_caller",
-			TrackCaller: callerTrack,
-			Sig:         &types.Func{Ret: types.TypeInt},
-		}
-		fl := &funcLowerer{
-			bm:       bm,
-			tc:       newTypeCollector(),
-			currFunc: currFunc,
-		}
-		if callerTrack {
-			fl.callerFileLoc = &Local{CName: "_ll_caller_file", Type: types.TypeString}
-			fl.callerLineLoc = &Local{CName: "_ll_caller_line", Type: types.TypeInt}
-			fl.callerColLoc = &Local{CName: "_ll_caller_col", Type: types.TypeInt}
-		}
-		return fl, bm
-	}
-
-	// 1. Direct caller passes literal (file, line, col) args and populates TargetFunc/FuncType.
-	fl1, bm1 := makeLowerer(false)
-	idx1 := makeIndexExpr()
-	bm1.ExprInfos[idx1.Base] = &sema.ExprInfo{Type: types.TypeInt}
-	bm1.ExprInfos[idx1.Index] = &sema.ExprInfo{Type: types.TypeInt}
-	inf1 := &sema.ExprInfo{Type: types.TypeInt, TargetFunc: targetFI}
-	res1 := fl1.lowerIndexExpr(idx1, inf1, false)
-	call1, ok := res1.(*ExprCall)
-	if !ok {
-		t.Fatalf("expected *ExprCall, got %T", res1)
-	}
-	callee1, ok := call1.Callee.(*ExprFuncRef)
-	if !ok {
-		t.Fatalf("expected *ExprFuncRef, got %T", call1.Callee)
-	}
-	if callee1.TargetFunc != targetFI || callee1.FuncType != targetFI.Sig {
-		t.Fatalf("expected TargetFunc and FuncType populated on ExprFuncRef, got %+v", callee1)
-	}
-	if len(call1.Args) != 5 {
-		t.Fatalf("expected 5 args (2 + 3 caller loc), got %d", len(call1.Args))
-	}
-	if lineLit, ok := call1.Args[3].(*ExprLitInt); !ok || lineLit.Val != 42 {
-		t.Fatalf("expected caller line literal 42, got %#v", call1.Args[3])
-	}
-	if colLit, ok := call1.Args[4].(*ExprLitInt); !ok || colLit.Val != 9 {
-		t.Fatalf("expected caller col literal 9, got %#v", call1.Args[4])
-	}
-
-	// 2. Enclosing @track_caller function forwards its own caller location locals.
-	fl2, bm2 := makeLowerer(true)
-	idx2 := makeIndexExpr()
-	bm2.ExprInfos[idx2.Base] = &sema.ExprInfo{Type: types.TypeInt}
-	bm2.ExprInfos[idx2.Index] = &sema.ExprInfo{Type: types.TypeInt}
-	inf2 := &sema.ExprInfo{Type: types.TypeInt, TargetFunc: targetFI}
-	res2 := fl2.lowerIndexExpr(idx2, inf2, false)
-	call2, ok := res2.(*ExprCall)
-	if !ok {
-		t.Fatalf("expected *ExprCall, got %T", res2)
-	}
-	if len(call2.Args) != 5 {
-		t.Fatalf("expected 5 args (2 + 3 forwarded caller loc), got %d", len(call2.Args))
-	}
-	if loc, ok := call2.Args[2].(*ExprLocal); !ok || loc.Local != fl2.callerFileLoc {
-		t.Fatalf("expected forwarded callerFileLoc, got %#v", call2.Args[2])
-	}
-	if loc, ok := call2.Args[3].(*ExprLocal); !ok || loc.Local != fl2.callerLineLoc {
-		t.Fatalf("expected forwarded callerLineLoc, got %#v", call2.Args[3])
-	}
-	if loc, ok := call2.Args[4].(*ExprLocal); !ok || loc.Local != fl2.callerColLoc {
-		t.Fatalf("expected forwarded callerColLoc, got %#v", call2.Args[4])
 	}
 }
 
@@ -233,63 +256,6 @@ bind bump_matrix = fn(mat: &[[int]], r: &int, c: &int) int: {
 	}
 	irp := Lower(prog, false, false)
 
-	var countExprCalls func(e Expr, target string) int
-	countExprCalls = func(e Expr, target string) int {
-		if e == nil {
-			return 0
-		}
-		n := 0
-		switch v := e.(type) {
-		case *ExprField:
-			n += countExprCalls(v.Base, target)
-		case *ExprIndex:
-			n += countExprCalls(v.Base, target) + countExprCalls(v.Index, target)
-		case *ExprDeref:
-			n += countExprCalls(v.Ptr, target)
-		case *ExprAddrOf:
-			n += countExprCalls(v.Place, target)
-		case *ExprBinary:
-			n += countExprCalls(v.Left, target) + countExprCalls(v.Right, target)
-		case *ExprUnary:
-			n += countExprCalls(v.Operand, target)
-		case *ExprCast:
-			n += countExprCalls(v.Val, target)
-		case *ExprCall:
-			if ref, ok := v.Callee.(*ExprFuncRef); ok && strings.Contains(ref.Name, target) {
-				n++
-			}
-			n += countExprCalls(v.Callee, target)
-			for _, a := range v.Args {
-				n += countExprCalls(a, target)
-			}
-		}
-		return n
-	}
-
-	var countInstrCalls func(ins []Instr, target string) int
-	countInstrCalls = func(ins []Instr, target string) int {
-		n := 0
-		for _, in := range ins {
-			switch v := in.(type) {
-			case *InstrAssign:
-				n += countExprCalls(v.Dst, target) + countExprCalls(v.Expr, target)
-			case *InstrCompoundAssign:
-				n += countExprCalls(v.Dst, target) + countExprCalls(v.Expr, target)
-			case *InstrExpr:
-				n += countExprCalls(v.Expr, target)
-			case *InstrIf:
-				n += countExprCalls(v.Cond, target) + countInstrCalls(v.Then, target) + countInstrCalls(v.Else, target)
-			case *InstrWhile:
-				n += countExprCalls(v.Cond, target) + countInstrCalls(v.Body, target)
-			case *InstrBlock:
-				n += countInstrCalls(v.Body, target)
-			case *InstrReturn:
-				n += countExprCalls(v.Expr, target)
-			}
-		}
-		return n
-	}
-
 	findFn := func(name string) *Function {
 		for _, f := range irp.Funcs {
 			if strings.Contains(f.Name, name) {
@@ -310,10 +276,10 @@ bind bump_matrix = fn(mat: &[[int]], r: &int, c: &int) int: {
 		{"bump_matrix", 2, 2},
 	} {
 		fn := findFn(tc.fnName)
-		if got := countInstrCalls(fn.Body, "next_idx"); got != tc.wantNextIdx {
+		if got := len(callsOf(fn.Body, "next_idx")); got != tc.wantNextIdx {
 			t.Fatalf("%s: next_idx call count = %d, want %d", tc.fnName, got, tc.wantNextIdx)
 		}
-		if got := countInstrCalls(fn.Body, "ll_check_bounds"); got != tc.wantBoundsCk {
+		if got := len(callsOf(fn.Body, "ll_check_bounds")); got != tc.wantBoundsCk {
 			t.Fatalf("%s: ll_check_bounds count = %d, want %d", tc.fnName, got, tc.wantBoundsCk)
 		}
 	}

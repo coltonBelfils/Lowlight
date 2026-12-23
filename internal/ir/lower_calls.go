@@ -449,7 +449,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 	if inf.IsOptChain {
 		optRecv := rawRecvTy.(*types.Optional)
 		elemTy := optRecv.Elem
-		if p := fl.info(inf.MethodRecv).Pointer; p != nil {
+		if p := fl.info(fl.unwrapASTWrappers(inf.MethodRecv)).Pointer; p != nil {
 			elemTy = p.Elem()
 		}
 		ifc := elemTy.(*types.Interface)

@@ -2319,10 +2319,11 @@ func (fl *funcLowerer) changesLater(me *ast.MatchExpr, arms []ast.MatchArm, i in
 
 // readsOnly reports whether e is so simple that computing it changes nothing.
 func (fl *funcLowerer) readsOnly(e ast.Expr) bool {
+	e = fl.unwrapASTWrappers(e)
 	if inf := fl.info(e); inf.Pointer != nil || inf.ResolvedBase != nil {
 		return false
 	}
-	switch v := fl.unwrapASTWrappers(e).(type) {
+	switch v := e.(type) {
 	case *ast.IdentExpr, *ast.IntLit, *ast.FloatLit, *ast.BoolLit, *ast.CharLit, *ast.StringLit, *ast.NoneLit:
 		return true
 	case *ast.MemberExpr:
@@ -2483,11 +2484,12 @@ func (fl *funcLowerer) inclusiveSliceHi(hiExpr Expr) Expr {
 func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Expr {
 	baseTy := fl.info(sl.Base).Type
 
-	var loVal Expr
-	if sl.Low != nil {
-		loVal = fl.lowerExprRead(sl.Low)
-	} else {
-		loVal = NewLitInt(0, false, types.TypeInt)
+	// The base runs first, and once: its length is needed as well if there is no upper bound.
+	low := func() Expr {
+		if sl.Low != nil {
+			return fl.lowerExprRead(sl.Low)
+		}
+		return NewLitInt(0, false, types.TypeInt)
 	}
 
 	sliceHiVal := func(lenBase Expr, elemTy types.Type, isPtr bool) Expr {
@@ -2509,17 +2511,14 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 	switch v := baseTy.(type) {
 	case *types.Primitive, *types.Vector: // `string` or `[T]`
 		fl.tc.visit(baseTy)
-		var baseRef Expr
-		var hiVal Expr
-		bVal := fl.lowerExprRead(sl.Base)
-		if fl.isAddressable(sl.Base) {
-			baseRef = bVal
-		} else {
+		baseRef := fl.lowerExprRead(sl.Base)
+		if !fl.isFieldOfName(sl.Base) {
 			slot := fl.allocSlot("_ll_slv", baseTy)
-			fl.assignLocal(slot, bVal)
+			fl.assignLocal(slot, baseRef)
 			baseRef = NewLocalExpr(slot)
 		}
-		hiVal = sliceHiVal(baseRef, baseTy, false)
+		loVal := low()
+		hiVal := sliceHiVal(baseRef, baseTy, false)
 		return fl.callMethodAt(sl, baseTy, method,
 			EnsureExpr(baseRef, baseTy),
 			EnsureExpr(loVal, types.TypeInt),
@@ -2531,13 +2530,19 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		fl.tc.visit(vecTy)
 		var arrExpr Expr
 		if fl.isAddressable(sl.Base) && !fl.involvesPackedStruct(sl.Base) {
-			arrAddr := fl.lowerLValueAddr(sl.Base)
-			arrExpr = EnsureExpr(arrAddr, &types.Ptr{Elem: v})
+			ptrTy := &types.Ptr{Elem: v}
+			arrExpr = EnsureExpr(fl.lowerLValueAddr(sl.Base), ptrTy)
+			if !fl.isFieldOfName(sl.Base) {
+				slot := fl.allocSlot("_ll_slarr", ptrTy)
+				fl.assignLocal(slot, arrExpr)
+				arrExpr = NewLocalExpr(slot)
+			}
 		} else {
 			tmp := fl.allocSlot("_ll_slarr", v)
 			fl.assignLocal(tmp, fl.lowerExprRead(sl.Base))
 			arrExpr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: v}}
 		}
+		loVal := low()
 		var hiVal Expr
 		if sl.High != nil {
 			hiVal = fl.lowerExprRead(sl.High)
@@ -2567,6 +2572,7 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 			fl.assignLocal(slot, &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: v}})
 		}
 		data, n := sliceRefFields(v, NewLocalExpr(slot))
+		loVal := low()
 		hiVal := n
 		if sl.High != nil {
 			hiVal = sliceHiVal(nil, nil, false)
@@ -2578,6 +2584,20 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 		)
 	}
 	return nil
+}
+
+// isFieldOfName reports whether e is a variable or a field of one, so that it can be read twice.
+func (fl *funcLowerer) isFieldOfName(e ast.Expr) bool {
+	if !fl.isAddressable(e) || fl.info(e).Pointer != nil {
+		return false
+	}
+	switch v := e.(type) {
+	case *ast.IdentExpr:
+		return true
+	case *ast.MemberExpr:
+		return fl.isFieldOfName(fl.resolvedMemberBase(v))
+	}
+	return false
 }
 
 // -----------------------------------------------------------------------------

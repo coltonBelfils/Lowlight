@@ -602,7 +602,7 @@ func (w *fieldWalker) assign(v *ast.AssignStmt) {
 		}
 	}()
 	if compound {
-		// The old value is read before the right side runs.
+		// As for a variable, the right side can't change a target that isn't plain, though that is read later.
 		if p, ok := w.place(v.Target); ok && p.base != baseOwned && !isPlain(p.typ()) {
 			w.hold(p, v.Target.GetSpan(), "this assignment")
 		}
@@ -610,7 +610,14 @@ func (w *fieldWalker) assign(v *ast.AssignStmt) {
 	w.give(v.Value)
 	w.holds = w.holds[:n]
 	for _, t := range targets {
+		if compound {
+			// A value that is borrowed must last until the target, which runs after it, is changed.
+			if p, ok := w.place(v.Value); ok && p.base != baseOwned && !isPlain(p.typ()) {
+				w.hold(p, v.Value.GetSpan(), "the right side of this assignment")
+			}
+		}
 		w.placeParts(t)
+		w.holds = w.holds[:n]
 		if p, ok := w.place(t); ok {
 			w.change(p, t.GetSpan())
 			if p.base == baseOwned && !compound {

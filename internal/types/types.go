@@ -464,6 +464,7 @@ type StructField struct {
 	Type       Type
 	HasDefault bool
 	ScopedTo   string // the field whose memory this one refers to, for `scoped(other) T` (§7.6)
+	Written    Written
 	Attributes []Attribute
 	Doc        string
 }
@@ -900,7 +901,19 @@ type FuncParam struct {
 	// Opaque marks a parameter whose type is written with type parameters, so the function can't tell
 	// whether its value contains a `+ Sendable` closure. Not part of the function's type.
 	Opaque bool
+	// Written is how the type is written in the function. Not part of the function's type.
+	Written Written
 }
+
+// Written is how the type of something is written in the generic function or type that declares it, where
+// the type itself no longer shows what came from a type parameter.
+type Written int
+
+const (
+	WrittenAny        Written = iota // as a type parameter, or it isn't known
+	WrittenWithParams                // with type parameters in it, but it isn't one
+	WrittenOut                       // without any
+)
 
 // Prefix renders the parameter's mode words, e.g. `scoped own `.
 func (p FuncParam) Prefix() string {
@@ -1062,6 +1075,9 @@ func (f *Func) Mangled() string {
 	sb.WriteString("__ret_")
 	if f.ScopedRet {
 		fmt.Fprintf(&sb, "scoped%x_", uint64(f.From))
+	}
+	if f.Loan {
+		sb.WriteString("lent_") // see ABIRet
 	}
 	if f.Ret == nil {
 		sb.WriteString("void")

@@ -81,6 +81,7 @@ type Symbol struct {
 	Origin        *Symbol // the variable a `&` binding points into (stored_tethers.go)
 	From          []lender // what a read-only binding borrows from (loans.go)
 	IsLoan        bool     // declared with `let scoped`
+	Changed       bool     // something changes or reassigns it, so it can't be a `bind`
 	ArenaDepth    int // > 0 if this value borrows from (is tethered to) something declared at ArenaDepth
 	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
 	Lit           *LambdaInfo // the closure literal a local variable was declared with
@@ -92,6 +93,7 @@ type Symbol struct {
 	HoldsScoped   bool // a local that a `scoped` `+ Sendable` closure was moved into (sendable_scoped.go)
 	OutlivesCall  bool // a closure parameter whose argument holds no borrow (detached_sends.go)
 	DeclFuncDepth int // function/lambda nesting level where declared
+	Written       types.Written // how the type of a parameter or variable is written
 	MustUse       bool
 	Deprecated    bool
 	DeprecatedMsg string
@@ -407,7 +409,7 @@ type ExprInfo struct {
 	BoxInterface *types.Interface // non-nil if concrete value is implicitly/explicitly boxed or borrowed as Interface
 	BorrowAsView bool             // true if string literal, slice, or stack array is passed as zero-copy view
 	MovedLocal   *Symbol          // non-nil if evaluating this expression moves ownership out of a local variable
-	MovesField   bool             // `own x.field`: moves the field out of owned local x, which is then moved
+	MovesField   bool             // moves a part (`own x.field`, `make().field(f)`) out of the value it is in, which is then moved
 	Loan         bool             // a call that lends its result (loans.go)
 	Lent         bool             // its value stays with its owner (loans.go)
 

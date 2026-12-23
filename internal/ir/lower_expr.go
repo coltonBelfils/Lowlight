@@ -590,7 +590,7 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		}
 		return fl.isFreshResourceRValue(v.Expr, fl.info(v.Expr))
 	case *ast.CallExpr:
-		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+		if isPartCall(inf) {
 			return false
 		}
 		return true
@@ -599,6 +599,15 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		// `VecLit`, `SetLit`, `MapLit`, `StructLit`, `FuncLit`, `BlockExpr`, `IfExpr`, `ForExpr`, `MatchExpr`
 		return true
 	}
+}
+
+// isPartCall reports whether a call reads a part of its receiver in place, like a field access.
+func isPartCall(inf *sema.ExprInfo) bool {
+	switch inf.BuiltinName {
+	case "struct.field", "seq.elem", "enum.payload", "distinct.underlying":
+		return !inf.IsOptChain
+	}
+	return false
 }
 
 func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
@@ -655,7 +664,7 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		return fl.isAddressable(v.Expr)
 	case *ast.CallExpr:
 		inf := fl.info(v)
-		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+		if isPartCall(inf) {
 			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				return fl.isAddressable(fl.resolvedMemberBase(mem))
 			}
@@ -848,7 +857,7 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		return fl.indexElementPtr(baseTy, basePtr, idxExpr, file, line)
 
 	case *ast.CallExpr:
-		if !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {
+		if isPartCall(inf) {
 			if mem, isMem := fl.resolvedCallee(v).(*ast.MemberExpr); isMem {
 				mBase := fl.resolvedMemberBase(mem)
 				baseTy := fl.info(mBase).Type
@@ -879,6 +888,10 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 							Typ:   &types.Ptr{Elem: arr.Elem},
 						}
 					}
+				case inf.BuiltinName == "distinct.underlying":
+					from := &types.Ptr{Elem: baseTy}
+					to := &types.Ptr{Elem: baseTy.(*types.Distinct).Base}
+					return &ExprCast{Val: EnsureExpr(basePtr, from), From: from, To: to}
 				case inf.BuiltinName == "enum.payload":
 					en := baseTy.(*types.Enum)
 					ptrTmp := fl.allocSlot("_ll_epptr", &types.Ptr{Elem: en})

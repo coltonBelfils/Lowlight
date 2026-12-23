@@ -72,6 +72,7 @@ func LowerWith(prog *sema.CheckedProgram, opts LowerOptions) *Program {
 			tc.visit(p.Type)
 		}
 		tc.visit(fi.Sig.Ret)
+		tc.visit(fi.Sig.ABIRet())
 	}
 	for _, li := range prog.Lambdas {
 		if lambdaHasComptimeOnly(li) {
@@ -689,17 +690,24 @@ func (fl *funcLowerer) keepStmtTempsAlive() (finish func()) {
 }
 
 // isTempProjection reports whether e reads a non-plain value in place out of a temporary
-// (`make_holder().xs`, `make().items[0]`): a field or element of something that is neither
+// (`make_holder().xs`, `make().items[0]`, `make().field(f)`): a part of something that is neither
 // addressable nor freshly produced by e itself. Its storage belongs to a statement
 // temporary, so a construct that keeps using it must borrow it and keep the temporary alive.
 func (fl *funcLowerer) isTempProjection(e ast.Expr) bool {
 	e = fl.unwrapASTWrappers(e)
 	inf := fl.info(e)
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.KwOwn && !fl.info(u.Operand).MovesField {
+		return inf != nil && !inf.WrapOptional && fl.isTempProjection(u.Operand) // nothing takes it
+	}
 	if inf == nil || inf.Type == nil || inf.Type.IsPlain() || inf.WrapOptional {
 		return false
 	}
 	switch e.(type) {
 	case *ast.MemberExpr, *ast.IndexExpr:
+	case *ast.CallExpr:
+		if !isPartCall(inf) {
+			return false
+		}
 	default:
 		return false
 	}
@@ -1129,14 +1137,19 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		mapTy := fl.info(idx.Base).Type
 		if keyTy, valTy, isMap := types.MapKV(mapTy); isMap {
 			fl.tc.visit(mapTy)
-			mPtr := fl.lowerLValueAddrMut(idx.Base)
-			kExpr := fl.lowerExprOwned(idx.Index, keyTy)
-			vExpr := fl.lowerExprOwned(s.Value, valTy)
+			own := func(e ast.Expr, name string, ty types.Type) (*Local, func()) {
+				tmp := fl.allocSlot(name, ty)
+				tmp.NoZeroInit = ty.IsPlain()
+				fl.assignLocal(tmp, EnsureExpr(fl.lowerExprOwned(e, ty), ty))
+				return tmp, fl.holdLocal(tmp)
+			}
+			key, releaseKey := own(idx.Index, "_ll_key", keyTy)
+			val, releaseVal := own(s.Value, "_ll_rhs", valTy)
+			mPtr := fl.lowerLValueAddrMut(idx.Base) // last: the others may move the map
+			releaseVal()
+			releaseKey()
 			fl.emit(&InstrExpr{Expr: fl.callMethod(mapTy, "insert",
-				EnsureExpr(mPtr, &types.Ptr{Elem: mapTy}),
-				EnsureExpr(kExpr, keyTy),
-				EnsureExpr(vExpr, valTy),
-			)})
+				EnsureExpr(mPtr, &types.Ptr{Elem: mapTy}), NewLocalExpr(key), NewLocalExpr(val))})
 			fl.flushStmtTemps()
 			return
 		}
@@ -1183,24 +1196,20 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 
 	// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
 	fi := fl.info(s.Target).OpMethod
-	right := func() Expr { return fl.lowerExprRead(s.Value) }
-	if valTy := fl.info(s.Value).Type; valTy.IsPlain() {
-		// The right side runs before the target's address is taken: it may change what that leads through,
-		// as in `n.xs[0] += n.grow()`. For values that aren't plain the checker rules that out.
-		val := EnsureExpr(right(), valTy)
-		switch val.(type) {
-		case *ExprLitInt, *ExprLitFloat, *ExprLitBool, *ExprLitChar:
-		default:
-			tmp := fl.allocSlot("_ll_rhs", valTy)
-			tmp.NoZeroInit = true
-			fl.assignLocal(tmp, val)
-			val = NewLocalExpr(tmp)
-		}
-		right = func() Expr { return val }
+	// The right side runs before the target's address is taken: it may change what that leads through, as in
+	// `n.xs[0] += n.grow()`. One that is borrowed isn't changed by the target (sema/assign_order.go).
+	valTy := fl.info(s.Value).Type
+	rhsExpr := EnsureExpr(fl.lowerExprRead(s.Value), valTy)
+	switch rhsExpr.(type) {
+	case *ExprLitInt, *ExprLitFloat, *ExprLitBool, *ExprLitChar:
+	default:
+		tmp := fl.allocSlot("_ll_rhs", valTy)
+		tmp.NoZeroInit = true
+		fl.assignLocal(tmp, rhsExpr)
+		rhsExpr = NewLocalExpr(tmp)
 	}
 	if fi == nil || (len(fi.Sig.Params) > 0 && fi.Sig.Params[0].Mode != types.ModeMut) {
 		if dstPlace, ok := fl.lowerPackedDirectPlace(s.Target); ok {
-			rhsExpr := right()
 			if fi != nil {
 				ref := &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig}
 				rhs := EnsureExpr(rhsExpr, targetTy)
@@ -1241,7 +1250,6 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
 		lhsPtr = NewLocalExpr(dst)
 	}
-	rhsExpr := right()
 	if fi != nil {
 		fl.emitOperatorAssign(fi, targetTy, lhsPtr, rhsExpr)
 		fl.flushStmtTemps()

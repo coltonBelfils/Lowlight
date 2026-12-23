@@ -6,6 +6,7 @@ import (
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
+	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
 
@@ -317,10 +318,43 @@ func isEnum(t types.Type) bool {
 	return ok
 }
 
-// methodIsOwn returns the stop function of through for the call of a method.
-func (fc *funcChecker) methodIsOwn(name string, args int) func(types.Type) bool {
+// writtenAs returns how the type of e is written in this function.
+func (fc *funcChecker) writtenAs(e ast.Expr) types.Written {
+	switch v := stripOwn(e).(type) {
+	case *ast.IdentExpr:
+		if sym := fc.lookupVar(v.Name); sym != nil {
+			return sym.Written
+		}
+	case *ast.UnaryExpr:
+		if v.Op == token.Amp {
+			return types.WrittenWithParams // a pointer to the operand
+		}
+	case *ast.MemberExpr:
+		st, ok := fc.a.followed(fc.a.infoFor(fc.a.resolvedMemberBase(v)).OwnType()).(*types.Struct)
+		if ok {
+			for _, f := range st.Fields {
+				if f.Name == v.Member {
+					return f.Written
+				}
+			}
+		}
+	case *ast.CallExpr:
+		if fi := fc.a.infoFor(v).TargetFunc; fi != nil && len(fi.TypeSubst) == 0 {
+			return types.WrittenOut
+		}
+	}
+	return types.WrittenAny
+}
+
+// methodIsOwn returns the stop function of through for the call of a method on recv.
+func (fc *funcChecker) methodIsOwn(recv ast.Expr, name string, args int) func(types.Type) bool {
+	as := fc.writtenAs(recv)
 	return func(t types.Type) bool {
-		if name == "copy" && args == 0 {
+		known := as != types.WrittenAny
+		if as == types.WrittenWithParams {
+			as = types.WrittenAny // what it points at can be a T
+		}
+		if name == "copy" && args == 0 && !known {
 			// In generic code, `v.copy()` on a T is a T, also when T is a pointer.
 			for _, arg := range fc.subst {
 				if t.Equals(arg) {

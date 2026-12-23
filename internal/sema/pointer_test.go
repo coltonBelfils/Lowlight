@@ -123,3 +123,58 @@ func TestHooksThroughInterfaces(t *testing.T) {
 		checkRaw(t, c.name, src, c.want)
 	}
 }
+
+// In a generic function `v.copy()` on a T is a T, also when T is a pointer. On a value whose type is written
+// out as a pointer it is a copy of what that points at, also when T happens to be the same type.
+func TestGenericCopy(t *testing.T) {
+	const decls = `
+@derive(Copyable)
+define Item struct [n: int]
+define Holder struct [r: Ref[Item]]
+define Pair[A] struct [first: A, second: Ref[Item], third: Ref[A]]
+
+`
+	const start = "let i = Item[n: 1]; let r = &i; let q = r; "
+	for _, c := range []struct{ name, fn, call string }{
+		{"parameter", `bind g[T] = fn(v: T, r: Ref[Item]) Item: { let _ = v; r.copy() }`, "g(r, r)"},
+		{"variable", `bind g[T] = fn(v: T, r: Ref[Item]) Item: { let _ = v; let q = r; q.copy() }`, "g(r, r)"},
+		{"annotated variable", `bind g[T] = fn(v: T, r: Ref[Item]) Item: { let _ = v; let q: Ref[Item] = r; q.copy() }`, "g(r, r)"},
+		{"field", `bind g[T] = fn(v: T, h: Holder) Item: { let _ = v; h.r.copy() }`, "g(r, Holder[r: r])"},
+		{"field of a generic type", `bind g[T] = fn(v: T, p: Pair[T]) Item: { let _ = v; p.second.copy() }`, "g(r, Pair[Ref[Item]][first: r, second: r, third: &q])"},
+		{"call", `bind same = fn(r: Ref[Item]) Ref[Item]: r
+bind g[T] = fn(v: T, r: Ref[Item]) Item: { let _ = v; same(r).copy() }`, "g(r, r)"},
+		{"T", `bind g[T: Copyable] = fn(v: T) T: v.copy()`, "g(r).copy()"},
+		{"variable of T", `bind g[T: Copyable] = fn(v: T) T: { let w = v; w.copy() }`, "g(r).copy()"},
+		{"field of T", `bind g[T: Copyable] = fn(p: Pair[T]) T: p.first.copy()`, "g(Pair[Ref[Item]][first: r, second: r, third: &q]).copy()"},
+		{"element of T", `bind g[T: Copyable] = fn(xs: [T]) T: xs[0].copy()`, "g([r]).copy()"},
+		{"reference to T", `bind g[T: Copyable] = fn(v: Ref[T]) T: v.copy()`, "g[Ref[Item]](&q).copy()"},
+		{"field with a reference to T", `bind g[T: Copyable] = fn(p: Pair[T]) T: p.third.copy()`, "g(Pair[Ref[Item]][first: r, second: r, third: &q]).copy()"},
+	} {
+		runPropCase(t, c.name, decls+c.fn+"\n", start+"let out: Item = "+c.call+"; println(out.n)", "")
+	}
+}
+
+// Inferring type arguments looks at an argument before it is checked, which must not borrow anything.
+func TestInferenceBorrowsNothing(t *testing.T) {
+	const decls = `
+define Item struct [n: int, m: int]
+define Pair[A] struct [first: A, second: Ref[Item]]
+define Box struct [n: int]
+bind one[T] = fn(_v: T) int: 1
+bind first[T] = fn(p: Pair[T]) int: p.second.n
+bind two[T, U] = fn(_a: T, _b: U) int: 2
+bind Box.with[T] = fn(self, _v: T) int: self.n
+`
+	const taken = "cannot take a reference to \"i\" here"
+	for _, c := range []struct{ name, body, want string }{
+		{"struct", "println(first(Pair[int][first: 1, second: &i]))", ""},
+		{"tuple", "println(one(+[1, &i]))", ""},
+		{"list", "println(one([Pair[int][first: 1, second: &i]]))", ""},
+		{"method", "let b = Box[n: 1]; println(b.with(+[1, &i]))", ""},
+		{"twice", "println(two(+[1, &i], +[2, &i]))", taken},
+		{"twice in one", "println(one(+[&i, &i]))", taken},
+		{"held", "let r = &i; println(one(+[1, &i])); println(r.n)", taken},
+	} {
+		runPropCase(t, c.name, decls, "let i = Item[n: 1, m: 2]; "+c.body, c.want)
+	}
+}

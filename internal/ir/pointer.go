@@ -1,8 +1,6 @@
 package ir
 
 import (
-	"fmt"
-
 	"lowlight/internal/ast"
 	"lowlight/internal/sema"
 	"lowlight/internal/types"
@@ -29,23 +27,23 @@ func (fl *funcLowerer) followedAddr(e ast.Expr) Expr {
 	fl.ownInfos[e] = &own
 	val := fl.lowerExprRead(e)
 	delete(fl.ownInfos, e)
-	return fl.followSteps(use.Steps, EnsureExpr(val, use.Own))
+	return fl.followSteps(e, use.Steps, EnsureExpr(val, use.Own))
 }
 
-// followSteps returns the address that val, a value of type steps[0].Type, leads to.
-func (fl *funcLowerer) followSteps(steps []*sema.PointerType, val Expr) Expr {
+// followSteps returns the address that val, the value of e of type steps[0].Type, leads to.
+func (fl *funcLowerer) followSteps(e ast.Expr, steps []*sema.PointerType, val Expr) Expr {
 	var at Expr
 	for i, s := range steps {
 		if i > 0 {
 			val = &ExprDeref{Ptr: at, Typ: s.Type}
 		}
-		at = fl.targetOf(s, val)
+		at = fl.targetOf(e, s, val)
 	}
 	return at
 }
 
-// targetOf returns what p's `target` method returns for val.
-func (fl *funcLowerer) targetOf(p *sema.PointerType, val Expr) Expr {
+// targetOf returns what p's `target` method returns for val, the value of e.
+func (fl *funcLowerer) targetOf(e ast.Expr, p *sema.PointerType, val Expr) Expr {
 	fl.tc.visit(p.Type)
 	ptrTy := &types.Ptr{Elem: p.Elem}
 	if p.Field != "" {
@@ -63,7 +61,7 @@ func (fl *funcLowerer) targetOf(p *sema.PointerType, val Expr) Expr {
 	}
 	args := []Expr{val}
 	if p.Target.TrackCaller {
-		panic(fmt.Sprintf("ir: `target` of %s tracks its caller", p.Type))
+		args = fl.appendTrackCallerArgs(args, e)
 	}
 	slot := fl.allocSlot("_ll_at", ptrTy)
 	fl.assignLocal(slot, &ExprCall{
@@ -78,21 +76,21 @@ func (fl *funcLowerer) targetOf(p *sema.PointerType, val Expr) Expr {
 // address of a value of type t, and the result that of the value it is used for. If t is not a pointer,
 // that is the value itself.
 func (fl *funcLowerer) followPayload(e ast.Expr, at Expr, t types.Type) (Expr, types.Type) {
-	use := fl.info(e).Pointer
+	use := fl.info(fl.unwrapASTWrappers(e)).Pointer
 	if use == nil || use.Raw || !use.Steps[0].Type.Equals(t) {
 		return at, t
 	}
-	return fl.followSteps(use.Steps, &ExprDeref{Ptr: at, Typ: t}), use.Elem()
+	return fl.followSteps(e, use.Steps, &ExprDeref{Ptr: at, Typ: t}), use.Elem()
 }
 
 // payloadVal returns the value that opt, a local holding the optional e, is used for.
 func (fl *funcLowerer) payloadVal(e ast.Expr, local *Local, opt *types.Optional) (Expr, types.Type) {
 	val := optUnwrapValExpr(local, opt)
-	use := fl.info(e).Pointer
+	use := fl.info(fl.unwrapASTWrappers(e)).Pointer
 	if use == nil {
 		return val, opt.Elem
 	}
-	return &ExprDeref{Ptr: fl.followSteps(use.Steps, val), Typ: use.Elem()}, use.Elem()
+	return &ExprDeref{Ptr: fl.followSteps(e, use.Steps, val), Typ: use.Elem()}, use.Elem()
 }
 
 // goesThroughPointer reports whether the place e is reached through a pointer, which may be, or come

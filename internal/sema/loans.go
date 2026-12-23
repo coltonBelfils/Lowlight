@@ -593,6 +593,10 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 		fc.a.Rep.Errorf(s.Span, "cannot initialize variable %q with a `void` non-value expression", s.Name)
 		ty = types.TypeInvalid
 	}
+	if s.Name == "_" {
+		fc.a.Rep.ErrorWithHint(s.Span, "`_` can't borrow anything", "leave out `let scoped _ =`: nothing would use what it borrows")
+		return types.TypeVoid
+	}
 	fc.a.checkOptionalIdentRule(s.Name, s.IsOptName, ty, s.Span, "variable")
 
 	if ty != types.TypeInvalid && ty != types.TypeNever {
