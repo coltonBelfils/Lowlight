@@ -109,7 +109,7 @@ A function body that is just an assignment needs braces, as in `bump` above, so 
 
 ## Parameters borrow by default
 
-A parameter normally gives the function a read-only view of the argument. To let a function change the caller's variable, both sides say so with `&`:
+A parameter normally lets the function read the argument. To let a function change the caller's variable, both sides say so with `&`:
 
 ```lowlight
 bind add_bonus = fn(score: &int, bonus: int): { score += bonus }

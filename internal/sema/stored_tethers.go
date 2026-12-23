@@ -10,7 +10,7 @@ import (
 
 // Storing borrowing values (§7.6).
 //
-// A value tied to an anchor may be stored only where it is destroyed no later than the anchor. The
+// A borrowed value may be stored only where it is destroyed no later than what it is scoped to. The
 // place it is stored in then carries the tether, so moving the container out is caught too.
 
 // storeRoot returns the variable that really holds the place e: a `&` binding (`for(&x in xs)`,
@@ -92,6 +92,9 @@ func (fc *funcChecker) noteStored(sym *Symbol, ad int, vals ...ast.Expr) {
 			}
 		}
 		if next > sym.ArenaDepth || below > sym.OuterDepth {
+			if next > sym.ArenaDepth && len(vals) > 0 {
+				sym.TiedBy = vals[len(vals)-1]
+			}
 			sym.ArenaDepth, sym.OuterDepth = next, below
 			fc.raised = append(fc.raised, sym)
 		}
@@ -108,7 +111,7 @@ func (fc *funcChecker) setOrigins(root *Symbol) {
 }
 
 // storesInOwnMemory reports whether the place e lies inside its variable's own value, rather than
-// behind a `Ref[T]`, whose target belongs to some other anchor.
+// behind a `Ref[T]`, whose target something else owns.
 func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 	for {
 		switch v := e.(type) {
@@ -155,7 +158,7 @@ func (fc *funcChecker) keepsArgsOutOfElems(recv ast.Expr) bool {
 	return !fc.a.storesBehind(ty) && fc.storesInOwnMemory(recv)
 }
 
-// storesBehind reports whether a value of type t may lead to memory of another anchor that a borrow
+// storesBehind reports whether a value of type t may lead to memory that something else owns, which a borrow
 // can be stored in. Closures don't count: what they keep is checked where they are called.
 func (a *Analyzer) storesBehind(t types.Type) bool {
 	return anyOuterPart(t, func(t types.Type) bool {

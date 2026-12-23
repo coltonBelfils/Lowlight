@@ -491,7 +491,7 @@ func (sym *Symbol) isParam() bool { return sym.ScopeDepth == 0 && !sym.IsTopLeve
 func (fc *funcChecker) sourceDepth(call *ast.CallExpr, s callSource, root *Symbol, lent int) int {
 	refs := s.mode == types.ModeRead && fc.a.onlyRefs(fc.a.infoFor(call).OwnType()) && !fc.isThroughRef(s.arg)
 	switch {
-	case root.isParam() && root.IsLendAnchor && (refs || root.DeclFuncDepth == fc.funcDepth):
+	case root.isParam() && root.IsLendSource && (refs || root.DeclFuncDepth == fc.funcDepth):
 		return fc.madeDepth(root) // the function's own result may be borrowed from it
 	case refs && (root.isParam() || root.BindKind == BindOwned):
 		return fc.madeDepth(root) // the links say how long root has to stay as it is (link_holds.go)
@@ -509,7 +509,7 @@ func (fc *funcChecker) partOfSource(sym *Symbol) *Symbol {
 	if fc.notSource(lender{sym: sym}, map[*Symbol]bool{}) != nil {
 		return nil
 	}
-	for sym != nil && !sym.IsLendAnchor && len(sym.From) > 0 {
+	for sym != nil && !sym.IsLendSource && len(sym.From) > 0 {
 		sym = sym.From[0].sym
 	}
 	return sym
@@ -526,13 +526,13 @@ func (fc *funcChecker) madeDepth(sym *Symbol) int {
 	}
 	for _, lf := range fc.lambdaStack {
 		if lf.funcDepth == sym.DeclFuncDepth {
-			if sym.IsLendAnchor {
+			if sym.IsLendSource {
 				return lf.paramDepth + 1
 			}
 			return lf.paramDepth + 2
 		}
 	}
-	if sym.IsLendAnchor {
+	if sym.IsLendSource {
 		return 1
 	}
 	return callerDepth

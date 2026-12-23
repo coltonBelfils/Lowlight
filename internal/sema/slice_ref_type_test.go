@@ -53,7 +53,7 @@ bind exchange[T] = fn(a: &T, b: &T): {}
 		{"escape", `let keep = { let xs = [1, 2]; let l, r = unpack xs.split_at_mut(1); println(r.len()); own l }; keep[0] = 1`, "cannot escape"},
 		{"escape through call", `let keep = { let xs = [1, 2]; let l, r = unpack xs.split_at_mut(1); println(r.len()); same(own l) }; keep[0] = 1`, "cannot escape"},
 		{"chunk escape", `let keep? = { let xs = [1, 2]; let it = xs.chunks_mut(1); it.next() }; println(keep? == none)`, "cannot escape"},
-		{"exchange", split + `{ let ys = [1, 2]; let a, b = unpack ys.split_at_mut(1); exchange(&l, &a); println(b.len() + r.len()) }`, "anchor"},
+		{"exchange", split + `{ let ys = [1, 2]; let a, b = unpack ys.split_at_mut(1); exchange(&l, &a); println(b.len() + r.len()) }`, "this value is scoped to \"ys\""},
 		{"later collection in task", `let crew = Crew.new(); let xs = [1, 2]; let l, r = unpack xs.split_at_mut(1); crew.spawn(cl(): println(eat(own l) + r.len()))`, "destroyed before"},
 		{"move element out", `let xs = ["a", "b"]; let l, r = unpack xs.split_at_mut(1); let s = l[0]; println("${s} ${r.len()}")`, "cannot move"},
 		{"private fields", split + `l._len = 100; println(r.len())`, "unexported"},
@@ -169,8 +169,8 @@ bind lock_in = fn(m: sync.Mutex[[Ref[Pos]]], r: Ref[Pos]): lock(&v in m): v.push
 		{"by a closure", p + `let last?: ?Ref[Pos] = none; hand(&p, cl(r: Ref[Pos]): { &last? = r }); println(p.x)`, kept},
 		{"in the receiver", p + `let s = Slot[v?: none]; s.keep(&p); p.x = 2; println(s.v?.x ?? 0)`, kept},
 		{"behind another", p + `let s = Slot[v?: none]; let q = &s; keep_in(q, &p); p.x = 2; println(q.v?.x ?? 0)`, kept},
-		{"in an interface", p + `let s = Slot[v?: none]; any_keep(&s, &p); println(s.v?.x ?? 0)`, "that may store it"},
-		{"in a mutex", p + `let m = sync.Mutex[[Ref[Pos]]].new([]); lock_in(m, &p); p.x = 2`, "that may store it"},
+		{"in an interface", p + `let s = Slot[v?: none]; any_keep(&s, &p); println(s.v?.x ?? 0)`, "and may store it"},
+		{"in a mutex", p + `let m = sync.Mutex[[Ref[Pos]]].new([]); lock_in(m, &p); p.x = 2`, "and may store it"},
 	} {
 		runPropCase(t, c.name, decls, c.body, c.want)
 	}

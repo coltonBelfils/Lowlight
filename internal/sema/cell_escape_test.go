@@ -36,24 +36,25 @@ bind hold = fn(f: own cl()): {}
 	}
 }
 
-// A value tied to an inner block can't be put where it outlives the block, even through a read-only
+const scopedToXs = "this value is scoped to \"xs\""
+
+// A value scoped to an inner block can't be put where it outlives the block, even through a read-only
 // borrow of something with interior mutability.
 func TestCellEscape(t *testing.T) {
-	const inner = "tied to an"
 	const view = `let xs = [1, 2]; let v, w = unpack xs.split_at_mut(1); println(w.len()); `
 	for _, c := range []struct{ name, body, want string }{
-		{"method", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `c.put([own v]) }`, inner},
+		{"method", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `c.put([own v]) }`, scopedToXs},
 		{"method through pointer", `let c = Handle[[SliceRef[int]]].new(); { ` + view + `c.put([own v]) }`, "can't carry a value that holds a borrow"},
-		{"function", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `put_in(c, own v) }`, inner},
-		{"lock assign", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s = [own v] }`, inner},
-		{"lock push", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s.push(own v) }`, inner},
-		{"closure", `let m = sync.Mutex[[cl()]].new([]); { ` + view + `lock(&s in m): s.push(cl(): println((own v).len())) }`, inner},
-		{"built then moved out", `let o?: ?sync.Mutex[SliceRef[int]] = none; { ` + view + `o? = sync.Mutex[SliceRef[int]].new(own v) }; println(o? == none)`, inner},
-		{"taken out", `let o?: ?SliceRef[int] = none; { ` + view + `let m = sync.Mutex[SliceRef[int]].new(own v); o? = m.into_inner() }; println(o? == none)`, inner},
+		{"function", `let c = Cell[[SliceRef[int]]].new([]); { ` + view + `put_in(c, own v) }`, scopedToXs},
+		{"lock assign", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s = [own v] }`, scopedToXs},
+		{"lock push", `let m = sync.Mutex[[SliceRef[int]]].new([]); { ` + view + `lock(&s in m): s.push(own v) }`, scopedToXs},
+		{"closure", `let m = sync.Mutex[[cl()]].new([]); { ` + view + `lock(&s in m): s.push(cl(): println((own v).len())) }`, scopedToXs},
+		{"built then moved out", `let o?: ?sync.Mutex[SliceRef[int]] = none; { ` + view + `o? = sync.Mutex[SliceRef[int]].new(own v) }; println(o? == none)`, scopedToXs},
+		{"taken out", `let o?: ?SliceRef[int] = none; { ` + view + `let m = sync.Mutex[SliceRef[int]].new(own v); o? = m.into_inner() }; println(o? == none)`, scopedToXs},
 
-		{"for loop", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): s = [own v] }`, inner},
-		{"for loop push", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): { s.push(own v); for <- } }`, inner},
-		{"if binding", `let o?: ?[SliceRef[int]] = []; { ` + view + `if(&o?): &o.push(own v) }`, inner},
+		{"for loop", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): s = [own v] }`, scopedToXs},
+		{"for loop push", `let o: [[SliceRef[int]]] = [[]]; { ` + view + `for(&s in o): { s.push(own v); for <- } }`, scopedToXs},
+		{"if binding", `let o?: ?[SliceRef[int]] = []; { ` + view + `if(&o?): &o.push(own v) }`, scopedToXs},
 
 		{"method, same block", view + `let c = Cell[[SliceRef[int]]].new([]); c.put([own v])`, ""},
 		{"lock, same block", view + `let m = sync.Mutex[[SliceRef[int]]].new([]); lock(&s in m): s.push(own v)`, ""},
@@ -93,9 +94,9 @@ func TestOnceAndKeepEscape(t *testing.T) {
 		{"later from a parameter", `let f = fn(v: V): later(cl(): println(v.copy())); let _ = f`, "borrow"},
 		{"lazy", `let l = sync.Lazy[int].new(cl() int: 0); { let xs = sync.OnceCell[[int]].new(); let scoped v = xs.get_or_init(cl(): [1]); l = sync.Lazy[int].new(cl() int: v.len()) }; println(l.get())`, "cannot capture \"v\", which is lent by \"xs\""},
 		{"lazy, copied value", `let l = sync.Lazy[int].new(cl() int: 0); { let xs = sync.OnceCell[int].new(); let scoped v = xs.get_or_init(cl(): 1); l = sync.Lazy[int].new(cl() int: v + 1) }; println(l.get())`, ""},
-		{"set", `let o = sync.OnceCell[V].new(); { let xs = [1]; let _ = o.set(view(xs)) }`, "tied to an anchor"},
-		{"init", `let o = sync.OnceCell[V].new(); { let xs = [1]; let v = view(xs); println(o.get_or_init(cl(): v).copy()) }`, "tied to an anchor"},
-		{"result outlives cell", `let o: [V] = []; { let xs = [1]; let i = sync.OnceCell[V].new(); let scoped v = i.get_or_init(cl(): view(xs)); o.push(v) }; println(o.len())`, "tied to an anchor"},
+		{"set", `let o = sync.OnceCell[V].new(); { let xs = [1]; let _ = o.set(view(xs)) }`, scopedToXs},
+		{"init", `let o = sync.OnceCell[V].new(); { let xs = [1]; let v = view(xs); println(o.get_or_init(cl(): v).copy()) }`, scopedToXs},
+		{"result outlives cell", `let o: [V] = []; { let xs = [1]; let i = sync.OnceCell[V].new(); let scoped v = i.get_or_init(cl(): view(xs)); o.push(v) }; println(o.len())`, "this value is scoped to \"i\""},
 		{"harmless init", `let o = sync.OnceCell[int].new(); { let i = sync.OnceCell[int].new(); let scoped v = i.get_or_init(cl(): 1); let k = [2]; println(o.get_or_init(cl(): v.copy() + k[0])) }; println(o.get() == none)`, ""},
 		{"keep kept", `let a = process.keep([1]); let b = process.keep(Holds2[v: a]); later(cl(): println(b.get().v.get().len()))`, ""},
 	} {

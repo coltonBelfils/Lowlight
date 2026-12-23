@@ -126,7 +126,7 @@ B
 
 ## Moving payloads out
 
-A payload pattern normally gives a read-only view. `own` moves it out of the value instead, and `&` borrows it mutably:
+A payload pattern normally gives a read-only borrow. `own` moves it out of the value instead, and `&` borrows it mutably:
 
 ```lowlight
 define Msg enum [

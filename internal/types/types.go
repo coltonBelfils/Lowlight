@@ -474,7 +474,7 @@ type Struct struct {
 	CName             string
 	PkgDir            string
 	Packed            bool
-	Borrowing         bool // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	Borrowing         bool // declared `scoped`: values can hold something borrowed (§7.6)
 	MustUse           bool
 	Deprecated        bool
 	DeprecatedMsg     string
@@ -615,7 +615,7 @@ type Enum struct {
 	Doc               string
 	IsTagged          bool   // true when any variant carries a payload or enum has generic type parameters
 	IsResult          bool   // declared with `define Name result [...]`: one `value` member plus failure variants
-	Borrowing         bool   // declared `scoped`: values borrow from an anchor and stay tethered to it (§7.6)
+	Borrowing         bool   // declared `scoped`: values can hold something borrowed (§7.6)
 	TypeArgs          []Type // populated for monomorphized generic enums
 	HasCustomDrop     bool
 	Underlying        *Primitive // integer type for pure tag enums, default `TypeInt`

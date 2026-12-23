@@ -160,7 +160,7 @@ func (fc *funcChecker) outerDepth(e ast.Expr, ad int) int {
 
 // setTether gives the new variable sym the tether depth ad of the value e.
 func (fc *funcChecker) setTether(sym *Symbol, ad int, e ast.Expr) {
-	sym.ArenaDepth, sym.OuterDepth = ad, fc.outerDepth(e, ad)
+	sym.ArenaDepth, sym.OuterDepth, sym.TiedBy = ad, fc.outerDepth(e, ad), e
 }
 
 // escape handles storing val, of tether depth ad, in dest, which may only hold tethers up to depth.
@@ -339,9 +339,9 @@ func (fc *funcChecker) keptOrLent(k keptParam, why string) {
 	}
 }
 
-// anchoredDepth is the tether depth of what a function can keep of arg. source says that its result is
+// keptDepth is the tether depth of what a function can keep of arg. source says that its result is
 // borrowed from arg, so it can also keep what it makes from arg.
-func (fc *funcChecker) anchoredDepth(arg ast.Expr, source bool) int {
+func (fc *funcChecker) keptDepth(arg ast.Expr, source bool) int {
 	ad := fc.arenaDepthOfExpr(arg)
 	if sym := fc.rootSymbolOfExpr(arg); source && sym != nil {
 		ad = max(ad, fc.madeDepth(sym))
@@ -486,11 +486,11 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 					}
 					// The function may also call it with what the other arguments hold.
 					if inf.MethodRecv != nil {
-						fc.giveKept(k, inf.MethodRecv, fc.anchoredDepth(inf.MethodRecv, from.Has(0)))
+						fc.giveKept(k, inf.MethodRecv, fc.keptDepth(inf.MethodRecv, from.Has(0)))
 					}
 					for o, other := range call.Args {
 						if op := params[o+off]; o != i && (!op.Scoped || returnsBorrowing(op.Type)) {
-							fc.giveKept(k, other, fc.anchoredDepth(other, from.Has(o+off)))
+							fc.giveKept(k, other, fc.keptDepth(other, from.Has(o+off)))
 						}
 					}
 				}
@@ -511,7 +511,7 @@ func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args 
 	}
 	for i, arg := range args {
 		p := sig.Params[i]
-		ad := fc.anchoredDepth(arg, sig.From.Has(i))
+		ad := fc.keptDepth(arg, sig.From.Has(i))
 		switch {
 		case ad == 0:
 		case use.lit != nil:
@@ -552,7 +552,7 @@ func (fc *funcChecker) checkInterfaceKeeps(ifc *types.Interface, recv ast.Expr, 
 	}
 	root, recvAd := fc.storeRoot(recv), fc.arenaDepthOfExpr(recv)
 	for i, arg := range args {
-		ad := fc.anchoredDepth(arg, m.From.Has(i+1))
+		ad := fc.keptDepth(arg, m.From.Has(i+1))
 		if ad == 0 || params[i].Scoped && !returnsBorrowing(params[i].Type) {
 			continue
 		}

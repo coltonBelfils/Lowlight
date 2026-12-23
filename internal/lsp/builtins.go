@@ -320,7 +320,7 @@ var BuiltinTypes = []BuiltinTypeDoc{
 	{Name: "f64", Kind: KindStruct, Detail: "64-bit IEEE-754 float (alias of float)", Summary: "Explicit width name for `float` (`double` in C). Plain value type."},
 	{Name: "bool", Kind: KindStruct, Detail: "boolean (`true` or `false`)", Summary: "Boolean value (`true` or `false`). Plain value type."},
 	{Name: "char", Kind: KindStruct, Detail: "Unicode scalar value (32-bit rune)", Summary: "32-bit Unicode scalar value (`'a'`, `'\\n'`, `'\\u{1F680}'`). Plain value type."},
-	{Name: "string", Kind: KindStruct, Detail: "UTF-8 string (Resource / zero-copy view)", Summary: "Owned heap UTF-8 string (or zero-allocation borrowed view when passed read-only). Automatically freed at scope exit."},
+	{Name: "string", Kind: KindStruct, Detail: "UTF-8 string", Summary: "UTF-8 text that owns its memory, which is freed at the end of its scope. Literals, slices and read-only parameters borrow theirs instead."},
 	{Name: "Printable", Kind: KindInterface, Detail: "interface `[to_string: fn(self) string]`", Summary: "Interpolation and `println`. Primitives, strings, tuples, and collections of `Printable` implement it; structs and enums do with a `to_string` method or `@derive(Printable)`."},
 	{Name: "Copyable", Kind: KindInterface, Detail: "generic bound `[copy: fn(self) Self]`", Summary: "`.copy()`. Plain types, strings, and tuples and collections of `Copyable` implement it; a non-plain struct or enum does with a `copy` method or `@derive(Copyable)`."},
 	{Name: "Drop", Kind: KindInterface, Detail: "custom destructor `[drop: fn(&self)]`", Summary: "Implemented via `bind MyType.drop = fn(&self): ...` to run custom cleanup deterministically before fields are freed."},

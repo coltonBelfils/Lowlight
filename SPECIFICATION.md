@@ -534,7 +534,7 @@ These principles explain the rules that follow. When a rule seems surprising, on
 2. **Plain values and resources.** Every type is either *plain* (copied bit for bit, nothing to release) or a *resource* (owned by exactly one place, moved rather than copied, released automatically).
 3. **No null.** Absence is an optional type `?T`. Optionals never nest, and every name that holds one says so with a trailing `?`.
 4. **Failure is a value.** An operation that can fail returns a result type, and every name that holds one says so with a trailing `!`. Bugs panic and cannot be caught.
-5. **No lifetime annotations.** References are kept valid by lexical scoping, borrow exclusivity, and arena pinning, never by annotations in the program.
+5. **No lifetime annotations.** References are kept valid by what they are scoped to and by the borrow rules, never by annotations in the program.
 6. **Visible effects.** A function can change the caller's variable only if the call site says `&`, and can take ownership of it only if the call site says `own`.
 7. **Expressions everywhere.** Blocks, conditionals, loops, and matches are expressions that produce values.
 8. **Target neutrality.** The semantics do not depend on a machine or backend. An implementation may compile to native code, C, or another target, as long as observable behavior, ownership guarantees, and traps match this document.
@@ -1518,7 +1518,7 @@ Cond    = Expr                          (* a bool *)
 **Conditions.**
 
 1. **Boolean.** The condition must be `bool`.
-2. **Optional narrowing, `if(x?)`.** If the optional variable `x?` is present, the branch runs with `x` (no `?`) bound to its value as a read-only view. `if(&x?)` binds `x` as a mutable borrow of the value inside `x?`, which must be mutable. While the branch runs, `x?` itself cannot be used.
+2. **Optional narrowing, `if(x?)`.** If the optional variable `x?` is present, the branch runs with `x` (no `?`) bound to its value as a read-only borrow. `if(&x?)` binds `x` as a mutable borrow of the value inside `x?`, which must be mutable. While the branch runs, `x?` itself cannot be used.
 3. **Binding, `if(e as v)`.** `e` is any optional expression or result expression. The branch runs when `e` holds a value (for a result, its success value), with `v` bound to it. `else` runs otherwise and binds nothing. `if(&e as v)` binds `v` mutably and requires `e` to be a mutable place.
 
 ```lowlight
@@ -1594,7 +1594,7 @@ ForExpr = [ Label ":" ] "for" "(" LoopHeader ")" [ Type ] ":" Body [ "else" ":" 
 | `#[K: V]` | each `MapEntry[K, V]` (`.key`, `.value`) | `a` = key, `b` = value |
 | any `Iterable[T]` | each `next()` value until `none` | n/a |
 
-Loop variables are read-only views of the elements. Write `&x` (or `k, &v`) to bind mutable borrows of a list's, array's, or map's elements; the collection must be mutable. The collection cannot be modified by other means while it is being iterated.
+Loop variables are read-only borrows of the elements. Write `&x` (or `k, &v`) to bind mutable borrows of a list's, array's, or map's elements; the collection must be mutable. The collection cannot be modified by other means while it is being iterated.
 
 ```lowlight
 bind main = fn(): {
@@ -1687,7 +1687,7 @@ bind main = fn(): {
 
 Both are reported as ambiguous.
 
-**Payload bindings.** `circle(r)` binds `r` to the payload as a read-only view (a copy, if plain). `circle(&r)` binds a mutable borrow (the subject must be a mutable place). `word(own w)` moves the payload out, after which the subject is consumed. `circle(_)` matches without binding. Binding names follow the `?` and `!` rules. A payload pattern holds only bindings and `_`: it cannot test the payload's value (match on the payload inside the arm instead). Each variant may appear in at most one arm of a `match`.
+**Payload bindings.** `circle(r)` binds `r` to the payload as a read-only borrow (a copy, if plain). `circle(&r)` binds a mutable borrow (the subject must be a mutable place). `word(own w)` moves the payload out, after which the subject is consumed. `circle(_)` matches without binding. Binding names follow the `?` and `!` rules. A payload pattern holds only bindings and `_`: it cannot test the payload's value (match on the payload inside the arm instead). Each variant may appear in at most one arm of a `match`.
 
 **Optional subjects.** A subject of type `?T` is matched by `none`, by patterns for `T`'s values, and by `in` patterns whose container holds `T` or `?T`. Method patterns cannot be used on an optional subject.
 
@@ -1875,7 +1875,7 @@ A field can be moved out only of an `own self` receiver, and doing so consumes `
 
 | Parameter | The call writes | The function gets | The caller afterwards |
 |---|---|---|---|
-| `x: T` (default) | `f(v)` | a read-only view: a copy if `T` is plain, a borrow otherwise | keeps `v` unchanged |
+| `x: T` (default) | `f(v)` | reads the value: a copy if `T` is plain, a read-only borrow otherwise | keeps `v` unchanged |
 | `x: &T` | `f(&v)` | an exclusive, mutable borrow of `v` | keeps `v`, possibly changed |
 | `x: own T` | `f(own v)`, or `f(temp)` | the value itself | `v` is moved |
 
@@ -3382,7 +3382,7 @@ This chapter describes the representation used by the reference compiler. It is 
 | `float`, `f32`, `f64` | IEEE-754 `double` / `float` |
 | `bool` | C `bool` |
 | `char` | 32-bit Unicode scalar value |
-| `string` | `{ data: *u8, len: i64, cap: i64 }`. `cap == 0` means a borrowed view (a literal or a slice) that is not freed; `cap > 0` means owned heap memory. |
+| `string` | `{ data: *u8, len: i64, cap: i64 }`. `cap == 0` means borrowed memory (a literal or a slice) that is not freed; `cap > 0` means owned heap memory. |
 | struct | a C struct with fields in declaration order (an empty struct has one padding byte) |
 | tuple `+[A, B]` | a struct with fields `_0`, `_1`, ... |
 | array `[N: T]` | a struct wrapping `T data[N]` |
@@ -3446,7 +3446,7 @@ A loop with a result type `T` creates an empty `T` before the loop, and each bod
 
 ### 18.8 Strings and interpolation
 
-A string literal is a borrowed view of static data. `"a ${x} b"` is lowered to a sequence of appends into a new owned string: literal parts are copied, and each `${expr}` appends `expr.to_string()` (with built-in fast paths for numbers, `bool`, `char`, and `string`). The temporary strings from `to_string` are dropped immediately.
+A string literal borrows static data. `"a ${x} b"` is lowered to a sequence of appends into a new owned string: literal parts are copied, and each `${expr}` appends `expr.to_string()` (with built-in fast paths for numbers, `bool`, `char`, and `string`). The temporary strings from `to_string` are dropped immediately.
 
 ### 18.9 Backends
 
@@ -3838,7 +3838,7 @@ ChainEnd    = "default" [ FailureCases ] ":" Body
 | `lock` | `lock(&v in m): ...`, `lock(v in m): ...` |
 | `timeout` | `lock(...) when(...) timeout(d): ...` |
 
-**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, `view`, the built-in type properties (`Plain`, `Sendable`, `Shareable`), the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
+**Predeclared names**, which are not keywords: the primitive types (`int`, `i8`…`u64`, `float`, `f32`, `f64`, `bool`, `char`, `string`), `void`, `never`, the built-in type properties (`Plain`, `Sendable`, `Shareable`), the universe functions ([§12.3](#123-universe-functions)), and every name exported by the prelude ([§12](#12-the-prelude)).
 
 ## Appendix C: Operator Precedence
 

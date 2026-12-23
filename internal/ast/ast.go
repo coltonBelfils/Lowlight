@@ -114,7 +114,7 @@ func (d *ExternFnDecl) SetAttributes(a []Attribute) { d.Attributes = a }
 type StructDecl struct {
 	Name       string
 	Packed     bool
-	Scoped     bool // `define Name scoped struct [...]`: values borrow from an anchor (§7.6)
+	Scoped     bool // `define Name scoped struct [...]`: values can hold something borrowed (§7.6)
 	TypeParams []TypeParam
 	Fields     []StructField
 	Doc        string
@@ -147,7 +147,7 @@ type EnumDecl struct {
 	BaseType   TypeExpr // optional underlying integer type (defaults to `int` for pure tag enums)
 	Variants   []EnumVariant
 	IsResult   bool // `define Name result [...]`: exactly one `value` member plus failure variants
-	Scoped     bool // `define Name scoped enum [...]`: values borrow from an anchor (§7.6)
+	Scoped     bool // `define Name scoped enum [...]`: values can hold something borrowed (§7.6)
 	Doc        string
 	DocSpan    diag.Span
 	Span       diag.Span

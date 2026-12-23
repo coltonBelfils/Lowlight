@@ -293,7 +293,7 @@ func (fc *funcChecker) checkLockExpr(le *ast.LockExpr, expected types.Type, need
 	if needValue && ty != types.TypeVoid && ty != types.TypeNever {
 		ad := fc.depthLeaving(le.Body, outerDepth, true)
 		if ad > outerDepth {
-			fc.a.Rep.Errorf(le.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the `lock` body")
+			fc.reportEscape(le.Body.GetSpan(), le.Body, "escape the `lock` body")
 		}
 		inf.YieldArenaDepth = ad
 	}

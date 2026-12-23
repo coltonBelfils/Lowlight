@@ -115,7 +115,7 @@ func TestTakenRefsThroughReferences(t *testing.T) {
 bind Up.first = fn(self) scoped Ref[Item]: &self.node.items[0]`, `println(1)`, "cannot escape"},
 
 		{"stored in a part", `bind first = fn(h: Ref[Holder]) Ref[[Cell]]: &h.cells`,
-			`let far = Arena.new(); { let near = Arena.new(); let h = far.alloc(holder()); first(h).push(Cell[link?: near.alloc(pos(1))]) }`, "cannot escape into an outer"},
+			`let far = Arena.new(); { let near = Arena.new(); let h = far.alloc(holder()); first(h).push(Cell[link?: near.alloc(pos(1))]) }`, "cannot escape into something that lives longer"},
 		{"stored in a part, taken from the whole", `bind first = fn(h: Ref[Holder]) Ref[[Cell]]: &h.cells`,
 			`let out: [Ref[Pos]] = []; { let near = Arena.new(); let h = a.alloc(holder()); first(h).push(Cell[link?: near.alloc(pos(1))]); if(h.cells[1].link? as l): out.push(l) }`, "near"},
 		{"what was made from it before", ``, `let h = holder(); let p = { h.arena.alloc(pos(1)) }; { let r = &h; r.arena.reset() }; show(p)`, `cannot take a reference to "h" here: "p" may still refer to something in it`},

@@ -30,7 +30,7 @@ func TestKeptParams(t *testing.T) {
 		{"made from its parameter", `let o: [Ref[N]] = []; with_arena(cl(a: Arena): (&o).push(a.alloc(N[x: 1]))); println(o.len())`, "cannot escape into \"o\""},
 		{"closure parameter", `let o = Cell[[cl()]].new([]); give_cl(cl(g: own cl()): o.put([own g]))`, bad},
 		{"inner block's value", `let o: [V] = []; { let s = C.new(); pass(s.view(), cl(y: V): (&o).push(y)) }; println(o.len())`, bad},
-		{"captured borrow with a parameter", `let o: [[V]] = []; { let s = C.new(); let v = s.view(); pass(k, cl(y: V): (&o).push([v, y])) }; println(o.len())`, "tied to an"},
+		{"captured borrow with a parameter", `let o: [[V]] = []; { let s = C.new(); let v = s.view(); pass(k, cl(y: V): (&o).push([v, y])) }; println(o.len())`, "this value is scoped to"},
 		{"stored closure given", `let o = Cell[[cl()]].new([]); let h = [cl(g: own cl()): o.put([own g])]; give_cl(h[0])`, bad},
 		{"stored closure called", `let o = Cell[[cl()]].new([]); let h = [cl(g: own cl()): o.put([own g])]; { let s = C.new(); let v = s.view(); h[0](cl(): println(v.len())) }`, "stored elsewhere and may keep it"},
 		{"interface parameter", `let p: Put = Keep.new(); give(cl(x: V): p.put(x))`, bad},

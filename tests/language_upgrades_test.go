@@ -623,7 +623,7 @@ bind main = fn(): {
     }
 }
 `,
-		wantErrPart: "cannot be passed alongside outer",
+		wantErrPart: "cannot be passed along with a ",
 	},
 }
 

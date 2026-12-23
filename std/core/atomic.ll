@@ -9,8 +9,8 @@
 // # Example
 // ```lowlight
 // let ready = false
-// unsafe atomic_store(addr_of(ready), true, Ordering.release)
-// assert(unsafe atomic_load(addr_of(ready), Ordering.acquire))
+// unsafe raw.atomic_store(raw.addr_of(ready), true, Ordering.release)
+// assert(unsafe raw.atomic_load(raw.addr_of(ready), Ordering.acquire))
 // ```
 @lang("ordering")
 @derive(Equatable, Printable)

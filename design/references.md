@@ -465,3 +465,35 @@ These are mine, not the author's. The first five differ from what we discussed.
 ## 16. Left to the builder
 
 Whether a loan is passed as a copy or an address; how the by-field summaries are stored and reported; exact error wording beyond section 6.5; whether a `Ref` argument can release its source before the block ends when it clearly can't have been stored.
+
+## 17. As built
+
+The implementation follows the sections above, except for what is listed here. Section 8.3 has the limits of sibling-scoped fields.
+
+**Less strict than designed**
+
+- **3.2, point 2.** `f(&p)` and `f(&xs[a..b])` borrow only for the call when `f` can't keep the reference. More generally, a borrow by a result that isn't kept ends with the statement, or with the `if`, `match` or `for` that uses it.
+- **7.** A `&` binding (`for(&x in a.items)`) or a reference to an element only stops the field from being replaced, added to or removed from. What is in its elements can still change.
+- An `if`, `match` or loop over something behind a reference doesn't lock the variable that holds the reference, so `for(k in m.kids): m = k` works.
+- A function can return a reference to a binding of its loop, `if` or `match`, if that is part of a parameter that the result is scoped to.
+- **6.3.** Constants and literals can be lent too. Result types can be lent, but not unwrapped while they are.
+- **5.** `scoped(self, other)` also works on methods, interface methods, closures and function types. A function type has to name its parameters for that, and the sources are part of the type.
+
+**Stricter than designed**
+
+- A reference made from something that was itself reached through a reference can't leave its block. A plain field path is the exception: `&n.name` lasts as long as `n`.
+- `a ?? b` with a lent value needs `let scoped`, or a result that lends. With a plain value it gives a new one and works anywhere.
+- `unpack` and a loop's value can't be lent. `let _ = lent()` is an error.
+- `Ref[?T]` can't be made: check the optional first and refer to what is in it.
+- **7.** While a `scoped` result of a `&self` method that isn't a plain reference is in use, such as a `SliceRef`, nothing else may even read that field through a reference.
+- **Between arenas.** A reference to something in a shorter-lived arena can't be stored behind a reference into a longer-lived one, in whatever way the place is reached (LOW-772). `b.reset()` is refused if something in `a` referred to `b`, even after `a.reset()`.
+- **`drop` methods.** A `drop` that follows a reference must run before what it refers to is destroyed. That is checked for variables, fields, and arenas that move or are shared (LOW-773, LOW-784, LOW-785).
+
+**Different**
+
+- `Ref[T]`'s equality method is `eq`, as on every other type, not `equals`.
+- `SliceRef[T]` is an ordinary std struct, but indexing and slicing it is built into the compiler (`@lang("slice_ref")`), as for `List[T]`.
+- **9.** A type has `Places` by having its methods. One that also has `insert`, such as a map, keeps copying for `x[k]`.
+- **10.** Every function of `std/raw` that takes a pointer needs `unsafe`. New there: `raw.from_addr`, `raw.fn_addr`, `raw.push_bytes`, `raw.drop_thread_locals` and `Parker.handle`.
+- `x[i] op= f()` now runs `f()` before it takes the address of `x[i]` (LOW-782). It wrote to freed memory if `f` changed `x`.
+- A pointer type that isn't `scoped`, such as a reference-counted `Rc[T]`, owns what it points at. What is made from it is scoped to it.

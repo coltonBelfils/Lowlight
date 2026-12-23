@@ -396,7 +396,7 @@ func (w *fieldWalker) lender(e ast.Expr, always bool) *Symbol {
 	switch v := unwrapExprWrappers(e).(type) {
 	case *ast.IdentExpr:
 		sym := w.info(v).Sym
-		if _, ok := w.params[sym]; ok && (always || sym.IsLendAnchor) {
+		if _, ok := w.params[sym]; ok && (always || sym.IsLendSource) {
 			return sym
 		}
 	case *ast.UnaryExpr:

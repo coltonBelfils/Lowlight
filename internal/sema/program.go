@@ -81,11 +81,12 @@ type Symbol struct {
 	Origin        *Symbol // the variable a `&` binding points into (stored_tethers.go)
 	From          []lender // what a read-only binding borrows from (loans.go)
 	IsLoan        bool     // declared with `let scoped`
-	ArenaDepth    int // > 0 if this value is tethered (a `Ref[T]` or a `scoped` result) to a local anchor declared at ArenaDepth
+	ArenaDepth    int // > 0 if this value borrows from (is tethered to) something declared at ArenaDepth
 	OuterDepth    int // the next shallower tether when ArenaDepth stands for a closure's caller (kept_params.go)
 	Lit           *LambdaInfo // the closure literal a local variable was declared with
 	IsCallerClosure bool // a closure parameter of a closure, or a variable declared with one
-	IsLendAnchor  bool // a parameter that the `scoped` result is borrowed from: values lent from it may be returned
+	TiedBy        ast.Expr // the value that gave this variable its ArenaDepth, for messages
+	IsLendSource  bool // a parameter that the `scoped` result is borrowed from: values lent from it may be returned
 	IsScopedParam bool // a `scoped` closure parameter: it may borrow the caller's locals, so it cannot escape the call
 	KeptBy        types.ParamSet // for a `scoped own` closure parameter: the parameters that keep it
 	HoldsScoped   bool // a local that a `scoped` `+ Sendable` closure was moved into (sendable_scoped.go)

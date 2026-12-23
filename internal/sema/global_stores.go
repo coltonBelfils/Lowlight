@@ -93,7 +93,7 @@ func (fc *funcChecker) checkGlobalKeep(slot closureSlot, p types.FuncParam, sour
 	if arg == nil || fc.unsafeDepth > 0 || p.Scoped && !returnsBorrowing(p.Type) || sendsAway(p) {
 		return
 	}
-	ad := fc.anchoredDepth(arg, source)
+	ad := fc.keptDepth(arg, source)
 	if ad == 0 {
 		return
 	}

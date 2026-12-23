@@ -24,7 +24,7 @@ Maps and sets iterate in **insertion order**. Iteration is deterministic across 
 
 Collections own their elements. That has three consequences worth knowing:
 
-- **Reading** an element (`xs[i]`, a loop variable) gives a read-only view. To keep it, `.copy()` it.
+- **Reading** an element (`xs[i]`, a loop variable) gives a read-only borrow. To keep it, `.copy()` it.
 - **Adding** an element moves it in: `xs.push(item)` with a temporary, or `xs.push(own item)` with a variable.
 - **Removing** an element (`pop`, `remove`, `take`) gives you ownership of it.
 

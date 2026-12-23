@@ -671,7 +671,7 @@ func (fc *funcChecker) sourceNames() []string {
 	for _, sc := range fc.scopes {
 		var in []*Symbol
 		for _, sym := range sc.vars {
-			if sym.IsLendAnchor && sym.DeclFuncDepth == fc.funcDepth {
+			if sym.IsLendSource && sym.DeclFuncDepth == fc.funcDepth {
 				in = append(in, sym)
 			}
 		}
@@ -708,7 +708,7 @@ func (fc *funcChecker) notSource(l lender, seen map[*Symbol]bool) *Symbol {
 		return nil
 	}
 	own := l.sym.DeclFuncDepth == fc.funcDepth
-	if own && l.sym.IsLendAnchor {
+	if own && l.sym.IsLendSource {
 		return nil
 	}
 	seen[l.sym] = true

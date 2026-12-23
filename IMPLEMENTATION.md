@@ -234,7 +234,7 @@ The rules for `scoped` (SPECIFICATION §7.6, §7.7) are driven by signatures: no
 - **`&` bindings (`fc.lendToBinding`).** `for(&v in xs)`, `if(&x?)` and `when a(&p)` lend the borrowed place exclusively to the binding for its block, so nothing else may use it meanwhile (§7.4), not even to read; sibling fields stay usable.
 - **Loop-carried borrows (`loop_borrows.go`).** A loop body is checked once, so each open loop records the uses that lends could conflict with (`noteUse`). When the body ends, `checkLoopCarried` reports those that conflict with a lend the body made and that outlives it, since the next iteration starts with it held. Any new check that consults `fc.lent` must call `noteUse` too.
 - **Where a value can go (`arenaDepthOfExpr`).** Every expression has a depth: the deepest block whose variables it is borrowed from, or 0. It is not 0 only for a type that may hold a borrow (`typeMayHoldArenaRef`: a struct/enum with `types.Struct.Borrowing` / `types.Enum.Borrowing` set by `define Name scoped ...`, closures, interfaces, or anything containing one). `arenaDepthOfExpr` wraps `arenaDepthOfExprRaw` and drops the depth to 0 for any other type (type parameters excepted), so `v.first` and `v.len()` are free while `id(v)` and `Wrap.held(v)` keep `v`'s depth. The depth of a call is the maximum of:
-  - for a `scoped` result, the depth of the block that its sources are lent in (0 when the source is one of the function's own that its result names, `IsLendAnchor`); a result that is only made of references gets the depth of the source's own block instead (`onlyRefs`);
+  - for a `scoped` result, the depth of the block that its sources are lent in (0 when the source is one of the function's own that its result names, `IsLendSource`); a result that is only made of references gets the depth of the source's own block instead (`onlyRefs`);
   - its operands' depths.
 - **Lent values (`sema/loans.go`, `sema/sources.go`).** A `scoped` result whose type can't hold a borrow is a loan (`Func.Loan`). The caller gets a bitwise copy that it never destroys, as for a read-only parameter, so lowering treats a loan like a borrowed operand. `markLent`/`checkLent` say which uses may take one (`lentUse`); everything else is "lent, not given". `checkLoanVar` checks `let scoped`: `lenders` lists what each possible result of the value (`BodyMaps.results`) is lent by, those places get a shared lend until the end of the block, and the variable is a `loanVar`. A lent value without a name holds its source only until the statement or construct ends (`lock`/`unlock`). In a function with a loan result, `notSource` checks that every returned value belongs to a source.
 - **Escape checks.** A value whose depth is greater than a target's block cannot be yielded, returned, stored outward or captured by an escaping closure. `fc.scopedReturnOK` (the result is `scoped`) lets a function return what is borrowed from the sources its signature names. References in parameters have depth 0 in the function, so they can be returned and stored in its result without `scoped`.
@@ -347,7 +347,7 @@ The C11 code generator (`cEmitter`) emits a single, self-contained `.c` file org
 | `f32` | `float` |
 | `bool` | `bool` (`<stdbool.h>`) |
 | `char` | `uint32_t` |
-| `string` | `ll_string` (`{ uint8_t* data; int64_t len; int64_t cap; }`; `cap == 0` is a borrowed view) |
+| `string` | `ll_string` (`{ uint8_t* data; int64_t len; int64_t cap; }`; `cap == 0` is borrowed) |
 | `[T]` | per-element-type struct `{ T* data; int64_t len; int64_t cap; }` |
 | `[N: T]` | `struct { T data[N]; }` (wrapped in a struct for value semantics) |
 | `#[T]` | the std/core struct `Set[T]` (`{ buckets, buck_cap, entries, ent_cap, ent_len, len }`) |
@@ -597,7 +597,7 @@ The test suite in `tests/` executes with Clang sanitizers and exact leak detecti
 - `strictCFlags = ["-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]`
 - `LOWLIGHT_CHECK_LEAKS=1`: Verifies that `ll_rt_live_allocs == 0` upon process exit.
 - `tests/e2e_test.go`: Comprehensive end-to-end showcase tests across both debug and release configurations.
-- `tests/language_upgrades_test.go`: Exhaustive positive and negative tests for tagged union destructuring, scoped arena pinning, and release trap preservation.
+- `tests/language_upgrades_test.go`: Exhaustive positive and negative tests for tagged union destructuring, borrows from arenas, and release trap preservation.
 - `tests/website_test.go`: every runnable example in the website and Lowlight by Example, plus a full site build with link checking.
 - Tests run with `t.Parallel()`; the full `go test ./...` takes about a minute.
 

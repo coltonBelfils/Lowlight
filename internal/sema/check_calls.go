@@ -1865,16 +1865,16 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 				defer fc.noteStored(mr.sym, ad, arg)
 				recvAd := fc.arenaDepthOfExpr(mr.expr)
 				if fc.unsafeDepth > 0 {
-					// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+					// `unsafe` code may store a borrowed value and must keep it from outliving what it is scoped to (§7.6).
 				} else if recvAd > 0 && recvAd < ad && !fc.keepsArgsOutOfElems(mr.expr) {
 					fc.escape(arg, ad, recvAd, mr.sym.origin(), func() {
-						fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+						fc.reportEscape(arg.GetSpan(), arg, "escape into something that lives longer")
 					})
 				} else if mr.sym != nil && mr.sym.origin().ScopeDepth < ad {
-					fc.escape(arg, ad, mr.sym.origin().ScopeDepth, mr.sym.origin(), func() { fc.reportAnchorEscape(arg, arg.GetSpan(), mr.sym.Name) })
+					fc.escape(arg, ad, mr.sym.origin().ScopeDepth, mr.sym.origin(), func() { fc.reportStoreEscape(arg.GetSpan(), arg, mr.sym.Name) })
 				} else if mr.sym == nil && recvAd == 0 && fc.unsafeDepth == 0 {
 					fc.escape(arg, ad, 0, nil, func() {
-						fc.a.Rep.Errorf(callSpan, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
+						fc.reportEscape(callSpan, arg, "escape into something that lives longer")
 					})
 				}
 			}
@@ -1919,7 +1919,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 						k.only = func() bool { return fc.a.mayStoreBorrow(p.Type) }
 					}
 					fc.escapeKept(argJ, adJ, k, func() {
-						fc.a.Rep.Errorf(argJ.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot be passed alongside outer %s that may store it", p.Type.String())
+						fc.reportEscape(argJ.GetSpan(), argJ, fmt.Sprintf("be passed along with a %s that lives longer and may store it", p.Type))
 					})
 				}
 			}
@@ -1980,7 +1980,7 @@ func (fc *funcChecker) checkStoresBehindRecv(recv ast.Expr, recvTy types.Type, p
 		}
 		if ad := fc.arenaDepthOfExpr(arg); ad > recvAd {
 			fc.escape(arg, ad, recvAd, fc.storeRoot(recv), func() {
-				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+				fc.reportEscape(arg.GetSpan(), arg, "escape into something that lives longer")
 			})
 		}
 	}
@@ -2008,16 +2008,16 @@ func (fc *funcChecker) checkMethodRecvEscape(recv ast.Expr, params []types.FuncP
 		}
 		fc.noteStored(fc.rootSymbolOfExpr(recv), ad, arg)
 		if fc.unsafeDepth > 0 {
-			// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+			// `unsafe` code may store a borrowed value and must keep it from outliving what it is scoped to (§7.6).
 		} else if recvAd > 0 && recvAd < ad && !fc.keepsArgsOutOfElems(recv) {
 			fc.escape(arg, ad, recvAd, placeRoot, func() {
-				fc.a.Rep.Errorf(arg.GetSpan(), "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+				fc.reportEscape(arg.GetSpan(), arg, "escape into something that lives longer")
 			})
 		} else if placeRoot != nil && placeRoot.ScopeDepth < ad {
-			fc.escape(arg, ad, placeRoot.ScopeDepth, placeRoot, func() { fc.reportAnchorEscape(arg, arg.GetSpan(), placeRoot.Name) })
+			fc.escape(arg, ad, placeRoot.ScopeDepth, placeRoot, func() { fc.reportStoreEscape(arg.GetSpan(), arg, placeRoot.Name) })
 		} else if placeRoot == nil && recvAd == 0 {
 			fc.escape(arg, ad, 0, nil, func() {
-				fc.a.Rep.Errorf(span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
+				fc.reportEscape(span, arg, "escape into something that lives longer")
 			})
 		}
 	}
@@ -3526,16 +3526,4 @@ func (a *Analyzer) isCoreErrorType(t types.Type) bool {
 	}
 	mod := a.Prog.StructMods[st]
 	return mod != nil && mod.Pkg != nil && mod.Pkg.IsCore
-}
-
-// reportAnchorEscape reports storing value, which is tied to an anchor, into variable dest declared
-// in an outer scope. A scoped closure parameter gets a hint: only `unsafe` code may keep one (§7.7).
-func (fc *funcChecker) reportAnchorEscape(value ast.Expr, span diag.Span, dest string) {
-	msg := fmt.Sprintf("value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", dest)
-	if r := fc.rootSymbolOfExpr(value); r != nil && r.IsScopedParam {
-		fc.a.Rep.ErrorWithHint(span, msg,
-			"a `scoped` closure may borrow the caller's variables; pass it to something that keeps closures, such as `thread.Scope`, or take a closure that isn't `scoped`")
-		return
-	}
-	fc.a.Rep.Errorf(span, "%s", msg)
 }

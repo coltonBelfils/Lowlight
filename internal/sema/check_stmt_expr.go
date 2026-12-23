@@ -43,6 +43,8 @@ type cfTarget struct {
 	collectFixedTarget types.Type         // non-nil when collecting into Struct, Tuple, or StackArray via `comptime for(...) T:`
 	collectStructField *types.StructField // active target field for current iteration when `collectFixedTarget` is a `*types.Struct`
 	lends              lentUse            // its value stays with its owner (loans.go)
+	body               ast.Expr           // the body of a function
+	name               string             // its name
 	isForNoElse        bool               // true when `for` has no `else`, so loop yields `?Elem` while `for <- v` supplies `Elem`
 	isInferredFunc     bool               // true when checking a function/lambda whose return type is inferred
 	hasVoidUnwind      bool               // true if bare `func <-` targeted this inferred function
@@ -87,6 +89,8 @@ type funcChecker struct {
 	below              int                                      // > 0: arenaDepthOfExpr ignores tethers of this depth or more
 	scrutOuter         int                                      // Symbol.OuterDepth for the bindings of the pattern being checked
 	scrutFrom          []lender                                 // Symbol.From for them
+	scrutValue         ast.Expr                                 // Symbol.TiedBy for them
+	escaped            map[*ast.BlockExpr]bool                  // blocks whose value was reported as leaving them (escapes.go)
 	pendingClosures    map[ast.Expr]pendingClosure              // closure uses not followed yet (kept_params.go)
 	leavings           []leaving                                // the values with a tether depth that were stored or left a block (lend_ends.go)
 	raised             []*Symbol                                // variables that storing a value tethered (repeated_escape.go)
@@ -879,7 +883,7 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 		if bkind != BindOwned {
 			sym.ScopeDepth = 0
 		}
-		sym.IsLendAnchor = fi.Sig.From.Has(i)
+		sym.IsLendSource = fi.Sig.From.Has(i)
 		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc {
 			fc.noteParam(sym, recvParam(fp))
 		} else {
@@ -894,16 +898,7 @@ func (a *Analyzer) checkFuncInstance(fi *FuncInstance) {
 	fc.tetherFuncParams(fi)
 	fc.scopedReturnOK = fi.Sig.From != 0
 
-	// A `scoped` result must be able to carry a tether (§7.6): `Ref[T]`, a type declared `scoped`, or a
-	// type containing one. Anything else (`scoped int`) would lose the tether at the first call.
-	if fi.Sig.ScopedRet && !fi.RetInferred && fi.Sig.Ret != nil && fi.Sig.Ret != types.TypeInvalid &&
-		!fi.Sig.Loan && !typeIsTypeParam(fi.Sig.Ret) && !typeMayHoldArenaRef(fi.Sig.Ret) {
-		a.Rep.ErrorWithHint(
-			fi.DeclSpan,
-			fmt.Sprintf("function %q has a `scoped` result of type %s, which cannot borrow from an anchor", fi.Name, fi.Sig.Ret.String()),
-			"a `scoped` result must be `Ref[T]`, a type declared `scoped` (`define Name scoped struct [...]`), or contain one; otherwise drop `scoped`",
-		)
-	}
+	a.checkScopedCarries(fi)
 
 	fnTargetID := a.allocTargetID()
 	fi.FuncTargetID = fnTargetID
@@ -986,6 +981,7 @@ func (a *Analyzer) ensureFuncRetResolved(fi *FuncInstance, useSpan diag.Span) ty
 }
 
 func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet types.Type, inferRet bool, declSpan diag.Span, tgt *cfTarget) types.Type {
+	tgt.body, tgt.name = body, name
 	if !inferRet {
 		if expRet.Equals(types.TypeVoid) {
 			_ = fc.checkVoidOrDiscardedBody(body)
@@ -1001,11 +997,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 		} else {
 			fc.verifyAssignable(bodyTy, expRet, body, body.GetSpan(), fmt.Sprintf("return value of %q", name))
 			if ad := fc.arenaDepthOfExpr(body); ad > tgt.outerScopeDepth {
-				fc.a.Rep.ErrorWithHint(
-					body.GetSpan(),
-					fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
-					scopedResultHint,
-				)
+				fc.reportFuncEscape(body.GetSpan(), body, name)
 			}
 			fc.consumeValue(body, expRet, false)
 		}
@@ -1055,11 +1047,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 	if bodyTy != types.TypeVoid && bodyTy != types.TypeNever {
 		fc.verifyAssignable(bodyTy, inferred, body, body.GetSpan(), fmt.Sprintf("return value of %q", name))
 		if ad := fc.arenaDepthOfExpr(body); ad > tgt.outerScopeDepth {
-			fc.a.Rep.ErrorWithHint(
-				body.GetSpan(),
-				fmt.Sprintf("value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape function %q", name),
-				scopedResultHint,
-			)
+			fc.reportFuncEscape(body.GetSpan(), body, name)
 		}
 		fc.consumeValue(body, inferred, false)
 	}
@@ -2200,7 +2188,7 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 	}
 }
 
-// arenaDepthOfExpr returns the scope depth of the anchor a value is tethered to (0 when untethered).
+// arenaDepthOfExpr returns the tether depth of a value: the scope depth of what it is scoped to, or 0.
 // Only tether-bearing types (§7.6: `Ref[T]`, types declared `scoped`, closures, interfaces, and types
 // containing them) carry a tether, so reading `v.len()` or `v.first` out of a borrowed value is free.
 func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
@@ -2658,9 +2646,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 			}
 			fc.verifyAssignable(tailTy, blkExp, b.Tail, b.Tail.GetSpan(), "block expression")
 			tailAd := fc.arenaDepthOfExpr(b.Tail)
-			if tailAd >= blockScopeDepth {
-				fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in")
-			}
+			fc.checkBlockEscape(b, tailAd)
 			if tailAd > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = tailAd
 			}
@@ -2694,9 +2680,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 			return types.TypeInvalid
 		}
 		tailAd := fc.arenaDepthOfExpr(b.Tail)
-		if tailAd >= blockScopeDepth {
-			fc.a.Rep.Errorf(b.Tail.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in")
-		}
+		fc.checkBlockEscape(b, tailAd)
 		if tailAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = tailAd
 		}
@@ -3310,15 +3294,15 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 				entry := &ast.TupleLit{Elems: []ast.Expr{idx.Index, s.Value}, Span: s.Span}
 				if mapArenaDepth > 0 && mapArenaDepth < maxAd && !fc.storesInOwnMemory(idx.Base) {
 					fc.escape(entry, maxAd, mapArenaDepth, mapRoot.origin(), func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer map")
+						fc.reportEscape(s.Span, entry, "escape into a map that lives longer")
 					})
 				} else if mapRoot != nil && mapRoot.origin().ScopeDepth < maxAd {
 					fc.escape(entry, maxAd, mapRoot.origin().ScopeDepth, mapRoot.origin(), func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into map %q declared in an outer scope", mapRoot.Name)
+						fc.reportEscape(s.Span, entry, fmt.Sprintf("escape into map %q, which is declared in an outer scope", mapRoot.Name))
 					})
 				} else if mapRoot == nil && mapArenaDepth == 0 && fc.unsafeDepth == 0 {
 					fc.escape(entry, maxAd, 0, nil, func() {
-						fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer map target")
+						fc.reportEscape(s.Span, entry, "escape into a map that lives longer")
 					})
 				}
 			}
@@ -3391,16 +3375,16 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		targetArenaDepth := fc.arenaDepthOfExpr(s.Target)
 		if exprArenaDepth > 0 {
 			if fc.unsafeDepth > 0 {
-				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+				// `unsafe` code may store a borrowed value and must keep it from outliving what it is scoped to (§7.6).
 			} else if targetArenaDepth > 0 && targetArenaDepth < exprArenaDepth && !fc.storesInOwnMemory(s.Target) {
 				fc.escape(valExpr, exprArenaDepth, targetArenaDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+					fc.reportEscape(s.Span, valExpr, "escape into something that lives longer")
 				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < exprArenaDepth {
-				fc.escape(valExpr, exprArenaDepth, placeRoot.ScopeDepth, placeRoot, func() { fc.reportAnchorEscape(valExpr, s.Span, placeRoot.Name) })
+				fc.escape(valExpr, exprArenaDepth, placeRoot.ScopeDepth, placeRoot, func() { fc.reportStoreEscape(s.Span, valExpr, placeRoot.Name) })
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
 				fc.escape(valExpr, exprArenaDepth, 0, nil, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
+					fc.reportEscape(s.Span, valExpr, "escape into something that lives longer")
 				})
 			}
 		}
@@ -3743,18 +3727,18 @@ func (fc *funcChecker) checkUnpackAssignStmt(s *ast.AssignStmt) types.Type {
 		}
 		if elemDepth > 0 && tTy != nil {
 			if fc.unsafeDepth > 0 {
-				// `unsafe` code may store a value tied to an anchor (a scoped closure, a view) and must keep it from outliving its borrows (§7.6).
+				// `unsafe` code may store a borrowed value and must keep it from outliving what it is scoped to (§7.6).
 			} else if targetArenaDepth > 0 && targetArenaDepth < elemDepth && !fc.storesInOwnMemory(tgt) {
 				fc.escape(elem, elemDepth, targetArenaDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an inner anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer anchor")
+					fc.reportEscape(s.Span, elem, "escape into something that lives longer")
 				})
 			} else if placeRoot != nil && placeRoot.ScopeDepth < elemDepth {
 				fc.escape(elem, elemDepth, placeRoot.ScopeDepth, placeRoot, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into %q declared in an outer scope", placeRoot.Name)
+					fc.reportStoreEscape(s.Span, elem, placeRoot.Name)
 				})
 			} else if placeRoot == nil && targetArenaDepth == 0 && fc.unsafeDepth == 0 {
 				fc.escape(elem, elemDepth, 0, nil, func() {
-					fc.a.Rep.Errorf(s.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape into an outer reference target")
+					fc.reportEscape(s.Span, elem, "escape into something that lives longer")
 				})
 			}
 		}
@@ -3926,15 +3910,11 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 		ad := fc.arenaDepthOfExpr(u.Value)
 		if tgt.kind == cfFunc {
 			if ad > tgt.outerScopeDepth {
-				fc.a.Rep.ErrorWithHint(
-					u.Span,
-					"value tied to a local anchor (a `Ref[T]` or `scoped` result) cannot escape the function via `func <-`",
-					scopedResultHint,
-				)
+				fc.reportEscapeWithHint(u.Span, u.Value, "", "escape the function via `func <-`", scopedResultHint)
 			}
 		} else if !isCont || tgt.isCollecting {
 			if ad > tgt.outerScopeDepth {
-				fc.a.Rep.Errorf(u.Span, "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape the block that its anchor is lent in via `%s`", u.TargetName())
+				fc.reportEscape(u.Span, u.Value, fmt.Sprintf("escape the block via `%s`", u.TargetName()))
 			} else {
 				tgt.maxYieldArenaDepth = max(tgt.maxYieldArenaDepth, ad)
 				fc.keepLent(tgt.outerScopeDepth, ad, u.Value)
@@ -6505,7 +6485,7 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 		}
 		fc.noteParam(sym, fp)
 		sym.IsCallerClosure = closureType(fp.Type) != nil
-		sym.IsLendAnchor = sig.From.Has(idx)
+		sym.IsLendSource = sig.From.Has(idx)
 		paramSyms = append(paramSyms, sym)
 		fc.moves[sym] = MoveAlive
 	}
@@ -6526,7 +6506,7 @@ func (fc *funcChecker) checkFuncLitOnce(fl *ast.FuncLit, expected types.Type) ty
 	}
 	fc.cfStack = append(fc.cfStack, lamTarget)
 
-	ret := fc.checkFuncBodyAndReturn("<lambda>", fl.Body, expRet, inferRet, fl.Span, lamTarget)
+	ret := fc.checkFuncBodyAndReturn(lambdaName, fl.Body, expRet, inferRet, fl.Span, lamTarget)
 	sig.Ret = ret
 	if fl.Extern {
 		fc.a.checkCSignature(sig, fl.Span)
@@ -7091,7 +7071,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	unlock()
 	thenAd := fc.depthLeaving(ie.Then, outerDepth, wantValue)
 	if wantValue && thenTy != types.TypeVoid && thenTy != types.TypeNever && thenAd > outerDepth {
-		fc.a.Rep.Errorf(ie.Then.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `if` branch scope")
+		fc.reportEscape(ie.Then.GetSpan(), ie.Then, "escape the `if` branch")
 	}
 	if wantValue && thenTy != types.TypeVoid && thenTy != types.TypeNever && thenAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = thenAd
@@ -7178,7 +7158,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	}
 	elseAd := fc.depthLeaving(ie.Else, outerDepth, wantValue)
 	if wantValue && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseAd > outerDepth {
-		fc.a.Rep.Errorf(ie.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `else` branch scope")
+		fc.reportEscape(ie.Else.GetSpan(), ie.Else, "escape the `else` branch")
 	}
 	if wantValue && elseTy != types.TypeVoid && elseTy != types.TypeNever && elseAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = elseAd
@@ -7449,7 +7429,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 	if chosenTy != types.TypeNever && chosenTy != types.TypeInvalid {
 		if chosenAd > outerDepth {
-			fc.a.Rep.Errorf(chosenExpr.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime if` branch scope")
+			fc.reportEscape(chosenExpr.GetSpan(), chosenExpr, "escape the `comptime if` branch")
 		} else if chosenAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = chosenAd
 		}
@@ -7868,7 +7848,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		fc.storeValue(fe.Body, consumeTy, false)
 		bodyAd := fc.depthLeaving(fe.Body, outerDepth, wantValue)
 		if bodyAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `for` loop scope")
+			fc.reportEscape(fe.Body.GetSpan(), fe.Body, "escape the `for` loop")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = bodyAd
 		}
@@ -8006,7 +7986,7 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		fc.popScope()
 		elseMoves := fc.cloneMoves()
 		if elseAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `for ... else` scope")
+			fc.reportEscape(fe.Else.GetSpan(), fe.Else, "escape the `for ... else` branch")
 		} else if elseAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = elseAd
 		}
@@ -8540,7 +8520,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 				fc.storeValue(iterBody, expectedItemTy, false)
 				bodyAd := fc.depthLeaving(iterBody, outerDepth, wantValue)
 				if bodyAd > outerDepth {
-					fc.a.Rep.Errorf(iterBody.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for` loop scope")
+					fc.reportEscape(iterBody.GetSpan(), iterBody, "escape the `comptime for` loop")
 				} else if bodyAd > tgt.maxYieldArenaDepth {
 					tgt.maxYieldArenaDepth = bodyAd
 				}
@@ -8635,7 +8615,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 			if elseTy != types.TypeInvalid && elseTy != types.TypeNever && fc.a.isCollectableType(elseTy) {
 				targetColTy = elseTy
 				if elseAd > outerDepth {
-					fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
+					fc.reportEscape(fe.Else.GetSpan(), fe.Else, "escape the `comptime for ... else` branch")
 				} else if elseAd > tgt.maxYieldArenaDepth {
 					tgt.maxYieldArenaDepth = elseAd
 				}
@@ -8666,7 +8646,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 		fc.verifyAssignable(elseTy, targetColTy, fe.Else, fe.Else.GetSpan(), "`comptime for ... else` fallback")
 		fc.consumeValue(fe.Else, targetColTy, false)
 		if elseAd > outerDepth {
-			fc.a.Rep.Errorf(fe.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime for ... else` scope")
+			fc.reportEscape(fe.Else.GetSpan(), fe.Else, "escape the `comptime for ... else` branch")
 		} else if elseAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = elseAd
 		}
@@ -8825,7 +8805,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 		fc.storeValue(we.Body, consumeTy, false)
 		bodyAd := fc.depthLeaving(we.Body, outerDepth, wantValue)
 		if bodyAd > outerDepth {
-			fc.a.Rep.Errorf(we.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while` loop scope")
+			fc.reportEscape(we.Body.GetSpan(), we.Body, "escape the `while` loop")
 		} else if bodyAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = bodyAd
 		}
@@ -8872,7 +8852,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 			}
 			elseAd := fc.depthLeaving(we.Else, outerDepth, wantValue)
 			if wantValue && elseAd > outerDepth {
-				fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
+				fc.reportEscape(we.Else.GetSpan(), we.Else, "escape the `while ... else` branch")
 			} else if elseAd > tgt.maxYieldArenaDepth {
 				tgt.maxYieldArenaDepth = elseAd
 			}
@@ -8939,7 +8919,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 	}
 	elseAd := fc.depthLeaving(we.Else, outerDepth, wantValue)
 	if elseAd > outerDepth {
-		fc.a.Rep.Errorf(we.Else.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `while ... else` scope")
+		fc.reportEscape(we.Else.GetSpan(), we.Else, "escape the `while ... else` branch")
 	} else if elseAd > tgt.maxYieldArenaDepth {
 		tgt.maxYieldArenaDepth = elseAd
 	}
@@ -9171,6 +9151,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
 					fc.scrutFrom = fc.lendersOnly(me.Scrutinees[i])
+					fc.scrutValue = me.Scrutinees[i]
 					pHasBind, pHasMut, pHasOwnRes := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9300,7 +9281,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 
 		armAd := fc.depthLeaving(arm.Body, outerDepth, wantValue)
 		if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > outerDepth {
-			fc.a.Rep.Errorf(arm.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `match` arm scope")
+			fc.reportEscape(arm.Body.GetSpan(), arm.Body, "escape the `match` arm")
 		} else if wantValue && aty != types.TypeVoid && aty != types.TypeNever && armAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = armAd
 		}
@@ -9574,6 +9555,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
 					fc.scrutFrom = fc.lendersOnly(me.Scrutinees[i])
+					fc.scrutValue = me.Scrutinees[i]
 					pHasBind, pHasMut, _ := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9692,7 +9674,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 	}
 	if aty != types.TypeNever && aty != types.TypeInvalid {
 		if armAd > outerDepth {
-			fc.a.Rep.Errorf(chosenArm.Body.GetSpan(), "value tied to an anchor (a `Ref[T]` or `scoped` result) cannot escape `comptime match` arm scope")
+			fc.reportEscape(chosenArm.Body.GetSpan(), chosenArm.Body, "escape the `comptime match` arm")
 		} else if armAd > tgt.maxYieldArenaDepth {
 			tgt.maxYieldArenaDepth = armAd
 		}
@@ -9913,7 +9895,7 @@ func (fc *funcChecker) declareVariantPatternBinding(b ast.VariantPatternBinding,
 		isBind = true
 	}
 	sym = fc.declareLocal(b.BindName, fty, isBind, bkind, b.Span)
-	sym.ArenaDepth, sym.OuterDepth = scrutArenaDepth, fc.scrutOuter
+	sym.ArenaDepth, sym.OuterDepth, sym.TiedBy = scrutArenaDepth, fc.scrutOuter, fc.scrutValue
 	if b.Mode != ast.PatternBindOwn {
 		sym.From = fc.scrutFrom
 	}
