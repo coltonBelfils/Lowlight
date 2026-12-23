@@ -10677,17 +10677,17 @@ type lendState struct {
 	// or the variable of the `lock` that holds it, whose lend is shared.
 	binding string
 	loan    bool // binding is a `let scoped` variable
+	through bool // the place is reached through a reference in the variable
 }
 
-// lend marks the place `path` under `sym` as lent by call, a call of method, until the end of the current
-// block.
-func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, exclusive bool, method string) {
+// lend marks the place `path` under `sym` as lent by call until the end of the current block.
+func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, exclusive, through bool) {
 	if sym == nil {
 		return
 	}
 	d := fc.curDepth()
 	fc.lendCallDepth[call] = d
-	fc.addLend(sym, lendState{path: path, depth: d, exclusive: exclusive, method: method})
+	fc.addLend(sym, lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), through: through})
 }
 
 // lendToBinding marks `place` (a place under root) as mutably borrowed by the binding `name` until the

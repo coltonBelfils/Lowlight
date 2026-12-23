@@ -81,6 +81,22 @@ func (p fieldPlace) upToUnstable() (fieldPlace, bool) {
 	return p, false
 }
 
+// along returns the part of p that path (see placePath) leads to, as far as it goes along fields.
+func (p fieldPlace) along(path string) fieldPlace {
+	for _, name := range splitPath(path) {
+		st, ok := types.UnwrapDistinct(p.typ()).(*types.Struct)
+		if !ok {
+			break
+		}
+		f, _ := st.FieldByName(name)
+		if f == nil {
+			break
+		}
+		p = p.step(f.Name, f.Type)
+	}
+	return p
+}
+
 func (p fieldPlace) key() string {
 	k := typeKey(p.root()) + "|" + strings.Join(p.steps, ".")
 	if p.param != nil {

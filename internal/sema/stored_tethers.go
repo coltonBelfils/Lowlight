@@ -227,8 +227,9 @@ func fitsBehind(val, dest types.Type) bool {
 // borrow can be stored there.
 func (a *Analyzer) sharesBorrowSlot(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
-		if p := a.pointerType(t); p != nil && !typeMayHoldArenaRef(t) && typeMayHoldArenaRef(p.Elem) {
-			return true
+		if p := a.pointerType(t); p != nil {
+			// The links follow a `scoped` one, such as `Ref[T]`.
+			return !typeMayHoldArenaRef(t) && typeMayHoldArenaRef(p.Elem)
 		}
 		st, ok := types.CollView(t).(*types.Struct)
 		if !ok || st.Lang == "raw_cell" {

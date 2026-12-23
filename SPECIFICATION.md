@@ -1895,7 +1895,7 @@ While a mutable borrow of a place is active, nothing else may use that place. A 
 
 **Through a reference.** Two references ([§7.6](#76-references-and-scoped-results)) can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field, on any value of the type, through a reference.** This is the *by-field rule*.
 
-A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
+A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts: usually until the end of the block, wherever the result is stored. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
 
 | | |
 |---|---|
@@ -1915,6 +1915,7 @@ A field is being read during a `for` loop over it, an `if ... as` or `match` tha
 
   A read-only parameter `x: T` also can't be used after such a change, since it may still show the old value.
 - An argument that borrows a field through a reference is held for the whole call: `y.rename_parent(x.name)` is an error if `rename_parent` can change any node's `name`. Two arguments that may be the same value can't both be passed as `&`.
+- A `scoped` result of a `&self` method, such as a `MutView` from `split_at_mut`, may change the field without the compiler seeing it. While it lasts, nothing else may even read that field, on any value of the type, through a reference. A result that is only made of references, such as a `Ref[T]`, doesn't need this, since changes through those are followed.
 - For a call through an interface, every type that the program uses as that interface counts. For a closure value, every closure of that type does.
 
 To get around it, loop by index (`for(i in 0..a.kids.len())`), which copies the reference out of the list and holds nothing, or loop over a copy (`for(k in a.kids.copy())`).

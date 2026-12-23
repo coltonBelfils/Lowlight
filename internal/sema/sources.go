@@ -411,7 +411,11 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 			continue
 		}
 		for _, p := range places {
-			fc.lend(p.root, p.path, call, s.mode == types.ModeMut, fc.callName(call))
+			through := fc.isThroughRef(s.arg)
+			fc.lend(p.root, p.path, call, s.mode == types.ModeMut, through)
+			if s.mode == types.ModeMut && (p.root.BindKind != BindOwned || through) && !fc.a.onlyRefs(inf.OwnType()) {
+				fc.a.fieldsTaken = true
+			}
 		}
 	}
 }
@@ -424,8 +428,12 @@ func (fc *funcChecker) isNew(e ast.Expr) bool {
 
 // callName names a call for messages: `.view()` for a method, `pick()` for a function.
 func (fc *funcChecker) callName(call *ast.CallExpr) string {
-	name := calleeName(fc.a.resolvedCallee(call))
-	if fc.a.infoFor(call).MethodRecv != nil {
+	return fc.a.callName(call, fc.a.infoFor(call))
+}
+
+func (a *Analyzer) callName(call *ast.CallExpr, inf *ExprInfo) string {
+	name := calleeName(a.resolvedCallee(call))
+	if inf.MethodRecv != nil {
 		if i := strings.LastIndexByte(name, '.'); i >= 0 {
 			name = name[i:]
 		}

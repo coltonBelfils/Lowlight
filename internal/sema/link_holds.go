@@ -39,10 +39,22 @@ type holdState struct {
 	loops    map[diag.Span]bool      // loops and closures: what in them can run again
 	branches [][]diag.Span           // of which only one runs
 	ended    map[diag.Span]diag.Span // from a place that a call or assignment changes to that
+	stored   map[link]bool           // references that something in this function holds
+	makers   map[link][]linkMaker    // for references made from an argument, by the function called
+}
+
+// linkMaker is a call of a function that makes references from its argument arg, or from the part `part`
+// of it.
+type linkMaker struct {
+	facts *fieldFacts // of the function that makes the call
+	call  *ast.CallExpr
+	arg   int
+	part  string
 }
 
 func newHoldState() holdState {
-	return holdState{parts: map[link]map[string]bool{}, holds: map[linkHold]bool{}, loops: map[diag.Span]bool{}, ended: map[diag.Span]diag.Span{}}
+	return holdState{parts: map[link]map[string]bool{}, holds: map[linkHold]bool{}, loops: map[diag.Span]bool{}, ended: map[diag.Span]diag.Span{},
+		stored: map[link]bool{}, makers: map[link][]linkMaker{}}
 }
 
 // madeFrom records that references l are made from the part `path` of their variable: "" for all of it.
@@ -143,7 +155,11 @@ func (st *linkState) homeOf(l link) *Symbol {
 
 // hold records that val is stored in the variable into at span.
 func (w *linkWalk) hold(into *Symbol, outside bool, val link, span diag.Span) {
-	if w.report && (val.home.kind == homeVar || val.home.kind == homeArg) {
+	if !w.report {
+		return
+	}
+	w.st.stored[val] = true
+	if val.home.kind == homeVar || val.home.kind == homeArg {
 		w.st.holds[linkHold{into: into, outside: outside, val: val, span: span}] = true
 	}
 }
@@ -267,6 +283,33 @@ func (l *linker) checkHold(st *linkState, h linkHold, u varUse) {
 			return
 		}
 	}
+}
+
+// madeBy notes that the function called by w.call makes the references ls from the part `part` of its
+// argument arg.
+func (w *linkWalk) madeBy(ls links, arg int, part string) {
+	if !w.report || w.callExpr == nil || w.body.facts == nil {
+		return
+	}
+	m := linkMaker{facts: w.body.facts, call: w.callExpr, arg: arg, part: part}
+	for l := range ls {
+		if !slices.Contains(w.st.makers[l], m) {
+			w.st.makers[l] = append(w.st.makers[l], m)
+		}
+	}
+}
+
+// lendStored makes the by-field rule hold what references are made from that a called function stores
+// somewhere: with a `Ref[Ctx]` in c, `fill(c.arena, &nodes)` borrows `Ctx.arena` like `c.arena.alloc(...)`
+// does. It reports whether there are any.
+func (l *linker) lendStored(st *linkState) bool {
+	found := false
+	for v := range st.stored {
+		for _, m := range st.makers[v] {
+			found = m.facts.lendArg(m) || found
+		}
+	}
+	return found
 }
 
 // eitherOr reports whether a and b are in branches of which only one runs.

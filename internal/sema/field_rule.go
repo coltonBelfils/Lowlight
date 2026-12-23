@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"lowlight/internal/ast"
@@ -26,26 +27,55 @@ import (
 // call would give one place to both (checkCallArgs). A parameter against a reference of the same type
 // is checked in the function. Against a reference to a larger value, which may contain what the
 // parameter borrows, only the caller knows: that becomes one of the function's demands.
+//
+// What a `scoped` result is borrowed from is held until the block ends (fieldLend). If a `&self` method
+// lent it, as `split_at_mut` does, the result may change it without a trace, so it can't be read either.
 
 // fieldHold is a place being read or borrowed for a while.
 type fieldHold struct {
 	place fieldPlace
 	span  diag.Span
 	what  string // what reads it, for messages: "this loop"
+	lent  bool   // to a value that can be stored, not only read here
+	takes bool   // what holds it may change it, so nothing else may read it
 }
 
-// fieldEvent is a change or a call, with what is held at that point.
+// fieldLend holds the source of a `scoped` result from the call that made it until its block ends.
+type fieldLend struct {
+	*fieldHold
+	param *Symbol // set if the result can leave the block: the parameter that it is borrowed from
+	seq   int
+	end   *int
+	loops []int
+}
+
+// covers reports whether ev can happen while l lasts.
+func (l *fieldLend) covers(ev *fieldEvent) bool {
+	if l.param == nil {
+		return ev.seq > l.seq && ev.seq <= *l.end
+	}
+	return ev.seq > l.seq || shareLoop(l.loops, ev.loops)
+}
+
+func shareLoop(a, b []int) bool {
+	return slices.ContainsFunc(a, func(l int) bool { return slices.Contains(b, l) })
+}
+
+// fieldEvent is a change, a read or a call, with what is held at that point.
 type fieldEvent struct {
 	span  diag.Span
 	seq   int
+	end   *int // when the block ends
 	loops []int
 	holds []*fieldHold
+	read  *fieldPlace // only noted if a.fieldsTaken
 	// change is what an assignment, or a `&` borrow by code outside the program, changes.
 	change *fieldPlace
 	call   *fieldCall
 }
 
 type fieldCall struct {
+	expr    *ast.CallExpr
 	name    string
 	targets func() []*fieldFacts
 	args    []fieldArg // the receiver comes first
@@ -101,7 +131,9 @@ type fieldFacts struct {
 	unsafe bool // it uses `unsafe`, so what it does to its parameters isn't known in detail
 	events []fieldEvent
 	uses   []paramUse
+	lends  []*fieldLend
 
+	seen    map[string]*changeCause          // read through references, or in what a closure captured
 	changes map[string]*changeCause          // through references, or in what a closure captured
 	params  map[string]*changeCause          // in `&` parameters
 	reads   map[*Symbol]map[string]fieldHold // held while calling a closure parameter
@@ -126,6 +158,7 @@ type fieldWalker struct {
 	holds  []*fieldHold
 	loops  []int
 	seq    *int
+	end    *int                    // when the block ends
 	lits   map[*Symbol]*fieldFacts // variables holding a known closure
 }
 
@@ -148,16 +181,21 @@ func (a *Analyzer) checkFieldRule() {
 			}
 		}
 	}
+	a.allFacts = all
+	a.checkAllFacts()
+}
+
+func (a *Analyzer) checkAllFacts() {
 	for changed := true; changed; {
 		changed = false
-		for _, f := range all {
+		for _, f := range a.allFacts {
 			if a.summarize(f) {
 				changed = true
 			}
 		}
 	}
 	start := a.Rep.Len()
-	for _, f := range all {
+	for _, f := range a.allFacts {
 		a.checkFacts(f)
 	}
 	a.Rep.DropRepeatsSince(start)
@@ -172,15 +210,19 @@ func (a *Analyzer) walkFunc(fi *FuncInstance) []*fieldFacts {
 	f.init()
 	a.fieldFacts[fi] = f
 	n := len(a.closureFacts)
-	seq := 0
+	seq, end := 0, endless
 	w := &fieldWalker{a: a, bm: fi.BodyMaps, facts: f, names: map[*Symbol]fieldPlace{},
-		params: map[*Symbol]types.FuncParam{}, lits: map[*Symbol]*fieldFacts{}, seq: &seq}
+		params: map[*Symbol]types.FuncParam{}, lits: map[*Symbol]*fieldFacts{}, seq: &seq, end: &end}
 	w.addParams(f)
 	w.expr(fi.Body)
 	return append([]*fieldFacts{f}, a.closureFacts[n:]...)
 }
 
+// endless is the end of a block that is still being walked.
+const endless = 1 << 60
+
 func (f *fieldFacts) init() {
+	f.seen = map[string]*changeCause{}
 	f.changes, f.params = map[string]*changeCause{}, map[string]*changeCause{}
 	f.reads, f.demands = map[*Symbol]map[string]fieldHold{}, map[string]demand{}
 }
@@ -208,7 +250,7 @@ func (w *fieldWalker) hold(p fieldPlace, span diag.Span, what string) *fieldHold
 
 func (w *fieldWalker) event(e fieldEvent) {
 	*w.seq++
-	e.seq, e.loops, e.holds = *w.seq, w.loops, w.holds
+	e.seq, e.end, e.loops, e.holds = *w.seq, w.end, w.loops, w.holds
 	w.facts.events = append(w.facts.events, e)
 }
 
@@ -233,6 +275,102 @@ func (w *fieldWalker) scoped(fn func()) {
 	w.holds = w.holds[:n]
 }
 
+// block is scoped for what the borrow checker treats as a block of its own.
+func (w *fieldWalker) block(fn func()) {
+	prev, end := w.end, endless
+	w.end = &end
+	w.scoped(fn)
+	end = *w.seq
+	w.end = prev
+}
+
+// lend holds what the `scoped` result of call is borrowed from. The result can be stored anywhere in the
+// block, so that lasts until the block ends. A lent value is held by what uses it instead.
+func (w *fieldWalker) lend(call *ast.CallExpr) {
+	inf := w.info(call)
+	if inf.Loan {
+		return
+	}
+	for _, s := range w.sources(call) {
+		p, ok := w.basePlace(s.arg)
+		if !ok {
+			continue
+		}
+		t := inf.OwnType()
+		refs := w.a.onlyRefs(t)
+		what := fmt.Sprintf("the result of `%s`", w.a.callName(call, inf))
+		for _, q := range append([]fieldPlace{p}, p.others...) {
+			if q.base == baseOwned {
+				continue
+			}
+			param := w.lender(s.arg, refs && s.mode == types.ModeRead && q.base == baseParam)
+			w.facts.lends = append(w.facts.lends, &fieldLend{param: param, seq: *w.seq, end: w.end, loops: w.loops,
+				fieldHold: &fieldHold{place: q.step("*", t), span: call.Span, what: what, lent: true, takes: !refs && s.mode == types.ModeMut}})
+		}
+	}
+}
+
+// lendArg holds the argument that m makes references from, like lend does. It reports whether that is new
+// and the argument is reached through a reference or is in a parameter.
+func (f *fieldFacts) lendArg(m linkMaker) bool {
+	i := slices.IndexFunc(f.events, func(ev fieldEvent) bool { return ev.call != nil && ev.call.expr == m.call })
+	if i < 0 || m.arg >= len(f.events[i].call.args) {
+		return false
+	}
+	ev := &f.events[i]
+	arg := ev.call.args[m.arg]
+	if len(arg.place.typs) == 0 {
+		return false
+	}
+	lent := false
+	for _, p := range append([]fieldPlace{arg.place}, arg.place.others...) {
+		if p.base == baseOwned {
+			continue
+		}
+		h := &fieldHold{place: p.along(m.part).step("*", types.TypeVoid), span: m.call.Span, what: "what `" + ev.call.name + "` stored", lent: true}
+		if slices.ContainsFunc(f.lends, func(l *fieldLend) bool { return l.span == h.span && l.place.key() == h.place.key() }) {
+			continue
+		}
+		l := &fieldLend{fieldHold: h, seq: ev.seq, end: ev.end, loops: ev.loops}
+		if p.base == baseParam {
+			l.param = p.param
+		}
+		f.lends = append(f.lends, l)
+		lent = true
+	}
+	return lent
+}
+
+// lender returns the parameter that e is in, if what is borrowed from e can leave the block: always if it
+// is a reference, and otherwise only as the result of the function.
+func (w *fieldWalker) lender(e ast.Expr, always bool) *Symbol {
+	switch v := unwrapExprWrappers(e).(type) {
+	case *ast.IdentExpr:
+		sym := w.info(v).Sym
+		if _, ok := w.params[sym]; ok && (always || sym.IsLendAnchor) {
+			return sym
+		}
+	case *ast.UnaryExpr:
+		return w.lender(v.Operand, always)
+	case *ast.MemberExpr:
+		return w.lender(w.a.resolvedMemberBase(v), always)
+	case *ast.IndexExpr:
+		return w.lender(v.Base, always)
+	case *ast.SliceExpr:
+		return w.lender(v.Base, always)
+	case *ast.CallExpr:
+		if inf := w.info(v); inf.MethodRecv != nil && isProjectionBuiltin(inf.BuiltinName) {
+			return w.lender(inf.MethodRecv, always)
+		}
+		for _, s := range w.sources(v) {
+			if sym := w.lender(s.arg, always); sym != nil {
+				return sym
+			}
+		}
+	}
+	return nil
+}
+
 func (w *fieldWalker) stmt(s ast.Stmt) {
 	switch v := s.(type) {
 	case *ast.ExprStmt:
@@ -240,6 +378,7 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 	case *ast.UnwindStmt:
 		w.expr(v.Value)
 	case *ast.VarStmt:
+		lends := len(w.facts.lends)
 		w.expr(v.Value)
 		if v.FallbackUnwind != nil {
 			w.stmt(v.FallbackUnwind)
@@ -254,13 +393,26 @@ func (w *fieldWalker) stmt(s ast.Stmt) {
 		if lit, ok := stripOwn(v.Value).(*ast.FuncLit); ok {
 			w.lits[sym] = w.a.litFacts[litKey{w.bm, lit}]
 		}
-		// A value borrowed from a place keeps it borrowed until the block ends.
-		if p, ok := w.lentPlace(v, sym.Type); ok && p.base != baseOwned {
-			h := w.hold(p, v.Span, fmt.Sprintf("%q", v.Name))
-			if _, isRef := w.a.pointee(sym.Type); !isRef {
-				p.from = append(p.from[:len(p.from):len(p.from)], h)
-				w.names[sym] = p
+		p, ok := w.lentPlace(v, sym.Type)
+		if !ok || p.base == baseOwned {
+			return
+		}
+		what := fmt.Sprintf("%q", v.Name)
+		from := p.from[:len(p.from):len(p.from)]
+		if v.Scoped {
+			from = append(from, w.hold(p, v.Span, what))
+		}
+		for _, l := range w.facts.lends[lends:] {
+			for _, e := range w.bm.results(v.Value) {
+				if e.GetSpan() == l.span {
+					l.what, l.span = what, v.Span
+					from = append(from, l.fieldHold)
+				}
 			}
+		}
+		if _, isRef := w.a.pointee(sym.Type); !isRef {
+			p.from = from
+			w.names[sym] = p
 		}
 	case *ast.AssignStmt:
 		w.assign(v)
@@ -331,6 +483,9 @@ func (w *fieldWalker) opCall(fi *FuncInstance, span diag.Span, operands ...ast.E
 // use notes that what e names is read.
 func (w *fieldWalker) use(e ast.Expr) {
 	p, ok := w.place(e)
+	if ok {
+		w.read(p, e.GetSpan())
+	}
 	if !ok || p.base != baseParam || w.params[p.param].Mode != types.ModeRead || isPlain(p.typ()) || isPlain(p.root()) {
 		return
 	}
@@ -340,6 +495,13 @@ func (w *fieldWalker) use(e ast.Expr) {
 		u.seq = 1 << 60 // captured by a closure, which may run later
 	}
 	w.facts.uses = append(w.facts.uses, u)
+}
+
+// read notes that p is read, which only matters if something may have a place to itself.
+func (w *fieldWalker) read(p fieldPlace, span diag.Span) {
+	if w.a.fieldsTaken && p.base != baseOwned {
+		w.event(fieldEvent{span: span, read: &p})
+	}
 }
 
 // placeParts walks the expressions inside the place e, such as indexes and calls it starts from.
@@ -459,14 +621,14 @@ func (w *fieldWalker) expr(e ast.Expr) {
 		if v.Unsafe {
 			w.facts.unsafe = true
 		}
-		w.scoped(func() {
+		w.block(func() {
 			for _, s := range v.Stmts {
 				w.stmt(s)
 			}
 			w.expr(v.Tail)
 		})
 	case *ast.StmtBodyExpr:
-		w.scoped(func() { w.stmt(v.Stmt) })
+		w.block(func() { w.stmt(v.Stmt) })
 	case *ast.IfExpr:
 		w.ifExpr(v)
 	case *ast.MatchExpr:
@@ -508,7 +670,7 @@ func (w *fieldWalker) bind(sym *Symbol, p fieldPlace, h *fieldHold, mut bool) {
 }
 
 func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, mut bool, body, els ast.Expr) {
-	w.scoped(func() {
+	w.block(func() {
 		if kind == ast.ForCond {
 			w.inLoop(func() { w.expr(iter); w.expr(body) })
 			return
@@ -541,7 +703,7 @@ func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
 		}
 	}
 	w.expr(v.Cond)
-	w.scoped(func() {
+	w.block(func() {
 		if v.CondKind != ast.IfCondBool {
 			var p fieldPlace
 			var ok bool
@@ -574,7 +736,7 @@ func (w *fieldWalker) match(v *ast.MatchExpr) {
 		if comptime && i != chosen {
 			continue
 		}
-		w.scoped(func() {
+		w.block(func() {
 			for _, c := range arm.Cases {
 				for j, pat := range c.Patterns {
 					var s ast.Expr
@@ -620,7 +782,7 @@ func (w *fieldWalker) pattern(pat ast.Pattern, subject ast.Expr) {
 
 func (w *fieldWalker) lock(v *ast.LockExpr) {
 	w.expr(v.Subject)
-	w.scoped(func() {
+	w.block(func() {
 		if p, ok := w.basePlace(v.Subject); ok && p.base != baseOwned {
 			w.hold(p, v.Subject.GetSpan(), "this `lock`")
 		}
@@ -657,13 +819,19 @@ func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
 	}
 	// The closure runs later, when what is held here may be free again. What its caller holds while
 	// it runs is checked at the call.
-	seq := 0
-	inner.facts, inner.holds, inner.loops, inner.seq = f, nil, nil, &seq
+	seq, end := 0, endless
+	inner.facts, inner.holds, inner.loops, inner.seq, inner.end = f, nil, nil, &seq, &end
 	inner.addParams(f)
 	prev := w.a.curBM
 	w.a.curBM = inner.bm
 	inner.expr(v.Body)
 	w.a.curBM = prev
+	// What it makes from a parameter of the function around it may still be there after it has run.
+	for _, l := range f.lends {
+		if l.param != nil && f.paramIndex(l.param) < 0 {
+			w.facts.lends = append(w.facts.lends, &fieldLend{fieldHold: l.fieldHold, param: l.param, seq: *w.seq, end: w.end, loops: w.loops})
+		}
+	}
 	// It reads its captures whenever it runs.
 	for _, u := range f.uses {
 		if u.seq == 1<<60 {
@@ -806,7 +974,7 @@ func closureKey(f *types.Func) string {
 func (w *fieldWalker) call(v *ast.CallExpr) {
 	inf := w.info(v)
 	callee := w.a.resolvedCallee(v)
-	c := &fieldCall{name: "this call", drops: inf.Type}
+	c := &fieldCall{expr: v, name: "this call", drops: inf.Type}
 	var params []types.FuncParam
 	known := true
 	switch inf.CallKind {
@@ -878,6 +1046,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 		}
 		held := arg.place
 		if arg.mut {
+			w.read(held, arg.span)
 			var part bool
 			if held, part = held.upToUnstable(); !part {
 				return
@@ -909,6 +1078,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	}
 	w.holds = w.holds[:n]
 	w.event(fieldEvent{span: v.Span, call: c})
+	w.lend(v)
 }
 
 // ----------------------------------------------------------------------------
@@ -984,6 +1154,54 @@ func (a *Analyzer) effects(f *fieldFacts, ev *fieldEvent) []effect {
 	return a.addDrops(out, ev.span)
 }
 
+// reads returns the places ev reads through references, or in what a closure captured.
+func (a *Analyzer) reads(f *fieldFacts, ev *fieldEvent) []effect {
+	if !a.fieldsTaken {
+		return nil
+	}
+	if ev.read != nil {
+		return []effect{{place: *ev.read, cause: &changeCause{place: *ev.read, span: ev.span}, arg: -1}}
+	}
+	c := ev.call
+	if c == nil {
+		return nil
+	}
+	var out []effect
+	add := func(fs ...*fieldFacts) {
+		for _, t := range fs {
+			for _, k := range sortedKeys(t.seen) {
+				r := t.seen[k]
+				if f.paramIndex(r.place.param) < 0 || r.place.base == baseRef {
+					out = append(out, effect{place: r.place, cause: &changeCause{place: r.place, span: r.span, next: r}, arg: -1})
+				}
+			}
+		}
+	}
+	if c.targets != nil {
+		add(c.targets()...)
+	}
+	for _, arg := range c.args {
+		if arg.closure != nil {
+			add(arg.closure)
+		}
+	}
+	if !isPlain(c.drops) {
+		add(a.droppers(c.drops)...)
+	}
+	return out
+}
+
+// heldAt returns what is held when ev happens.
+func (f *fieldFacts) heldAt(ev *fieldEvent) []*fieldHold {
+	hs := ev.holds
+	for _, l := range f.lends {
+		if l.covers(ev) {
+			hs = append(hs[:len(hs):len(hs)], l.fieldHold)
+		}
+	}
+	return hs
+}
+
 // addDrops adds what destroying the changed values changes: `n.guards.clear()` runs their `drop`s.
 func (a *Analyzer) addDrops(es []effect, span diag.Span) []effect {
 	for _, e := range es {
@@ -1029,7 +1247,7 @@ func (a *Analyzer) droppers(t types.Type) []*fieldFacts {
 // summarize updates what f changes, reads and demands from what the functions it calls do. It
 // reports whether anything is new.
 func (a *Analyzer) summarize(f *fieldFacts) bool {
-	n := len(f.changes) + len(f.params) + len(f.demands)
+	n := len(f.changes) + len(f.params) + len(f.demands) + len(f.seen)
 	for _, r := range f.reads {
 		n += len(r)
 	}
@@ -1056,10 +1274,16 @@ func (a *Analyzer) summarize(f *fieldFacts) bool {
 				set[k] = e.cause
 			}
 		}
+		for _, e := range a.reads(f, ev) {
+			if k := e.place.key(); f.seen[k] == nil && (e.place.base == baseRef || f.paramIndex(e.place.param) < 0) {
+				e.cause.span, e.cause.place.from = ev.span, nil
+				f.seen[k] = e.cause
+			}
+		}
 		a.summarizeClosureCalls(f, ev)
 	}
 	a.conflicts(f, func(conflict) {})
-	m := len(f.changes) + len(f.params) + len(f.demands)
+	m := len(f.changes) + len(f.params) + len(f.demands) + len(f.seen)
 	for _, r := range f.reads {
 		m += len(r)
 	}
@@ -1089,7 +1313,7 @@ func (a *Analyzer) summarizeClosureCalls(f *fieldFacts, ev *fieldEvent) {
 				}
 			}
 		}
-		for _, h := range ev.holds {
+		for _, h := range f.heldAt(ev) {
 			put(*h)
 		}
 		for _, h := range more {
@@ -1160,14 +1384,7 @@ func (u *paramUse) after(ev *fieldEvent) bool {
 	if u.seq > ev.seq {
 		return true
 	}
-	for _, l := range u.loops {
-		for _, m := range ev.loops {
-			if l == m {
-				return true
-			}
-		}
-	}
-	return false
+	return shareLoop(u.loops, ev.loops)
 }
 
 // ----------------------------------------------------------------------------
@@ -1179,11 +1396,13 @@ type conflict struct {
 	span   diag.Span // where it goes wrong
 	held   fieldPlace
 	reader string // what reads or borrows held
+	lent   bool   // it borrows it
 	at     diag.Span
 	change fieldPlace
 	cause  *changeCause
 	stale  bool // the reader is a read-only parameter that is used later
 	both   bool // held and change are two `&` arguments of one call
+	taken  bool // change is only a read, of something that the reader may change
 }
 
 // clash compares two places that must not overlap. If only f's caller can tell, it adds a demand.
@@ -1215,11 +1434,20 @@ func (a *Analyzer) clash(f *fieldFacts, p, q fieldPlace, span diag.Span) bool {
 func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
 	for i := range f.events {
 		ev := &f.events[i]
-		effects := a.effects(f, ev)
+		effects, holds := a.effects(f, ev), f.heldAt(ev)
+		if slices.ContainsFunc(holds, func(h *fieldHold) bool { return h.takes }) {
+			for _, e := range a.reads(f, ev) {
+				for _, h := range holds {
+					if h.takes && !reachedThrough(e.place, h) && a.clash(f, h.place, e.place, ev.span) {
+						found(conflict{span: ev.span, held: h.place, reader: h.what, at: h.span, change: e.place, cause: e.cause, taken: true})
+					}
+				}
+			}
+		}
 		for _, e := range effects {
-			for _, h := range ev.holds {
+			for _, h := range holds {
 				if !reachedThrough(e.place, h) && !a.spares(e.place, h.place) && a.clash(f, h.place, e.place, ev.span) {
-					found(conflict{span: ev.span, held: h.place, reader: h.what, at: h.span, change: e.place, cause: e.cause})
+					found(conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause})
 				}
 			}
 			if e.place.base == baseRef && !isPlain(e.place.typ()) {
@@ -1332,6 +1560,9 @@ func (a *Analyzer) reportConflict(c conflict) {
 		what = "this call"
 	}
 	switch {
+	case c.taken:
+		d.Message = fmt.Sprintf("%s reads `%s` while %s has `%s` to itself, which may be the same value", what, change, c.reader, held)
+		d.Hint = fmt.Sprintf("read it through %s, or after its block ends", c.reader)
 	case c.stale:
 		d.Message = fmt.Sprintf("%s changes `%s`, but %q may be the same value and is used afterwards", what, change, c.reader)
 		d.Hint = fmt.Sprintf("copy what you need from %q first", c.reader)
@@ -1345,8 +1576,13 @@ func (a *Analyzer) reportConflict(c conflict) {
 			d.Hint = fmt.Sprintf("pass a copy, or let the parameter take a reference to `%s`", held)
 		}
 	default:
-		d.Message = fmt.Sprintf("%s changes `%s` while %s reads `%s`, which may be the same value", what, change, c.reader, held)
+		verb := "reads"
 		d.Hint = "make the change afterwards, or read from a copy"
+		if c.lent {
+			verb = "borrows"
+			d.Hint = "make the change after the block ends, or borrow in an inner `{ ... }` block"
+		}
+		d.Message = fmt.Sprintf("%s changes `%s` while %s %s `%s`, which may be the same value", what, change, c.reader, verb, held)
 		if c.reader == "this loop" {
 			d.Hint = "loop by index, `for(i in 0..xs.len())`, or over a copy, `for(x in xs.copy())`"
 		}
@@ -1359,7 +1595,11 @@ func (a *Analyzer) reportConflict(c conflict) {
 	if c.both {
 		note(c.at, "the other argument")
 	} else if c.reader != "this argument" {
-		note(c.at, "read here")
+		if c.taken || c.lent {
+			note(c.at, "borrowed here")
+		} else {
+			note(c.at, "read here")
+		}
 	}
 	if c.cause != nil {
 		// How a call gets to the change, up to where it enters the standard library.
@@ -1369,11 +1609,15 @@ func (a *Analyzer) reportConflict(c conflict) {
 				spans = append(spans, ch.span)
 			}
 		}
+		done := "changed here"
+		if c.taken {
+			done = "read here"
+		}
 		for i, span := range spans {
 			if i < len(spans)-1 {
 				note(span, "through this call")
 			} else {
-				note(span, "changed here")
+				note(span, done)
 			}
 		}
 	}

@@ -154,6 +154,11 @@ func (fc *funcChecker) keepValue(k closureKeeper, sym *Symbol, span diag.Span) b
 				continue
 			}
 			found = true
+			if l.through {
+				fc.reportKeptTooLong(k, span, fmt.Sprintf("the closure passed to `%s` takes %q, so it", k.call, sym.Name),
+					"nothing keeps what a reference leads to from changing after this block; make the keeper in the same block")
+				continue
+			}
 			if !k.endsBefore(from) {
 				fc.a.Rep.ErrorWithHint(span,
 					fmt.Sprintf("the closure passed to `%s` takes %q, which borrows from %q; %q is destroyed before %q, while the closure may still run", k.call, sym.Name, from.Name, from.Name, k.at.root.Name),

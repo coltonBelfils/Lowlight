@@ -122,6 +122,7 @@ type linkBody struct {
 	bm    *BodyMaps
 	scope *linkScope
 	state *linkState
+	facts *fieldFacts
 	out   links // what it returns
 }
 
@@ -182,6 +183,8 @@ type linkWalk struct {
 	scope  *linkScope
 	unsafe int
 	stmtAt diag.Span // the statement being walked
+	// callExpr is the call being made, if it is one that is written in the body.
+	callExpr *ast.CallExpr
 }
 
 // checkLinks checks every function that has references.
@@ -207,10 +210,15 @@ func (a *Analyzer) checkLinks() {
 		}
 	}
 	l.report = true
+	lent := false
 	for _, st := range roots {
 		l.walk(st)
 		l.checkDrops(st)
 		l.checkHolds(st)
+		lent = l.lendStored(st) || lent
+	}
+	if lent && len(l.errs) == 0 {
+		a.checkAllFacts()
 	}
 	sort.Slice(l.errs, func(i, j int) bool {
 		p, q := l.errs[i].Span.Start, l.errs[j].Span.Start
@@ -256,7 +264,7 @@ func (l *linker) stateOf(fi *FuncInstance) *linkState {
 	st := &linkState{vars: map[*Symbol]links{}, alias: map[*Symbol]linkPlace{}, values: map[link]links{},
 		inside: map[link]linkPlace{}, yields: map[int]links{}, decls: map[*Symbol]linkDecl{}, scopes: map[linkScopeKey]*linkScope{}, lits: map[litKey]*linkBody{},
 		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, calls: map[link]*linkCall{}, holdState: newHoldState()}
-	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, out: links{}}
+	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, facts: l.a.fieldFacts[fi], out: links{}}
 	if f := l.a.fieldFacts[fi]; f == nil || f.unsafe {
 		st.unsafe = true
 	}
@@ -793,12 +801,12 @@ func (w *linkWalk) failWithin(span diag.Span, via string, val link, into string)
 	}
 	why, hint := "that is reached through another reference", "nothing keeps it from changing after this block; store a copy, or pass the variable that owns it"
 	if val.within == noScope {
-		why, hint = "a temporary value, which is destroyed at the end of the statement", "bind it to a variable first, for example `let a = ...`"
+		why, hint = "in a temporary value, which is destroyed at the end of the statement", "bind it to a variable first, for example `let a = ...`"
 	} else if val.via == "" {
 		why = "that is only borrowed here"
 	}
 	w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
-		Message: fmt.Sprintf("%s can store a reference to something in %s in %s, which lives longer", what, why, into), Hint: hint})
+		Message: fmt.Sprintf("%s can store a reference to something %s in %s, which lives longer", what, why, into), Hint: hint})
 }
 
 func (w *linkWalk) failKept(span diag.Span, from, keeper *Symbol) {
@@ -1447,7 +1455,7 @@ func (w *linkWalk) closure(v *ast.FuncLit, li *LambdaInfo) links {
 	key := litKey{w.bm, v}
 	b := w.st.lits[key]
 	if b == nil {
-		b = &linkBody{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params, body: v.Body, bm: li.BodyMaps, scope: &linkScope{outer: w.scope, span: v.Span}, state: w.st, out: links{}}
+		b = &linkBody{name: "this closure", lit: li, syms: li.ParamSyms, sig: li.Sig.Params, body: v.Body, bm: li.BodyMaps, scope: &linkScope{outer: w.scope, span: v.Span}, state: w.st, facts: w.a.litFacts[key], out: links{}}
 		b.scope.body = b
 		if b.bm == nil {
 			b.bm = w.bm
@@ -1672,7 +1680,10 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 			w.changedAt(args[i].expr, v.Span)
 		}
 	}
+	prev := w.callExpr
+	w.callExpr = v
 	out := w.callWith(v, inf, callee, args)
+	w.callExpr = prev
 	w.use(out, v.Span)
 	return out
 }
@@ -1825,7 +1836,9 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 	if l.home.kind == homeArg {
 		var out links
 		for _, p := range st.partsOf(l) {
-			out = join(out, w.made(arg.at, l.typ, joinPath(arg.path, p)))
+			made := w.made(arg.at, l.typ, joinPath(arg.path, p))
+			w.madeBy(made, l.home.idx, p)
+			out = join(out, made)
 		}
 		return out
 	}
