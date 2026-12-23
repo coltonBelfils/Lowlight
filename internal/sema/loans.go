@@ -275,7 +275,11 @@ func (fc *funcChecker) rejectLoan(e ast.Expr, name string) bool {
 		return false
 	}
 	hint := "write `.copy()` after it to get your own"
-	if name != "" {
+	switch name {
+	case "":
+	case "_":
+		hint = "leave out `let _ =`: there is nothing to throw away"
+	default:
 		hint = fmt.Sprintf("write `let scoped %s = ...` to borrow it, or `.copy()` it", name)
 	}
 	fc.a.Rep.ErrorWithHint(e.GetSpan(), fmt.Sprintf("%s is lent, not given", fc.loanName(call)), hint)

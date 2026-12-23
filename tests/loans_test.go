@@ -15,6 +15,7 @@ func TestLoans(t *testing.T) {
 		{"ends", loanEndsSrc, loanEndsWant},
 		{"comptime", loanComptimeSrc, loanComptimeWant},
 		{"derived", loanDerivedSrc, loanDerivedWant},
+		{"discarded", loanDiscardedSrc, loanDiscardedWant},
 	} {
 		for _, release := range []bool{false, true} {
 			name := c.name
@@ -657,3 +658,41 @@ ada
 ada
 ada
 `
+
+// A call whose lent result nobody uses still runs, and so do the operands of an unused place.
+const loanDiscardedSrc = `define Tag struct [ text: string, ]
+define Dir struct [ name: string, age: int, tags: [Tag], owner?: ?Dir, ]
+define Named interface [ label: fn(self) scoped string, ]
+
+bind Tag.drop = fn(&self): println("-${self.text}")
+bind Dir.label = fn(self) scoped string: { println("label"); self.name }
+bind Dir.size = fn(self) scoped int: { println("size"); self.age }
+bind Dir.first = fn(self) scoped Tag: { println("first"); self.tags[0] }
+bind Dir.find = fn(self, found: bool) scoped ?Tag: { println("find ${found}"); if(found): self.tags[0] else: none }
+bind Dir.up = fn(self) scoped ?Dir: { println("up"); self.owner? }
+bind next = fn(n: &int) int: { println("next ${n}"); n = n + 1; n - 1 }
+bind via = fn(n: Named): { n.label(); println("via") }
+
+bind main = fn(): {
+	let d = Dir[name: "d".copy(), age: 1, tags: [Tag[text: "t".copy()]], owner?: Dir[name: "o".copy(), age: 2, tags: [], owner?: none]]
+	d.label()
+	d.size()
+	d.first()
+	d.find(true)
+	d.find(false)
+	d.up()
+	d.first().text
+	if(d.name.len() > 0): d.label() else: d.name
+	match(d.tags.len()): when 1: d.first() default: d.first()
+	for(i in 0..2): d.label()
+	{ d.first() }
+	via(d)
+	let n = 0
+	d.tags[next(&n)]
+	d.tags[next(&n) - 1].text
+	println("end ${n}")
+}
+`
+
+const loanDiscardedWant = "label\nsize\nfirst\nfind true\nfind false\nup\nfirst\nlabel\nfirst\nlabel\nlabel\nfirst\nlabel\nvia\n" +
+	"next 0\nnext 1\nend 2\n-t\n"

@@ -20,10 +20,10 @@ bind main = fn(): {
 	let shared = sync.RwLock[string].new("text")
 	let cell = sync.OnceCell[int].new()
 	let empty_cell = sync.OnceCell[int].new()
-	let _ = cell.get_or_init(cl() int: 7)
+	cell.get_or_init(cl() int: 7)
 	let lazy = sync.Lazy[string].new(cl() string: "computed")
 	let idle = sync.Lazy[string].new(cl() string: "never")
-	let _ = lazy.get()
+	lazy.get()
 	let tx, rx = unpack channel.bounded[int](4)
 	tx.send(10): default panic
 	tx.send(20): default panic

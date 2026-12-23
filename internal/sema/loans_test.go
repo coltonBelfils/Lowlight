@@ -82,6 +82,7 @@ func TestLoanUses(t *testing.T) {
 		{`pass own int`, `takei(d.total())`, "`d.total()` is lent, not given"},
 		{`let`, `let u = d.owner_of()`, "`d.owner_of()` is lent, not given"},
 		{`let int`, `let n = d.total()`, "`d.total()` is lent, not given"},
+		{`let _`, `let _ = d.owner_of()`, "leave out `let _ =`: there is nothing to throw away"},
 		{`let ?? int`, `let n = d.opt() ?? 0; println(n)`, ``},
 		{`let ?? unwind`, `let n = d.opt() ?? func <-; println(n)`, "`d.opt()` is lent, not given"},
 		{`let opt`, `let u? = d.first()`, "`d.first()` is lent, not given"},

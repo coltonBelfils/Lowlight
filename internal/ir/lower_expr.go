@@ -51,8 +51,9 @@ func (fl *funcLowerer) lowerVoidExpr(e ast.Expr) {
 		// Expression returns a value that is discarded in statement position:
 		// lower via `lowerExprRead` so any fresh Resource rvalue is registered in `stmtTemps` and dropped!
 		readExpr := fl.lowerExprRead(e)
-		// Ensure side-effecting Plain calls still execute if not already materialized into a temp
-		if inf.Type.IsPlain() && readExpr != nil {
+		// Whatever was not materialized into a temp still has to run: a call that returns a Plain or
+		// a lent value, or an operand with side effects (`names[next()]`).
+		if _, done := readExpr.(*ExprLocal); readExpr != nil && !done {
 			fl.emit(&InstrExpr{Expr: readExpr})
 		}
 	}
