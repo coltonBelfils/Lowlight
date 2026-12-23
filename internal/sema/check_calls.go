@@ -207,7 +207,7 @@ func (fc *funcChecker) checkCallExpr(call *ast.CallExpr, expected types.Type) ty
 	fc.noteReentrantCall(call)
 	fc.followClosures(call)
 	fc.keepClosures(call)
-	fc.endBriefLends(call)
+	fc.endArgs(call)
 	if mem, ok := call.Callee.(*ast.MemberExpr); ok && mem.BaseMark != 0 {
 		// Calls that don't go through a method lookup (built-in methods) still get their mark checked;
 		// their receiver mode isn't known here, so no "doesn't change it" warning.

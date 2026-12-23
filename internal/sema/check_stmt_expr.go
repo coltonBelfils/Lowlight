@@ -74,21 +74,24 @@ type funcChecker struct {
 	scopes             []*scopeFrame
 	moves              map[*Symbol]MoveState
 	activeBorrows      map[*Symbol]int
-	scopedMoves        []diag.Span                 // where scoped closures only one thread may run were moved (sendable_scoped.go)
-	wholeBorrows       map[*Symbol]int             // the part of activeBorrows that only holds a pointer to the whole variable (reentry.go)
-	lent               map[*Symbol][]lendState     // places lent to a `scoped` result, a binding or a kept closure, by root (§7.6)
-	heldLocks          []heldLock                  // `lock` expressions being checked, innermost last (lock.go)
-	borrowingParam     *Symbol                     // a parameter that may bring a borrow other threads can use (detached_sends.go)
-	inLockCond         bool                        // checking a `when` condition
-	inLockHook         bool                        // checking the hook calls a `lock` makes
-	loops              []*loopFrame                // open loops, innermost last (loop_borrows.go)
-	lastLoop           *loopFrame                  // the loop closed last
-	base               *lambdaFrame                // the function itself, as global_stores.go sees it
-	below              int                         // > 0: arenaDepthOfExpr ignores tethers of this depth or more
-	scrutOuter         int                         // Symbol.OuterDepth for the bindings of the pattern being checked
-	scrutFrom          []lender                    // Symbol.From for them
-	pendingClosures    map[ast.Expr]pendingClosure // closure uses not followed yet (kept_params.go)
-	raised             []*Symbol                   // variables that storing a value tethered (repeated_escape.go)
+	scopedMoves        []diag.Span                              // where scoped closures only one thread may run were moved (sendable_scoped.go)
+	wholeBorrows       map[*Symbol]int                          // the part of activeBorrows that only holds a pointer to the whole variable (reentry.go)
+	lent               map[*Symbol][]lendState                  // places lent to a `scoped` result, a binding or a kept closure, by root (§7.6)
+	heldLocks          []heldLock                               // `lock` expressions being checked, innermost last (lock.go)
+	borrowingParam     *Symbol                                  // a parameter that may bring a borrow other threads can use (detached_sends.go)
+	inLockCond         bool                                     // checking a `when` condition
+	inLockHook         bool                                     // checking the hook calls a `lock` makes
+	loops              []*loopFrame                             // open loops, innermost last (loop_borrows.go)
+	lastLoop           *loopFrame                               // the loop closed last
+	base               *lambdaFrame                             // the function itself, as global_stores.go sees it
+	below              int                                      // > 0: arenaDepthOfExpr ignores tethers of this depth or more
+	scrutOuter         int                                      // Symbol.OuterDepth for the bindings of the pattern being checked
+	scrutFrom          []lender                                 // Symbol.From for them
+	pendingClosures    map[ast.Expr]pendingClosure              // closure uses not followed yet (kept_params.go)
+	leavings           []leaving                                // the values with a tether depth that were stored or left a block (lend_ends.go)
+	raised             []*Symbol                                // variables that storing a value tethered (repeated_escape.go)
+	placeMoves         map[*ast.IndexExpr]map[*Symbol]MoveState // the moves before an `x[k]` was checked (places.go)
+	changed            *changedPlace
 	readPaths          map[*ast.IdentExpr][]string // field path read from a variable (`c.count` -> ["count"]), for path-precise lend checks
 	initName           string                      // the variable whose initial value consumeValue is looking at
 	lentExprs          map[ast.Expr]lentUse        // expressions whose value stays with its owner (loans.go)
@@ -1465,6 +1468,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 	if fc.rejectLoan(expr, "") {
 		return
 	}
+	if expr != nil && ty != nil && ty.IsPlain() && !typeMayHoldArenaRef(ty) {
+		fc.endResult(expr, expr) // a copy
+	}
 	if expr == nil || ty == nil || ty == types.TypeInvalid || ty == types.TypeNever || ty.IsPlain() {
 		return
 	}
@@ -1587,15 +1593,23 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			return
 		}
-		if vInf := fc.a.infoFor(v); vInf != nil && (vInf.IndexCall != nil || vInf.TargetFunc != nil) {
+		vInf := fc.a.infoFor(v)
+		if vInf.IndexCall != nil && !vInf.IndexPlace || vInf.TargetFunc != nil {
 			return
+		}
+		hint := "write `.copy()` to duplicate the element, or `.remove(i)` / `.swap_remove(i)` / `.pop()` to extract ownership"
+		if vInf.IndexPlace {
+			hint = "write `.copy()` to duplicate the element"
+			if fc.initName != "" {
+				hint += fmt.Sprintf(", or `let scoped %s = ...` to borrow it until the end of the block", fc.initName)
+			}
 		}
 		d := diag.Diagnostic{
 			Severity: diag.Error,
 			Span:     expr.GetSpan(),
 			Full:     expr.GetSpan(),
 			Message:  fmt.Sprintf("cannot move Resource value of type %s out of indexed element", ty.String()),
-			Hint:     "write `.copy()` to duplicate the element, or `.remove(i)` / `.swap_remove(i)` / `.pop()` to extract ownership",
+			Hint:     hint,
 		}
 		if fc.a.supportsCopy(ty) {
 			d.Data = map[string]string{"kind": "append_copy"}
@@ -1824,6 +1838,13 @@ func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, isOptC
 	if takenSlice(base) != nil && fc.a.takenRef(base) != nil {
 		return nil // `(&xs[a..b]).sort()`: a new value, which nothing else can use
 	}
+	if c := fc.changed; c != nil && c.mem == mem {
+		fc.changed = nil
+		if c.marked {
+			return fc.checkMarkedPlace(base, c.action)
+		}
+		return fc.checkMutablePlace(base, c.action)
+	}
 	action := fmt.Sprintf("call `&self` method `%s` on", mem.Member)
 	if mem.Member == sliceRefMethod {
 		action = "take a reference to"
@@ -1838,6 +1859,9 @@ func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, isOptC
 }
 
 func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, checkPacked bool) *Symbol {
+	if !fc.changePlace(place, action) {
+		return nil
+	}
 	root, isLval, isMut, reason := fc.analyzePlace(place)
 	if checkPacked && isLval && isMut {
 		fc.checkUnalignedPackedFieldAddr(place, action)
@@ -1890,6 +1914,9 @@ func (fc *funcChecker) ensureDataMutForMutablePlace(e ast.Expr) {
 		e = unwrapExprWrappers(e)
 		switch v := e.(type) {
 		case *ast.IndexExpr:
+			if fc.a.infoFor(v).IndexPlace {
+				return // checked with the call
+			}
 			if fc.a.infoFor(v).IndexCall == nil {
 				baseTy := fc.a.infoFor(v.Base).Type
 				if _, isVec := baseTy.(*types.Vector); isVec {
@@ -1959,7 +1986,9 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		return fc.analyzePlace(fc.a.resolvedMemberBase(v))
 
 	case *ast.IndexExpr:
-		if fc.a.infoFor(v).IndexCall != nil {
+		if inf := fc.a.infoFor(v); inf.IndexPlace {
+			return fc.analyzePlace(v.Base)
+		} else if inf.IndexCall != nil {
 			return nil, false, false, "copied element"
 		}
 		baseTy := fc.a.infoFor(v.Base).Type
@@ -2049,7 +2078,7 @@ func (fc *funcChecker) copiedIndexIn(e ast.Expr) *ast.IndexExpr {
 	for e != nil {
 		switch v := e.(type) {
 		case *ast.IndexExpr:
-			if fc.a.infoFor(v).IndexCall != nil {
+			if inf := fc.a.infoFor(v); inf.IndexCall != nil && !inf.IndexPlace {
 				return v
 			}
 			e = v.Base
@@ -2746,6 +2775,7 @@ func (fc *funcChecker) checkStmt(st ast.Stmt) types.Type {
 		return types.TypeVoid
 	case *ast.ExprStmt:
 		t := fc.checkVoidOrDiscardedBody(s.Expr)
+		fc.endResult(s.Expr, s.Expr)
 		fc.checkMustUseDiscard(s.Expr, t)
 		if t == types.TypeNever || fc.alwaysDiverges(s.Expr) {
 			return types.TypeNever
@@ -3202,6 +3232,21 @@ func (fc *funcChecker) reportReassignBind(sym *Symbol, span diag.Span) {
 }
 
 func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
+	t := fc.checkAssignStmtInner(s)
+	targets := s.UnpackTargets
+	if !s.IsUnpack {
+		targets = []ast.Expr{s.Target}
+		if ty := fc.a.infoFor(s.Value).Type; s.Op != token.Assign && ty != nil && !typeMayHoldArenaRef(ty) {
+			fc.endResult(s.Target, s.Value)
+		}
+	}
+	for _, e := range targets {
+		fc.endResult(e, e)
+	}
+	return t
+}
+
+func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	if s.IsUnpack {
 		return fc.checkUnpackAssignStmt(s)
 	}
@@ -3210,6 +3255,7 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 	}
 	// Special shorthand: `map[key] = value` (Spec §5.7: shorthand for `map.insert(own k, own v)`)!
 	if idx, isIdx := s.Target.(*ast.IndexExpr); isIdx && s.Op == token.Assign && s.FallbackUnwind == nil {
+		lent := fc.cloneLends()
 		baseTy := fc.checkExpr(idx.Base, true)
 		baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
 		if mapTy, isMap := types.CollView(baseTy).(*types.Map); isMap {
@@ -3261,9 +3307,10 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 			}
 			return types.TypeVoid
 		}
-		if !isBuiltinIndexBase(baseTy) {
+		if !isBuiltinIndexBase(baseTy) && !fc.indexesPlace(baseTy) {
 			return fc.checkIndexAssign(s, idx, baseTy)
 		}
+		fc.lent = lent // the whole target is checked below
 	}
 
 	// Note: Reassigning a moved `let` variable (`x = new_val`) brings `x` back to `MoveAlive`!
@@ -3310,6 +3357,9 @@ func (fc *funcChecker) checkAssignStmt(s *ast.AssignStmt) types.Type {
 		fc.placeMarked = s.MutMark
 		rootSym = fc.checkMutablePlaceForAssign(s.Target, "mutate")
 		fc.placeMarked = prev
+		if targetTy != nil && !typeMayHoldArenaRef(targetTy) && (s.Op == token.Assign || targetTy.IsPlain()) {
+			fc.endResult(s.Target, s.Target) // the right side runs before the calls in the target
+		}
 	}
 
 	checkTargetArenaEscape := func(valExpr ast.Expr) {
@@ -4155,6 +4205,12 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 			} else if subTy != types.TypeInvalid && fc.inConstContext() {
 				fc.checkInterpConst(subTy, sub.GetSpan())
 			}
+			if subTy.IsPlain() && !typeMayHoldArenaRef(subTy) {
+				fc.endResult(sub, sub) // a copy
+			}
+		}
+		for _, sub := range v.Exprs {
+			fc.endResult(v, sub)
 		}
 		inf.Type = types.TypeString
 		return types.TypeString
@@ -4458,6 +4514,15 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 }
 
 func (fc *funcChecker) checkBinaryExpr(b *ast.BinaryExpr, expected types.Type) types.Type {
+	t := fc.checkBinaryExprInner(b, expected)
+	if t != nil && !typeMayHoldArenaRef(t) && (b.Op != token.QuestQuest || t.IsPlain()) {
+		fc.endResult(b, b.Left)
+		fc.endResult(b, b.Right)
+	}
+	return t
+}
+
+func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Type) types.Type {
 	inf := fc.a.infoFor(b)
 
 	// Optional fallback `opt_expr ?? fallback_expr`
@@ -5390,6 +5455,7 @@ func (fc *funcChecker) checkIndexOperand(idx *ast.IndexExpr, want types.Type) (t
 
 func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 	inf := fc.a.infoFor(idx)
+	inf.IndexCall, inf.IndexPlace = nil, false
 	fc.allowComptimeChain++
 	baseTy := fc.checkExpr(idx.Base, true)
 	fc.allowComptimeChain--
@@ -5400,6 +5466,9 @@ func (fc *funcChecker) checkIndexExprInner(idx *ast.IndexExpr) types.Type {
 
 	// Deref `Ref[Vec]` if indexing through arena ref
 	baseTy = fc.through(idx.Base, baseTy, fc.indexesItself)
+	if fc.indexesPlace(baseTy) {
+		return fc.checkIndexPlace(idx)
+	}
 
 	switch v := types.CollView(baseTy).(type) {
 	case *types.Vector:
@@ -6769,6 +6838,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	switch ie.CondKind {
 	case ast.IfCondBool:
 		cty := fc.checkExprExpect(ie.Cond, types.TypeBool, true)
+		fc.endResult(ie.Cond, ie.Cond)
 		if cty != types.TypeInvalid && cty != types.TypeNever && !cty.Equals(types.TypeBool) {
 			if _, isOpt := cty.(*types.Optional); isOpt {
 				fc.a.Rep.ErrorWithHint(
@@ -6925,7 +6995,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 				Span:          ie.Span,
 			}
 			fc.setTether(unwrapSym, fc.arenaDepthOfExpr(ie.Cond), ie.Cond)
-			unwrapSym.From, _ = fc.lenders(ie.Cond)
+			unwrapSym.From = fc.lendersOnly(ie.Cond)
 			fc.a.curBM.IfUnwrapSyms[ie] = unwrapSym
 		}
 	}
@@ -6945,6 +7015,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	defer func() { fc.finishUnwindTarget(tgt, ckRes) }()
 
 	preMoves := fc.cloneMoves()
+	since := len(fc.leavings)
 
 	// Check `then` branch
 	fc.pushScope()
@@ -7002,6 +7073,9 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		tgt.maxYieldArenaDepth = thenAd
 	}
 	fc.popScope()
+	if ie.CondKind == ast.IfCondOptBind {
+		fc.endNamed(ie, ie.Cond, since)
+	}
 	thenMoves := fc.cloneMoves()
 
 	// Restore moves before `else` branch!
@@ -7410,6 +7484,7 @@ func (fc *funcChecker) checkLoopHeader(h *loopHeaderInfo, id int) (sym1, sym2 *S
 		if cty != types.TypeInvalid && !cty.Equals(types.TypeBool) {
 			fc.a.reportTruthiness(h.condOrIter, cty, "loop")
 		}
+		fc.endResult(h.condOrIter, h.condOrIter)
 
 	case ast.ForRange:
 		loTy, hiTy := fc.checkOperandPairWithAdaptation(h.condOrIter, h.rangeEnd, types.TypeInt)
@@ -7455,7 +7530,7 @@ func (fc *funcChecker) checkLoopHeader(h *loopHeaderInfo, id int) (sym1, sym2 *S
 		}
 		sym1, sym2 = fc.resolveIterVars(h, colTy, id)
 		colAd := fc.arenaDepthOfExpr(h.condOrIter)
-		from, _ := fc.lenders(h.condOrIter)
+		from := fc.lendersOnly(h.condOrIter)
 		if sym1 != nil {
 			fc.setTether(sym1, colAd, h.condOrIter)
 			sym1.From = from
@@ -7590,7 +7665,10 @@ func (fc *funcChecker) checkForExpr(fe *ast.ForExpr, expected types.Type, needVa
 	if fe.IsComptime {
 		return fc.checkComptimeForExpr(fe, expected, needValue)
 	}
-	return fc.checkRepeated(fe, "loop", func() types.Type { return fc.checkForExprOnce(fe, expected, needValue) })
+	since := len(fc.leavings)
+	t := fc.checkRepeated(fe, "loop", func() types.Type { return fc.checkForExprOnce(fe, expected, needValue) })
+	fc.endNamed(fe, fe.CondOrIter, since)
+	return t
 }
 
 func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, needValue bool) types.Type {
@@ -8915,10 +8993,19 @@ func isSearchStmtBody(e ast.Expr) bool {
 	}
 }
 
-func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
+func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, needValue bool) types.Type {
 	if me.IsComptime {
 		return fc.checkComptimeMatchExpr(me, expected, needValue)
 	}
+	since := len(fc.leavings)
+	t := fc.checkMatchExprInner(me, expected, needValue)
+	for _, s := range me.Scrutinees {
+		fc.endNamed(me, s, since)
+	}
+	return t
+}
+
+func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(me)
 	id := fc.a.allocTargetID()
 	inf.TargetID = id
@@ -8948,6 +9035,8 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 		} else if st != nil && st != types.TypeInvalid && !st.IsPlain() {
 			rest, unlock := unlockScruts, fc.lock(scrutRoots[i])
 			unlockScruts = func() { unlock(); rest() }
+		} else if st != nil && !typeMayHoldArenaRef(st) {
+			fc.endResult(s, s) // a copy
 		}
 		if en, isEn := st.(*types.Enum); isEn {
 			enumScrut[i] = en
@@ -9057,7 +9146,7 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 						covMap = coveredVariants1
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
-					fc.scrutFrom, _ = fc.lenders(me.Scrutinees[i])
+					fc.scrutFrom = fc.lendersOnly(me.Scrutinees[i])
 					pHasBind, pHasMut, pHasOwnRes := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9460,7 +9549,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 						covMap = coveredVariants1
 					}
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
-					fc.scrutFrom, _ = fc.lenders(me.Scrutinees[i])
+					fc.scrutFrom = fc.lendersOnly(me.Scrutinees[i])
 					pHasBind, pHasMut, _ := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
 					if pHasBind {
 						hasBindings = true
@@ -9801,7 +9890,7 @@ func (fc *funcChecker) declareVariantPatternBinding(b ast.VariantPatternBinding,
 	}
 	sym = fc.declareLocal(b.BindName, fty, isBind, bkind, b.Span)
 	sym.ArenaDepth, sym.OuterDepth = scrutArenaDepth, fc.scrutOuter
-	if b.Mode == ast.PatternBindRead {
+	if b.Mode != ast.PatternBindOwn {
 		sym.From = fc.scrutFrom
 	}
 	return sym, hasBind, hasMut, hasOwnRes
@@ -10756,6 +10845,7 @@ type lendState struct {
 	// binding is the `&` binding (`for(&v in xs)`, `if(&x?)`, `when a(&p)`) that borrows it instead,
 	// or the variable of the `lock` that holds it, whose lend is shared.
 	binding string
+	call    *ast.CallExpr // the call whose result borrows it, if one does
 	loan    bool          // binding is a `let scoped` variable
 	ref     *ast.CallExpr // the call that a `&place` stands for, if that borrows it (taken_refs.go)
 	loop    bool          // ref is what a loop goes over, and the borrow ends with the loop
@@ -10777,7 +10867,7 @@ func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, excl
 	}
 	d := fc.curDepth()
 	fc.lendCallDepth[call] = d
-	l := lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), through: through}
+	l := lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), call: call, through: through}
 	if isRefTo(call) || fc.a.infoFor(call).RefSlice {
 		l.ref = call
 	}

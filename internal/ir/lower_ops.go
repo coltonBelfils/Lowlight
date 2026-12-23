@@ -2282,6 +2282,9 @@ func (fl *funcLowerer) lowerOptChainBorrowMode(recv ast.Expr, optRecv *types.Opt
 
 func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ bool) Expr {
 	// `c[k]` on a map or an `Indexable` / `KeyIndexable` type is the call `c.must_get(k)`.
+	if inf.IndexPlace {
+		return fl.lowerExprRead(inf.IndexCall)
+	}
 	if inf.IndexCall != nil {
 		return fl.lowerRawExpr(inf.IndexCall, inf.Type, false)
 	}

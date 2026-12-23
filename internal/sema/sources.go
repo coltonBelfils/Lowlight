@@ -384,6 +384,7 @@ func (fc *funcChecker) lock(syms []*Symbol) (unlock func()) {
 // the block ends.
 func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 	inf := fc.a.infoFor(call)
+	fc.a.curBM.forgetEnd(call)
 	if inf.MethodRecv == nil {
 		switch inf.CallKind {
 		case CallDirectFunc:
@@ -393,7 +394,7 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 			inf.Loan = ok && sig.Loan
 		}
 	}
-	if inf.Type == types.TypeInvalid || inf.Loan {
+	if inf.Type == types.TypeInvalid || inf.Loan || inf.PlaceCall {
 		return
 	}
 	for _, s := range fc.callSources(call) {
@@ -469,8 +470,24 @@ func (fc *funcChecker) sourceDepth(call *ast.CallExpr, s callSource, root *Symbo
 		return fc.madeDepth(root) // the function's own result may be borrowed from it
 	case refs && (root.isParam() || root.BindKind == BindOwned):
 		return fc.madeDepth(root) // the links say how long root has to stay as it is (link_holds.go)
+	case isRefTo(call) && root.BindKind != BindOwned && len(root.From) > 0:
+		if p := fc.partOfSource(root); p != nil {
+			return fc.madeDepth(p) // `for(&x in self.items): func <- &x`
+		}
 	}
 	return lent
+}
+
+// partOfSource returns a parameter that this function's result is borrowed from, if the borrowing variable
+// sym stands for a part of that or of another such parameter.
+func (fc *funcChecker) partOfSource(sym *Symbol) *Symbol {
+	if fc.notSource(lender{sym: sym}, map[*Symbol]bool{}) != nil {
+		return nil
+	}
+	for sym != nil && !sym.IsLendAnchor && len(sym.From) > 0 {
+		sym = sym.From[0].sym
+	}
+	return sym
 }
 
 // madeDepth is the tether depth of what is made from the variable sym, if nothing but the end of sym

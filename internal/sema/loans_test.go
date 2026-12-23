@@ -53,7 +53,8 @@ func TestLoanUses(t *testing.T) {
 	for _, c := range []struct{ name, body, want string }{
 		{`view of temp loan`, `let v = mk().owner_of().vtags(); println(v.len())`, "cannot call `.vtags()` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live"},
 		{`scoped struct from a loan`, `let v = d.owner_of().scan(); d.touch(); println(v.u)`, "it is lent to the `scoped` result"},
-		{`struct of loan arg`, `println(d.owner_of().scan().u); d.count = 1`, "it is lent to the `scoped` result"},
+		{`struct of loan arg`, `println(d.owner_of().scan().u); d.count = 1`, ``},
+		{`struct of loan arg, kept`, `let v = d.owner_of().scan(); d.count = 1; println(v.u)`, "it is lent to the `scoped` result"},
 		{`reference from a field`, `let v = d.owner.vtags(); println(v.len())`, ``},
 		{`reference from a loan`, `let v = h(d.owner_of()); println(v.len())`, ``},
 		{`change under a reference from a loan`, `let v = h(d.owner_of()); d.touch(); println(v.len())`, "it is lent"},

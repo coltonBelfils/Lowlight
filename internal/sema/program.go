@@ -263,12 +263,18 @@ type BodyMaps struct {
 	ComptimeForUnrolls map[*ast.ForExpr]*UnrolledFor
 	// Changes are the changes and moves of variables, for link_holds.go.
 	Changes []varUse
+	// LendEnds holds the calls whose results end what they borrowed with this expression, instead of with
+	// the block, and LendEnd that expression for each of those calls (lend_ends.go).
+	LendEnds map[ast.Expr][]*ast.CallExpr
+	LendEnd  map[*ast.CallExpr]ast.Expr
 }
 
 // NewBodyMaps allocates a fresh set of per-body AST side tables.
 func NewBodyMaps() *BodyMaps {
 	return &BodyMaps{
 		ExprInfos:           make(map[ast.Expr]*ExprInfo),
+		LendEnds:            make(map[ast.Expr][]*ast.CallExpr),
+		LendEnd:             make(map[*ast.CallExpr]ast.Expr),
 		UnwindInfos:         make(map[*ast.UnwindStmt]*UnwindInfo),
 		Yields:              make(map[int][]ast.Expr),
 		VarSymbols:          make(map[*ast.VarStmt]*Symbol),
@@ -422,6 +428,9 @@ type ExprInfo struct {
 	// synthesized node, checked like any other call, so lowering just lowers it; the shared AST is
 	// never rewritten.
 	IndexCall *ast.CallExpr
+	// IndexPlace says that `c[k]` is a place, which IndexCall finds (places.go). PlaceCall is set for that call.
+	IndexPlace bool
+	PlaceCall  bool
 	// RefCall is the same for a `&place` used as a value: the call that makes the `Ref[T]` (taken_refs.go).
 	RefCall *ast.CallExpr
 	RefArg  bool // the argument of that call
@@ -829,6 +838,7 @@ type Analyzer struct {
 	fieldsTaken    bool // a `scoped` result may change what a reference leads to without a trace
 	closuresByType map[string][]*fieldFacts
 	byValue        map[[2]string]bool
+	behindRefs     map[[2]string][]fieldPlace // see placesBehind
 	dropMethods    []*FuncInstance
 	dropFacts      map[string][]*fieldFacts
 	boxed         []*VTableImpl

@@ -76,6 +76,7 @@ func (fc *funcChecker) keepClosure(call *ast.CallExpr, keeper, closure ast.Expr)
 			borrows = fc.keepValue(k, sym, closure.GetSpan())
 		} else if ad := fc.arenaDepthOfExpr(closure); ad > 0 {
 			borrows = true
+			fc.noteLeaving(k.depth, ad)
 			if ad > k.depth {
 				fc.reportKeptTooLong(k, closure.GetSpan(), "this closure", "")
 			}
@@ -133,6 +134,7 @@ func (fc *funcChecker) keepValue(k closureKeeper, sym *Symbol, span diag.Span) b
 		return true
 	}
 	d := sym.ArenaDepth
+	fc.noteLeaving(k.depth, d)
 	if d == 0 || fc.a.onlyRefs(sym.Type) {
 		return d > 0 // the links check references
 	}

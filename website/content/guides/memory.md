@@ -125,8 +125,9 @@ bind main = fn(): {
 	let players = pool.Pool[Player].new()
 	let ada = players.alloc(Player[name: "Ada", score: 0])
 	let bob = players.alloc(Player[name: "Bob", score: 0])
-	players.with_mut(ada, fn(p: &Player): { p.score += 10 })
-	println(players.get(ada)?.score ?? -1)
+	players[ada].score += 10
+	if(players.ref(bob) as p): p.score = 1
+	println(players[ada].score)
 	players.free(bob)
 	println(players.has(bob))
 	let cy = players.alloc(Player[name: "Cy", score: 3])   // may reuse Bob's slot
@@ -141,6 +142,15 @@ false
 stale handle
 2
 ```
+
+`players[ada]` is the value itself, like an element of a list, and panics if the handle is stale. When it may be, use the methods that give `none` instead:
+
+| | copies the value | reads it in place | changes it in place |
+|---|---|---|---|
+| panics | `must_get(h)` | `pool[h]` | `pool[h]` |
+| gives `none` | `get(h)` | `if(pool.at(h) as v): ...` | `if(pool.ref(h) as v): ...` |
+
+`Map` and `BTreeMap` have `at` and `ref` too, and `must_at` and `must_ref`, which panic. There, `m[k]` is a copy.
 
 Handles are plain values: store them in other structs, put them in maps, copy them freely. That makes pools a good fit for structures with back-references, such as a tree whose nodes store their parent's handle.
 

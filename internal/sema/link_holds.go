@@ -113,6 +113,9 @@ func (w *linkWalk) path(e ast.Expr) []string {
 	case *ast.MemberExpr:
 		return part(w.a.resolvedMemberBase(v), v.Member)
 	case *ast.IndexExpr:
+		if w.info(v).IndexPlace {
+			return []string{"*"}
+		}
 		return part(v.Base, "[]")
 	case *ast.SliceExpr:
 		return part(v.Base, "[]")

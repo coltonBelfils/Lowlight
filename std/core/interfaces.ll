@@ -172,6 +172,28 @@ define KeyIndexAssignable[K, V] interface [
 	insert: fn(&self, key: own K, val: own V),
 ]
 
+// Containers that hold their values in place, so that `c[k]` can stand for the value itself, like
+// `xs[i]` on a list: reading `c[k]` reads what [`must_at`] lends, and changing it (`c[k].name = "b"`,
+// `c[k] = v`, `c[k].push(1)`) changes what [`must_ref`] refers to. Neither copies the value.
+//
+// `c[k]` works this way on every type with these two methods, unless it also has `insert`
+// ([`KeyIndexAssignable`]): there `c[k] = v` can add a value, and `c[k]` is a copy. By convention such
+// a type also has `at` and `ref`, which return `none` where these panic.
+//
+// ```lowlight
+// define Grid struct [cells: [Cell], width: int]
+// bind Grid.must_at = fn(self, p: Point) scoped Cell: self.cells[p.y * self.width + p.x]
+// bind Grid.must_ref = fn(&self, p: Point) scoped Ref[Cell]: &self.cells[p.y * self.width + p.x]
+//
+// grid[p].alive = true
+// ```
+define Places[K, V] interface [
+	// Lends the value at `key`, panicking if there is none.
+	must_at: fn(self, key: K) scoped V,
+	// Returns a reference to the value at `key`, panicking if there is none.
+	must_ref: fn(&self, key: K) scoped Ref[V],
+]
+
 // Containers supporting `when in container` pattern matching and membership tests.
 @lang("containable")
 define Containable[T] interface [

@@ -1238,7 +1238,7 @@ func (w *linkWalk) own(e ast.Expr) links {
 		return vals
 	case *ast.IndexExpr:
 		if c := inf.IndexCall; c != nil {
-			return w.call(c)
+			return w.expr(c)
 		}
 		vals := w.expr(v.Base)
 		w.expr(v.Index)
@@ -1353,14 +1353,20 @@ func (w *linkWalk) yielded(inf *ExprInfo, vals links) links {
 
 func (w *linkWalk) loop(v ast.Expr, kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol, body, els ast.Expr) links {
 	var out links
-	w.repeats(v.GetSpan())
+	if kind == ast.ForIter && isBuiltinIndexBase(w.a.followed(w.info(iter).Type)) {
+		w.repeats(body.GetSpan()) // what it goes over is found once
+	} else {
+		w.repeats(v.GetSpan())
+	}
 	w.block(v, v.GetSpan(), func() {
-		stmtAt := w.stmtAt
+		at := w.stmtAt
 		if w.a.takenPart(iter) != nil {
-			w.stmtAt = v.GetSpan()
+			at = v.GetSpan()
+		} else if kind == ast.ForCond {
+			at = iter.GetSpan()
 		}
-		vals := w.all(iter, end)
-		w.stmtAt = stmtAt
+		var vals links
+		w.during(at, func() { vals = w.all(iter, end) })
 		if kind == ast.ForIter {
 			p := w.base(iter)
 			vals = join(vals, w.load(p))
@@ -1377,6 +1383,14 @@ func (w *linkWalk) loop(v ast.Expr, kind ast.ForKind, iter, end ast.Expr, syms [
 	return join(out, w.expr(els))
 }
 
+// during runs fn, in which what is used stays in use until the end of at.
+func (w *linkWalk) during(at diag.Span, fn func()) {
+	prev := w.stmtAt
+	w.stmtAt = at
+	fn()
+	w.stmtAt = prev
+}
+
 func (w *linkWalk) ifExpr(v *ast.IfExpr) links {
 	if v.IsComptime {
 		if b, ok := w.bm.ComptimeIfBranch[v]; ok {
@@ -1389,8 +1403,14 @@ func (w *linkWalk) ifExpr(v *ast.IfExpr) links {
 			return nil
 		}
 	}
-	vals := w.expr(v.Cond)
-	var out links
+	var vals, out links
+	if v.Cond != nil {
+		at := v.Cond.GetSpan()
+		if w.bm.IfUnwrapSyms[v] != nil {
+			at.End = v.Then.GetSpan().End
+		}
+		w.during(at, func() { vals = w.expr(v.Cond) })
+	}
 	if v.Else != nil {
 		w.arms(v.Then.GetSpan(), v.Else.GetSpan())
 	}
@@ -1417,7 +1437,11 @@ func (w *linkWalk) match(v *ast.MatchExpr) links {
 	vals := make([]links, len(v.Scrutinees))
 	places := make([]linkPlace, len(v.Scrutinees))
 	for i, s := range v.Scrutinees {
-		vals[i] = w.expr(s)
+		at := w.stmtAt
+		if t := w.info(s).OwnType(); isPlain(t) && !typeMayHoldArenaRef(t) {
+			at = s.GetSpan()
+		}
+		w.during(at, func() { vals[i] = w.expr(s) })
 		places[i] = w.base(s)
 		vals[i] = join(vals[i], w.load(places[i]))
 	}
@@ -1612,7 +1636,12 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 		}
 		return w.base(w.a.resolvedMemberBase(v))
 	case *ast.IndexExpr:
-		if inf.IndexCall == nil {
+		switch {
+		case inf.changesPlace():
+			return w.place(inf.IndexCall).with(w.base(v.Base))
+		case inf.IndexPlace:
+			return w.place(inf.IndexCall)
+		case inf.IndexCall == nil:
 			return w.base(v.Base)
 		}
 	case *ast.SliceExpr:
@@ -1676,18 +1705,6 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 	default:
 		known = false
 	}
-	brief := map[int]bool{} // the arguments that are a `&place` which lasts only for this call
-	for i := range w.a.takenArgs(v) {
-		brief[i] = !w.a.mayKeep(v, i)
-	}
-	stmtAt := w.stmtAt
-	argOf := func(i int, eval func()) {
-		if brief[i] {
-			w.stmtAt = v.Span
-		}
-		eval()
-		w.stmtAt = stmtAt
-	}
 	var args []linkArg
 	off := 0
 	if recv := inf.MethodRecv; recv != nil {
@@ -1696,7 +1713,7 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 			p, off = params[0], 1
 		}
 		arg := linkArg{par: p, path: strings.Join(w.path(recv), "."), expr: recv}
-		argOf(-1, func() { arg.vals = w.expr(recv) })
+		arg.vals = w.expr(recv)
 		arg.at = w.base(recv)
 		if !arg.at.empty() {
 			arg.vals = join(arg.vals, w.load(arg.at))
@@ -1715,7 +1732,7 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 		if known && i+off < len(params) {
 			p = params[i+off]
 		}
-		argOf(i, func() { args = append(args, w.arg(e, p)) })
+		args = append(args, w.arg(e, p))
 	}
 	from, _ := calledSources(inf, func() types.Type { return w.info(callee).OwnType() })
 	for i := range args {
@@ -1733,7 +1750,14 @@ func (w *linkWalk) call(v *ast.CallExpr) links {
 	w.callExpr = v
 	out := w.callWith(v, inf, callee, args)
 	w.callExpr = prev
-	w.use(out, v.Span)
+	if inf.PlaceCall {
+		return out // only finds a place, which what stands around it reads or changes
+	}
+	at := w.stmtAt
+	if e := w.bm.LendEnd[v]; e != nil && e.GetSpan().End.Offset < at.End.Offset {
+		at = e.GetSpan()
+	}
+	w.during(at, func() { w.use(out, v.Span) })
 	return out
 }
 

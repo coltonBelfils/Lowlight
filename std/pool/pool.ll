@@ -125,6 +125,54 @@ bind Pool[T].must_get = fn(self, h: Handle[T]) T: {
 	panic("Pool.must_get: handle ${h.index} is out of bounds or stale")
 }
 
+// Lends the value referenced by `h`, without copying it, or `none` if `h` is out of bounds or stale.
+//
+// ```lowlight
+// if(pool.at(h) as node): println(node.name)
+// ```
+bind Pool[T].at = fn(self, h: Handle[T]) scoped ?T: {
+	if(not self.has(h)): func <- none
+	self._slots[h.index].value?
+}
+
+// Lends the value referenced by `h`, like [`Pool.at`], for a handle known to be live. `pool[h]`
+// reads this value (satisfies [`Places`]).
+//
+// # Panics
+// If `h` is out of bounds or stale (attributed to the caller).
+@track_caller
+bind Pool[T].must_at = fn(self, h: Handle[T]) scoped T: {
+	if(self.has(h)): {
+		if(self._slots[h.index].value? as val): func <- val
+	}
+	panic("Pool.must_at: handle ${h.index} is out of bounds or stale")
+}
+
+// Returns a reference to the value referenced by `h`, to change it in place, or `none` if `h` is out
+// of bounds or stale. The pool is borrowed for as long as the reference is in use.
+//
+// ```lowlight
+// if(pool.ref(h) as node): node.name = "b"
+// ```
+bind Pool[T].ref = fn(&self, h: Handle[T]) scoped ?Ref[T]: {
+	if(not self.has(h)): func <- none
+	if(&self._slots[h.index].value? as val): func <- &val
+	none
+}
+
+// Returns a reference to the value referenced by `h`, like [`Pool.ref`], for a handle known to be
+// live. Changing `pool[h]` changes this value (satisfies [`Places`]).
+//
+// # Panics
+// If `h` is out of bounds or stale (attributed to the caller).
+@track_caller
+bind Pool[T].must_ref = fn(&self, h: Handle[T]) scoped Ref[T]: {
+	if(self.has(h)): {
+		if(&self._slots[h.index].value? as val): func <- &val
+	}
+	panic("Pool.must_ref: handle ${h.index} is out of bounds or stale")
+}
+
 // Invokes `reader` with the live value referenced by `h` without copying it, returning `none` if `h` is stale.
 //
 // - `reader`: Read-only projection function receiving the stored value.
@@ -586,4 +634,25 @@ bind test_pool_handle_traits_and_cap = fn(): {
 	assert(seen.len() == 2 and seen.has(h1) and seen.has(h2), "Handle usable in Set")
 	let labels = #[h1: "first", h2: "second"]
 	assert(labels[h1] == "first" and labels[h2] == "second", "Handle usable as Map key")
+}
+
+@test("pool elements change in place through pool[h], ref and must_ref, and are read through at")
+bind test_pool_places = fn(): {
+	let pool = Pool[_OwnedBuf].new()
+	let h1 = pool.alloc(_OwnedBuf.new(3, 10))
+	let h2 = pool.alloc(_OwnedBuf.new(2, 100))
+	pool[h1].add_offset(5)
+	pool.must_ref(h1).add_offset(1)
+	if(pool.ref(h1) as b): b.add_offset(1)
+	assert(pool[h1].sum() == 54 and pool.must_at(h1).sum() == 54 and pool.at(h1)?.sum() == 54, "changes stick")
+	assert(pool[h2].sum() == 201, "other values are untouched")
+	pool[h2] = _OwnedBuf.new(1, 7)
+	assert(pool[h2].sum() == 7 and pool.len() == 2, "a whole value can be replaced")
+
+	assert(pool.free(h2), "free")
+	let h3 = pool.alloc(_OwnedBuf.new(1, 9))
+	let found = 0
+	if(pool.at(h2) as b): found += b.sum()
+	if(pool.ref(h2) as b): found += b.sum()
+	assert(found == 0 and h3.index == h2.index, "a stale handle doesn't reach the value that reused its slot")
 }

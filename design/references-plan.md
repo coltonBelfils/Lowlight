@@ -124,8 +124,8 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 ## Task 7: places in `Pool`, `Map` and `BTreeMap`
 
-- [ ] **7a.** `Places[K, T]`: `x[k]` is a place when its type has it. Reading uses `must_at`, changing uses `must_ref`.
-- [ ] **7b.** `Pool.at`, `must_at`, `ref`, `must_ref`, and the same four on `Map` and `BTreeMap`. `m[k]` still copies.
+- [x] **7a.** `Places[K, T]`: `x[k]` is a place when its type has it. Reading uses `must_at`, changing uses `must_ref`.
+- [x] **7b.** `Pool.at`, `must_at`, `ref`, `must_ref`, and the same four on `Map` and `BTreeMap`. `m[k]` still copies.
 
 ## Task 8: fields scoped to a sibling
 

@@ -111,6 +111,44 @@ bind BTreeMap[K, V].get = fn(self, key: K) ?V: {
 	if(at.0 < 0): none else: self._nodes[at.0].vals[at.1].copy()
 }
 
+// Lends the value mapped to `key`, without copying it, or `none` if `key` is absent.
+bind BTreeMap[K, V].at = fn(self, key: K) scoped ?V: {
+	let at = self._locate(key)
+	if(at.0 < 0): func <- none
+	self._nodes[at.0].vals[at.1]
+}
+
+// Lends the value mapped to `key`, like [`BTreeMap.at`], for a key known to be present.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+bind BTreeMap[K, V].must_at = fn(self, key: K) scoped V: {
+	let at = self._locate(key)
+	if(at.0 < 0): panic("BTreeMap.must_at: key not found")
+	self._nodes[at.0].vals[at.1]
+}
+
+// Returns a reference to the value mapped to `key`, to change it in place, or `none` if `key` is
+// absent. The map is borrowed for as long as the reference is in use.
+bind BTreeMap[K, V].ref = fn(&self, key: K) scoped ?Ref[V]: {
+	let at = self._locate(key)
+	if(at.0 < 0): func <- none
+	&self._nodes[at.0].vals[at.1]
+}
+
+// Returns a reference to the value mapped to `key`, like [`BTreeMap.ref`], for a key known to be
+// present.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+bind BTreeMap[K, V].must_ref = fn(&self, key: K) scoped Ref[V]: {
+	let at = self._locate(key)
+	if(at.0 < 0): panic("BTreeMap.must_ref: key not found")
+	&self._nodes[at.0].vals[at.1]
+}
+
 // Lends the value mapped to `key` to `f`, read-only and without copying it, and returns what `f`
 // returns, or `none` if `key` is absent.
 bind BTreeMap[K, V].with[R] = fn(self, key: K, f: cl(V) R) ?R: {
@@ -570,4 +608,17 @@ bind test_btree_map_conventions = fn(): {
 	assert(a != b, "different lengths")
 	b.insert(40, "other")
 	assert(a != b, "different values")
+}
+
+@test("BTreeMap at, must_at, ref and must_ref reach values in place")
+bind test_btree_map_in_place = fn(): {
+	let m = BTreeMap[int, string].new()
+	for(i in 0..60): m.insert(i, "v$i")
+	if(m.ref(30) as v): v.push("!")
+	m.must_ref(31).push("?")
+	assert(m.at(30) == "v30!" and m.must_at(31) == "v31?" and m.at(32) == "v32", "changes stick")
+	assert(m.at(60) == none and m.get(30) == "v30!", "absent keys give none")
+	let found = false
+	if(m.ref(60) as v): { found = v.len() > 0 }
+	assert(not found, "no reference to an absent value")
 }

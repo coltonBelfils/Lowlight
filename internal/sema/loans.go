@@ -178,6 +178,9 @@ func (fc *funcChecker) loanInside(e ast.Expr) []callSource {
 			}
 			e = fc.a.resolvedMemberBase(v)
 		case *ast.IndexExpr:
+			if inf := fc.a.infoFor(v); inf.IndexPlace {
+				return fc.callSources(inf.IndexCall)
+			}
 			e = v.Base
 		case *ast.SliceExpr:
 			e = v.Base
@@ -217,6 +220,9 @@ func (fc *funcChecker) lentCopy(e ast.Expr) *ast.CallExpr {
 			}
 			e = fc.a.resolvedMemberBase(v)
 		case *ast.IndexExpr:
+			if c := fc.a.lendsIndex(v); c != nil {
+				return c
+			}
 			if _, inline := fc.a.infoFor(v.Base).Type.(*types.StackArray); !inline {
 				return nil
 			}
@@ -306,6 +312,14 @@ func (fc *funcChecker) lenders(e ast.Expr) (from []lender, ok bool) {
 	return from, ok
 }
 
+// lendersOnly returns what the value of e belongs to, or nil if e may make a new value.
+func (fc *funcChecker) lendersOnly(e ast.Expr) []lender {
+	if from, ok := fc.lenders(fc.a.stripArg(e)); ok {
+		return from
+	}
+	return nil
+}
+
 func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 	e = unwrapExprWrappers(e)
 	inf := fc.a.infoFor(e)
@@ -334,6 +348,9 @@ func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 		}
 		return fc.partOf(e, fc.a.resolvedMemberBase(v))
 	case *ast.IndexExpr:
+		if inf.IndexPlace {
+			return fc.lentBy(inf.IndexCall)
+		}
 		if inf.IndexCall != nil {
 			return nil, false
 		}
@@ -358,22 +375,27 @@ func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 		other, okRight := fc.lendersOf(v.Right)
 		return append(from, other...), ok && okRight
 	case *ast.CallExpr:
-		if srcs := fc.loanSources(v); len(srcs) > 0 {
-			ok = true
-			for _, s := range srcs {
-				one, okOne := fc.lendersOf(s.arg)
-				for i := range one {
-					one[i].excl = one[i].excl || s.mode == types.ModeMut
-				}
-				from, ok = append(from, one...), ok && okOne
-			}
-			return from, ok
+		if inf.Loan {
+			return fc.lentBy(v)
 		}
 		if isProjectionBuiltin(inf.BuiltinName) && inf.MethodRecv != nil && !inf.IsOptChain {
 			return fc.partOf(e, inf.MethodRecv)
 		}
 	}
 	return nil, false
+}
+
+// lentBy returns the lenders of what call gives.
+func (fc *funcChecker) lentBy(call *ast.CallExpr) (from []lender, ok bool) {
+	ok = true
+	for _, s := range fc.callSources(call) {
+		one, okOne := fc.lendersOf(s.arg)
+		for i := range one {
+			one[i].excl = one[i].excl || s.mode == types.ModeMut
+		}
+		from, ok = append(from, one...), ok && okOne
+	}
+	return from, ok
 }
 
 func isLiteral(e ast.Expr) bool {

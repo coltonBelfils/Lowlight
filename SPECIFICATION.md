@@ -1383,12 +1383,34 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 | `m[k]` | map `#[K: V]` | a copy of the value, via `m.must_get(k)`; **traps** when `k` is absent; assignment `m[k] = v` inserts or replaces |
 | `c[i]` | a type implementing `Indexable[T]` | a copy of the element, via `c.must_get(i)`; assignment `c[i] = v` calls `c.must_set(i, v)` (`IndexAssignable[T]`) |
 | `c[k]` | a type implementing `KeyIndexable[K, V]` | a copy of the value, via `c.must_get(k)`; assignment `c[k] = v` calls `c.insert(k, v)` (`KeyIndexAssignable[K, V]`) |
+| `c[k]` | a type implementing `Places[K, V]`, such as `Pool[T]` | the value itself, read through `c.must_at(k)` and changed through `c.must_ref(k)` |
 | `p[i]` | `raw.Ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
 | `xs[lo..hi]`, `xs[lo..=hi]` | list, array, string | the elements from `lo` up to `hi`; **traps** unless `0 <= lo <= hi <= len` |
 | `xs[..hi]`, `xs[lo..]` | list, array, string | a missing bound is `0` or `len` |
 | `&xs[lo..hi]` | list, array | a [`SliceRef[T]`](#76-references-and-scoped-results), to change the elements through |
 
-`[]` means one thing everywhere: the element itself, trapping when it is absent; `.get(k)` is the optional form. On lists, arrays, and strings the element is read and assigned in place. On maps and user types `c[k]` is a copy returned by `must_get`, so it can't be changed in place: `m[k].push(x)`, `m[k].field = v`, and `m[k] += 1` are compile errors (assign the whole element, or use a method such as `Map.update`). In `c[k] = v`, the key and the value are moved into the container.
+`[]` means one thing everywhere: the element itself, trapping when it is absent; `.get(k)` is the optional form. On lists, arrays, and strings the element is read and assigned in place. On maps and most user types `c[k]` is a copy returned by `must_get`, so it can't be changed in place: `m[k].push(x)`, `m[k].field = v`, and `m[k] += 1` are compile errors. Assign the whole element, or change it through a reference: `m.must_ref(k).push(x)`. In `c[k] = v`, the key and the value are moved into the container.
+
+**Your own places.** On a type with the methods `must_at` and `must_ref` of `Places[K, V]` ([§12.1](#121-core-interfaces)), `c[k]` works like `xs[i]` on a list. Reading it reads the value that `must_at` lends, without copying it. Changing it, as in `c[k].name = "b"`, `c[k].push(1)`, `c[k] += 1`, `c[k] = v` and `&c[k]`, changes the value that `must_ref` refers to. Either way all of `c` is in use meanwhile, by the rules for an element of a list ([§7.4](#74-borrowing-rules)).
+
+```lowlight
+define Cell struct [alive: bool, age: int]
+define Point struct [x: int, y: int]
+define Grid struct [cells: [Cell], width: int]
+
+bind Grid.must_at = fn(self, p: Point) scoped Cell: self.cells[p.y * self.width + p.x]
+bind Grid.must_ref = fn(&self, p: Point) scoped Ref[Cell]: &self.cells[p.y * self.width + p.x]
+
+bind main = fn(): {
+	let grid = Grid[cells: for(_ in 0..6): Cell[alive: false, age: 0], width: 3]
+	let p = Point[x: 1, y: 1]
+	grid[p].alive = true
+	grid[p].age += 2
+	println("${grid[p].alive} ${grid[p].age}")
+}
+```
+
+`c[k]` is a copy after all if the type also has the method `insert`, as maps do, because `c[k] = v` can add a value there.
 
 The index of a list, array, or string must be an `int` (or an integer literal). A slice of a list or array only reads the original elements; a slice of a string is a `string`. A `SliceRef[T]` can be indexed and sliced like a list.
 
@@ -1897,7 +1919,7 @@ While a mutable borrow of a place is active, nothing else may use that place. A 
 
 **Through a reference.** Two references ([§7.6](#76-references-and-scoped-results)) can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field, on any value of the type, through a reference.** This is the *by-field rule*.
 
-A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts: usually until the end of the block, wherever the result is stored. A `&` binding (`for(&x in a.items)`, `if(&a.one? as &v)`) and a reference to a place (`&a.items[0]`) only need the value to stay where it is: they forbid adding to, removing from and replacing the field, but not changing what is in its elements. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
+A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts ([§7.6](#76-references-and-scoped-results)): until the end of the block, wherever the result is stored, unless it clearly isn't kept. A `&` binding (`for(&x in a.items)`, `if(&a.one? as &v)`) and a reference to a place (`&a.items[0]`) only need the value to stay where it is: they forbid adding to, removing from and replacing the field, but not changing what is in its elements. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
 
 | | |
 |---|---|
@@ -2064,10 +2086,10 @@ bind main = fn(): {
 
 1. The place must be one that could be passed as `&`. A temporary, a `bind`, an element of a map and a character of a string can't.
 2. The place is borrowed exclusively until the end of the block, as for a `scoped` result of a `&self` method (below). It can't even be read there: use the reference. Other fields stay free.
-3. The reference is scoped to the variable. It can't leave the block, be returned, or be stored in anything that lives longer. A `&self` method can return one if its result is `scoped`, like `place` above.
+3. The reference is scoped to the variable. It can't leave the block, be returned, or be stored in anything that lives longer. A `&self` method can return one if its result is `scoped`, like `place` above. It can also be to what a `&` binding stands for: `for(&x in self.items): { if(x.id == id): func <- &x }`.
 4. All elements of a list count as one place, so `&xs[0]` and `&xs[1]` can't be held together. `xs.split_at_mut(i)` gives two parts that can.
 5. A place that may be `none` has to be checked first: `if(&node.left? as &l): { let r = &l ... }`.
-6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` for the call only, if `f` has nowhere to keep the reference: its result can't hold one, and neither can anything else it gets. Otherwise `p` is borrowed until the end of the block.
+6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` for the call only, if `f` has nowhere to keep the reference: its result can't hold one, and neither can anything else it gets. If only the result can, then `p` is borrowed for as long as the result is (see the table below). Otherwise it is borrowed until the end of the block.
 
 A place can also be reached through another reference. If only fields lead there, as in `&n.name` where `n` is a `Ref[Node]`, then the new reference is just as good as `n`: it borrows nothing, lasts as long, and can be stored and returned like `n` itself. If the way leads through a list, an optional or an enum, as in `&n.items[0]`, the reference can't leave the block, and until then no `Node` can have its `items` added to, removed from or replaced through a reference ([§7.4](#74-borrowing-rules)). The items themselves can still be changed.
 
@@ -2153,7 +2175,19 @@ How long that is depends on the result:
 | a lent value without a name, `greet(dir.get_owner())` | the end of the statement |
 | a lent value named by `if ... as`, `match` or `for` | the end of that construct |
 | a lent value named by `let scoped` | the end of the block |
-| a value of a scoped type, such as `Ref[T]` | the end of the block, or of the block that the value goes to |
+| a value of a scoped type, such as `Ref[T]`, used on the spot: `pool.must_ref(h).depth = 1`, `println(first(&p).x)` | it has been used |
+| one named by `if ... as`, `match` or `for` that nothing in there keeps | the end of that construct, or its `else` |
+| any other value of a scoped type | the end of the block, or of the block that the value goes to |
+
+A value is kept if it is stored in a variable from outside the construct, is the construct's value, or is passed to a function that has somewhere to store it:
+
+```lowlight fragment
+if(pool.ref(h) as n): n.name = "b"
+pool.free(h)                             // ok: the reference is gone
+
+if(pool.ref(h) as n): names.push(n)
+pool.free(h)                             // error: `pool` is lent to what `names` holds
+```
 
 - Lending applies to the **place** that was passed or called on, not to the whole variable. After `h.arena.alloc(...)`, only `h.arena` is lent, so `h.errors.push(e)` and `h.count += 1` are still allowed. Moving or reassigning `h` itself is not, because that would move the arena too. An element step (`xs[i]`) counts as any element of `xs`.
 - A temporary value (the result of a call or literal, not stored in a variable) can't be lent past its statement: `let v = Shelf.new().view()` is an error, because the shelf is destroyed at the end of the statement. Bind it to a variable first.
@@ -2775,6 +2809,7 @@ The prelude is ordinary Lowlight source in `std/core`. Where the language relies
 | `IndexAssignable[T]` | `set: fn(&self, idx: int, val: own T) Status`, `must_set: fn(&self, idx: int, val: own T)` (panics when out of range) | — | `v[i] = x` on user types |
 | `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V`, `must_get: fn(self, key: K) V` (panics when absent) | `key_indexable` | `v[k]` on user types |
 | `KeyIndexAssignable[K, V]` | `insert: fn(&self, key: own K, val: own V)` | — | `v[k] = x` on user types |
+| `Places[K, V]` | `must_at: fn(self, key: K) scoped V`, `must_ref: fn(&self, key: K) scoped Ref[V]` (both panic when absent) | — | `v[k]` as a place on user types without `insert` ([§5.7](#57-indexing-and-slicing)) |
 | `Containable[T]` | `contains: fn(self, item: T) bool` | `containable` | `when in v:` patterns |
 | `Pointer[T]` | `target: fn(self) raw.Ptr[T]`, with `@unsafe_guarantee(Pointer)` | `pointer` | using a value like the one it points at ([§7.6](#76-references-and-scoped-results)) |
 
@@ -2898,7 +2933,7 @@ The parsers accept exactly a number: an optional sign, digits (and a `0x`, `0b`,
 
 **Set** `#[T]`: `Set[T].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `insert(x) bool` (false if already present), `has(x)` / `contains(x)`, `remove(x) bool`, `clear()`, `to_list()`, `copy()`, `to_string()`, `iter()`. Set algebra returns new sets of copied elements: `union(other)`, `intersection(other)`, `difference(other)`; `is_subset(other) bool`.
 
-**Map** `#[K: V]`: `Map[K, V].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `get(k) ?V`, `must_get(k) V` (traps when `k` is absent), `has(k)` / `contains(k)`, `insert(k, v)`, `remove(k) ?V`, `clear()`, `keys() [K]`, `values() [V]`, `entries() [MapEntry[K, V]]` (all in insertion order), `copy()`, `to_string()`, `iter()`. `get_or_insert(k, v) V` inserts `v` when `k` is absent and returns a copy of the value; `update(k, f) bool` runs `f: cl(&V)` on the value in place, and `with(k, f) ?R` lends the value read-only to `f: cl(V) R` and returns its result; neither copies the value, so they work for values that can't be copied.
+**Map** `#[K: V]`: `Map[K, V].new()`, `with_capacity(n)`, `len()`, `is_empty()`, `get(k) ?V`, `must_get(k) V` (traps when `k` is absent), `has(k)` / `contains(k)`, `insert(k, v)`, `remove(k) ?V`, `clear()`, `keys() [K]`, `values() [V]`, `entries() [MapEntry[K, V]]` (all in insertion order), `copy()`, `to_string()`, `iter()`. `get_or_insert(k, v) V` inserts `v` when `k` is absent and returns a copy of the value; `update(k, f) bool` runs `f: cl(&V)` on the value in place, and `with(k, f) ?R` lends the value read-only to `f: cl(V) R` and returns its result; neither copies the value, so they work for values that can't be copied. `at(k)`, a `scoped ?V`, and `must_at(k)`, a `scoped V`, lend the value for reading; `ref(k)`, a `scoped ?Ref[V]`, and `must_ref(k)`, a `scoped Ref[V]`, give a reference to change it through ([§7.6](#76-references-and-scoped-results)): `if(users.ref(id) as u): u.name = "ada"`. The `must_` ones trap when `k` is absent.
 
 **Range** `Range[T]`: `contains(x)`, `is_empty()`, `len()`, `to_string()`, `iter()`.
 
@@ -2997,8 +3032,8 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | `std/net` | `TcpStream` (`connect`, `send`/`recv` for strings and `send_bytes`/`recv_bytes` for `[u8]`, `shutdown`, `peer_addr`, `local_addr`, `set_nodelay`, `close`), `TcpListener` (`listen`, `accept`, `port`), `dial_tcp`, `listen_tcp`, `socketpair`, `format_ipv6`. `connect` separates `not_found` (an unresolvable host), `refused`, and `timeout`; `recv` separates `eof` and `timeout`; `accept` separates `timeout`; `listen` separates `in_use` |
 | `std/http` | URL parsing, `Request` and `Response`, a client (`get`, `post`, `put`, ...; a `RequestResult` separating `unreachable` and `timeout`), a server with routing (`ServeMux`, `listen_and_serve`; `Server.listen` separates `in_use`, `serve_one` separates `timeout`), and `STATUS_*` constants |
 | `std/json` | JSON values and conversion (work in progress) |
-| `std/pool` | `Pool[T]` with generational `Handle[T]`s: `alloc`, `get`, `with_mut`, `set`, `take`, `free`, iteration |
-| `std/collections` | `Deque[T]` (a ring buffer: `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`), `Queue[T]` (first in, first out: `push`, `pop`, `peek`), `BitSet` (non-negative `int`s, one bit each, with `union`, `intersection`, `difference`, `is_subset`), `PriorityQueue[T]` (a binary heap ordered by a closure; `min_first` and `max_first` for `Comparable` elements; `push`, `pop`, `peek`, `drain`), `StringInterner` (`intern`, `id_of`, `name_of`), and `BTreeMap[K: Comparable, V]` (an ordered map: `insert`, `get`, `remove`, `update`, `with`, `first`, `last`, `range`, `entries` of `Entry[K, V]`) |
+| `std/pool` | `Pool[T]` with generational `Handle[T]`s: `alloc`, `get`, `at`, `ref`, `with_mut`, `set`, `take`, `free`, iteration. `pool[h]` is the value itself and can be changed in place (`Places`, [§5.7](#57-indexing-and-slicing)); a freed handle panics there, while `at(h)` and `ref(h)` give `none` |
+| `std/collections` | `Deque[T]` (a ring buffer: `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`), `Queue[T]` (first in, first out: `push`, `pop`, `peek`), `BitSet` (non-negative `int`s, one bit each, with `union`, `intersection`, `difference`, `is_subset`), `PriorityQueue[T]` (a binary heap ordered by a closure; `min_first` and `max_first` for `Comparable` elements; `push`, `pop`, `peek`, `drain`), `StringInterner` (`intern`, `id_of`, `name_of`), and `BTreeMap[K: Comparable, V]` (an ordered map: `insert`, `get`, `at`, `ref`, `remove`, `update`, `with`, `first`, `last`, `range`, `entries` of `Entry[K, V]`) |
 | `std/test` | assertions for tests: `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_gt`/`lt`/`ge`/`le`, `assert_approx_eq`, `assert_contains`, `assert_starts_with`, `assert_ends_with`, `assert_some`, `assert_none`, result assertions (`assert_is_ok`, `assert_is_err`, `assert_ok_eq`, `assert_err_contains`, ...), batch forms (`assert_all_*`, `assert_any_eq`), and a `_msg` variant of each |
 
 All of these follow the failure conventions of [§9.1](#91-choosing-a-mechanism): operations that can fail because of the outside world return `Result`, and lookups that may find nothing return `?T`.
@@ -3804,7 +3839,7 @@ A trap is a panic raised by the language itself ([§19](#19-the-runtime-contract
 | Assertion | `assertion failed`, or the given message | `assert(cond)`, `assert(cond, msg)` |
 | Invalid character | `invalid char code point N` | `char(n)` with `n` outside the Unicode scalar values |
 | List index | `List.must_insert: index I out of bounds for length L` (also `List.must_get`, `List.must_set`, `List.must_remove`, `List.must_swap_remove`, `Array.must_get`, `string.must_get`) | `must_get`, `must_set`, `must_insert`, `must_remove`, `must_swap_remove`, attributed to the caller (`<interface call>` when reached through `Indexable`) |
-| Missing key | `Map.must_get: key not found` (also `Pool.must_get: handle N is out of bounds or stale`) | `Map.must_get`, `Pool.must_get`, attributed to the caller |
+| Missing key | `Map.must_get: key not found` (also `Pool.must_get: handle N is out of bounds or stale`) | `must_get`, `must_at` and `must_ref` of `Map`, `BTreeMap` and `Pool`, and `pool[h]`, attributed to the caller |
 | Closure copy | `` cannot copy a `+ Sendable` closure that changes the caller's variables `` | copying such a `scoped` closure ([§7.7](#77-closures-and-captures)) |
 | Out of memory | `out of memory (requested N bytes)` | any allocation; aborts the process ([§19](#19-the-runtime-contract)) |
 

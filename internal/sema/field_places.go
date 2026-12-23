@@ -33,7 +33,7 @@ type fieldPlace struct {
 	// variable it starts with. Changing it doesn't conflict with those.
 	from []*fieldHold
 	// others are the places that the value may be in instead, when a function borrowed it from one of
-	// several arguments. They are only held, since such a value can't be changed.
+	// several arguments, or from behind a reference in one. See all.
 	others []fieldPlace
 	// shell means only the list, optional or enum here, not the values in it: a reference to one of
 	// those stays good while they change, but not while elements are added or it gets a new value.
@@ -51,7 +51,27 @@ func (p fieldPlace) typ() types.Type  { return p.typs[len(p.typs)-1] }
 func (p fieldPlace) step(name string, t types.Type) fieldPlace {
 	p.steps = append(p.steps[:len(p.steps):len(p.steps)], name)
 	p.typs = append(p.typs[:len(p.typs):len(p.typs)], t)
+	if len(p.others) > 0 {
+		others := make([]fieldPlace, len(p.others))
+		for i, q := range p.others {
+			others[i] = q.step(name, t)
+		}
+		p.others = others
+	}
 	return p
+}
+
+// all returns every place that p may stand for, each on its own.
+func (p fieldPlace) all() []fieldPlace {
+	if len(p.typs) == 0 {
+		return nil
+	}
+	out := append([]fieldPlace{p}, p.others...)
+	for i := range out {
+		out[i].others = nil
+		out[i].from = p.from
+	}
+	return out
 }
 
 // after returns q, a place in a value of p's type, as a place starting where p starts.
@@ -192,6 +212,38 @@ func (a *Analyzer) reaches(p, q fieldPlace) bool {
 	return !(p.shell && !q.cut) && a.holdsByValue(p.typ(), q.root())
 }
 
+// placesBehind returns the places of a t that a value of type from leads to through the references in it.
+func (a *Analyzer) placesBehind(from, t types.Type) []fieldPlace {
+	k := [2]string{typeKey(from), typeKey(t)}
+	if ps, ok := a.behindRefs[k]; ok {
+		return ps
+	}
+	in := t
+	if o, ok := t.(*types.Optional); ok {
+		in = o.Elem // a function can lend a value as an optional
+	}
+	var out []fieldPlace
+	seen := map[types.Type]bool{}
+	var visit func(types.Type) bool
+	visit = func(u types.Type) bool {
+		if ifc, ok := u.(*types.Interface); ok {
+			seen[u] = true
+			for _, vt := range a.behind(ifc) {
+				anyPart(vt.Concrete, seen, visit)
+			}
+		} else if el, ok := a.pointee(u); ok && (sameType(el, in) || a.holdsByValue(el, in)) {
+			out = append(out, newPlace(baseRef, el).step("*", t))
+		}
+		return false
+	}
+	anyPart(from, seen, visit)
+	if a.behindRefs == nil {
+		a.behindRefs = map[[2]string][]fieldPlace{}
+	}
+	a.behindRefs[k] = out
+	return out
+}
+
 // spares reports whether changing p can't affect held, a value that a function lent from an unknown part
 // of its source. Replacing a plain value frees nothing, so p has to be in held or the other way around,
 // and the types say whether it can be.
@@ -312,6 +364,9 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 		}
 		return p.member(v, inf), true
 	case *ast.IndexExpr:
+		if inf.IndexPlace {
+			return w.resultPlace(inf.IndexCall, inf.OwnType())
+		}
 		if inf.IndexCall != nil {
 			return p, false
 		}

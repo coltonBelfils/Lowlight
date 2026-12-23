@@ -70,12 +70,10 @@ func (fc *funcChecker) headerDone(lf *loopFrame, h *loopHeaderInfo) {
 	once := h.kind == ast.ForRange || h.kind == ast.ForIter
 	if once {
 		lf.moves = nil
+		lf.lent = fc.cloneLends() // what the header borrows, no iteration does
 	}
 	if once && !h.var1Mut && !h.var2Mut || h.part != nil {
 		lf.uses = nil
-	}
-	if h.part != nil {
-		lf.lent = fc.cloneLends()
 	}
 }
 

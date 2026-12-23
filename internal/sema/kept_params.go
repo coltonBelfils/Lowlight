@@ -358,6 +358,8 @@ func (fc *funcChecker) giveKept(k keptParam, arg ast.Expr, ad int) {
 	fc.escapeKept(arg, ad, k, func() { fc.a.reportKept(k, endsTooSoon) })
 	if k.only == nil {
 		fc.noteStored(k.dest, ad, arg)
+	} else {
+		fc.noteLeaving(0, ad, arg)
 	}
 }
 

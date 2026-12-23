@@ -33,6 +33,7 @@ func (s *Symbol) origin() *Symbol {
 //
 // It isn't known which of the lends vals come from, so all of them last longer. The links follow references.
 func (fc *funcChecker) keepLent(depth, ad int, vals ...ast.Expr) {
+	fc.noteLeaving(depth, ad, vals...)
 	if ad == 0 || fc.probing > 0 || !slices.ContainsFunc(vals, func(v ast.Expr) bool { return !fc.a.onlyRefs(fc.a.infoFor(v).OwnType()) }) {
 		return
 	}
@@ -64,6 +65,8 @@ func (fc *funcChecker) depthLeaving(e ast.Expr, depth int, used bool) int {
 func (fc *funcChecker) noteStored(sym *Symbol, ad int, vals ...ast.Expr) {
 	if o := sym.origin(); o != nil {
 		fc.keepLent(max(o.ScopeDepth, 1), ad, vals...)
+	} else {
+		fc.noteLeaving(0, ad, vals...)
 	}
 	outer := 0
 	for lf := fc.frameAt(ad); lf != nil; lf = fc.frameAt(ad) {
@@ -121,6 +124,9 @@ func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 		case *ast.MemberExpr:
 			e = fc.a.resolvedMemberBase(v)
 		case *ast.IndexExpr:
+			if fc.a.infoFor(v).IndexPlace {
+				return false // `must_ref` may lead anywhere
+			}
 			e = v.Base
 		case *ast.IdentExpr:
 			sym := fc.lookupVar(v.Name)

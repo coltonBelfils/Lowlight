@@ -351,7 +351,7 @@ const record_if_bad = fn(errors: &[string], ok: bool, msg: string):
 ### `Arena` + `Ref[T]` vs `Pool[T]` vs `unsafe`
 
 - **`Arena` + `Ref[T]`:** Ideal for ASTs, IR graphs, compilers, and per-request scratch allocation. Nodes allocate at bump-pointer speed, cycles are allowed, destructors of fields run on reset/exit, and the compiler statically prevents `Ref[T]` from escaping the arena's scope.
-- **`std/pool` (`Pool[T]` + `Handle[T]`):** Ideal for long-lived game entities, caches, or graphs needing arbitrary individual deletion and O(1) slot reuse with stale-handle detection.
+- **`std/pool` (`Pool[T]` + `Handle[T]`):** Ideal for long-lived game entities, caches, or graphs needing arbitrary individual deletion and O(1) slot reuse with stale-handle detection. Change values in place with `pool[h].field = v`, or `if(pool.ref(h) as v)` when the handle may be stale, rather than with `get` and `set`.
 - **`unsafe { ... }`:** Keep `unsafe` blocks as small as possible, wrap raw pointer arithmetic behind safe abstractions, and document the upheld invariants under a `// # Safety` doc section.
 - **`Drop`:** Implement `bind Type.drop = fn(&self): ...` only when a type owns non-Lowlight resources (OS handles, FFI memory, custom buffers). Plain composite Resources free their fields automatically in reverse declaration order.
 

@@ -97,11 +97,11 @@ func hasSliceRef(t types.Type) bool {
 
 // probe returns the type of e without any effects.
 func (fc *funcChecker) probe(e ast.Expr) types.Type {
-	moves := fc.cloneMoves()
+	moves, lent := fc.cloneMoves(), fc.cloneLends()
 	fc.probing++
 	t := fc.checkExpr(e, true)
 	fc.probing--
-	fc.moves = moves
+	fc.moves, fc.lent = moves, lent
 	return t
 }
 
@@ -214,7 +214,7 @@ func (a *Analyzer) refBase(place ast.Expr) (base ast.Expr, stays bool) {
 		case *ast.MemberExpr:
 			e = a.resolvedMemberBase(v)
 		case *ast.IndexExpr:
-			if _, inline := a.infoFor(v.Base).Type.(*types.StackArray); !inline {
+			if _, inline := a.infoFor(v.Base).Type.(*types.StackArray); !inline || inf.IndexPlace {
 				stays = false
 			}
 			e = v.Base
@@ -237,19 +237,14 @@ func (a *Analyzer) leadsByFields(place ast.Expr) bool {
 	return base != nil && stays
 }
 
-// mayKeep reports whether what is called by call could keep a reference that it gets as its argument arg,
-// where -1 is the receiver: in its result, behind the reference, or in something else it gets. If not, then `&place` as the argument
-// borrows the place for the call only, like it does for a `&T` parameter.
-func (a *Analyzer) mayKeep(call *ast.CallExpr, arg int) bool {
+// mayStoreRef reports whether what is called by call could keep a reference that it gets as its argument arg,
+// where 0 is a receiver, anywhere but in its result.
+func (a *Analyzer) mayStoreRef(call *ast.CallExpr, arg int) bool {
 	inf := a.infoFor(call)
-	if inf.CallKind != CallDirectFunc || inf.TargetFunc == nil || inf.TargetFunc.Sig == nil || inf.Loan || typeMayHoldArenaRef(inf.OwnType()) {
+	if inf.CallKind != CallDirectFunc || inf.TargetFunc == nil || inf.TargetFunc.Sig == nil {
 		return true
 	}
-	params := inf.TargetFunc.Sig.Params
-	if inf.MethodRecv != nil {
-		arg++
-	}
-	for i, p := range params {
+	for i, p := range inf.TargetFunc.Sig.Params {
 		if p.Type == nil || a.leadsToBorrowSlot(p.Type, map[types.Type]bool{}) || holdsCellOfBorrowing(p.Type) ||
 			i != arg && p.Mode == types.ModeMut && typeMayHoldArenaRef(p.Type) {
 			return true
@@ -258,43 +253,13 @@ func (a *Analyzer) mayKeep(call *ast.CallExpr, arg int) bool {
 	return false
 }
 
-// takenArgs returns the calls that the arguments of call stand for that are a `&place`, by the index of the
-// argument, where -1 is the receiver.
-func (a *Analyzer) takenArgs(call *ast.CallExpr) map[int]*ast.CallExpr {
-	var out map[int]*ast.CallExpr
-	add := func(i int, e ast.Expr) {
-		if c := a.takenRef(e); c != nil {
-			if out == nil {
-				out = map[int]*ast.CallExpr{}
-			}
-			out[i] = c
-		}
-	}
-	if recv := a.infoFor(call).MethodRecv; recv != nil {
-		add(-1, unwrapExprWrappers(recv))
-	}
-	for i, e := range call.Args {
-		add(i, e)
-	}
-	return out
-}
-
-// endBriefLends ends what the arguments of call borrowed that it can't have kept.
-func (fc *funcChecker) endBriefLends(call *ast.CallExpr) {
-	for i, c := range fc.a.takenArgs(call) {
-		if !fc.a.mayKeep(call, i) {
-			fc.endLends(c)
-		}
-	}
-}
-
-// endLends ends what the `&place` that ref stands for borrowed. ref may be nil.
-func (fc *funcChecker) endLends(ref *ast.CallExpr) {
-	if ref == nil {
+// endLends ends what the result of call borrowed. call may be nil.
+func (fc *funcChecker) endLends(call *ast.CallExpr) {
+	if call == nil {
 		return
 	}
 	for sym, ls := range fc.lent {
-		if left := slices.DeleteFunc(slices.Clone(ls), func(l lendState) bool { return l.ref == ref }); len(left) < len(ls) {
+		if left := slices.DeleteFunc(slices.Clone(ls), func(l lendState) bool { return l.call == call }); len(left) < len(ls) {
 			fc.lent[sym] = left
 		}
 	}

@@ -108,6 +108,9 @@ func (fl *funcLowerer) goesThroughPointer(e ast.Expr) bool {
 		case *ast.MemberExpr:
 			e = fl.resolvedMemberBase(v)
 		case *ast.IndexExpr:
+			if fl.info(v).IndexPlace {
+				return true
+			}
 			e = v.Base
 		case *ast.UnaryExpr:
 			p := fl.info(fl.unwrapASTWrappers(v.Operand)).Pointer

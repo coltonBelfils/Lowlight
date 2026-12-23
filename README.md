@@ -190,7 +190,7 @@ const FIB_12 = fib(12)
 
 ### 5. Cyclic Graphs Without GC: `Arena` & `Ref[T]` + Generational `Pool[T]`
 * **`Arena` & `Ref[T]`**: Bump-allocates graph/AST nodes (`let n = arena.alloc(Node[...])`), runs destructors on any heap fields inside arena objects when `arena` resets or drops, and statically prevents `Ref[T]` from escaping the arena's lexical scope.
-* **`std/pool/pool.ll`**: Provides generic `Pool[T]` and `Handle[T]` (`index` + `generation`) for dynamic entity graphs with $O(1)$ slot reuse and safe stale-handle detection.
+* **`std/pool/pool.ll`**: Provides generic `Pool[T]` and `Handle[T]` (`index` + `generation`) for dynamic entity graphs with $O(1)$ slot reuse and safe stale-handle detection. `pool[h].name = "b"` changes a value in place.
 
 ### 6. Low-Level `unsafe`, Raw Pointers & C ABI FFI
 ```lowlight

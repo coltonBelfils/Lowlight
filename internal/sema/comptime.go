@@ -4677,6 +4677,9 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 		}, okSig()
 
 	case *ast.IndexExpr:
+		if inf := s.infoFor(v); inf != nil && inf.IndexPlace {
+			return s.evalPlace(inf.IndexCall)
+		}
 		baseInf := s.infoFor(v.Base)
 		if baseInf != nil {
 			if _, isPtr := baseInf.Type.(*types.Ptr); isPtr {

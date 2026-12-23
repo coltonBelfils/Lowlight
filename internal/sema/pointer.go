@@ -309,7 +309,7 @@ func (fc *funcChecker) throughPrinted(e ast.Expr, t types.Type) types.Type {
 
 // indexesItself reports whether `c[k]` on a pointer type means its own method.
 func (fc *funcChecker) indexesItself(t types.Type) bool {
-	return fc.hasOwnMethod(t, "must_get") || fc.hasOwnMethod(t, "get")
+	return fc.hasOwnMethod(t, "must_get") || fc.hasOwnMethod(t, "get") || fc.hasOwnMethod(t, placeReadMethod)
 }
 
 // methodIsOwn returns the stop function of through for the call of a method.

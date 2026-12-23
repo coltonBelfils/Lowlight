@@ -138,6 +138,51 @@ const Map[K, V].must_get = fn(self, key: K) V: {
 	unsafe self.entries[idx].val.copy()
 }
 
+// Lends the value mapped to `key`, without copying it, or `none` if `key` is absent.
+//
+// ```lowlight
+// if(users.at(id) as user): println(user.name)
+// ```
+const Map[K, V].at = fn(self, key: K) scoped ?V: {
+	let idx = self._find_entry(key, key.hash())
+	if(idx < 0): func <- none
+	unsafe self.entries[idx].val
+}
+
+// Lends the value mapped to `key`, like [`Map.at`], for a key known to be present.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+const Map[K, V].must_at = fn(self, key: K) scoped V: {
+	let idx = self._find_entry(key, key.hash())
+	if(idx < 0): panic("Map.must_at: key not found")
+	unsafe self.entries[idx].val
+}
+
+// Returns a reference to the value mapped to `key`, to change it in place, or `none` if `key` is
+// absent. The map is borrowed for as long as the reference is in use.
+//
+// ```lowlight
+// if(users.ref(id) as user): user.name = "ada"
+// ```
+const Map[K, V].ref = fn(&self, key: K) scoped ?Ref[V]: {
+	let idx = self._find_entry(key, key.hash())
+	if(idx < 0): func <- none
+	unsafe ref_at(addr_of(self.entries[idx].val))
+}
+
+// Returns a reference to the value mapped to `key`, like [`Map.ref`], for a key known to be present.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+const Map[K, V].must_ref = fn(&self, key: K) scoped Ref[V]: {
+	let idx = self._find_entry(key, key.hash())
+	if(idx < 0): panic("Map.must_ref: key not found")
+	unsafe ref_at(addr_of(self.entries[idx].val))
+}
+
 // Internal helper that compacts tombstoned slots and rebuilds the bucket table at `new_bcap`.
 const Map[K, V]._rehash = fn(&self, new_bcap: int): {
 	if(self.len < self.ent_len): {
@@ -734,3 +779,25 @@ bind test_map_helpers = fn(): {
 define _NoCopy struct [
 	name: string
 ]
+
+@test("Map[K, V] at, must_at, ref and must_ref reach values in place")
+bind test_map_in_place = fn(): {
+	let m = for(i in 0..20) #[int: _NoCopy]: MapEntry[key: i, value: _NoCopy[name: "h$i"]]
+	if(m.ref(3) as h): h.name.push("!")
+	m.must_ref(4).name = "four"
+	assert(m.at(3)?.name == "h3!" and m.must_at(4).name == "four", "changes stick")
+	assert(m.at(5)?.name == "h5", "other values are untouched")
+	let found = 0
+	if(m.at(99) as h): found += h.name.len()
+	if(m.ref(99) as h): found += h.name.len()
+	assert(found == 0, "absent keys give none")
+	let _ = m.remove(3)
+	if(m.at(3) as h): found += h.name.len()
+	assert(found == 0, "removed keys give none")
+
+	let counts = #["a": 1]
+	*counts.must_ref("a") += 4
+	let copy = counts["a"]
+	*counts.must_ref("a") += 1
+	assert(copy == 5 and counts["a"] == 6, "m[k] is a copy")
+}

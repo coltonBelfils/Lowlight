@@ -564,6 +564,9 @@ func (fl *funcLowerer) isFreshResourceRValue(e ast.Expr, inf *sema.ExprInfo) boo
 		// plain `u.city` reads in-place!
 		return inf.IsOptChain || (inf.EnumVariant != nil && inf.EnumType != nil && inf.EnumType.IsTagged)
 	case *ast.IndexExpr:
+		if inf.IndexPlace {
+			return false
+		}
 		if inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
 			return true
 		}
@@ -625,7 +628,11 @@ func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
 		}
 		return fl.isAddressable(mBase)
 	case *ast.IndexExpr:
-		if inf := fl.info(v); inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
+		inf := fl.info(v)
+		if inf.IndexPlace {
+			return true
+		}
+		if inf != nil && (inf.TargetFunc != nil || inf.IndexCall != nil) {
 			return false
 		}
 		baseTy := fl.info(v.Base).Type
@@ -813,6 +820,9 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		}
 
 	case *ast.IndexExpr:
+		if inf.IndexPlace {
+			return fl.lowerLValueAddrMode(inf.IndexCall, mutable)
+		}
 		baseTy := fl.info(v.Base).Type
 		if tup, isTup := types.UnwrapDistinct(baseTy).(*types.Tuple); isTup {
 			fIdx := inf.TupleFieldIdx
