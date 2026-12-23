@@ -135,4 +135,4 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 - [x] **9a.** The specification, `IMPLEMENTATION.md`, the website and every error message use the words of section 2. A test scans the compiler's messages and the specification for the removed ones.
 - [x] **9b.** VS Code, Neovim and JetBrains highlight `let scoped`, `scoped(a, b)`, `Ref` and `raw.Ptr`, and no longer `pin`, `view` and `ref`.
-- [ ] **9c.** Benchmarks before and after, and section 13's list checked line by line.
+- [x] **9c.** Benchmarks before and after, and section 13's list checked line by line.

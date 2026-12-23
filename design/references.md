@@ -487,6 +487,7 @@ The implementation follows the sections above, except for what is listed here. S
 - `Ref[?T]` can't be made: check the optional first and refer to what is in it.
 - **7.** While a `scoped` result of a `&self` method that isn't a plain reference is in use, such as a `SliceRef`, nothing else may even read that field through a reference.
 - **Between arenas.** A reference to something in a shorter-lived arena can't be stored behind a reference into a longer-lived one, in whatever way the place is reached (LOW-772). `b.reset()` is refused if something in `a` referred to `b`, even after `a.reset()`.
+- **7.1, point 4.** A function value that can't be traced counts as every function and closure of its type. Methods that the compiler calls by itself, such as `to_string` for `"${x}"`, `eq` for `==` and `hash` for a map key, count like written calls (LOW-794, LOW-796).
 - **`drop` methods.** A `drop` that follows a reference must run before what it refers to is destroyed. That is checked for variables, fields, and arenas that move or are shared (LOW-773, LOW-784, LOW-785).
 
 **Different**
@@ -497,3 +498,32 @@ The implementation follows the sections above, except for what is listed here. S
 - **10.** Every function of `std/raw` that takes a pointer needs `unsafe`. New there: `raw.from_addr`, `raw.fn_addr`, `raw.push_bytes`, `raw.drop_thread_locals` and `Parker.handle`.
 - `x[i] op= f()` now runs `f()` before it takes the address of `x[i]` (LOW-782). It wrote to freed memory if `f` changed `x`.
 - A pointer type that isn't `scoped`, such as a reference-counted `Rc[T]`, owns what it points at. What is made from it is scoped to it.
+
+## 18. Measured
+
+Branch `references` against `main`, on an Apple M1 Pro, 2026-12-23. Best of 3 to 12 runs, `--release`.
+
+| Program | LLVM | C11 |
+|---|---|---|
+| `benchmarks/lowlight/fib.ll` | 0.0% | +0.1% |
+| `benchmarks/lowlight/mandelbrot.ll` | +0.1% | 0.0% |
+| `benchmarks/lowlight/matmul.ll` | -0.2% | 0.0% |
+| `benchmarks/lowlight/sieve.ll` | +0.3% | -0.1% |
+| `benchmarks/lowlight/arena.ll` | +1.4% | +1.7% |
+| `Arena.alloc` in a loop, own arena (CPU cycles) | +0.1% | -4.2% |
+| `Arena.alloc` in a loop, arena as a parameter (CPU cycles) | +0.5% | +0.4% |
+| 100 trees in one arena (CPU cycles) | -2.0% | -1.2% |
+
+Everything is within the 5% of section 13; differences below about 2% are noise.
+
+`lowlight check` takes longer, which section 13 doesn't mention:
+
+| Program | Instructions | CPU cycles |
+|---|---|---|
+| `examples/hello.ll` | +16.5% | +17.1% |
+| `examples/arena_graph.ll` | +25.6% | +22.9% |
+| `examples/generics_and_pool.ll` | +15.5% | +12.7% |
+| `std/collections/btree_map.ll` | +18.5% | +18.0% |
+| `std/http/http.ll` | +13.4% | +13.2% |
+
+About 15% is there even for an empty program, because `std/core` and `std/raw`, which every program loads, are 864 lines longer together. The rest is the by-field rule and the links between arenas, which only programs with references pay for.

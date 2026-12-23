@@ -139,6 +139,8 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"used after the change", `bind Node.f = fn(self, o: Ref[Node]): { let q = o; q.name = "z"; println(self.name) }`, "is used afterwards"},
 		{"used in a loop", `bind Node.f = fn(self, o: Ref[Node]): for(i in 0..2): { println(self.name); set_name(o, "z") }`, "is used afterwards"},
 		{"used before the change", `bind Node.f = fn(self, o: Ref[Node]): { println(self.name); set_name(o, "z") }`, ""},
+		{"& parameter", `bind f = fn(x: &Node, o: Ref[Node]): for(k in o.kids): x.kids.push(k)`, same},
+		{"& parameter, other field", `bind f = fn(x: &Node, o: Ref[Node]): for(k in o.kids): x.items.push(k.name.copy())`, ""},
 		{"two parameters", `bind f = fn(a: &[string], b: [string]): for(x in b): a.push(x.copy())`, ""},
 		{"recursive", `bind f = fn(n: Ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.items.clear() }`, ""},
 		{"recursive change", `bind f = fn(n: Ref[Node]) void: { for(k in n.kids): f(k); let q = n; q.kids.clear() }`, same},

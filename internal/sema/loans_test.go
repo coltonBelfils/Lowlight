@@ -111,6 +111,7 @@ func TestLoanUses(t *testing.T) {
 		{`temp`, `println(mk().owner_of().name)`, ``},
 		{`temp if`, `if(mk().first() as u): println(u.name)`, ``},
 		{`lent in interp`, `println("${d.owner_of().name}")`, ``},
+		{`compare`, `println(d.owner_of().name == "a"); println(d.total() < 3); d.touch()`, ``},
 		{`compound`, `d.total() += 1`, "cannot mutate `d.total()`, which is only lent"},
 		{`for collected copy`, `let xs = for(i in 0..2): d.owner_of().copy(); println(xs.len())`, ``},
 		{`field int`, `let n = d.owner_of().age; println(n)`, ``},

@@ -121,6 +121,13 @@ func TestRefResults(t *testing.T) {
 		{"reset", "bind main = fn(): { let a = Arena.new(); let r = same(a.alloc(root())); a.reset(); println(r.name) }", "cannot call `&self` method `reset` on \"a\""},
 		{"reset after a field", main + "let p? = l.up(); a.reset(); println(p?.name ?? \"\") }", "cannot call `&self` method `reset` on \"a\""},
 
+		// LOW-743: a method that empties the arena while its values are in use.
+		{"emptied by a method", "bind Tree.wipe = fn(&self): self.arena.reset()\nbind main = fn(): { let t = Tree[arena: Arena.new()]; let n = t.add(root()); t.wipe(); println(n.name) }", "cannot call `&self` method `wipe` on \"t\""},
+		{"replaced by a method", "bind Tree.wipe = fn(&self): { self.arena = Arena.new() }\nbind main = fn(): { let t = Tree[arena: Arena.new()]; let n = t.add(root()); t.wipe(); println(n.name) }", "cannot call `&self` method `wipe` on \"t\""},
+		{"emptied by a read-only method", "bind Tree.wipe = fn(self): self.arena.reset()\nbind main = fn(): {}", "cannot call `&self` method `reset`"},
+		{"emptied in a nested field", "define Wood struct [ tree: Tree, ]\nbind Wood.wipe = fn(&self): self.tree.arena.reset()\nbind main = fn(): { let w = Wood[tree: Tree[arena: Arena.new()]]; let n = w.tree.add(root()); w.wipe(); println(n.name) }", "cannot call `&self` method `wipe` on \"w\""},
+		{"emptied afterwards", "bind Tree.wipe = fn(&self): self.arena.reset()\nbind main = fn(): { let t = Tree[arena: Arena.new()]; { let n = t.add(root()); println(n.name) }; t.wipe(); println(t.add(root()).name) }", ""},
+
 		// LOW-749: collections and cells of values that hold references.
 		{"out through a list", "define N struct [kids: [Ref[Node]]]\nbind main = fn(): { let o = [N[kids: []]]; { let a = Arena.new(); o[0].kids.push(a.alloc(root())) }; println(o[0].kids[0].name) }", escape},
 		{"out through a map", "define N struct [kids: [Ref[Node]]]\nbind main = fn(): { let o = #[\"a\": N[kids: []]]; { let a = Arena.new(); let m = a.alloc(root()); o.update(\"a\", cl(n: &N): n.kids.push(m)) }; println(o.len()) }", escape},
