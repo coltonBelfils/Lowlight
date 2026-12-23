@@ -33,7 +33,7 @@ func (fc *funcChecker) keepClosures(call *ast.CallExpr) {
 		}
 		for k, keeper := range keepers {
 			if p.KeptBy.Has(k) {
-				fc.keepClosure(call, stripArg(keeper), stripOwn(call.Args[i]))
+				fc.keepClosure(call, fc.a.stripArg(keeper), stripOwn(call.Args[i]))
 			}
 		}
 	}

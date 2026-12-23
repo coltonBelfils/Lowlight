@@ -110,6 +110,9 @@ func (fc *funcChecker) storesInOwnMemory(e ast.Expr) bool {
 	for {
 		switch v := e.(type) {
 		case *ast.UnaryExpr:
+			if fc.a.takenRef(v) != nil {
+				return false
+			}
 			e = v.Operand
 			continue
 		case *ast.UnsafeExpr:

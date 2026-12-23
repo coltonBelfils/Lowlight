@@ -62,6 +62,27 @@ bind Node.make = fn(arena: Arena, name: string) scoped(arena) Ref[Node]:
 	arena.alloc(Node[name: name.copy(), edges: []])
 ```
 
+You can also refer to a variable of your own. `&place` makes a `Ref[T]` to it, to one of its fields, or to an element of a list. Until the end of the block, that place can only be used through the reference:
+
+```lowlight
+define Pos struct [x: int, y: int]
+define Ship struct [name: string, pos: Pos]
+
+bind main = fn(): {
+	let ship = Ship[name: "Argo", pos: Pos[x: 0, y: 0]]
+	{
+		let p = &ship.pos
+		p.x = 3
+		p.y = 4
+	}
+	println("${ship.name} is at ${ship.pos.x}, ${ship.pos.y}")
+}
+```
+
+```output
+Argo is at 3, 4
+```
+
 Nothing here is special to `Arena`, which is ordinary Lowlight code. Any method of your own with a `scoped` result follows the same rules.
 
 Use nested blocks to delimit phases. After the block that allocated, no reference is left, and the arena can be reset for the next phase.

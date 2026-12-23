@@ -92,6 +92,7 @@ type funcChecker struct {
 	readPaths          map[*ast.IdentExpr][]string // field path read from a variable (`c.count` -> ["count"]), for path-precise lend checks
 	initName           string                      // the variable whose initial value consumeValue is looking at
 	lentExprs          map[ast.Expr]lentUse        // expressions whose value stays with its owner (loans.go)
+	refVars            map[*ast.CallExpr]string    // the variables that a `&place` was put in, by RefCall
 	lendCallDepth      map[*ast.CallExpr]int       // tether depth of a lending call's result: the block the lend ends with
 	scopedLits         map[*ast.FuncLit]bool       // closure literals passed directly to a `scoped` parameter
 	loanVar            *loanVar                    // the `let scoped` variable whose value is being checked
@@ -759,6 +760,7 @@ func (a *Analyzer) newFuncChecker(mod *Module, subst map[string]types.Type) *fun
 		activeBorrows:   make(map[*Symbol]int),
 		lent:            make(map[*Symbol][]lendState),
 		readPaths:       make(map[*ast.IdentExpr][]string),
+		refVars:         make(map[*ast.CallExpr]string),
 		lendCallDepth:   make(map[*ast.CallExpr]int),
 		scopedLits:      make(map[*ast.FuncLit]bool),
 		mutUnwrapOrigin: make(map[*Symbol]*Symbol),
@@ -1157,6 +1159,9 @@ func (fc *funcChecker) placePath(e ast.Expr) (*Symbol, []string) {
 	case *ast.IdentExpr:
 		return fc.lookupVar(v.Name), nil
 	case *ast.UnaryExpr:
+		if fc.a.takenRef(v) != nil {
+			return nil, nil
+		}
 		return fc.placePath(v.Operand)
 	case *ast.UnsafeExpr:
 		return fc.placePath(v.Expr)
@@ -1944,7 +1949,11 @@ func (fc *funcChecker) analyzePlace(e ast.Expr) (root *Symbol, isLval bool, isMu
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			return nil, true, true, ""
 		}
-		return fc.analyzePlace(v.Base)
+		if root, isLval, isMut, reason := fc.analyzePlace(v.Base); types.CollView(baseTy) != types.TypeString || !isLval {
+			return root, isLval, isMut, reason
+		} else {
+			return root, true, false, "a character of a string, which can't be changed in place"
+		}
 
 	case *ast.UnaryExpr:
 		if v.Op == token.Star {
@@ -2039,6 +2048,9 @@ func (fc *funcChecker) isThroughRef(e ast.Expr) bool {
 		}
 		switch v := e.(type) {
 		case *ast.UnaryExpr:
+			if fc.a.takenRef(v) != nil {
+				return false
+			}
 			if t := fc.a.infoFor(v.Operand).Type; v.Op == token.Star && t != nil && t.IsPlain() {
 				return true
 			}
@@ -2081,6 +2093,9 @@ func (fc *funcChecker) rootSymbolOfExpr(e ast.Expr) *Symbol {
 	case *ast.IdentExpr:
 		return fc.lookupVar(v.Name)
 	case *ast.UnaryExpr:
+		if fc.a.takenRef(v) != nil {
+			return nil
+		}
 		return fc.rootSymbolOfExpr(v.Operand)
 	case *ast.UnsafeExpr:
 		return fc.rootSymbolOfExpr(v.Expr)
@@ -2139,6 +2154,9 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 	case *ast.UnsafeExpr:
 		return fc.arenaDepthOfExpr(v.Expr)
 	case *ast.UnaryExpr:
+		if c := fc.a.takenRef(v); c != nil {
+			return fc.arenaDepthOfExpr(c)
+		}
 		return fc.arenaDepthOfExpr(v.Operand)
 	case *ast.MemberExpr:
 		return fc.arenaDepthOfExpr(fc.a.resolvedMemberBase(v))
@@ -2215,7 +2233,14 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		for _, arg := range v.Args {
 			maxD = max(maxD, fc.arenaDepthOfExpr(arg))
 		}
-		if lent, ok := fc.lendCallDepth[v]; ok {
+		lent, ok := fc.lendCallDepth[v]
+		if isRefTo(v) && fc.isThroughRef(sources[0].arg) {
+			if base, _ := fc.a.refBase(sources[0].arg); base != nil {
+				maxD = max(maxD, fc.arenaDepthOfExpr(base))
+			}
+			return max(maxD, fc.cut(lent))
+		}
+		if ok {
 			for _, s := range sources {
 				for _, root := range fc.roots(s.arg) {
 					maxD = max(maxD, fc.cut(fc.sourceDepth(v, s, root, lent)))
@@ -2929,6 +2954,9 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 
 	sym := fc.declareLocal(s.Name, declTy, s.IsBind || s.IsConst, BindOwned, s.Span)
 	fc.nameClosure(sym, s.Value)
+	if c := fc.a.takenRef(unwrapExprWrappers(s.Value)); c != nil {
+		fc.refVars[c] = s.Name
+	}
 	sym.HoldsScoped = holdsScoped
 	sym.IsConst = s.IsConst
 	if s.IsConst {
@@ -4378,16 +4406,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 		return pt.Elem
 
 	case token.Amp:
-		// Prefix `&x` is only valid as a mutable borrow argument in a call (handled by checkCallExpr)
-		// or `if (&x?)` (handled by parser/checkIfExpr)!
-		fc.a.Rep.ErrorWithHint(
-			u.Span,
-			"mutable borrow `&expr` is only valid as a function call argument or in `if (&x?)`",
-			"borrowed references cannot be stored in local variables; use `raw.addr_of(x)` inside `unsafe` if you need a raw pointer `raw.Ptr[T]`",
-		)
-		sub := fc.checkExpr(u.Operand, true)
-		inf.Type = sub
-		return sub
+		return fc.checkTakenRef(u)
 
 	case token.KwOwn:
 		sub := fc.checkExprExpect(u.Operand, expected, true)
@@ -10676,8 +10695,9 @@ type lendState struct {
 	// binding is the `&` binding (`for(&v in xs)`, `if(&x?)`, `when a(&p)`) that borrows it instead,
 	// or the variable of the `lock` that holds it, whose lend is shared.
 	binding string
-	loan    bool // binding is a `let scoped` variable
-	through bool // the place is reached through a reference in the variable
+	loan    bool          // binding is a `let scoped` variable
+	ref     *ast.CallExpr // the call that a `&place` stands for, if that borrows it (taken_refs.go)
+	through bool          // the place is reached through a reference in the variable
 }
 
 // lend marks the place `path` under `sym` as lent by call until the end of the current block.
@@ -10687,7 +10707,11 @@ func (fc *funcChecker) lend(sym *Symbol, path []string, call *ast.CallExpr, excl
 	}
 	d := fc.curDepth()
 	fc.lendCallDepth[call] = d
-	fc.addLend(sym, lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), through: through})
+	l := lendState{path: path, depth: d, exclusive: exclusive, method: fc.callName(call), through: through}
+	if isRefTo(call) {
+		l.ref = call
+	}
+	fc.addLend(sym, l)
 }
 
 // lendToBinding marks `place` (a place under root) as mutably borrowed by the binding `name` until the
@@ -10802,11 +10826,19 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		// Name the lent place when it is only part of the variable.
 		kind = fmt.Sprintf("%s (%q)", kind, placeName(sym, l.path))
 	}
-	if l.loan {
-		what := "it"
-		if len(l.path) > 0 {
-			what = fmt.Sprintf("%q", placeName(sym, l.path))
+	what := "it"
+	if len(l.path) > 0 {
+		what = fmt.Sprintf("%q", placeName(sym, l.path))
+	}
+	if l.ref != nil {
+		by, hint := "a reference", "take the reference in an inner `{ ... }` block, so that it ends before this"
+		if name := fc.refVars[l.ref]; name != "" {
+			by, hint = fmt.Sprintf("%q", name), fmt.Sprintf("use %q instead, or put what uses it in an inner `{ ... }` block", name)
 		}
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot %s %q here: %s is borrowed by %s until the end of the block", action, sym.Name, what, by), hint)
+		return
+	}
+	if l.loan {
 		fc.a.Rep.ErrorWithHint(span,
 			fmt.Sprintf("cannot %s %q here: %s is borrowed by %q until the end of the block", action, sym.Name, what, l.binding),
 			fmt.Sprintf("do this before `let scoped %s`, or put what uses %q in an inner `{ ... }` block", l.binding, l.binding))

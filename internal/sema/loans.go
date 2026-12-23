@@ -166,6 +166,9 @@ func (fc *funcChecker) loanInside(e ast.Expr) []callSource {
 	for {
 		switch v := e.(type) {
 		case *ast.UnaryExpr:
+			if fc.a.takenRef(v) != nil {
+				return nil
+			}
 			e = v.Operand
 		case *ast.UnsafeExpr:
 			e = v.Expr
@@ -204,7 +207,7 @@ func (fc *funcChecker) lentCopy(e ast.Expr) *ast.CallExpr {
 		}
 		switch v := e.(type) {
 		case *ast.UnaryExpr:
-			if v.Op != token.Amp && v.Op != token.KwOwn {
+			if v.Op != token.Amp && v.Op != token.KwOwn || inf.RefCall != nil {
 				return nil
 			}
 			e = v.Operand
@@ -236,7 +239,7 @@ func (fc *funcChecker) lentCopy(e ast.Expr) *ast.CallExpr {
 func (fc *funcChecker) loanCall(e ast.Expr) *ast.CallExpr {
 	for {
 		e = unwrapExprWrappers(e)
-		if u, ok := e.(*ast.UnaryExpr); ok && (u.Op == token.KwOwn || u.Op == token.Amp) {
+		if u, ok := e.(*ast.UnaryExpr); ok && (u.Op == token.KwOwn || u.Op == token.Amp) && fc.a.takenRef(u) == nil {
 			e = u.Operand
 			continue
 		}

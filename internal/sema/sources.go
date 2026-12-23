@@ -271,7 +271,7 @@ func calledSources(inf *ExprInfo, typeOf func() types.Type) (types.ParamSet, []t
 }
 
 // callSources returns what the result of call is borrowed from: nothing if it isn't `scoped`.
-func callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []callSource {
+func (a *Analyzer) callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []callSource {
 	from, ps := calledSources(inf, typeOf)
 	if from == 0 {
 		return nil
@@ -286,14 +286,14 @@ func callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []
 	}
 	for i, arg := range call.Args {
 		if i < len(ps) && from.Has(i+off) {
-			out = append(out, callSource{stripArg(arg), ps[i].Mode})
+			out = append(out, callSource{a.stripArg(arg), ps[i].Mode})
 		}
 	}
 	return out
 }
 
 func (fc *funcChecker) callSources(call *ast.CallExpr) []callSource {
-	return callSources(call, fc.a.infoFor(call), func() types.Type {
+	return fc.a.callSources(call, fc.a.infoFor(call), func() types.Type {
 		if callee := fc.a.resolvedCallee(call); callee != nil {
 			return fc.a.infoFor(callee).OwnType()
 		}
@@ -407,6 +407,12 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 			} else {
 				fc.a.Rep.ErrorWithHint(s.arg.GetSpan(),
 					fmt.Sprintf("this is a temporary value: it is destroyed at the end of the statement while the `scoped` result of `%s` may still be live", name), hint)
+			}
+			continue
+		}
+		if isRefTo(call) && fc.isThroughRef(s.arg) {
+			if !fc.a.leadsByFields(s.arg) {
+				fc.lendCallDepth[call] = fc.curDepth()
 			}
 			continue
 		}
@@ -546,6 +552,6 @@ func (fc *funcChecker) followed(val ast.Expr) bool {
 	if t, ok := val.(*ast.TupleLit); ok {
 		return !slices.ContainsFunc(t.Elems, func(e ast.Expr) bool { return fc.arenaDepthOfExpr(e) > 0 && !fc.followed(e) })
 	}
-	t := fc.a.infoFor(stripArg(val)).OwnType()
+	t := fc.a.infoFor(fc.a.stripArg(val)).OwnType()
 	return t != nil && fc.a.onlyRefs(t)
 }

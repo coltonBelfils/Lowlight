@@ -1658,6 +1658,9 @@ func (fl *funcLowerer) lowerIdentExpr(v *ast.IdentExpr, inf *sema.ExprInfo) Expr
 }
 
 func (fl *funcLowerer) lowerUnaryExpr(u *ast.UnaryExpr, inf *sema.ExprInfo, forOwned bool) Expr {
+	if inf.RefCall != nil {
+		return fl.lowerRawExpr(inf.RefCall, inf.Type, false)
+	}
 	switch u.Op {
 	case token.Minus:
 		if lit, isLit := u.Operand.(*ast.IntLit); isLit {

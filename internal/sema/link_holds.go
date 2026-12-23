@@ -106,6 +106,9 @@ func (w *linkWalk) path(e ast.Expr) []string {
 	}
 	switch v := unwrapExprWrappers(e).(type) {
 	case *ast.UnaryExpr:
+		if c := w.info(v).RefCall; c != nil {
+			return w.path(c)
+		}
 		return w.path(v.Operand)
 	case *ast.MemberExpr:
 		return part(w.a.resolvedMemberBase(v), v.Member)
@@ -140,7 +143,7 @@ func (w *linkWalk) arms(spans ...diag.Span) {
 func (w *linkWalk) changedAt(e ast.Expr, span diag.Span) {
 	if w.report {
 		w.st.ended[e.GetSpan()] = span
-		w.st.ended[stripArg(e).GetSpan()] = span
+		w.st.ended[w.a.stripArg(e).GetSpan()] = span
 	}
 }
 

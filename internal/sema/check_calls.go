@@ -290,6 +290,10 @@ func (fc *funcChecker) checkCallExprInner(call *ast.CallExpr, expected types.Typ
 		return clTy
 	}
 
+	if isRefTo(call) {
+		return fc.checkGenericFuncCall(fc.a.Prog.GenRefTo, call, nil)
+	}
+
 	// 1. Check `Ident(...)` or `Ident[T...](...)` forms first (intrinsics, conversions, builtins, direct/generic fns)
 	if id, isId := call.Callee.(*ast.IdentExpr); isId && !id.IsOpt {
 		// Disambiguate `vec_of_fns[idx](args)` when parser tentatively parsed `[idx]` as TypeArgs.
@@ -996,7 +1000,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 				inferred := make(map[string]types.Type)
 				for i, arg := range call.Args {
 					probe := arg
-					if u, ok := arg.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) {
+					if u, ok := arg.(*ast.UnaryExpr); ok && unwrapsToInfer(u, decl.Params[i]) {
 						probe = u.Operand
 					}
 					if needsExpectedType(probe) || hasNoTypeParams(decl.Params[i].Type, tpNames) {
@@ -1394,7 +1398,7 @@ func (fc *funcChecker) checkGenericTypeAssocCall(genSt *GenericStructTemplate, r
 func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *ast.CallExpr, expected types.Type) types.Type {
 	inf := fc.a.infoFor(call)
 	decl := genFn.VarDecl
-	if !IsExported(decl.Name) && !fc.a.SamePackage(fc.mod, genFn.Mod) {
+	if !IsExported(decl.Name) && !fc.a.SamePackage(fc.mod, genFn.Mod) && !isRefTo(call) {
 		fc.a.Rep.Errorf(call.Span, "cannot access unexported generic function %q from package %q", decl.Name, genFn.Mod.Path)
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
@@ -1427,7 +1431,7 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 		for i, arg := range call.Args {
 			// Unwrap `&arg` or `own arg` solely to inspect argument's base type during type-param inference
 			probe := arg
-			if u, ok := arg.(*ast.UnaryExpr); ok && (u.Op == token.Amp || u.Op == token.KwOwn) {
+			if u, ok := arg.(*ast.UnaryExpr); ok && unwrapsToInfer(u, fl.Params[i]) {
 				probe = u.Operand
 			}
 			if needsExpectedType(probe) || hasNoTypeParams(fl.Params[i].Type, tpNames) {
@@ -1751,7 +1755,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			if dupMut {
 				continue
 			}
-			mroot := fc.checkMarkedPlace(u.Operand, "mutably borrow")
+			mroot := fc.checkMarkedPlace(u.Operand, fc.borrowAction(u))
 			defer fc.holdWhole(u.Operand, mroot)()
 			mutRoots = append(mutRoots, mutEntry{sym: mroot, expr: u.Operand, throughRef: fc.isThroughRef(u.Operand), span: arg.GetSpan()})
 			lockSym(mroot)
@@ -1771,7 +1775,7 @@ func (fc *funcChecker) checkSignatureArgs(params []types.FuncParam, args []ast.E
 			fc.consumeValue(arg, param.Type, true)
 
 		case types.ModeRead:
-			if u, isU := arg.(*ast.UnaryExpr); isU && u.Op == token.Amp {
+			if u, isU := arg.(*ast.UnaryExpr); isU && u.Op == token.Amp && !fc.wantsRef(param.Type) {
 				fc.a.Rep.ErrorWithHint(
 					arg.GetSpan(),
 					fmt.Sprintf("unexpected `&` on read-only parameter %d (`%s: %s`)", i+1, param.Name, param.Type.String()),

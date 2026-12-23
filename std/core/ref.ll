@@ -31,10 +31,14 @@ define Pointer[T] interface [
 @unsafe_guarantee(Pointer)
 define Ref[T] scoped struct [_at: Ptr[T]]
 
-bind Ref[T].target = fn(self) Ptr[T]: self._at
+const Ref[T].target = fn(self) Ptr[T]: self._at
 
 // Reports whether both refer to the same value, at the same address.
-bind Ref[T].eq = fn(self, other: Ref[T]) bool: self._at == other._at
+const Ref[T].eq = fn(self, other: Ref[T]) bool: self._at == other._at
 
 // Hashes the address, so that references can be map keys and set elements.
 bind Ref[T].hash = fn(self) u64: self._at.hash()
+
+//! `&place` as a value is a call of this.
+@lang("ref_to")
+const _ref_to[T] = fn(place: &T) scoped(place) Ref[T]: Ref[T][_at: unsafe addr_of(place)]

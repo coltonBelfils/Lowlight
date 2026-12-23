@@ -35,6 +35,10 @@ type fieldPlace struct {
 	// others are the places that the value may be in instead, when a function borrowed it from one of
 	// several arguments. They are only held, since such a value can't be changed.
 	others []fieldPlace
+	// shell means only the list, optional or enum here, not the values in it: a reference to one of
+	// those stays good while they change, but not while elements are added or it gets a new value.
+	shell bool
+	cut   bool // it was shortened, see after
 }
 
 func newPlace(base placeBase, t types.Type) fieldPlace {
@@ -55,12 +59,14 @@ func (p fieldPlace) after(q fieldPlace) fieldPlace {
 	for i, s := range q.steps {
 		p = p.step(s, q.typs[i+1])
 	}
+	p.shell, p.cut = q.shell, p.cut || q.cut
 	// In a recursive type a path can go on forever. Where it comes back to a type it has passed, it
 	// ends: that place contains the rest.
 	for j := range p.typs {
 		for i := range j {
 			if sameType(p.typs[i], p.typs[j]) {
 				p.steps, p.typs = p.steps[:j], p.typs[:j+1]
+				p.shell, p.cut = false, true
 				return p
 			}
 		}
@@ -79,6 +85,19 @@ func (p fieldPlace) upToUnstable() (fieldPlace, bool) {
 		}
 	}
 	return p, false
+}
+
+// shells returns the containers whose changes can move or destroy the value at p.
+func (p fieldPlace) shells() []fieldPlace {
+	var out []fieldPlace
+	for i, s := range p.steps {
+		if _, inline := p.typs[i].(*types.StackArray); s == "?" || s == "*" || s == "[]" && !inline {
+			c := p
+			c.steps, c.typs, c.others, c.shell = p.steps[:i], p.typs[:i+1], nil, true
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // along returns the part of p that path (see placePath) leads to, as far as it goes along fields.
@@ -101,6 +120,9 @@ func (p fieldPlace) key() string {
 	k := typeKey(p.root()) + "|" + strings.Join(p.steps, ".")
 	if p.param != nil {
 		k = p.param.Name + "|" + k
+	}
+	if p.shell {
+		k += "|shell"
 	}
 	return k
 }
@@ -135,10 +157,27 @@ func sameType(a, b types.Type) bool {
 
 // sameRoot reports whether p and q overlap if they start at the same value.
 func (p fieldPlace) sameRoot(q fieldPlace) bool {
-	return sameType(p.root(), q.root()) && pathsOverlap(p.steps, q.steps)
+	return sameType(p.root(), q.root()) && p.stepsOverlap(q, 0, 0)
 }
 
-// placesOverlap reports whether p and q can be the same memory, or one can be inside the other.
+// stepsOverlap compares the steps of p from i on with those of q from j on.
+func (p fieldPlace) stepsOverlap(q fieldPlace, i, j int) bool {
+	a, b := p.steps[i:], q.steps[j:]
+	if !pathsOverlap(a, b) {
+		return false
+	}
+	if q.shell {
+		p, q, a, b = q, p, b, a
+	}
+	if !p.shell || q.shell || p.cut || q.cut || len(b) <= len(a) {
+		return true
+	}
+	next := b[len(a)]
+	return next != "[]" && next != "?" && next != "*"
+}
+
+// placesOverlap reports whether p and q can be the same memory, or one can be inside the other. If one is a
+// shell, it reports whether changing the other can change that shell.
 func (a *Analyzer) placesOverlap(p, q fieldPlace) bool {
 	return a.reaches(p, q) || a.reaches(q, p)
 }
@@ -146,11 +185,11 @@ func (a *Analyzer) placesOverlap(p, q fieldPlace) bool {
 // reaches reports whether q can start somewhere on p's path, or inside p.
 func (a *Analyzer) reaches(p, q fieldPlace) bool {
 	for i, t := range p.typs {
-		if sameType(t, q.root()) && pathsOverlap(p.steps[i:], q.steps) {
+		if sameType(t, q.root()) && p.stepsOverlap(q, i, 0) {
 			return true
 		}
 	}
-	return a.holdsByValue(p.typ(), q.root())
+	return !(p.shell && !q.cut) && a.holdsByValue(p.typ(), q.root())
 }
 
 // spares reports whether changing p can't affect held, a value that a function lent from an unknown part
@@ -250,6 +289,9 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 	case *ast.ComptimeExpr:
 		return w.place(v.Expr)
 	case *ast.UnaryExpr:
+		if inf.RefCall != nil {
+			return w.place(inf.RefCall)
+		}
 		switch v.Op {
 		case token.Amp, token.KwOwn:
 			return w.place(v.Operand)

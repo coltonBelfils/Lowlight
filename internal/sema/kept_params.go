@@ -6,7 +6,6 @@ import (
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
-	"lowlight/internal/token"
 	"lowlight/internal/types"
 )
 
@@ -250,14 +249,6 @@ func (fc *funcChecker) closureUse(e ast.Expr) (use pendingClosure, known bool) {
 	return use, false
 }
 
-func stripArg(e ast.Expr) ast.Expr {
-	e = stripOwn(e)
-	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp {
-		e = unwrapExprWrappers(u.Operand)
-	}
-	return e
-}
-
 // notePending remembers a closure use until claimClosure.
 func (fc *funcChecker) notePending(e ast.Expr, t types.Type) {
 	sig, ok := t.(*types.Func)
@@ -278,7 +269,7 @@ func (fc *funcChecker) nameClosure(sym *Symbol, value ast.Expr) {
 	if closureType(sym.Type) == nil || fc.probing > 0 {
 		return
 	}
-	value = stripArg(value)
+	value = fc.a.stripArg(value)
 	use, ok := fc.closureUse(value)
 	if !ok {
 		return
@@ -446,7 +437,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 	}
 
 	for i, arg := range call.Args {
-		e := stripArg(arg)
+		e := fc.a.stripArg(arg)
 		sig := closureType(fc.a.infoFor(e).Type)
 		if fc.funcValue(e) != nil {
 			sig = closureType(params[i+off].Type)
@@ -510,7 +501,7 @@ func (fc *funcChecker) followClosures(call *ast.CallExpr) {
 
 // checkClosureKeeps checks calling the closure value callee.
 func (fc *funcChecker) checkClosureKeeps(callee ast.Expr, sig *types.Func, args []ast.Expr) {
-	callee = stripArg(callee)
+	callee = fc.a.stripArg(callee)
 	use, known := fc.closureUse(callee)
 	delete(fc.pendingClosures, callee)
 	if !sig.Closure || len(args) != len(sig.Params) {

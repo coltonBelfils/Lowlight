@@ -290,6 +290,7 @@ type ctFrame struct {
 
 type ctState struct {
 	a                 *Analyzer
+	own               ast.Expr // a pointer that is evaluated next for itself (comptime_pointer.go)
 	rootMod           *Module
 	stepLimit         int
 	explicitStepLimit bool
@@ -4479,6 +4480,9 @@ func (s *ctState) lookupSlot(sym *Symbol) (*ctSlot, bool) {
 }
 
 func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
+	if inf := s.infoFor(e); inf != nil && inf.through() && !inf.Pointer.Raw {
+		return s.followed(e, inf.Pointer)
+	}
 	switch v := e.(type) {
 	case *ast.UnsafeExpr:
 		if s.allowStdUnsafe() {
@@ -4488,6 +4492,9 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 	case *ast.ComptimeExpr:
 		return s.evalPlace(v.Expr)
 	case *ast.UnaryExpr:
+		if inf := s.infoFor(v); inf != nil && inf.RefCall != nil {
+			return s.evalPlace(inf.RefCall)
+		}
 		if v.Op == token.Amp || v.Op == token.KwOwn {
 			return s.evalPlace(v.Operand)
 		}
@@ -4524,6 +4531,10 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 			}
 			return ctPlace{}, abortSig(v.Span, "cannot reference non-local place %q at compile time", v.Name)
 		}
+		alive := sl.frameAlive
+		if sl.refPlace != nil {
+			alive = sl.refPlace.frameAlive // a `&T` parameter is a variable of the caller
+		}
 		return ctPlace{
 			get: func() (*ctVal, ctSignal) {
 				return sl.getVal(v.Span, v.Name)
@@ -4532,7 +4543,7 @@ func (s *ctState) evalPlace(e ast.Expr) (ctPlace, ctSignal) {
 				return sl.setVal(nv)
 			},
 			addr:       s.slotAddr(sl),
-			frameAlive: sl.frameAlive,
+			frameAlive: alive,
 		}, okSig()
 
 	case *ast.MemberExpr:
@@ -5001,7 +5012,11 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 	inf := s.infoFor(e)
 	var expectedTy types.Type
 	if inf != nil {
-		expectedTy = inf.Type
+		if inf.Pointer != nil && s.own != e {
+			return s.evalPointer(e, inf.Pointer)
+		}
+		s.own = nil
+		expectedTy = inf.OwnType()
 	}
 
 	wrap := func(val *ctVal) *ctVal {
@@ -5751,6 +5766,9 @@ func (s *ctState) evalStructDefaultOrNone(st *types.Struct, idx int) (*ctVal, ct
 }
 
 func (s *ctState) evalUnary(u *ast.UnaryExpr, inf *ExprInfo) (*ctVal, ctSignal) {
+	if inf != nil && inf.RefCall != nil {
+		return s.evalExpr(inf.RefCall)
+	}
 	if u.Op == token.Minus {
 		if lit, isLit := u.Operand.(*ast.IntLit); isLit {
 			var p *types.Primitive
@@ -8199,7 +8217,7 @@ func (s *ctState) isCtLvalueExpr(e ast.Expr) bool {
 		case *ast.IdentExpr, *ast.MemberExpr, *ast.IndexExpr:
 			return true
 		case *ast.UnaryExpr:
-			return v.Op == token.Star || v.Op == token.Amp
+			return v.Op == token.Star || v.Op == token.Amp && (s == nil || s.infoFor(v).RefCall == nil)
 		case *ast.CallExpr:
 			if s != nil {
 				if inf := s.infoFor(v); inf != nil && !inf.IsOptChain && (inf.BuiltinName == "struct.field" || inf.BuiltinName == "seq.elem" || inf.BuiltinName == "enum.payload") {

@@ -104,7 +104,9 @@ func (fc *funcChecker) checkLoopCarried(lf *loopFrame, repeats bool) {
 			if l.task {
 				how, held = "mutably ", fmt.Sprintf("borrowed by a closure passed to `%s`", l.method)
 			}
-			if l.exclusive {
+			if l.ref != nil {
+				held = "borrowed by a reference"
+			} else if l.exclusive {
 				held = how + held
 			}
 			fc.a.Rep.ErrorWithHint(u.span,

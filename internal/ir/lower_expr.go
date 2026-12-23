@@ -699,6 +699,9 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 	if inf.Loan {
 		return fl.lentAddr(e)
 	}
+	if inf.RefCall != nil {
+		return fl.lowerLValueAddrMode(inf.RefCall, mutable)
+	}
 	switch v := e.(type) {
 	case *ast.UnsafeExpr:
 		return fl.lowerLValueAddrMode(v.Expr, mutable)

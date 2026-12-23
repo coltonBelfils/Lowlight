@@ -4041,7 +4041,7 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 				} else {
 					kind := strings.Trim(langAttr.Args[0], "\"")
 					switch kind {
-					case "panic", "assert", "format_loc":
+					case "panic", "assert", "format_loc", "ref_to":
 						// valid function lang item
 					default:
 						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\"", kind)
@@ -4065,12 +4065,16 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 				if a.checkDupDecl(mod, decl.Name, decl.Span) {
 					continue
 				}
-				mod.GenericFuncs[decl.Name] = &GenericFuncTemplate{
+				tmpl := &GenericFuncTemplate{
 					Name:      decl.Name,
 					VarDecl:   decl,
 					Mod:       mod,
 					Instances: make(map[string]*FuncInstance),
 					Intrinsic: rawOp,
+				}
+				mod.GenericFuncs[decl.Name] = tmpl
+				if la := ast.FindAttribute(decl.Attributes, "lang"); la != nil && len(la.Args) > 0 && strings.Trim(la.Args[0], "\"") == "ref_to" {
+					a.Prog.GenRefTo = tmpl
 				}
 				continue
 			}

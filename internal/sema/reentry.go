@@ -222,7 +222,7 @@ func (fc *funcChecker) noteReentrantCall(call *ast.CallExpr) {
 			}
 			for _, q := range parts {
 				u, isUnary := q.(*ast.UnaryExpr)
-				byRef := isUnary && u.Op == token.Amp
+				byRef := isUnary && u.Op == token.Amp && fc.a.takenRef(u) == nil
 				s := fc.rootSymbolOfExpr(q)
 				if q == p || s == nil || s.IsTopLevel || s.DeclFuncDepth >= lf.funcDepth {
 					continue

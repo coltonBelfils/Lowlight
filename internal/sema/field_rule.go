@@ -248,6 +248,15 @@ func (w *fieldWalker) hold(p fieldPlace, span diag.Span, what string) *fieldHold
 	return h
 }
 
+// holdFor holds p for variables that borrow what is in it. One that can change that doesn't mind other
+// changes of it, as long as it stays where it is.
+func (w *fieldWalker) holdFor(p fieldPlace, mut bool, span diag.Span, what string) *fieldHold {
+	p.shell = mut
+	h := w.hold(p, span, what)
+	h.lent = mut
+	return h
+}
+
 func (w *fieldWalker) event(e fieldEvent) {
 	*w.seq++
 	e.seq, e.end, e.loops, e.holds = *w.seq, w.end, w.loops, w.holds
@@ -291,6 +300,10 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 	if inf.Loan {
 		return
 	}
+	if isRefTo(call) {
+		w.lendRef(call)
+		return
+	}
 	for _, s := range w.sources(call) {
 		p, ok := w.basePlace(s.arg)
 		if !ok {
@@ -298,7 +311,10 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 		}
 		t := inf.OwnType()
 		refs := w.a.onlyRefs(t)
-		what := fmt.Sprintf("the result of `%s`", w.a.callName(call, inf))
+		what := "the reference"
+		if !isRefTo(call) {
+			what = fmt.Sprintf("the result of `%s`", w.a.callName(call, inf))
+		}
 		for _, q := range append([]fieldPlace{p}, p.others...) {
 			if q.base == baseOwned {
 				continue
@@ -306,6 +322,26 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 			param := w.lender(s.arg, refs && s.mode == types.ModeRead && q.base == baseParam)
 			w.facts.lends = append(w.facts.lends, &fieldLend{param: param, seq: *w.seq, end: w.end, loops: w.loops,
 				fieldHold: &fieldHold{place: q.step("*", t), span: call.Span, what: what, lent: true, takes: !refs && s.mode == types.ModeMut}})
+		}
+	}
+}
+
+// lendRef is lend for a `&place` (taken_refs.go). A reference follows changes of what it points at, so that
+// only has to stay where it is.
+func (w *fieldWalker) lendRef(call *ast.CallExpr) {
+	arg := w.a.stripArg(call.Args[0])
+	p, ok := w.place(arg)
+	if !ok {
+		return
+	}
+	for _, q := range append([]fieldPlace{p}, p.others...) {
+		if q.base == baseOwned {
+			continue
+		}
+		param := w.lender(arg, false)
+		for _, c := range q.shells() {
+			w.facts.lends = append(w.facts.lends, &fieldLend{param: param, seq: *w.seq, end: w.end, loops: w.loops,
+				fieldHold: &fieldHold{place: c, span: call.Span, what: "the reference", lent: true}})
 		}
 	}
 }
@@ -351,6 +387,9 @@ func (w *fieldWalker) lender(e ast.Expr, always bool) *Symbol {
 			return sym
 		}
 	case *ast.UnaryExpr:
+		if c := w.info(v).RefCall; c != nil {
+			return w.lender(c, always)
+		}
 		return w.lender(v.Operand, always)
 	case *ast.MemberExpr:
 		return w.lender(w.a.resolvedMemberBase(v), always)
@@ -512,6 +551,10 @@ func (w *fieldWalker) placeParts(e ast.Expr) {
 		w.facts.unsafe = true
 		w.placeParts(v.Expr)
 	case *ast.UnaryExpr:
+		if c := w.info(v).RefCall; c != nil {
+			w.expr(c)
+			return
+		}
 		w.placeParts(v.Operand)
 	case *ast.MemberExpr:
 		w.placeParts(w.a.resolvedMemberBase(v))
@@ -581,6 +624,10 @@ func (w *fieldWalker) expr(e ast.Expr) {
 			w.expr(v.Expr)
 		}
 	case *ast.UnaryExpr:
+		if c := w.info(v).RefCall; c != nil {
+			w.call(c)
+			return
+		}
 		w.expr(v.Operand)
 	case *ast.BinaryExpr:
 		w.expr(v.Left)
@@ -679,7 +726,7 @@ func (w *fieldWalker) loop(kind ast.ForKind, iter, end ast.Expr, syms [2]*Symbol
 		w.expr(end)
 		if kind == ast.ForIter {
 			if p, ok := w.basePlace(iter); ok && p.base != baseOwned {
-				h := w.hold(p, iter.GetSpan(), "this loop")
+				h := w.holdFor(p, mut, iter.GetSpan(), "this loop")
 				for _, s := range syms {
 					w.bind(s, p, h, mut)
 				}
@@ -715,7 +762,7 @@ func (w *fieldWalker) ifExpr(v *ast.IfExpr) {
 				p, ok = w.symPlace(orig, orig.Type)
 			}
 			if sym := w.bm.IfUnwrapSyms[v]; ok && sym != nil && p.base != baseOwned && (v.MutUnwrap || !isPlain(sym.Type)) {
-				w.bind(sym, p, w.hold(p, span, "this `if`"), v.MutUnwrap)
+				w.bind(sym, p, w.holdFor(p, v.MutUnwrap, span, "this `if`"), v.MutUnwrap)
 			}
 		}
 		w.expr(v.Then)
@@ -774,7 +821,7 @@ func (w *fieldWalker) pattern(pat ast.Pattern, subject ast.Expr) {
 		for i, sym := range w.bm.PatternSyms[p] {
 			mut := i < len(p.Bindings) && p.Bindings[i].Mode == ast.PatternBindMut
 			if sym != nil && (mut || !isPlain(sym.Type)) {
-				w.bind(sym, place, w.hold(place, subject.GetSpan(), "this `match`"), mut)
+				w.bind(sym, place, w.holdFor(place, mut, subject.GetSpan(), "this `match`"), mut)
 			}
 		}
 	}
@@ -843,7 +890,7 @@ func (w *fieldWalker) closure(v *ast.FuncLit) *fieldFacts {
 
 // sources returns what the result of call is borrowed from.
 func (w *fieldWalker) sources(call *ast.CallExpr) []callSource {
-	return callSources(call, w.info(call), func() types.Type { return w.info(w.a.resolvedCallee(call)).OwnType() })
+	return w.a.callSources(call, w.info(call), func() types.Type { return w.info(w.a.resolvedCallee(call)).OwnType() })
 }
 
 // resultPlace returns the place that the result of call, a value of type t, is borrowed from. If there
@@ -879,7 +926,7 @@ func eitherPlace(p fieldPlace, okP bool, q fieldPlace, okQ bool) (fieldPlace, bo
 // arg describes an argument e for a parameter p.
 func (w *fieldWalker) arg(e ast.Expr, p types.FuncParam) fieldArg {
 	arg := fieldArg{span: e.GetSpan(), mut: p.Mode == types.ModeMut}
-	inner := stripArg(e)
+	inner := w.a.stripArg(e)
 	t := w.info(inner).Type
 	if ft, ok := types.Rep(p.Type).(*types.Func); ok {
 		arg.closureType = ft
@@ -1015,7 +1062,7 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 			break
 		}
 		params = sig.Params
-		f, param := w.closureOf(stripArg(callee))
+		f, param := w.closureOf(w.a.stripArg(callee))
 		a := w.a
 		switch {
 		case f != nil:
@@ -1032,10 +1079,10 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	// The arguments are evaluated in order; what an earlier one borrows stays borrowed.
 	n := len(w.holds)
 	each := func(e ast.Expr, p types.FuncParam) {
-		if _, isLit := stripArg(e).(*ast.FuncLit); isLit {
-			w.closure(stripArg(e).(*ast.FuncLit))
+		if _, isLit := w.a.stripArg(e).(*ast.FuncLit); isLit {
+			w.closure(w.a.stripArg(e).(*ast.FuncLit))
 		} else if p.Mode == types.ModeMut {
-			w.placeParts(stripArg(e))
+			w.placeParts(w.a.stripArg(e))
 		} else {
 			w.expr(e)
 		}
@@ -1065,8 +1112,8 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 		each(mem.Base, types.FuncParam{Mode: inf.MethodRecvMode, Type: w.info(mem.Base).Type})
 	}
 	for i, e := range v.Args {
-		p := types.FuncParam{Type: w.info(stripArg(e)).Type}
-		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp {
+		p := types.FuncParam{Type: w.info(w.a.stripArg(e)).Type}
+		if u, ok := e.(*ast.UnaryExpr); ok && u.Op == token.Amp && w.a.takenRef(u) == nil {
 			p.Mode = types.ModeMut
 		} else if ok && u.Op == token.KwOwn || inf.CallKind == CallEnumVariant {
 			p.Mode = types.ModeOwn

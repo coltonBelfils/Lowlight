@@ -1421,7 +1421,7 @@ A method called through `?.` may take `self` or `&self` (when the receiver is a 
 - `v.field` reads a field. On a mutable place, `v.field = x` and `v.field += x` assign to it.
 - `v.method(args)` calls a method ([§4.4](#44-methods-and-associated-functions)); a `&self` receiver is borrowed automatically.
 - `f(args)` calls a function or function value. Arguments are evaluated left to right.
-- An argument for a `&T` parameter must be written `&place`; one for an `own T` parameter that moves an existing variable must be written `own place` ([§7.3](#73-parameter-modes)).
+- An argument for a `&T` parameter must be written `&place`; one for an `own T` parameter that moves an existing variable must be written `own place` ([§7.3](#73-parameter-modes)). Anywhere else, `&place` is a reference to the place, a `Ref[T]` ([§7.6](#76-references-and-scoped-results)).
 - Explicit type arguments go before the argument list: `type.size_of[int]()`, `parse[Config](text)`. They are usually inferred.
 - Method calls on a separate line may continue a chain by starting with `.` ([§2.3](#23-statement-separation)).
 
@@ -1455,7 +1455,7 @@ Assign = [ "&" ] Place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | 
 Place  = Name | Place "." Name | Place "[" Expr "]" | "*" Expr ;
 ```
 
-1. The target must be a **mutable place**: a `let` variable, a field or element of one, a field reached through `&self` or a `&T` parameter, or (in `unsafe`) a pointer dereference.
+1. The target must be a **mutable place**: a `let` variable, a field or element of one, a field reached through `&self`, a `&T` parameter or a reference, `*r` for a reference, or (in `unsafe`) a pointer dereference. A character of a string isn't one: `s[0] = x` is an error.
 2. `a op= b` means `a = a op b`, with `a` evaluated once.
 3. The right side is evaluated first. Assigning to a place that holds a resource releases the old value after the new one is computed, so `s = s + "!"` is safe.
 4. Assigning an existing resource variable moves it, so write `own`: `slot = own value`.
@@ -1895,7 +1895,7 @@ While a mutable borrow of a place is active, nothing else may use that place. A 
 
 **Through a reference.** Two references ([§7.6](#76-references-and-scoped-results)) can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field, on any value of the type, through a reference.** This is the *by-field rule*.
 
-A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts: usually until the end of the block, wherever the result is stored. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
+A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts: usually until the end of the block, wherever the result is stored. A `&` binding (`for(&x in a.items)`, `if(&a.one? as &v)`) and a reference to a place (`&a.items[0]`) only need the value to stay where it is: they forbid adding to, removing from and replacing the field, but not changing what is in its elements. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
 
 | | |
 |---|---|
@@ -2039,6 +2039,35 @@ let root = outer.alloc(Node[name: "root", parent?: none])
 ```
 
 The compiler follows references through variables, collections, function calls, closures and interfaces, and reports the store, or the call that makes it. It knows which *arenas* the references in an arena lead to, not which value refers to which. So a store is an error if any reference of that type in the arena could make it one, and it doesn't matter in which order the statements run. A function that uses `unsafe` can't be followed: a call is an error if its signature and the fields it changes make a bad store possible.
+
+**References to your own variables.** `&place` makes a `Ref[T]` to a variable, a field or an element. (As the argument for a `x: &T` parameter it lends the place for the call instead, [§7.3](#73-parameter-modes).)
+
+```lowlight
+define Pos struct [x: int, y: int]
+define Node struct [name: string, pos: Pos, tags: [string]]
+
+bind Node.place = fn(&self) scoped Ref[Pos]: &self.pos
+
+bind main = fn(): {
+	let node = Node[name: "a", pos: Pos[x: 1, y: 2], tags: []]
+	{
+		let r = &node.pos
+		r.x = 5                       // changes `node.pos`
+		node.tags.push("moved")       // ok: another field
+		// println(node.pos.y)        // error: `node.pos` is borrowed by `r` until the end of the block
+	}
+	println(node.pos.x)
+}
+```
+
+1. The place must be one that could be passed as `&`. A temporary, a `bind`, an element of a map and a character of a string can't.
+2. The place is borrowed exclusively until the end of the block, as for a `scoped` result of a `&self` method (below). It can't even be read there: use the reference. Other fields stay free.
+3. The reference is scoped to the variable. It can't leave the block, be returned, or be stored in anything that lives longer. A `&self` method can return one if its result is `scoped`, like `place` above.
+4. All elements of a list count as one place, so `&xs[0]` and `&xs[1]` can't be held together. `xs.split_at_mut(i)` gives two parts that can.
+5. A place that may be `none` has to be checked first: `if(&node.left? as &l): { let r = &l ... }`.
+6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` until the end of the block, since `f` may store the reference or return it.
+
+A place can also be reached through another reference. If only fields lead there, as in `&n.name` where `n` is a `Ref[Node]`, then the new reference is just as good as `n`: it borrows nothing, lasts as long, and can be stored and returned like `n` itself. If the way leads through a list, an optional or an enum, as in `&n.items[0]`, the reference can't leave the block, and until then no `Node` can have its `items` added to, removed from or replaced through a reference ([§7.4](#74-borrowing-rules)). The items themselves can still be changed.
 
 **Pointer types.** Any type can be used like the value it points at, as `Ref[T]` is. It implements the prelude interface `Pointer[T]`, whose one method `target: fn(self) raw.Ptr[T]` returns the address, and is marked `@unsafe_guarantee(Pointer)`, since the compiler can't check that the address is good:
 
