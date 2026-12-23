@@ -23,7 +23,7 @@ func (s *Server) computePrepareRename(filePath string, src string, pos Position)
 		return nil, fmt.Errorf("cannot rename: position is not an identifier")
 	}
 
-	if LookupKeywordDoc(tok.Text) != nil || LookupBuiltinFunc(tok.Text) != nil || LookupBuiltinTypeDoc(tok.Text) != nil {
+	if LookupBuiltinFunc(tok.Text) != nil || LookupBuiltinTypeDoc(tok.Text) != nil {
 		return nil, fmt.Errorf("cannot rename built-in symbol %q", tok.Text)
 	}
 
@@ -58,7 +58,7 @@ func (s *Server) renameSymbol(filePath string, src string, pos Position, newName
 		return nil, fmt.Errorf("cannot rename: position is not an identifier")
 	}
 
-	if LookupKeywordDoc(tok.Text) != nil || LookupBuiltinFunc(tok.Text) != nil || LookupBuiltinTypeDoc(tok.Text) != nil {
+	if LookupBuiltinFunc(tok.Text) != nil || LookupBuiltinTypeDoc(tok.Text) != nil {
 		return nil, fmt.Errorf("cannot rename built-in symbol %q", tok.Text)
 	}
 
@@ -90,7 +90,7 @@ func (s *Server) renameSymbol(filePath string, src string, pos Position, newName
 	if !isValidIdentName(baseNew) {
 		return nil, fmt.Errorf("invalid Lowlight identifier %q", newName)
 	}
-	if LookupKeywordDoc(baseNew) != nil {
+	if token.LookupKeyword(baseNew) != token.Ident {
 		return nil, fmt.Errorf("cannot rename to reserved keyword %q", baseNew)
 	}
 
@@ -154,7 +154,7 @@ func (s *Server) renameSymbol(filePath string, src string, pos Position, newName
 		return &WorkspaceEdit{Changes: map[string][]TextEdit{}}, nil
 	}
 	silentRep := diag.NewReporter()
-	toks := lexer.Lex(filePath, src, silentRep)
+	toks := markContextualKeywords(lexer.Lex(filePath, src, silentRep))
 	var edits []TextEdit
 	seenOffsets := make(map[int]bool)
 	for _, tk := range toks {

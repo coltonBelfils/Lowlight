@@ -111,7 +111,7 @@ func (s *Server) computeSemanticTokens(filePath, src string) *SemanticTokens {
 	rep := diag.NewReporter()
 	allToks, comments := lexer.LexWithComments(filePath, src, rep)
 	var cleanToks []token.Token
-	for _, tk := range allToks {
+	for _, tk := range markContextualKeywords(allToks) {
 		if tk.Kind == token.EOF || tk.AutoSemi {
 			continue
 		}
@@ -131,6 +131,11 @@ func (s *Server) computeSemanticTokens(filePath, src string) *SemanticTokens {
 
 	// Collect doc comment & parameter symbol metadata once per program.
 	if mod != nil && mod.File != nil {
+		for _, tk := range cleanToks {
+			if tk.Kind == contextualKeyword {
+				c.emitToken(tk, semTokKeyword, 0)
+			}
+		}
 		c.docSpans = collectDocSpans(mod.File)
 		for _, d := range mod.File.Decls {
 			c.collectDeclParamMeta(d)
@@ -599,7 +604,6 @@ func (c *semTokCollector) visitTypeExpr(te ast.TypeExpr) {
 	case *ast.OwnType:
 		c.visitTypeExpr(v.Elem)
 	case *ast.ScopedType:
-		c.emitFirstIdentInSpan(v.Span, "scoped", semTokKeyword, 0)
 		for _, src := range v.Sources {
 			c.emitFirstIdentInSpan(src.Span, src.Name, semTokParameter, 0) // `self` is a keyword
 		}
@@ -656,7 +660,6 @@ func (c *semTokCollector) visitDecl(d ast.Decl) {
 		for _, f := range decl.Fields {
 			c.emitHeaderIdentInSpan(f.Span, f.Name, semTokProperty, semModDeclaration)
 			if st, ok := f.Type.(*ast.ScopedType); ok {
-				c.emitFirstIdentInSpan(st.Span, "scoped", semTokKeyword, 0)
 				for _, src := range st.Sources {
 					c.emitFirstIdentInSpan(src.Span, src.Name, semTokProperty, 0)
 				}
@@ -843,7 +846,6 @@ func (c *semTokCollector) visitStmt(bm *sema.BodyMaps, st ast.Stmt) {
 			}
 		} else {
 			if s.Scoped {
-				c.emitFirstIdentInSpan(s.Span, "scoped", semTokKeyword, 0)
 				mods |= semModReadonly
 			}
 			c.emitHeaderIdentInSpan(s.Span, s.Name, semTokVariable, mods)
@@ -927,7 +929,6 @@ func (c *semTokCollector) visitExpr(bm *sema.BodyMaps, e ast.Expr, isWrite bool)
 		c.visitExpr(bm, v.Else, false)
 
 	case *ast.LockExpr:
-		c.emitFirstIdentInSpan(v.Span, "lock", semTokKeyword, 0)
 		mod := uint32(semModDeclaration)
 		if !v.VarMut {
 			mod |= semModReadonly
@@ -936,7 +937,6 @@ func (c *semTokCollector) visitExpr(bm *sema.BodyMaps, e ast.Expr, isWrite bool)
 		c.visitExpr(bm, v.Subject, false)
 		c.visitExpr(bm, v.When, false)
 		if v.Timeout != nil && v.When != nil {
-			c.emitFirstIdentInSpan(diag.Span{Start: v.When.GetSpan().End, End: v.Timeout.GetSpan().Start}, "timeout", semTokKeyword, 0)
 			c.visitExpr(bm, v.Timeout, false)
 		}
 		c.visitExpr(bm, v.Body, false)

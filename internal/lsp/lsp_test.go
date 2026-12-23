@@ -75,6 +75,14 @@ func (h *rpcHarness) notify(method string, params any) {
 
 func (h *rpcHarness) request(method string, params any, out any) {
 	h.t.Helper()
+	if err := h.tryRequest(method, params, out); err != nil {
+		h.t.Fatalf("%s: %v", method, err)
+	}
+}
+
+// tryRequest is request for one that the server may refuse.
+func (h *rpcHarness) tryRequest(method string, params any, out any) error {
+	h.t.Helper()
 	h.nextID++
 	reqID := h.nextID
 	h.sendRaw(map[string]any{
@@ -109,7 +117,7 @@ func (h *rpcHarness) request(method string, params any, out any) {
 		}
 		if env.ID != nil && *env.ID == reqID {
 			if env.Error != nil {
-				h.t.Fatalf("RPC %s returned error (%d): %s", method, env.Error.Code, env.Error.Message)
+				return fmt.Errorf("RPC %s returned error (%d): %s", method, env.Error.Code, env.Error.Message)
 			}
 			// Verify JSON-RPC 2.0 compliance: `"result"` key must always be present on non-error responses!
 			if len(env.Result) == 0 {
@@ -120,7 +128,7 @@ func (h *rpcHarness) request(method string, params any, out any) {
 					h.t.Fatalf("unmarshal result of %s: %v (raw: %s)", method, err, string(env.Result))
 				}
 			}
-			return
+			return nil
 		}
 	}
 }

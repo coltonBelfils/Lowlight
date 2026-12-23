@@ -27,6 +27,7 @@ const (
 	refVariant
 	refInterfaceMethod
 	refModuleAlias
+	refSignatureParam
 )
 
 type refTarget struct {
@@ -41,6 +42,7 @@ type refTarget struct {
 	ownerBodySpan  diag.Span
 	isOptionalName bool
 	isBuiltin      bool
+	spans          []diag.Span // of a refSignatureParam: everywhere it is named, the declaration first
 }
 
 type refOccurrence struct {
@@ -336,7 +338,7 @@ func canonicalSpanKey(sp diag.Span) string {
 }
 
 func lexCleanTokens(filePath, src string) []token.Token {
-	raw := lexer.Lex(filePath, src, diag.NewReporter())
+	raw := markContextualKeywords(lexer.Lex(filePath, src, diag.NewReporter()))
 	var out []token.Token
 	for _, tk := range raw {
 		if tk.Kind != token.EOF && !tk.AutoSemi {
@@ -416,6 +418,18 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 	word := tok.Text
 	if word == "" {
 		return nil
+	}
+	if tok.Kind == contextualKeyword {
+		return &refTarget{kind: refNone, isBuiltin: true}
+	}
+	if p := signatureParamAt(mod.File, offset, tok); p != nil {
+		return &refTarget{
+			kind:           refSignatureParam,
+			name:           p.param.Name,
+			ownerFile:      absClean(filePath),
+			isOptionalName: strings.HasSuffix(p.param.Name, "?"),
+			spans:          p.spans(lexCleanTokens(filePath, src)),
+		}
 	}
 
 	// Reject universe built-ins & keywords for non-AST references
@@ -1082,7 +1096,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 					}
 				}
 			}
-			if LookupBuiltinFunc(v.Name) != nil || LookupBuiltinTypeDoc(v.Name) != nil || LookupKeywordDoc(v.Name) != nil {
+			if LookupBuiltinFunc(v.Name) != nil || LookupBuiltinTypeDoc(v.Name) != nil {
 				return &refTarget{kind: refNone, isBuiltin: true}
 			}
 			if targetMod, isMod := mod.Aliased[v.Name]; isMod && targetMod != nil {
@@ -1381,7 +1395,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 	if sym := lookupTopSym(mod, word); sym != nil {
 		return resolveFromSym(sym, diag.Span{}, nil)
 	}
-	if LookupBuiltinFunc(word) != nil || LookupBuiltinTypeDoc(word) != nil || LookupKeywordDoc(word) != nil {
+	if LookupBuiltinFunc(word) != nil || LookupBuiltinTypeDoc(word) != nil {
 		return &refTarget{kind: refNone, isBuiltin: true}
 	}
 	return nil
@@ -1407,6 +1421,13 @@ func (s *Server) collectTargetOccurrences(
 		}
 		seenOcc[k] = true
 		allOccs = append(allOccs, occ)
+	}
+
+	if tgt.kind == refSignatureParam {
+		for i, sp := range tgt.spans {
+			addOcc(refOccurrence{filePath: absClean(entryPath), startOff: sp.Start.Offset, endOff: sp.End.Offset, isDecl: i == 0})
+		}
+		return allOccs
 	}
 
 	// Local variables, parameters, and module aliases only span the current file.

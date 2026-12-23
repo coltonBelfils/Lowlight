@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -1308,9 +1309,6 @@ func substSelfTypeString(t types.Type, typeName string) string {
 	if t == nil {
 		return "void"
 	}
-	if t == types.TypeSelf || t.String() == "Self" {
-		return typeName
-	}
 	switch v := types.CollView(t).(type) {
 	case *types.Optional:
 		return "?" + substSelfTypeString(v.Elem, typeName)
@@ -1329,9 +1327,11 @@ func substSelfTypeString(t types.Type, typeName string) string {
 		}
 		return "+[" + strings.Join(elems, ", ") + "]"
 	default:
-		return t.String()
+		return selfWord.ReplaceAllLiteralString(t.String(), typeName)
 	}
 }
+
+var selfWord = regexp.MustCompile(`\bSelf\b`)
 
 // typeDeclEndLine returns the last (1-based) line of `typeName`'s declaration or of its last
 // method, whichever comes later, or 0 when the type is not declared in `mod`.
@@ -1417,28 +1417,12 @@ func buildImplementInterfaceAction(
 		if hasTypeMethodDecl(mod, typeName, m.Name) {
 			continue
 		}
-		var params []string
-		switch m.RecvMode {
-		case types.ModeMut:
-			params = append(params, "&self")
-		case types.ModeOwn:
-			params = append(params, "own self")
-		default:
-			params = append(params, "self")
-		}
-		for _, p := range m.Params {
-			pType := substSelfTypeString(p.Type, typeName)
-			params = append(params, fmt.Sprintf("%s: %s%s", p.Name, p.Mode.Prefix(), pType))
-		}
-		retStr := ""
-		if m.Ret != nil && !m.Ret.Equals(types.TypeVoid) {
-			retStr = " " + substSelfTypeString(m.Ret, typeName)
-		}
+		sig := signatureText(interfaceMethodFunc(m), true, func(t types.Type) string { return substSelfTypeString(t, typeName) })
 		body := derivedMethodBody(mod, typeName, ifc.Name, m.Name)
 		if body == "" {
 			body = "panic(\"todo\")"
 		}
-		stubs = append(stubs, formatGeneratedDecl(fmt.Sprintf("bind %s.%s = fn(%s)%s: %s", typeName, m.Name, strings.Join(params, ", "), retStr, body), "\t"))
+		stubs = append(stubs, formatGeneratedDecl(fmt.Sprintf("bind %s.%s = %s: %s", typeName, m.Name, sig, body), "\t"))
 	}
 
 	if len(stubs) == 0 {
@@ -1897,7 +1881,7 @@ func (s *Server) collectRefactorActions(
 	s.tryAddExplicitTypeAction(uri, src, enclosing.bm, selStart, addAction)
 
 	// 1b. Toggle `let` <-> `bind` on local variable declaration
-	s.tryToggleBindLetAction(uri, src, enclosing.bm, enclosing.body, selStart, addAction)
+	s.tryToggleBindLetAction(uri, src, enclosing.bm, selStart, addAction)
 
 	// 2. Toggle single-expression `{ expr }` <-> `expr`
 	s.tryToggleBlockBracesAction(uri, src, ind, enclosing.body, selStart, addAction)
@@ -1985,7 +1969,7 @@ func exprTypeAtSpan(prog *sema.CheckedProgram, mod *sema.Module, sOff, eOff int)
 	return best
 }
 
-func (s *Server) tryToggleBindLetAction(uri, src string, bm *sema.BodyMaps, body ast.Expr, off int, addAction func(CodeAction)) {
+func (s *Server) tryToggleBindLetAction(uri, src string, bm *sema.BodyMaps, off int, addAction func(CodeAction)) {
 	if bm == nil {
 		return
 	}
@@ -2014,7 +1998,7 @@ func (s *Server) tryToggleBindLetAction(uri, src string, bm *sema.BodyMaps, body
 		if kwStart+3 > len(src) || src[kwStart:kwStart+3] != "let" {
 			continue
 		}
-		if symIsMutatedInExpr(bm, body, sym) {
+		if vs.Scoped || sym.Changed {
 			return
 		}
 		kwRng := Range{Start: OffsetToLSP(src, kwStart), End: OffsetToLSP(src, kwStart+3)}
@@ -2027,209 +2011,6 @@ func (s *Server) tryToggleBindLetAction(uri, src string, bm *sema.BodyMaps, body
 		})
 		return
 	}
-}
-
-func exprRootSym(bm *sema.BodyMaps, e ast.Expr) *sema.Symbol {
-	for e != nil {
-		switch v := e.(type) {
-		case *ast.IdentExpr:
-			if inf := bm.ExprInfos[v]; inf != nil {
-				return inf.Sym
-			}
-			return nil
-		case *ast.MemberExpr:
-			e = v.Base
-		case *ast.IndexExpr:
-			e = v.Base
-		case *ast.UnaryExpr:
-			e = v.Operand
-		case *ast.UnsafeExpr:
-			e = v.Expr
-		case *ast.ComptimeExpr:
-			e = v.Expr
-		default:
-			return nil
-		}
-	}
-	return nil
-}
-
-func isMutatingBuiltinMethod(name string) bool {
-	switch name {
-	case "push", "pop", "clear", "insert", "remove", "swap_remove", "set", "reserve", "push_char", "push_byte", "add_assign", "alloc", "reset":
-		return true
-	}
-	return false
-}
-
-func symIsMutatedInExpr(bm *sema.BodyMaps, root ast.Expr, target *sema.Symbol) bool {
-	if bm == nil || root == nil || target == nil {
-		return true
-	}
-	mutated := false
-	var walkExpr func(e ast.Expr)
-	walkStmt := func(st ast.Stmt) {
-		if st == nil || mutated {
-			return
-		}
-		switch s := st.(type) {
-		case *ast.VarStmt:
-			walkExpr(s.Value)
-			if s.FallbackUnwind != nil {
-				walkExpr(s.FallbackUnwind.Value)
-			}
-		case *ast.AssignStmt:
-			if s.IsUnpack {
-				for _, tgt := range s.UnpackTargets {
-					if exprRootSym(bm, tgt) == target {
-						mutated = true
-						return
-					}
-				}
-			} else if exprRootSym(bm, s.Target) == target {
-				mutated = true
-				return
-			}
-			walkExpr(s.Value)
-			if s.FallbackUnwind != nil {
-				walkExpr(s.FallbackUnwind.Value)
-			}
-		case *ast.UnwindStmt:
-			walkExpr(s.Value)
-		case *ast.DeclStmt:
-			if vd, ok := s.Decl.(*ast.VarDecl); ok {
-				walkExpr(vd.Value)
-			}
-		case *ast.ExprStmt:
-			walkExpr(s.Expr)
-		}
-	}
-	walkExpr = func(e ast.Expr) {
-		if e == nil || mutated {
-			return
-		}
-		switch v := e.(type) {
-		case *ast.BlockExpr:
-			for _, st := range v.Stmts {
-				walkStmt(st)
-			}
-			walkExpr(v.Tail)
-		case *ast.StmtBodyExpr:
-			walkStmt(v.Stmt)
-		case *ast.UnsafeExpr:
-			walkExpr(v.Expr)
-		case *ast.ComptimeExpr:
-			walkExpr(v.Expr)
-		case *ast.UnaryExpr:
-			if v.Op == token.Amp && exprRootSym(bm, v.Operand) == target {
-				mutated = true
-				return
-			}
-			walkExpr(v.Operand)
-		case *ast.BinaryExpr:
-			walkExpr(v.Left)
-			walkExpr(v.Right)
-		case *ast.IfExpr:
-			if v.MutUnwrap && bm.IfOriginSyms[v] == target {
-				mutated = true
-				return
-			}
-			walkExpr(v.Cond)
-			walkExpr(v.Then)
-			walkExpr(v.Else)
-		case *ast.ForExpr:
-			if (v.Var1Mut || v.Var2Mut) && exprRootSym(bm, v.CondOrIter) == target {
-				mutated = true
-				return
-			}
-			walkExpr(v.CondOrIter)
-			walkExpr(v.RangeEnd)
-			walkExpr(v.Body)
-			walkExpr(v.Else)
-		case *ast.LockExpr:
-			walkExpr(v.Subject)
-			walkExpr(v.When)
-			walkExpr(v.Timeout)
-			walkExpr(v.Body)
-		case *ast.WhileExpr:
-			if (v.Var1Mut || v.Var2Mut) && exprRootSym(bm, v.CondOrIter) == target {
-				mutated = true
-				return
-			}
-			walkExpr(v.CondOrIter)
-			walkExpr(v.RangeEnd)
-			walkExpr(v.Body)
-			walkExpr(v.Else)
-		case *ast.MatchExpr:
-			for _, sc := range v.Scrutinees {
-				walkExpr(sc)
-			}
-			for _, arm := range v.Arms {
-				if arm.Synthetic {
-					continue
-				}
-				walkExpr(arm.Body)
-			}
-		case *ast.CallExpr:
-			if mem, ok := v.Callee.(*ast.MemberExpr); ok {
-				if exprRootSym(bm, mem.Base) == target {
-					inf := bm.ExprInfos[v]
-					if inf == nil {
-						mutated = true
-						return
-					}
-					switch inf.CallKind {
-					case sema.CallDirectFunc:
-						if inf.TargetFunc != nil && len(inf.TargetFunc.Sig.Params) > 0 && inf.TargetFunc.Sig.Params[0].Mode == types.ModeMut {
-							mutated = true
-							return
-						}
-					case sema.CallBuiltinMethod:
-						if isMutatingBuiltinMethod(mem.Member) {
-							mutated = true
-							return
-						}
-					case sema.CallInterfaceMethod:
-						// Interface call could dispatch to a `&self` method; check conservatively.
-						mutated = true
-						return
-					}
-				}
-			}
-			walkExpr(v.Callee)
-			for _, a := range v.Args {
-				walkExpr(a)
-			}
-		case *ast.IndexExpr:
-			walkExpr(v.Base)
-			walkExpr(v.Index)
-		case *ast.SliceExpr:
-			walkExpr(v.Base)
-			walkExpr(v.Low)
-			walkExpr(v.High)
-		case *ast.MemberExpr:
-			walkExpr(v.Base)
-		case *ast.StructLit:
-			for _, f := range v.Fields {
-				walkExpr(f.Value)
-			}
-		case *ast.TupleLit:
-			for _, el := range v.Elems {
-				walkExpr(el)
-			}
-		case *ast.VecLit:
-			for _, el := range v.Elems {
-				walkExpr(el)
-			}
-		case *ast.MapLit:
-			for _, ent := range v.Entries {
-				walkExpr(ent.Key)
-				walkExpr(ent.Value)
-			}
-		}
-	}
-	walkExpr(root)
-	return mutated
 }
 
 func (s *Server) tryDefaultPanicToPropagateAction(

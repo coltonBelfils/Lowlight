@@ -1455,7 +1455,7 @@ func (s *Server) getLexedTokens(filePath string, src string) []token.Token {
 	if ok && entry.src == src {
 		return entry.tokens
 	}
-	toks := lexer.Lex(abs, src, diag.NewReporter())
+	toks := markContextualKeywords(lexer.Lex(abs, src, diag.NewReporter()))
 	s.mu.Lock()
 	if len(s.tokenCache) > 64 {
 		s.tokenCache = make(map[string]cachedTokensEntry)

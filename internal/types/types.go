@@ -1015,17 +1015,21 @@ func (f *Func) String() string {
 
 // propParens is t.String(), in parentheses if it ends in a `+` suffix of its own.
 func propParens(t Type) string {
-	switch v := t.(type) {
-	case *Func:
-		if v.Props != 0 {
-			return "(" + t.String() + ")"
-		}
-	case *Interface:
-		if v.Props != 0 {
-			return "(" + t.String() + ")"
-		}
+	if HasProps(t) {
+		return "(" + t.String() + ")"
 	}
 	return t.String()
+}
+
+// HasProps reports whether t is written with a `+` suffix, such as `cl() + Sendable`.
+func HasProps(t Type) bool {
+	switch v := t.(type) {
+	case *Func:
+		return v.Props != 0
+	case *Interface:
+		return v.Props != 0
+	}
+	return false
 }
 
 // SameSignature reports whether f and o take and return the same types, ignoring fn vs cl.

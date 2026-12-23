@@ -2881,84 +2881,18 @@ func baseTypeNameAndArgs(t types.Type) (string, []types.Type) {
 }
 
 func formatFullFuncSig(fi *sema.FuncInstance) string {
-	if fi == nil || fi.Sig == nil {
-		return "fn()"
-	}
-	var ps []string
-	for i, p := range fi.Sig.Params {
-		pname := p.Name
-		if pname == "" && i < len(fi.ParamNames) {
-			pname = fi.ParamNames[i]
-		}
-		if pname == "self" {
-			switch p.Mode {
-			case types.ModeMut:
-				ps = append(ps, "&self")
-			case types.ModeOwn:
-				ps = append(ps, "own self")
-			default:
-				ps = append(ps, "self")
-			}
-			continue
-		}
-		ps = append(ps, fmt.Sprintf("%s: %s%s", pname, p.Mode.Prefix(), p.Type.String()))
-	}
-	if fi.Sig.Ret == nil || fi.Sig.Ret.Equals(types.TypeVoid) {
-		return "fn(" + strings.Join(ps, ", ") + ")"
-	}
-	return fmt.Sprintf("fn(%s) %s", strings.Join(ps, ", "), fi.Sig.Ret.String())
+	return formatMethodInstanceSig(fi, false)
 }
 
 func formatMethodInstanceSig(fi *sema.FuncInstance, optChain bool) string {
 	if fi == nil || fi.Sig == nil {
 		return "fn()"
 	}
-	var ps []string
-	for i, p := range fi.Sig.Params {
-		if i == 0 && fi.IsMethod && !fi.IsStaticAssoc {
-			switch p.Mode {
-			case types.ModeMut:
-				ps = append(ps, "&self")
-			case types.ModeOwn:
-				ps = append(ps, "own self")
-			default:
-				ps = append(ps, "self")
-			}
-			continue
-		}
-		ps = append(ps, fmt.Sprintf("%s: %s%s", p.Name, p.Mode.Prefix(), p.Type.String()))
-	}
-	ret := fi.Sig.Ret
-	if optChain && ret != nil && !ret.Equals(types.TypeVoid) {
-		ret = types.NewOptional(ret)
-	}
-	if ret == nil || ret.Equals(types.TypeVoid) {
-		return "fn(" + strings.Join(ps, ", ") + ")"
-	}
-	return fmt.Sprintf("fn(%s) %s", strings.Join(ps, ", "), ret.String())
+	return signatureText(inOptChain(namedSig(fi), optChain), hasReceiver(fi), types.Type.String)
 }
 
 func formatInterfaceMethodSig(m types.InterfaceMethod, optChain bool) string {
-	var ps []string
-	switch m.RecvMode {
-	case types.ModeMut:
-		ps = append(ps, "&self")
-	case types.ModeOwn:
-		ps = append(ps, "own self")
-	default:
-		ps = append(ps, "self")
-	}
-	for _, p := range m.Params {
-		ps = append(ps, fmt.Sprintf("%s: %s%s", p.Name, p.Mode.Prefix(), p.Type.String()))
-	}
-	ret := m.Ret
-	if optChain && ret != nil && !ret.Equals(types.TypeVoid) {
-		ret = types.NewOptional(ret)
-	}
-	if ret == nil || ret.Equals(types.TypeVoid) {
-		return "fn(" + strings.Join(ps, ", ") + ")"
-	}
-	return fmt.Sprintf("fn(%s) %s", strings.Join(ps, ", "), ret.String())
+	return signatureText(inOptChain(interfaceMethodFunc(m), optChain), true, types.Type.String)
 }
 
 func formatGenericMethodDeclSig(decl *ast.MethodDecl, recvTypeArgs []types.Type, optChain bool) string {
@@ -2970,14 +2904,7 @@ func formatGenericMethodDeclSig(decl *ast.MethodDecl, recvTypeArgs []types.Type,
 	}
 	var ps []string
 	if decl.RecvMode != ast.ReceiverMode(-1) {
-		switch decl.RecvMode {
-		case ast.RecvMut:
-			ps = append(ps, "&self")
-		case ast.RecvOwn:
-			ps = append(ps, "own self")
-		default:
-			ps = append(ps, "self")
-		}
+		ps = append(ps, receiverWord(decl.RecvMode))
 	}
 	for _, p := range decl.Params {
 		ps = append(ps, fmt.Sprintf("%s: %s", p.Name, formatTypeExprSubst(p.Type, subst)))
@@ -2993,11 +2920,11 @@ func formatGenericMethodDeclSig(decl *ast.MethodDecl, recvTypeArgs []types.Type,
 	if decl.Ret == nil {
 		return fmt.Sprintf("%sfn(%s)", tparamsPrefix, strings.Join(ps, ", "))
 	}
-	retStr := formatTypeExprSubst(decl.Ret, subst)
-	if optChain && !strings.HasPrefix(retStr, "?") {
-		retStr = "?" + retStr
+	ret := decl.Ret
+	if optChain {
+		ret = optionalResult(ret)
 	}
-	return fmt.Sprintf("%sfn(%s) %s", tparamsPrefix, strings.Join(ps, ", "), retStr)
+	return fmt.Sprintf("%sfn(%s) %s", tparamsPrefix, strings.Join(ps, ", "), formatTypeCore(ret, subst))
 }
 
 func formatGenericVarDeclSig(vd *ast.VarDecl) string {
@@ -3023,7 +2950,18 @@ func formatGenericVarDeclSig(vd *ast.VarDecl) string {
 	if fl.Ret == nil {
 		return fmt.Sprintf("[%s]fn(%s)", strings.Join(tps, ", "), strings.Join(ps, ", "))
 	}
-	return fmt.Sprintf("[%s]fn(%s) %s", strings.Join(tps, ", "), strings.Join(ps, ", "), formatTypeExpr(fl.Ret))
+	return fmt.Sprintf("[%s]fn(%s) %s", strings.Join(tps, ", "), strings.Join(ps, ", "), formatTypeCore(fl.Ret, nil))
+}
+
+// optionalResult is the result type te of a method after `?.`: `scoped T` is then `scoped ?T`.
+func optionalResult(te ast.TypeExpr) ast.TypeExpr {
+	switch v := te.(type) {
+	case *ast.ScopedType:
+		return &ast.ScopedType{Sources: v.Sources, Elem: optionalResult(v.Elem), Span: v.Span}
+	case *ast.OptionalType:
+		return te
+	}
+	return &ast.OptionalType{Elem: te, Span: te.GetSpan()}
 }
 
 func formatTypeExpr(te ast.TypeExpr) string {
@@ -3065,7 +3003,7 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 		}
 		return fmt.Sprintf("%s%s[%s]", prefix, v.Name, strings.Join(args, ", "))
 	case *ast.OptionalType:
-		sub := formatTypeExprSubst(v.Elem, subst)
+		sub := formatTypeCore(v.Elem, subst)
 		if strings.HasPrefix(sub, "?") {
 			return sub
 		}
@@ -3101,7 +3039,11 @@ func formatTypeExprSubst(te ast.TypeExpr, subst map[string]string) string {
 	case *ast.FuncType:
 		var ps []string
 		for _, p := range v.Params {
-			ps = append(ps, formatTypeExprSubst(p.Type, subst))
+			s := formatTypeExprSubst(p.Type, subst)
+			if p.Name != "" { // a `scoped(a, b)` may name it
+				s = p.Name + ": " + s
+			}
+			ps = append(ps, s)
 		}
 		kw := "fn"
 		if v.Closure {

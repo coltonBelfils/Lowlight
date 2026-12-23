@@ -52,6 +52,19 @@ func (s *Server) computeHover(filePath string, src string, pos Position) *Hover 
 		return nil
 	}
 	rng := ExactSpanToLSP(src, tok.Span)
+	if tok.Kind == contextualKeyword {
+		md := contextualKeywordHover(src, tok)
+		if md == "" {
+			md = keywordHover(tok.Text)
+		}
+		if md == "" {
+			return nil
+		}
+		return &Hover{Contents: MarkupContent{Kind: "markdown", Value: md}, Range: &rng}
+	}
+	if p := signatureParamAt(mod.File, offset, tok); p != nil {
+		return &Hover{Contents: MarkupContent{Kind: "markdown", Value: p.hover()}, Range: &rng}
+	}
 
 	// 1. Check AST context (calls, member accesses, local declarations, parameters, type annotations)
 	if md := s.hoverFromAST(prog, mod, offset, tok); md != "" {
@@ -179,17 +192,19 @@ func (s *Server) computeHover(filePath string, src string, pos Position) *Hover 
 			Range: &rng,
 		}
 	}
-	if kw := LookupKeywordDoc(word); kw != nil {
-		return &Hover{
-			Contents: MarkupContent{
-				Kind:  "markdown",
-				Value: fmt.Sprintf("```lowlight\n%s // %s\n```\n%s", kw.Word, kw.Detail, kw.Summary),
-			},
-			Range: &rng,
-		}
+	if md := keywordHover(word); md != "" {
+		return &Hover{Contents: MarkupContent{Kind: "markdown", Value: md}, Range: &rng}
 	}
 
 	return nil
+}
+
+func keywordHover(word string) string {
+	kw := LookupKeywordDoc(word)
+	if kw == nil {
+		return ""
+	}
+	return fmt.Sprintf("```lowlight\n%s // %s\n```\n%s", kw.Word, kw.Detail, kw.Summary)
 }
 
 func declAttributesAndName(d ast.Decl) ([]ast.Attribute, string) {
@@ -1084,6 +1099,8 @@ func (s *Server) formatSymbolHover(prog *sema.CheckedProgram, mod *sema.Module, 
 	kw := "let"
 	if sym.IsConst {
 		kw = "const"
+	} else if sym.IsLoan {
+		kw = "let scoped"
 	} else if sym.IsBind {
 		kw = "bind"
 	}
@@ -1116,6 +1133,9 @@ func (s *Server) formatSymbolHover(prog *sema.CheckedProgram, mod *sema.Module, 
 	switch sym.BindKind {
 	case sema.BindReadBorrow:
 		modeNote = "read-only borrow"
+		if sym.IsLoan {
+			modeNote = "borrowed until the end of the block: something else owns the value"
+		}
 	case sema.BindMutBorrow:
 		modeNote = "exclusive mutable borrow (`&`)"
 	default:
@@ -1135,7 +1155,7 @@ func (s *Server) formatSymbolHover(prog *sema.CheckedProgram, mod *sema.Module, 
 	if modeNote != "" {
 		notes = append(notes, modeNote)
 	}
-	if ownershipNote != "" {
+	if ownershipNote != "" && !sym.IsLoan {
 		notes = append(notes, ownershipNote)
 	}
 	base := fmt.Sprintf("```lowlight\n%s%s %s: %s\n```\n%s", attrPrefix, kw, sym.Name, tyStr, strings.Join(notes, " · "))
@@ -1281,6 +1301,24 @@ const resultKindNote = "Result type: `value` is the success member; the rest are
 const unitResultKindNote = "Unit result: `value` (no payload) is success; the rest are failures. " +
 	"Names holding one end in `!`; a result chain on it is a statement whose arms handle the failures."
 
+// scopedTypeNote says what `scoped` means after a type's name.
+const scopedTypeNote = "Scoped: a value may refer to something it doesn't own, and then can't outlive it."
+
+func scopedWord(scoped bool) string {
+	if scoped {
+		return "scoped "
+	}
+	return ""
+}
+
+// scopedToWord is what is written before the type of a field that refers to another: `scoped(arena) `.
+func scopedToWord(f types.StructField) string {
+	if f.ScopedTo == "" {
+		return ""
+	}
+	return "scoped(" + f.ScopedTo + ") "
+}
+
 // enumKindWord is the declaration keyword for `en`: `result` or `enum`.
 func enumKindWord(en *types.Enum) string {
 	if en.IsResult {
@@ -1355,6 +1393,9 @@ func (s *Server) formatStructFieldHover(prog *sema.CheckedProgram, mod *sema.Mod
 			note = "\nResource field (borrowed on read; call `.copy()` to duplicate ownership)."
 		}
 	}
+	if sf != nil {
+		tyStr = scopedToWord(*sf) + tyStr
+	}
 	base := fmt.Sprintf("```lowlight\n%s.%s: %s\n```%s", structName, fieldName, tyStr, note)
 	modPath := ""
 	if mod != nil {
@@ -1398,7 +1439,8 @@ func (s *Server) formatNominalTypeHover(prog *sema.CheckedProgram, mod *sema.Mod
 		if v.Packed {
 			modPrefix = "define packed "
 		}
-		lines = append(lines, fmt.Sprintf("%s%s struct [", modPrefix, v.String()))
+		scoped := prog != nil && prog.StructDecls[v] != nil && prog.StructDecls[v].Scoped
+		lines = append(lines, fmt.Sprintf("%s%s %sstruct [", modPrefix, v.String(), scopedWord(scoped)))
 		// Unexported (`_`) fields are only visible inside the struct's own package.
 		samePkg := true
 		if prog != nil && mod != nil {
@@ -1416,7 +1458,7 @@ func (s *Server) formatNominalTypeHover(prog *sema.CheckedProgram, mod *sema.Mod
 			if f.HasDefault {
 				def = " = ..."
 			}
-			lines = append(lines, fmt.Sprintf("    %s: %s%s,", f.Name, f.Type.String(), def))
+			lines = append(lines, fmt.Sprintf("    %s: %s%s%s,", f.Name, scopedToWord(f), f.Type.String(), def))
 		}
 		if hidden == 1 {
 			lines = append(lines, "    // 1 private field")
@@ -1427,6 +1469,9 @@ func (s *Server) formatNominalTypeHover(prog *sema.CheckedProgram, mod *sema.Mod
 		kindNote := "Plain value struct (bitwise copyable)"
 		if !v.IsPlain() {
 			kindNote = "Resource struct (single owner, deterministic drop)"
+		}
+		if scoped {
+			kindNote += ". " + scopedTypeNote
 		}
 		res := fmt.Sprintf("```lowlight\n%s\n```\n%s", strings.Join(lines, "\n"), kindNote)
 		if prog != nil {
@@ -1459,7 +1504,8 @@ func (s *Server) formatNominalTypeHover(prog *sema.CheckedProgram, mod *sema.Mod
 			lines = append(lines, "]")
 			res = fmt.Sprintf("```lowlight\n%s\n```\nPlain tag enum.", strings.Join(lines, "\n"))
 		} else {
-			lines = append(lines, fmt.Sprintf("define %s %s [", v.String(), enumKindWord(v)))
+			scoped := prog != nil && prog.EnumDecls[v] != nil && prog.EnumDecls[v].Scoped
+			lines = append(lines, fmt.Sprintf("define %s %s%s [", v.String(), scopedWord(scoped), enumKindWord(v)))
 			for _, ev := range v.Variants {
 				if ev.Kind == types.VariantTuple {
 					pStr := "any"
@@ -1480,6 +1526,9 @@ func (s *Server) formatNominalTypeHover(prog *sema.CheckedProgram, mod *sema.Mod
 				kindNote = unitResultKindNote
 			} else if v.IsResult {
 				kindNote = resultKindNote
+			}
+			if scoped {
+				kindNote = strings.TrimSuffix(kindNote, ".") + ". " + scopedTypeNote
 			}
 			res = fmt.Sprintf("```lowlight\n%s\n```\n%s", strings.Join(lines, "\n"), kindNote)
 		}
@@ -1562,15 +1611,15 @@ func (s *Server) formatInterfaceDeclHover(prog *sema.CheckedProgram, decl *ast.I
 	var lines []string
 	lines = append(lines, fmt.Sprintf("define %s%s interface [", decl.Name, tpStr))
 	for _, m := range decl.Methods {
-		var pStrs []string
+		pStrs := []string{receiverWord(m.RecvMode)}
 		for _, p := range m.Params {
 			pStrs = append(pStrs, fmt.Sprintf("%s: %s", p.Name, formatTypeExpr(p.Type)))
 		}
 		retStr := ""
 		if m.Ret != nil {
-			retStr = " " + formatTypeExpr(m.Ret)
+			retStr = " " + formatTypeCore(m.Ret, nil)
 		}
-		lines = append(lines, fmt.Sprintf("    %s: (%s)%s,", m.Name, strings.Join(pStrs, ", "), retStr))
+		lines = append(lines, fmt.Sprintf("    %s: fn(%s)%s,", m.Name, strings.Join(pStrs, ", "), retStr))
 	}
 	lines = append(lines, "]")
 	res := fmt.Sprintf("```lowlight\n%s\n```", strings.Join(lines, "\n"))
@@ -1604,12 +1653,15 @@ func (s *Server) formatStructDeclHover(prog *sema.CheckedProgram, mod *sema.Modu
 		tpStr = "[" + strings.Join(tps, ", ") + "]"
 	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf("define %s%s struct [", decl.Name, tpStr))
+	lines = append(lines, fmt.Sprintf("define %s%s %sstruct [", decl.Name, tpStr, scopedWord(decl.Scoped)))
 	for _, f := range decl.Fields {
 		lines = append(lines, fmt.Sprintf("    %s: %s,", f.Name, formatTypeExpr(f.Type)))
 	}
 	lines = append(lines, "]")
-	res := fmt.Sprintf("```lowlight\n%s\n```\nResource struct (single owner, deterministic drop)", strings.Join(lines, "\n"))
+	res := fmt.Sprintf("```lowlight\n%s\n```", strings.Join(lines, "\n"))
+	if decl.Scoped {
+		res += "\n" + scopedTypeNote
+	}
 	if prog != nil {
 		targets := prog.TypeImplementedInterfaceTargets(decl.Name, mod)
 		if len(targets) > 0 {
@@ -1644,7 +1696,7 @@ func (s *Server) formatEnumDeclHover(prog *sema.CheckedProgram, mod *sema.Module
 	if decl.IsResult {
 		kind = "result"
 	}
-	lines = append(lines, fmt.Sprintf("define %s%s %s [", decl.Name, tpStr, kind))
+	lines = append(lines, fmt.Sprintf("define %s%s %s%s [", decl.Name, tpStr, scopedWord(decl.Scoped), kind))
 	for _, v := range decl.Variants {
 		if v.PayloadType != nil {
 			lines = append(lines, fmt.Sprintf("    %s: %s,", v.Name, formatTypeExpr(v.PayloadType)))
@@ -1654,6 +1706,9 @@ func (s *Server) formatEnumDeclHover(prog *sema.CheckedProgram, mod *sema.Module
 	}
 	lines = append(lines, "]")
 	res := fmt.Sprintf("```lowlight\n%s\n```", strings.Join(lines, "\n"))
+	if decl.Scoped {
+		res += "\n" + scopedTypeNote
+	}
 	modPath := decl.Span.Start.File
 	if modPath == "" && mod != nil {
 		modPath = mod.Path
@@ -1703,6 +1758,13 @@ func (s *Server) computeDefinition(filePath string, src string, pos Position) *L
 	tok, ok := s.findTokenAtOffset(filePath, src, offset)
 	if !ok {
 		return nil
+	}
+
+	if tok.Kind == contextualKeyword {
+		return nil
+	}
+	if p := signatureParamAt(mod.File, offset, tok); p != nil {
+		return s.spanToLocation(p.param.Span)
 	}
 
 	// 1. Check AST-directed jump targets (imports, calls, fields, locals, params, enum variants)
@@ -2546,7 +2608,7 @@ func (s *Server) computeDocumentSymbols(filePath string, src string) []DocumentS
 				if fl.Ret == nil {
 					detail = "fn(" + strings.Join(ps, ", ") + ")"
 				} else {
-					detail = fmt.Sprintf("fn(%s) %s", strings.Join(ps, ", "), formatTypeExpr(fl.Ret))
+					detail = fmt.Sprintf("fn(%s) %s", strings.Join(ps, ", "), formatTypeCore(fl.Ret, nil))
 				}
 			}
 			for _, attr := range decl.Attributes {
@@ -2784,20 +2846,21 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 		if sMod != nil && sMod.File != nil {
 			if mem := findSentinelMemberExpr(sMod.File); mem != nil {
 				if bInf := lookupExprInfo(sProg, mem.Base); bInf != nil && bInf.Type != nil {
-					_, isOpt := bInf.Type.(*types.Optional)
-					recvTy := prog.Behind(bInf.Type)
-					if mset, ok := sProg.MethodTable[sema.TypeMethodKey(recvTy)]; ok {
-						if fi := mset[calleeName]; fi != nil && !fi.IsStaticAssoc {
-							return s.makeSigHelpFromFuncInst(sProg, sMod, fi, true, activeParam)
-						}
+					recvTy := bInf.OwnType()
+					opt, isOpt := recvTy.(*types.Optional)
+					if isOpt {
+						recvTy = opt.Elem
 					}
-					if gkey := sProg.GenericMethodKey(recvTy); gkey != "" {
-						if gset, ok := sProg.GenMethods[gkey]; ok {
-							_, recvArgs := baseTypeNameAndArgs(recvTy)
-							if gtmpl := gset[calleeName]; gtmpl != nil && gtmpl.MethodDecl != nil {
-								return s.makeSigHelpFromGenericMethod(sProg, sMod, recvTy.String(), gtmpl.MethodDecl, recvArgs, true, activeParam)
-							}
+					// A pointer has the methods it declares itself, then those of what it points at.
+					for {
+						if help := s.methodSigHelp(sProg, sMod, recvTy, calleeName, activeParam); help != nil {
+							return help
 						}
+						p := sProg.PointerTo(recvTy)
+						if p == nil {
+							break
+						}
+						recvTy = p.Elem
 					}
 					for _, bm := range BuiltinMethodsForType(recvTy, isOpt) {
 						if bm.Name == calleeName {
@@ -2824,25 +2887,14 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 					continue
 				}
 				if ft, ok := sym.Type.(*types.Func); ok {
-					var ps []string
-					for idx, p := range ft.Params {
-						pName := p.Name
-						if pName == "" {
-							pName = fmt.Sprintf("arg%d", idx)
-						}
-						ps = append(ps, fmt.Sprintf("%s: %s%s", pName, p.Mode.Prefix(), p.Type.String()))
-					}
+					ps, ret := signature(ft, false, types.Type.String)
+					lbl := callText(calleeName, ps, ret)
 					kw := "fn"
 					if ft.Closure {
 						kw = "cl"
 					} else if ft.Extern {
 						kw = "extern fn"
 					}
-					retStr := ""
-					if ft.Ret != nil && !ft.Ret.Equals(types.TypeVoid) {
-						retStr = " " + ft.Ret.String()
-					}
-					lbl := fmt.Sprintf("%s(%s)%s", calleeName, strings.Join(ps, ", "), retStr)
 					return makeSimpleSigHelp(lbl, ps, activeParam, fmt.Sprintf("Local `%s` value.", kw))
 				}
 				break
@@ -2853,10 +2905,7 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 				return s.makeSigHelpFromFuncInst(prog, mod, sym.FuncInst, false, activeParam)
 			}
 			if sym.ExternFn != nil {
-				var ps []string
-				for _, p := range sym.ExternFn.Sig.Params {
-					ps = append(ps, fmt.Sprintf("%s: %s%s", p.Name, p.Mode.Prefix(), p.Type.String()))
-				}
+				ps, _ := signature(sym.ExternFn.Sig, false, types.Type.String)
 				docText := "C11 extern function"
 				if sym.ExternFn.Doc != "" {
 					docText = s.renderDocMarkdown(prog, mod.Path, "", sym.ExternFn.Doc, "", 0, false)
@@ -2875,10 +2924,26 @@ func (s *Server) computeSignatureHelp(filePath string, src string, pos Position)
 	return nil
 }
 
+// methodSigHelp describes the method of recvTy called name, or returns nil if recvTy doesn't declare one.
+func (s *Server) methodSigHelp(prog *sema.CheckedProgram, mod *sema.Module, recvTy types.Type, name string, active int) *SignatureHelp {
+	if fi := prog.MethodTable[sema.TypeMethodKey(recvTy)][name]; fi != nil && !fi.IsStaticAssoc {
+		return s.makeSigHelpFromFuncInst(prog, mod, fi, true, active)
+	}
+	if key := prog.GenericMethodKey(recvTy); key != "" {
+		if tmpl := prog.GenMethods[key][name]; tmpl != nil && tmpl.MethodDecl != nil {
+			_, args := baseTypeNameAndArgs(recvTy)
+			return s.makeSigHelpFromGenericMethod(prog, mod, recvTy.String(), tmpl.MethodDecl, args, true, active)
+		}
+	}
+	return nil
+}
+
 func (s *Server) makeSigHelpFromFuncInst(prog *sema.CheckedProgram, mod *sema.Module, fi *sema.FuncInstance, dropSelf bool, active int) *SignatureHelp {
-	startIdx := 0
-	if dropSelf && fi.IsMethod && !fi.IsStaticAssoc && len(fi.Sig.Params) > 0 {
-		startIdx = 1
+	sig := namedSig(fi)
+	method := hasReceiver(fi)
+	pLabels, ret := signature(sig, method, types.Type.String)
+	if method && dropSelf {
+		sig.Params, pLabels = sig.Params[1:], pLabels[1:]
 	}
 	pDocs := parseParamDocs(fi.Doc)
 	modPath := ""
@@ -2894,22 +2959,15 @@ func (s *Server) makeSigHelpFromFuncInst(prog *sema.CheckedProgram, mod *sema.Mo
 		}
 	}
 	var pInfos []ParameterInformation
-	var pLabels []string
-	for i := startIdx; i < len(fi.Sig.Params); i++ {
-		p := fi.Sig.Params[i]
-		pl := fmt.Sprintf("%s: %s%s", p.Name, p.Mode.Prefix(), p.Type.String())
-		pLabels = append(pLabels, pl)
-		pi := ParameterInformation{Label: pl}
+	for i, p := range sig.Params {
+		pi := ParameterInformation{Label: pLabels[i]}
 		if pd := pDocs[p.Name]; pd != "" {
 			renderedPD := s.renderDocMarkdown(prog, modPath, curType, pd, "", 0, false)
 			pi.Documentation = &MarkupContent{Kind: "markdown", Value: renderedPD}
 		}
 		pInfos = append(pInfos, pi)
 	}
-	lbl := fmt.Sprintf("%s(%s)", fi.Name, strings.Join(pLabels, ", "))
-	if fi.Sig.Ret != nil && !fi.Sig.Ret.Equals(types.TypeVoid) {
-		lbl += " " + fi.Sig.Ret.String() // Lowlight signature style: `(a: int) int`
-	}
+	lbl := callText(fi.Name, pLabels, ret)
 	if active >= len(pInfos) && len(pInfos) > 0 {
 		active = len(pInfos) - 1
 	}
@@ -3004,7 +3062,7 @@ func (s *Server) makeSigHelpFromGenericMethod(prog *sema.CheckedProgram, mod *se
 	}
 	lbl := fmt.Sprintf("%s.%s(%s)", recvStr, decl.Name, strings.Join(pLabels, ", "))
 	if decl.Ret != nil {
-		lbl += " " + formatTypeExprSubst(decl.Ret, subst)
+		lbl += " " + formatTypeCore(decl.Ret, subst)
 	}
 	if active >= len(pInfos) && len(pInfos) > 0 {
 		active = len(pInfos) - 1

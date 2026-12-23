@@ -30,6 +30,19 @@ bind main = fn(): {
 		text: string,
 	) scoped(text) string: text))
 }
+
+define Picks interface [
+	choose: fn(self, left: string, right: string) scoped(self, left, right) string,
+	keep: fn(self, crew: Arena, job: scoped(crew) own cl()),
+]
+
+bind via = fn(
+	g: fn(one: string, two: string) scoped(one, two) string,
+): println(g("a", "b"))
+
+define Maker[T] interface [
+	make: fn(self, near: string) scoped(near) string,
+]
 `
 	rh := newResultHarness(t, src)
 	if diags := rh.h.waitDiagnostics(rh.uri); len(diags) != 0 {
@@ -43,6 +56,11 @@ bind main = fn(): {
 		{"scoped(first, second", "second", 2},
 		{"scoped(self, other", "other", 7},
 		{") scoped(text", "text", 17},
+		{"scoped(self, left", "left", 22},
+		{"scoped(self, left, right", "right", 22},
+		{"scoped(one", "one", 27},
+		{"scoped(one, two", "two", 27},
+		{"scoped(near", "near", 31},
 	} {
 		pos := rh.at(c.at, 0, len(c.at)-len(c.name)+1)
 		if md := rh.hover(pos); !strings.Contains(md, c.name+": string") {
@@ -150,6 +168,33 @@ bind main = fn(): {
 		}
 		if got != keyword {
 			t.Errorf("token at %d:%d has type %d, want keyword (%d)", at.Line, at.Character, got, keyword)
+		}
+	}
+}
+
+// The types written in a function type can be hovered and followed like any other.
+func TestLSPTypesInFunctionTypes(t *testing.T) {
+	const src = `define Node struct [ value: int, ]
+define Tree struct [ value: int, ]
+
+bind use = fn(f: fn(a: Node) Tree, g: cl(Node) scoped(g2) Tree): {}
+define Ops interface [ visit: fn(self, n: Node, f: fn(Tree)) Tree, ]
+bind main = fn(): { let h: fn(a: Node) int = fn(a: Node) int: a.value; println(h(Node[value: 1])) }
+`
+	rh := newResultHarness(t, src)
+	for _, c := range []struct {
+		at, name string
+		line     int
+	}{
+		{"fn(a: Node", "Node", 0}, {"fn(a: Node) Tree", "Tree", 1}, {"cl(Node", "Node", 0},
+		{"n: Node", "Node", 0}, {"f: fn(Tree", "Tree", 1}, {"fn(Tree)) Tree", "Tree", 1}, {"let h: fn(a: Node", "Node", 0},
+	} {
+		pos := rh.at(c.at, 0, len(c.at)-len(c.name)+1)
+		if md := rh.hover(pos); !strings.Contains(md, "define "+c.name+" struct") {
+			t.Errorf("hover on %q: %q", c.at, md)
+		}
+		if got := rh.definitionLine(pos); got != c.line {
+			t.Errorf("definition of %q = line %d, want %d", c.at, got, c.line)
 		}
 	}
 }
