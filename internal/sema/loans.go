@@ -298,7 +298,7 @@ func (fc *funcChecker) rejectLoan(e ast.Expr, name string) bool {
 // lender is what a borrowed value belongs to: a place, or something that is always there.
 type lender struct {
 	place ast.Expr // nil for a constant
-	path  []string // the path of place in sym, as placePath gives it
+	path  []string // the path of place in sym, as placePath gives it, or nil for all of sym
 	sym   *Symbol  // the variable place is in, or nil if a raw pointer leads to it
 	excl  bool     // a call lends it from a `&` parameter, so nothing else may use it meanwhile
 }
@@ -307,7 +307,9 @@ type lender struct {
 func (fc *funcChecker) lenders(e ast.Expr) (from []lender, ok bool) {
 	from, ok = fc.lendersOf(e)
 	for i, l := range from {
-		_, from[i].path = fc.placePath(l.place)
+		if root, path := fc.placePath(l.place); root == l.sym {
+			from[i].path = path
+		}
 	}
 	return from, ok
 }
@@ -323,9 +325,115 @@ func (fc *funcChecker) lendersOnly(e ast.Expr) []lender {
 func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 	e = unwrapExprWrappers(e)
 	if fc.a.infoFor(e).through() {
-		return []lender{{place: e, sym: fc.rootSymbolOfExpr(e)}}, true
+		return fc.lendersBehind(e, e)
 	}
 	return fc.ownLenders(e)
+}
+
+// lendersBehind returns the lenders of place, which the pointer p leads to: everything that p may have come
+// from, since what it points at can be in any of that. ok is false if that isn't known.
+func (fc *funcChecker) lendersBehind(p, place ast.Expr) (from []lender, ok bool) {
+	ok = true
+	add := func(more []lender, okMore bool) {
+		for _, l := range more {
+			if !slices.ContainsFunc(from, func(x lender) bool { return x.sym == l.sym && x.excl == l.excl }) {
+				from = append(from, lender{place: place, sym: l.sym, excl: l.excl})
+			}
+		}
+		ok = ok && okMore
+	}
+	// held adds what e, a value that is used to make p, may hold pointers from.
+	held := func(e ast.Expr) {
+		if e != nil && typeMayHoldArenaRef(fc.a.infoFor(e).OwnType()) {
+			add(fc.lendersBehind(fc.a.stripArg(e), place))
+		}
+	}
+	for _, e := range fc.a.curBM.results(p) {
+		inf := fc.a.infoFor(e)
+		switch v := e.(type) {
+		case *ast.IdentExpr:
+			sym := inf.Sym // e may be in a block that is closed
+			if sym == nil {
+				sym = fc.lookupVar(v.Name)
+			}
+			if sym != nil && !sym.IsTopLevel && sym.FuncInst == nil {
+				add([]lender{{sym: sym}}, true)
+			}
+		case *ast.UnaryExpr:
+			if c := fc.a.takenRef(v); c != nil {
+				add(fc.lendersBehind(c, place))
+			} else {
+				add(fc.lendersBehind(v.Operand, place))
+			}
+		case *ast.MemberExpr:
+			if inf.SiblingCall != nil {
+				add(fc.lendersBehind(inf.SiblingCall, place))
+			} else if inf.Sym == nil && !IsVariantShorthand(v) {
+				add(fc.lendersBehind(fc.a.resolvedMemberBase(v), place))
+			}
+		case *ast.IndexExpr:
+			if inf.IndexCall != nil {
+				add(fc.lendersBehind(inf.IndexCall, place))
+			} else {
+				add(fc.lendersBehind(v.Base, place))
+			}
+		case *ast.SliceExpr:
+			add(fc.lendersBehind(v.Base, place))
+		case *ast.CallExpr:
+			if inf.SiblingCall != nil {
+				add(fc.lendersBehind(inf.SiblingCall, place))
+				continue
+			}
+			sources := fc.callSources(v)
+			for _, s := range sources {
+				more, okMore := fc.lendersBehind(s.arg, place)
+				for i := range more {
+					more[i].excl = more[i].excl || s.mode == types.ModeMut
+				}
+				add(more, okMore)
+			}
+			if inf.Sibling != nil {
+				continue
+			}
+			if inf.CallKind == CallClosureValue {
+				held(fc.a.resolvedCallee(v))
+			}
+			fc.eachArg(v, func(_ int, arg ast.Expr) {
+				if !slices.ContainsFunc(sources, func(s callSource) bool { return s.arg == fc.a.stripArg(arg) }) {
+					held(arg)
+				}
+			})
+		case *ast.StructLit:
+			for _, f := range v.Fields {
+				held(f.Value)
+			}
+		case *ast.TupleLit:
+			for _, x := range v.Elems {
+				held(x)
+			}
+		case *ast.VecLit:
+			for _, x := range v.Elems {
+				held(x)
+			}
+		case *ast.ArrayLit:
+			for _, x := range v.Elems {
+				held(x)
+			}
+		case *ast.FuncLit:
+			if inf.Lambda == nil {
+				ok = false
+				continue
+			}
+			for _, c := range inf.Lambda.Captures {
+				if c.Borrowed || typeMayHoldArenaRef(c.Type) {
+					add([]lender{{sym: c.OuterSym}}, true)
+				}
+			}
+		default:
+			ok = ok && isLiteral(e)
+		}
+	}
+	return from, ok
 }
 
 // ownLenders is lendersOf for the value of e itself, also if that is a pointer used like what it points at.
@@ -367,7 +475,10 @@ func (fc *funcChecker) ownLenders(e ast.Expr) (from []lender, ok bool) {
 		return fc.partOf(e, v.Base)
 	case *ast.UnaryExpr:
 		if v.Op == token.Star {
-			return []lender{{place: e}}, true
+			if _, raw := fc.a.infoFor(unwrapExprWrappers(v.Operand)).OwnType().(*types.Ptr); raw {
+				return []lender{{place: e}}, true
+			}
+			return fc.lendersBehind(v.Operand, e)
 		}
 	case *ast.BinaryExpr:
 		if v.Op != token.QuestQuest {
