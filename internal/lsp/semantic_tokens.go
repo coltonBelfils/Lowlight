@@ -655,7 +655,15 @@ func (c *semTokCollector) visitDecl(d ast.Decl) {
 		}
 		for _, f := range decl.Fields {
 			c.emitHeaderIdentInSpan(f.Span, f.Name, semTokProperty, semModDeclaration)
-			c.visitTypeExpr(f.Type)
+			if st, ok := f.Type.(*ast.ScopedType); ok {
+				c.emitFirstIdentInSpan(st.Span, "scoped", semTokKeyword, 0)
+				for _, src := range st.Sources {
+					c.emitFirstIdentInSpan(src.Span, src.Name, semTokProperty, 0)
+				}
+				c.visitTypeExpr(st.Elem)
+			} else {
+				c.visitTypeExpr(f.Type)
+			}
 			if f.Default != nil {
 				c.visitExpr(c.prog.TopBodyMaps, f.Default, false)
 			}

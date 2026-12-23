@@ -436,6 +436,10 @@ type ExprInfo struct {
 	RefArg  bool // the argument of that call
 	// RefSlice is set for the call that a `&xs[a..b]` stands for.
 	RefSlice bool
+	// SiblingCall stands for borrowing the field that this one is scoped to, in the info of a field
+	// that is (sibling_fields.go). Nothing calls it. Sibling is set in its own info: the field it borrows.
+	SiblingCall *ast.CallExpr
+	Sibling     ast.Expr
 	// IndexAssignCall is the synthesized `c.must_set(k, own v)` (`IndexAssignable`) or
 	// `c.insert(k, own v)` (`KeyIndexAssignable`) call for `c[k] = v`, recorded on the target
 	// index expression of a user-defined or interface-typed container.
@@ -764,6 +768,7 @@ type Analyzer struct {
 	target          manifest.TargetInfo
 	testMode        bool
 	defaultsChecked int // structs in Prog.Structs whose field defaults are checked
+	siblingsChecked int // structs in Prog.Structs whose fields scoped to a sibling are checked
 	ideMode               bool
 	ideTimeout            time.Duration
 	projectRoot           string

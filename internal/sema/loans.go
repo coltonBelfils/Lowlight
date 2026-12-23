@@ -142,7 +142,7 @@ func borrows(t types.Type, inNominal bool, seen map[types.Type]bool) bool {
 		}
 		seen[v] = true
 		for _, f := range v.Fields {
-			if borrows(f.Type, true, seen) {
+			if f.ScopedTo == "" && borrows(f.Type, true, seen) {
 				return true
 			}
 		}
@@ -322,10 +322,15 @@ func (fc *funcChecker) lendersOnly(e ast.Expr) []lender {
 
 func (fc *funcChecker) lendersOf(e ast.Expr) (from []lender, ok bool) {
 	e = unwrapExprWrappers(e)
-	inf := fc.a.infoFor(e)
-	if inf.through() {
+	if fc.a.infoFor(e).through() {
 		return []lender{{place: e, sym: fc.rootSymbolOfExpr(e)}}, true
 	}
+	return fc.ownLenders(e)
+}
+
+// ownLenders is lendersOf for the value of e itself, also if that is a pointer used like what it points at.
+func (fc *funcChecker) ownLenders(e ast.Expr) (from []lender, ok bool) {
+	inf := fc.a.infoFor(e)
 	if isLiteral(e) {
 		return nil, true
 	}

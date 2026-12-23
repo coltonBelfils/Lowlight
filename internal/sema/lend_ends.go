@@ -78,6 +78,9 @@ func (fc *funcChecker) resultCalls(e ast.Expr, out []*ast.CallExpr) []*ast.CallE
 			if inf.Sym != nil || inf.EnumVariant != nil || IsVariantShorthand(v) {
 				return out
 			}
+			if inf.SiblingCall != nil {
+				out = append(out, inf.SiblingCall)
+			}
 			e = fc.a.resolvedMemberBase(v)
 		case *ast.IndexExpr:
 			if inf.IndexCall != nil {
@@ -94,6 +97,9 @@ func (fc *funcChecker) resultCalls(e ast.Expr, out []*ast.CallExpr) []*ast.CallE
 			out = fc.resultCalls(v.Right, out)
 			e = v.Left
 		case *ast.CallExpr:
+			if inf.SiblingCall != nil {
+				out = append(out, inf.SiblingCall)
+			}
 			if !isProjectionBuiltin(inf.BuiltinName) {
 				out = append(out, v)
 			}

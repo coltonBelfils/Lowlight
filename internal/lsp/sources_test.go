@@ -68,6 +68,48 @@ bind main = fn(): {
 	}
 }
 
+// The name in a field's `scoped(arena)` is a use of that field.
+func TestLSPFieldScopedToSibling(t *testing.T) {
+	const src = `define Node struct [ value: int, ]
+
+define Stack struct [
+	arena: Arena,
+	head?: scoped(arena) ?Ref[Node],
+	all: scoped(arena) [Ref[Node]],
+]
+
+bind Stack.push = fn(&self): { self.head? = self.arena.alloc(Node[value: 1]) }
+
+bind main = fn(): {
+	let s = Stack[arena: Arena.new(), head?: none, all: []]
+	s.push()
+}
+`
+	rh := newResultHarness(t, src)
+	if diags := rh.h.waitDiagnostics(rh.uri); len(diags) != 0 {
+		t.Fatalf("unexpected diagnostics: %+v", diags)
+	}
+	pos := rh.at("head?: scoped(arena", 0, len("head?: scoped(")+1)
+	if md := rh.hover(pos); !strings.Contains(md, "arena: Arena") {
+		t.Errorf("hover: %q", md)
+	}
+	if got := rh.definitionLine(pos); got != 3 {
+		t.Errorf("definition = line %d, want 3", got)
+	}
+	want := strings.NewReplacer("arena", "mem").Replace(src)
+	for _, from := range []lsp.Position{pos, rh.at("arena: Arena,", 0, 1), rh.at("self.arena", 0, len("self.")+1)} {
+		var edit lsp.WorkspaceEdit
+		rh.h.request("textDocument/rename", lsp.RenameParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: rh.uri},
+			Position:     from,
+			NewName:      "mem",
+		}, &edit)
+		if got := applyTextEdits(src, edit.Changes[rh.uri]); got != want {
+			t.Errorf("rename from %v:\n%s", from, got)
+		}
+	}
+}
+
 // `scoped` is highlighted as a keyword after `let` and before a result type, and its variable hovers like
 // any other.
 func TestLSPLetScoped(t *testing.T) {

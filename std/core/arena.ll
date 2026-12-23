@@ -28,7 +28,7 @@ define _ArenaDrop struct [
 // let node = arena.alloc(Node[value: 1, next: none])
 // println(node.value)
 // ```
-@unsafe_guarantee(Sendable)
+@unsafe_guarantee(Sendable, Stable)
 define Arena struct [
 	// In a cell, because `alloc` takes a read-only `self`: it changes nothing that a `Ref[T]` can see.
 	_state: Cell[_ArenaState],

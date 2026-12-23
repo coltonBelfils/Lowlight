@@ -413,6 +413,7 @@ func (a *Analyzer) runBodyChecking() {
 
 	// 3. Check all concrete & monomorphized functions
 	a.checkFuncBodies()
+	a.checkSiblingFields()
 	a.checkKeptParams()
 	if !a.Rep.HasErrors() && a.hasPointerTypes() {
 		a.checkFieldRule()
@@ -1190,8 +1191,12 @@ func (fc *funcChecker) placePath(e ast.Expr) (*Symbol, []string) {
 		// Only built-in projections (field, element, payload, underlying) name a
 		// place inside the receiver; any other call returns a temporary.
 		if inf := fc.a.infoFor(v); inf != nil && isProjectionBuiltin(inf.BuiltinName) && inf.MethodRecv != nil {
+			step := "*"
+			if inf.ResolvedField != "" {
+				step = inf.ResolvedField
+			}
 			root, path := fc.placePath(inf.MethodRecv)
-			return root, append(append([]string(nil), path...), "*")
+			return root, append(append([]string(nil), path...), step)
 		}
 		return nil, nil
 	}
@@ -1281,6 +1286,9 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 		}
 		seen[v] = true
 		for _, f := range v.Fields {
+			if f.ScopedTo != "" {
+				continue // it holds only what the struct owns
+			}
 			// A struct may own what its raw pointers point to, as `raw.Cell[T]` does.
 			ft := f.Type
 			for p, ok := ft.(*types.Ptr); ok; p, ok = ft.(*types.Ptr) {
@@ -1497,6 +1505,9 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		return
 	}
 
+	if !fc.checkSiblingOwner(inner, "move") {
+		return
+	}
 	switch inner.(type) {
 	case *ast.MemberExpr, *ast.IndexExpr:
 		if fc.a != nil && fc.a.curBM != nil && fc.a.curBM.ComptimeVals[inner] != nil {
@@ -1859,7 +1870,7 @@ func (fc *funcChecker) checkRecvPlace(mem *ast.MemberExpr, base ast.Expr, isOptC
 }
 
 func (fc *funcChecker) checkMutablePlaceImpl(place ast.Expr, action string, checkPacked bool) *Symbol {
-	if !fc.changePlace(place, action) {
+	if !fc.checkSiblingOwner(place, action) || !fc.changePlace(place, action) {
 		return nil
 	}
 	root, isLval, isMut, reason := fc.analyzePlace(place)
@@ -2224,6 +2235,9 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		}
 		return fc.arenaDepthOfExpr(v.Operand)
 	case *ast.MemberExpr:
+		if c := fc.a.infoFor(v).SiblingCall; c != nil {
+			return fc.arenaDepthOfExpr(c)
+		}
 		return fc.arenaDepthOfExpr(fc.a.resolvedMemberBase(v))
 	case *ast.IndexExpr:
 		return fc.arenaDepthOfExpr(v.Base)
@@ -2280,6 +2294,9 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		}
 	case *ast.CallExpr:
 		inf := fc.a.infoFor(v)
+		if inf.SiblingCall != nil {
+			return fc.arenaDepthOfExpr(inf.SiblingCall)
+		}
 		if inf != nil && isProjectionBuiltin(inf.BuiltinName) && inf.MethodRecv != nil {
 			return fc.arenaDepthOfExpr(inf.MethodRecv)
 		}
@@ -2291,7 +2308,10 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 		if len(sources) == 0 && !typeMayHoldArenaRef(inf.Type) {
 			return 0
 		}
-		maxD := fc.arenaDepthOfExpr(calleeExpr)
+		maxD := 0
+		if inf.Sibling == nil {
+			maxD = fc.arenaDepthOfExpr(calleeExpr)
+		}
 		if inf.MethodRecv != nil {
 			maxD = max(maxD, fc.arenaDepthOfExpr(inf.MethodRecv))
 		}
@@ -3363,6 +3383,9 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	}
 
 	checkTargetArenaEscape := func(valExpr ast.Expr) {
+		if fc.a.inSiblingScoped(s.Target) {
+			return // the links check that it only holds what its struct owns
+		}
 		exprArenaDepth := fc.arenaDepthOfExpr(valExpr)
 		placeRoot := fc.storeRoot(s.Target)
 		targetArenaDepth := fc.arenaDepthOfExpr(s.Target)
@@ -5099,6 +5122,7 @@ func (fc *funcChecker) checkMemberExpr(m *ast.MemberExpr, expected types.Type) t
 	if inf.EnumVariant == nil && inf.Sym == nil {
 		fc.tryFoldComptimeProjection(m, fc.a.resolvedMemberBase(m), res, nil)
 	}
+	fc.useSiblingScoped(m, res)
 	return res
 }
 

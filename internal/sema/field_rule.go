@@ -323,7 +323,9 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 		t := inf.OwnType()
 		refs := w.a.onlyRefs(t)
 		what := "the reference"
-		if !inf.RefSlice {
+		if inf.Sibling != nil {
+			what = fmt.Sprintf("the value of `%s`", w.a.callName(call, inf))
+		} else if !inf.RefSlice {
 			what = fmt.Sprintf("the result of `%s`", w.a.callName(call, inf))
 		}
 		for _, q := range p.all() {
@@ -575,6 +577,9 @@ func (w *fieldWalker) placeParts(e ast.Expr) {
 		w.placeParts(v.Operand)
 	case *ast.MemberExpr:
 		w.placeParts(w.a.resolvedMemberBase(v))
+		if c := w.info(v).SiblingCall; c != nil {
+			w.lend(c)
+		}
 	case *ast.IndexExpr:
 		if c := w.info(v).IndexCall; c != nil {
 			w.expr(v)
@@ -1179,6 +1184,9 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 	w.holds = w.holds[:n]
 	w.event(fieldEvent{span: v.Span, call: c})
 	w.endAt(v, nLends)
+	if inf.SiblingCall != nil {
+		w.lend(inf.SiblingCall)
+	}
 	w.lend(v)
 }
 

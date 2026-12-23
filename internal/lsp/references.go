@@ -1181,12 +1181,15 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 			}
 		case *ast.StructDecl:
 			for _, f := range decl.Fields {
-				if f.Type != nil && spanContainsOffset(f.Type.GetSpan(), offset) {
+				sf := sibling(decl, f.Type, offset)
+				if sf != nil {
+					f = *sf
+				} else if f.Type != nil && spanContainsOffset(f.Type.GetSpan(), offset) {
 					if r := inTypeExpr(f.Type); r != nil {
 						return r
 					}
 				}
-				if spanContainsOffset(f.Span, offset) && tok.Text == f.Name {
+				if (sf != nil || spanContainsOffset(f.Span, offset)) && tok.Text == f.Name {
 					return &refTarget{
 						kind:          refField,
 						name:          f.Name,
@@ -2159,6 +2162,13 @@ func collectOccsInModule(
 						addOcc(refOccurrence{filePath: absPath, startOff: tk.Span.Start.Offset, endOff: tk.Span.End.Offset, isDecl: true})
 					}
 				}
+				if st, ok := f.Type.(*ast.ScopedType); ok && tgt.kind == refField && canonicalSpanKey(decl.Span) == tgt.ownerTypeKey {
+					for _, src := range st.Sources {
+						if src.Name == tgt.name {
+							addOcc(refOccurrence{filePath: absPath, startOff: src.Span.Start.Offset, endOff: src.Span.End.Offset})
+						}
+					}
+				}
 				scanTypeExpr(f.Type)
 				if f.Default != nil {
 					scanExpr(prog.TopBodyMaps, f.Default)
@@ -2329,6 +2339,20 @@ func sourcesNamed(name string, params []ast.Param, ret ast.TypeExpr) []diag.Span
 	}
 	in(ret)
 	return out
+}
+
+// sibling returns the field of decl that the type te of another field is scoped to and names at offset, or nil.
+func sibling(decl *ast.StructDecl, te ast.TypeExpr, offset int) *ast.StructField {
+	if st, ok := te.(*ast.ScopedType); ok {
+		for _, s := range st.Sources {
+			for i := range decl.Fields {
+				if decl.Fields[i].Name == s.Name && spanContainsOffset(s.Span, offset) {
+					return &decl.Fields[i]
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // atParam reports whether tok, at offset, names the parameter p of a function, given by its parameters

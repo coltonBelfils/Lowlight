@@ -312,6 +312,12 @@ define Stack[T] struct [
 
 This is the least certain part, so it comes last and can be dropped without affecting the rest.
 
+As built, it has these limits:
+
+- What is in `arena` can't refer to anything outside it, not only what is in `head?`. Otherwise a reference read from `head?` would be scoped to more than `s`. So a `Stack[Ref[User]]` can be made, but calling `push` on it is an error, and the same goes for closures that may hold a borrow.
+- A `Stable` type can't be Plain or have public fields, since those move with it.
+- `head?` can be set directly only where the compiler can tell which struct it belongs to. For an element of a list, or a struct behind a `Ref`, call a method.
+
 ## 9. Changing `Pool` elements in place
 
 ```lowlight

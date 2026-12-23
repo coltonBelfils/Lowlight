@@ -463,6 +463,7 @@ type StructField struct {
 	CName      string // sanitized C identifier (`next_opt`)
 	Type       Type
 	HasDefault bool
+	ScopedTo   string // the field whose memory this one refers to, for `scoped(other) T` (§7.6)
 	Attributes []Attribute
 	Doc        string
 }
@@ -514,6 +515,16 @@ func (s *Struct) String() string {
 }
 
 func (s *Struct) Mangled() string { return s.CName }
+
+// ScopedToField returns the first field that is scoped to the field called name, or nil.
+func (s *Struct) ScopedToField(name string) *StructField {
+	for i := range s.Fields {
+		if s.Fields[i].ScopedTo == name && name != "" {
+			return &s.Fields[i]
+		}
+	}
+	return nil
+}
 
 func (s *Struct) Equals(other Type) bool {
 	if o, ok := other.(*Struct); ok {

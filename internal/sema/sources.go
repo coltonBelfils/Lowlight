@@ -272,6 +272,9 @@ func calledSources(inf *ExprInfo, typeOf func() types.Type) (types.ParamSet, []t
 
 // callSources returns what the result of call is borrowed from: nothing if it isn't `scoped`.
 func (a *Analyzer) callSources(call *ast.CallExpr, inf *ExprInfo, typeOf func() types.Type) []callSource {
+	if inf != nil && inf.Sibling != nil {
+		return []callSource{{inf.Sibling, types.ModeRead}}
+	}
 	from, ps := calledSources(inf, typeOf)
 	if from == 0 {
 		return nil
@@ -402,6 +405,17 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 		if len(places) == 0 && fc.isNew(s.arg) {
 			// A temporary is destroyed at the end of the statement, so nothing may depend on it.
 			name, hint := fc.callName(call), "bind it to a variable first, for example `let a = ...`, so it lives until the end of the block"
+			if inf.Sibling != nil {
+				fc.a.Rep.ErrorWithHint(call.Span,
+					fmt.Sprintf("%q refers to something in a temporary value, which is destroyed at the end of the statement", name), hint)
+				continue
+			}
+			if isRefTo(call) {
+				if at, _ := fc.a.refBase(s.arg); at != nil { // others were reported already
+					fc.a.Rep.ErrorWithHint(s.arg.GetSpan(), "cannot take a reference to something in a temporary value, which is destroyed at the end of the statement", hint)
+				}
+				continue
+			}
 			if s.arg == inf.MethodRecv {
 				fc.a.Rep.ErrorWithHint(call.Span,
 					fmt.Sprintf("cannot call `%s` on a temporary value: it is destroyed at the end of the statement while its `scoped` result may still be live", name), hint)
@@ -429,6 +443,14 @@ func (fc *funcChecker) borrowSources(call *ast.CallExpr) {
 
 // isNew reports whether e is a value that nothing else holds, which is destroyed after the statement.
 func (fc *funcChecker) isNew(e ast.Expr) bool {
+	if at, _ := fc.a.refBase(e); at != nil {
+		at = unwrapExprWrappers(at)
+		if p := fc.a.infoFor(at).Pointer; p != nil && !p.Steps[0].Type.IsPlain() {
+			// What a pointer with a `drop` leads to may go with it.
+			_, ok := fc.ownLenders(at)
+			return !ok
+		}
+	}
 	_, ok := fc.lenders(e)
 	return !ok && !fc.isThroughRef(e)
 }
@@ -440,6 +462,9 @@ func (fc *funcChecker) callName(call *ast.CallExpr) string {
 
 func (a *Analyzer) callName(call *ast.CallExpr, inf *ExprInfo) string {
 	name := calleeName(a.resolvedCallee(call))
+	if inf.Sibling != nil {
+		return name
+	}
 	if inf.MethodRecv != nil {
 		if i := strings.LastIndexByte(name, '.'); i >= 0 {
 			name = name[i:]
@@ -556,7 +581,7 @@ func (a *Analyzer) onlyRefs(t types.Type) bool {
 		case *types.Struct:
 			return !slices.ContainsFunc(v.Fields, func(f types.StructField) bool {
 				_, raw := f.Type.(*types.Ptr)
-				return raw && v.Borrowing || !ok(f.Type)
+				return raw && v.Borrowing || f.ScopedTo == "" && !ok(f.Type)
 			})
 		}
 		return true

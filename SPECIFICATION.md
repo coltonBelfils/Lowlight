@@ -1013,7 +1013,7 @@ An `Arena` is a region allocator: `arena.alloc(value)` moves `value` into the ar
 
 The compiler guarantees that no `Ref[T]` outlives its arena ([§7.6](#76-references-and-scoped-results)). `Arena.new()` creates one, and `Arena.with_capacity(bytes)` one whose first chunk holds `bytes`. `arena.bytes_used()` reports the bytes handed out since the last reset, including alignment padding.
 
-`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. `reset` keeps the largest chunk for reuse. Its lifetime rules are not special-cased: `alloc` is declared `fn(self, value: own T) scoped Ref[T]`, and the general rules of [§7.6](#76-references-and-scoped-results) apply. The compiler has no code for `Arena`, so a program can have an arena of its own.
+`Arena` is an ordinary prelude struct written in Lowlight (`std/core/arena.ll`): a bump allocator over chunks that double in size, which records a drop function for each allocated value that isn't plain. A struct can own an arena and keep references into it ([fields scoped to a sibling](#76-references-and-scoped-results)). `reset` keeps the largest chunk for reuse. Its lifetime rules are not special-cased: `alloc` is declared `fn(self, value: own T) scoped Ref[T]`, and the general rules of [§7.6](#76-references-and-scoped-results) apply. The compiler has no code for `Arena`, so a program can have an arena of its own.
 
 ### 3.14 Raw pointers
 
@@ -1056,7 +1056,7 @@ Type properties are computed by the compiler from a type's parts, after substitu
 **Promises.** Two attributes state a type's properties:
 
 - `@guarantee(P, ...)` is checked: the declaration is an error if the type does not have the property. It accepts `Plain`, `Sendable`, and `Shareable`. On a generic type it holds whenever the type arguments have the property.
-- `@unsafe_guarantee(P, ...)` is trusted, not checked. It accepts `Sendable`, `Shareable`, and the interfaces `Lockable` ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)) and `Pointer` ([§7.6](#76-references-and-scoped-results)); `@unsafe_guarantee(Plain)` is an error. On a generic type the claim holds when every type argument has the property, unless a condition replaces that rule: `@unsafe_guarantee(Sendable when T: Sendable + Shareable)`.
+- `@unsafe_guarantee(P, ...)` is trusted, not checked. It accepts `Sendable`, `Shareable`, the interfaces `Lockable` ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)) and `Pointer`, and `Stable`, which says that what a struct lends stays where it is when the struct moves (both [§7.6](#76-references-and-scoped-results)); `@unsafe_guarantee(Plain)` is an error. On a generic type the claim holds when every type argument has the property, unless a condition replaces that rule: `@unsafe_guarantee(Sendable when T: Sendable + Shareable)`.
 
 ---
 
@@ -1990,6 +1990,8 @@ let g = Guard[on: counter]                  // ok: `g` is destroyed before `aren
 arena.alloc(Guard[on: counter])             // error: `counter` may be destroyed before this guard
 ```
 
+An arena destroys what is in it, so this goes for the arena too, wherever it is moved: an arena that holds a `Guard` can't be moved to where it outlives the `Counter`, nor be handed to another thread or stored behind a handle that others share. The fields of a struct are destroyed from last to first, so a field whose `drop` follows a reference has to come after the one that it refers to.
+
 A `drop` method that leaves the references alone has no such limit, nor does a type without one.
 
 ### 7.6 References and scoped results
@@ -2133,6 +2135,8 @@ define Handle[T] scoped struct [_at: raw.Ptr[T]]
 bind Handle[T].target = fn(self) raw.Ptr[T]: self._at
 ```
 
+A pointer type that isn't `scoped`, such as a reference-counted one, owns what it points at, alone or together with others like it. What is made from it (`rc.arena.alloc(v)`, `&rc.name`) is scoped to the variable that holds it.
+
 Only the compiler and the type's own package may call `target`. If the pointer type and `T` have a method with the same name, the pointer type's own is called, and `(*h).name()` calls the other. `Ref[T]` has two such methods, `eq` and `hash`.
 
 **Scoped results.** The source of a result declared `scoped T` is the receiver. `scoped(a, b) T` lists the sources, which may include `self`. A function without `self` must list them. Function types and interface methods may have a list too, with names for the parameters it uses: `fn(a: User, b: User) scoped(a, b) User`. The list is part of the type.
@@ -2259,6 +2263,45 @@ A function with a lent result may return `none`, a constant, a place inside a pa
 **Storing borrowed values.** A variable, collection, field or cell that a borrowed value is stored in is then scoped to the same source, so it can't leave the block either. This includes storing through a `&` binding, a `lock` block, or a read-only method of a type with interior mutability, and a value returned by a closure passed to such a method. A loop body or closure that may run again is checked as if it does: in `for(...): { o = l; l = v }`, the second iteration would store `v` in `o`.
 
 A cell that several handles share, such as a channel, can't hold a borrowed value at all, since any of the handles may outlive the block.
+
+**Fields scoped to a sibling.** A struct can own an arena and also keep references into it. Such a field names the field that it is scoped to:
+
+```lowlight
+define _Node[T] struct [
+	value: T,
+	next?: ?Ref[_Node[T]],
+]
+
+define Stack[T] struct [
+	arena: Arena,
+	head?: scoped(arena) ?Ref[_Node[T]],
+]
+
+bind Stack[T].new = fn() Stack[T]: Stack[T][arena: Arena.new(), head?: none]
+
+bind Stack[T].push = fn(&self, value: own T): {
+	self.head? = self.arena.alloc(_Node[T][value: own value, next?: self.head?])
+}
+
+bind main = fn(): {
+	let s = Stack[string].new()
+	s.push("a".copy())
+	let t = own s                                  // the references move with the arena
+	t.push("b".copy())
+	if(t.head? as n): println(n.value)
+}
+```
+
+A `Stack` isn't a scoped type: it owns everything it refers to, so it can be moved, returned and stored like any other value. In exchange:
+
+1. The named field comes earlier in the same struct, and its type is marked `@unsafe_guarantee(Stable)`, as `Arena` is. A type may promise that if what it lends isn't part of the value itself, so it can't be Plain or have public fields.
+2. The field holds references, or lists, sets, maps, tuples or optionals of them, but no closures or interface values. Only references to something in the named field of the same struct can be stored in it. What is in the named field can't refer to anything outside it either, so `n.next? = other` with a reference from another arena is an error.
+3. The named field can't be changed, replaced, moved out or referred to (`&s.arena`) on its own. Calling its `self` methods, such as `alloc`, is fine. To clear a `Stack`, replace it: `self = Stack[T].new()`.
+4. Read from outside, `s.head?` is scoped to `s.arena`: `s` can't be moved, replaced or changed as a whole while the reference may be used.
+
+Such a struct can't derive `Copyable`, since the copy would refer to values in the original.
+
+The compiler has to see which struct a reference is stored in. It does for a variable or parameter and the fields in it, but not for an element of a list or a struct behind a reference, whose methods can store it instead.
 
 **Values a closure or interface may keep.** A closure can store its own parameter in a captured variable or cell. Such a closure can only be given borrows that live at least as long as that variable:
 
@@ -3653,7 +3696,7 @@ TypeBody    = "struct" "[" [ Field { "," Field } ] "]"
             | "result" "[" Variant { "," Variant } "]"
             | "interface" "[" [ MethodSig { "," MethodSig } ] "]"
             | Type ;                                            (* distinct type *)
-Field       = { Attribute } Name ":" Type [ "=" Expr ] ;
+Field       = { Attribute } Name ":" [ Scoped ] Type [ "=" Expr ] ;    (* the list has one name, of an earlier field *)
 Variant     = { Attribute } Ident [ "=" Expr ]                  (* unit variant, optional tag value *)
             | { Attribute } Ident ":" Type ;                    (* payload variant *)
 MethodSig   = { Attribute } Ident ":" "fn" "(" [ Params ] ")" [ TypeCore ] ;

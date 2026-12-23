@@ -2078,8 +2078,9 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 		}
 		seen[f.Name] = true
 		a.checkAttributes(f.Attributes, nil, f.Span, "struct field")
-		fty := a.resolveValueType(mod, f.Type, subst, false)
-		if !isDirectSubstTypeParam(f.Type, subst) || f.IsOpt || strings.HasSuffix(f.Name, "!") {
+		te, scopedTo := a.siblingType(td, f)
+		fty := a.resolveValueType(mod, te, subst, false)
+		if !isDirectSubstTypeParam(te, subst) || f.IsOpt || strings.HasSuffix(f.Name, "!") {
 			a.checkOptionalIdentRule(f.Name, f.IsOpt, fty, f.Span, "struct field")
 		}
 		cname := types.SanitizeCIdent(f.Name)
@@ -2091,6 +2092,7 @@ func (a *Analyzer) populateStructFields(mod *Module, st *types.Struct, td *ast.S
 			CName:      cname,
 			Type:       fty,
 			HasDefault: f.Default != nil,
+			ScopedTo:   scopedTo,
 			Attributes: astAttrsToTypeAttrs(f.Attributes),
 			Doc:        f.Doc,
 		})
@@ -2333,7 +2335,8 @@ func (a *Analyzer) resolveValueTypeOpts(mod *Module, te ast.TypeExpr, subst map[
 		return types.TypeInvalid
 
 	case *ast.ScopedType:
-		a.Rep.Errorf(v.Span, "`scoped` is only valid on a function parameter or return type")
+		a.Rep.ErrorWithHint(v.Span, "`scoped` is only valid on a parameter, a result or a struct field",
+			"a field names the one it borrows from: `head?: scoped(arena) ?Ref[Node]`")
 		return types.TypeInvalid
 
 	case *ast.PropType:
@@ -4847,7 +4850,9 @@ func (a *Analyzer) instantiateMethodWithDerive(tmpl *GenericFuncTemplate, recvTy
 		}
 	}
 	a.recordTrialUndo(mtUndo)
-	a.Prog.Funcs = append(a.Prog.Funcs, fi)
+	if !containsTypeParam(recvTy) {
+		a.Prog.Funcs = append(a.Prog.Funcs, fi) // a method of a `Rc[T]` with an unknown T is only looked at
+	}
 
 	if deriveInfoEntry != nil && len(methodTypeArgs) == 0 && deriveTarget == nil {
 		if !a.verifyGenericDerivedMethod(deriveInfoEntry, recvTy, fi, funcsBase, trialKey, mtUndo) {

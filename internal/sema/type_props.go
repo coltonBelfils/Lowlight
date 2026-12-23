@@ -160,13 +160,13 @@ func propClaims(attrs []ast.Attribute, tps []ast.TypeParam) []types.PropClaim {
 }
 
 // parsePropClaim parses one `@unsafe_guarantee` argument, `P` or `P when T: A + B`. The result's
-// Prop is 0 for `Lockable` and `Pointer`, which are interfaces.
+// Prop is 0 for `Lockable` and `Pointer`, which are interfaces, and for `Stable` (sibling_fields.go).
 func parsePropClaim(arg string, tps []ast.TypeParam) (types.PropClaim, string) {
 	name, cond, hasCond := strings.Cut(arg, " when ")
 	if name == "Plain" {
 		return types.PropClaim{}, "`@unsafe_guarantee(Plain)` is not allowed: the compiler must know how to copy and destroy every value"
 	}
-	if name == "Lockable" || name == "Pointer" {
+	if name == "Lockable" || name == "Pointer" || name == "Stable" {
 		if hasCond {
 			return types.PropClaim{}, fmt.Sprintf("`%s` can't have a `when` condition", name)
 		}
@@ -174,7 +174,7 @@ func parsePropClaim(arg string, tps []ast.TypeParam) (types.PropClaim, string) {
 	}
 	c := types.PropClaim{Prop: types.PropNamed(name), Cond: hasCond}
 	if c.Prop == 0 {
-		return c, fmt.Sprintf("`@unsafe_guarantee` accepts `Sendable`, `Shareable`, `Lockable`, and `Pointer`, not %q", name)
+		return c, fmt.Sprintf("`@unsafe_guarantee` accepts `Sendable`, `Shareable`, `Lockable`, `Pointer`, and `Stable`, not %q", name)
 	}
 	if !hasCond {
 		return c, ""
@@ -247,6 +247,8 @@ func (a *Analyzer) checkDeclGuarantees(attrs []ast.Attribute, tps []ast.TypePara
 					a.Rep.Errorf(at.Span, "%s", err)
 				} else if arg == "Pointer" {
 					a.checkPointerDecl(at, typeWith(typeVars(tps, 0)))
+				} else if arg == "Stable" {
+					a.checkStableDecl(at, typeWith(typeVars(tps, 0)))
 				}
 				continue
 			}

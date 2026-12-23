@@ -158,7 +158,7 @@ func (fc *funcChecker) keepsArgsOutOfElems(recv ast.Expr) bool {
 // storesBehind reports whether a value of type t may lead to memory of another anchor that a borrow
 // can be stored in. Closures don't count: what they keep is checked where they are called.
 func (a *Analyzer) storesBehind(t types.Type) bool {
-	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+	return anyOuterPart(t, func(t types.Type) bool {
 		if p := a.pointerType(t); p != nil && typeMayHoldArenaRef(p.Elem) {
 			return true
 		}
@@ -178,7 +178,7 @@ func (a *Analyzer) storesBehind(t types.Type) bool {
 // contains a `raw.Cell` whose value may borrow, directly or behind a raw pointer, or may be of any type,
 // as in an arena.
 func holdsCellOfBorrowing(t types.Type) bool {
-	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+	return anyOuterPart(t, func(t types.Type) bool {
 		st, ok := t.(*types.Struct)
 		return ok && st.Lang == "raw_cell" && len(st.TypeArgs) == 1 && (typeMayHoldArenaRef(st.TypeArgs[0]) || destroysAny(st.TypeArgs[0]))
 	})
@@ -250,6 +250,15 @@ func (a *Analyzer) sharesBorrowSlot(t types.Type) bool {
 			}
 		}
 		return false
+	})
+}
+
+// sharesDropSlot reports whether t is or holds a handle to a place that other handles share, where values can
+// be stored that t doesn't show, as in an arena.
+func (a *Analyzer) sharesDropSlot(t types.Type) bool {
+	return a.sharesBorrowSlot(t) || anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
+		p := a.pointerType(t)
+		return p != nil && !typeMayHoldArenaRef(t) && holdsCellOfBorrowing(p.Elem)
 	})
 }
 

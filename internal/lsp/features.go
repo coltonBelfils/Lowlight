@@ -341,12 +341,15 @@ func (s *Server) hoverFromDecls(prog *sema.CheckedProgram, mod *sema.Module, dec
 			}
 		case *ast.StructDecl:
 			for _, f := range decl.Fields {
-				if f.Type != nil && spanContainsOffset(f.Type.GetSpan(), offset) {
+				sf := sibling(decl, f.Type, offset)
+				if sf != nil {
+					f = *sf
+				} else if f.Type != nil && spanContainsOffset(f.Type.GetSpan(), offset) {
 					if md := s.hoverInTypeExpr(prog, mod, f.Type, offset, tok); md != "" {
 						return md
 					}
 				}
-				if spanContainsOffset(f.Span, offset) && tok.Text == f.Name {
+				if (sf != nil || spanContainsOffset(f.Span, offset)) && tok.Text == f.Name {
 					if st, ok := mod.Types[decl.Name].(*types.Struct); ok {
 						if sf, _ := st.FieldByName(f.Name); sf != nil {
 							return s.formatStructFieldHover(prog, mod, st, sf, sf.Type)
@@ -1923,6 +1926,9 @@ func definitionSpanFromAST(prog *sema.CheckedProgram, mod *sema.Module, offset i
 			}
 		case *ast.StructDecl:
 			for _, f := range decl.Fields {
+				if sf := sibling(decl, f.Type, offset); sf != nil {
+					return sf.Span
+				}
 				if f.Type != nil && spanContainsOffset(f.Type.GetSpan(), offset) {
 					if sp := definitionSpanInTypeExpr(prog, mod, f.Type, offset, tok); sp.Start.File != "" {
 						return sp

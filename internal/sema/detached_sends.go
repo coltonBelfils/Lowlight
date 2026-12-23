@@ -18,6 +18,16 @@ import (
 // anyPart reports whether t or a part of it satisfies f, looking behind the raw pointers a struct
 // may own.
 func anyPart(t types.Type, seen map[types.Type]bool, f func(types.Type) bool) bool {
+	return anyPartIn(t, seen, func(st *types.Struct) []types.StructField { return st.Fields }, f)
+}
+
+// anyOuterPart is anyPart for the parts that may refer to something outside the struct they are in
+// (outerFields).
+func anyOuterPart(t types.Type, f func(types.Type) bool) bool {
+	return anyPartIn(t, map[types.Type]bool{}, outerFields, f)
+}
+
+func anyPartIn(t types.Type, seen map[types.Type]bool, fields func(*types.Struct) []types.StructField, f func(types.Type) bool) bool {
 	if t == nil || t == types.TypeInvalid || seen[t] {
 		return false
 	}
@@ -26,36 +36,36 @@ func anyPart(t types.Type, seen map[types.Type]bool, f func(types.Type) bool) bo
 	}
 	switch v := types.CollView(t).(type) {
 	case *types.Ptr:
-		return anyPart(v.Elem, seen, f)
+		return anyPartIn(v.Elem, seen, fields, f)
 	case *types.Optional:
-		return anyPart(v.Elem, seen, f)
+		return anyPartIn(v.Elem, seen, fields, f)
 	case *types.Vector:
-		return anyPart(v.Elem, seen, f)
+		return anyPartIn(v.Elem, seen, fields, f)
 	case *types.StackArray:
-		return anyPart(v.Elem, seen, f)
+		return anyPartIn(v.Elem, seen, fields, f)
 	case *types.Set:
-		return anyPart(v.Elem, seen, f)
+		return anyPartIn(v.Elem, seen, fields, f)
 	case *types.Map:
-		return anyPart(v.Key, seen, f) || anyPart(v.Value, seen, f)
+		return anyPartIn(v.Key, seen, fields, f) || anyPartIn(v.Value, seen, fields, f)
 	case *types.Distinct:
-		return anyPart(v.Base, seen, f)
+		return anyPartIn(v.Base, seen, fields, f)
 	case *types.Tuple:
 		for _, el := range v.Elems {
-			if anyPart(el, seen, f) {
+			if anyPartIn(el, seen, fields, f) {
 				return true
 			}
 		}
 	case *types.Enum:
 		seen[t] = true
 		for _, vr := range v.Variants {
-			if anyPart(vr.Payload, seen, f) {
+			if anyPartIn(vr.Payload, seen, fields, f) {
 				return true
 			}
 		}
 	case *types.Struct:
 		seen[t] = true
-		for _, fd := range v.Fields {
-			if anyPart(fd.Type, seen, f) {
+		for _, fd := range fields(v) {
+			if anyPartIn(fd.Type, seen, fields, f) {
 				return true
 			}
 		}

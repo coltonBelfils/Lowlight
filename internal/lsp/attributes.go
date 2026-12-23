@@ -46,7 +46,7 @@ var BuiltinAttributes = []AttributeDoc{
 	{Name: "guarantee", Snippet: "guarantee(${1:Sendable})", AppliesTo: "type",
 		Summary: "Makes it an error if the type doesn't have the listed properties (`Plain`, `Sendable`, `Shareable`)."},
 	{Name: "unsafe_guarantee", Snippet: "unsafe_guarantee(${1:Sendable})", AppliesTo: "type",
-		Summary: "Promises, unchecked, that the type is `Sendable`, `Shareable`, `Lockable`, or a `Pointer`, for types that hold a `raw.Ptr[T]` or `raw.Cell[T]`. On a generic type it holds when every type argument has the property, or when a `when T: ...` condition does."},
+		Summary: "Promises, unchecked, that the type is `Sendable`, `Shareable`, `Lockable`, a `Pointer`, or `Stable` (what it lends stays where it is when it moves, so that a field next to it can be `scoped` to it), for types that hold a `raw.Ptr[T]` or `raw.Cell[T]`. On a generic type it holds when every type argument has the property, or when a `when T: ...` condition does."},
 	{Name: "packed", Snippet: "packed", AppliesTo: "struct",
 		Summary: "Lays fields out without padding (same as `define packed Name struct [...]`), following the C ABI."},
 }

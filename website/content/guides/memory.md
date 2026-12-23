@@ -105,6 +105,38 @@ bind main = fn(): {
 
 Nothing here is special to `Arena`, which is ordinary Lowlight code. Any method of your own with a `scoped` result follows the same rules.
 
+### An arena inside a struct
+
+A data structure can own an arena and keep references into it. Say which field they come from:
+
+```lowlight
+define Node struct [
+	value: int,
+	next?: ?Ref[Node],
+]
+
+define Stack struct [
+	arena: Arena,
+	head?: scoped(arena) ?Ref[Node],
+]
+
+bind Stack.push = fn(&self, value: int): {
+	self.head? = self.arena.alloc(Node[value: value, next?: self.head?])
+}
+
+bind main = fn(): {
+	let s = Stack[arena: Arena.new(), head?: none]
+	s.push(1)
+	s.push(2)
+	let t = own s            // moves like any other value
+	if(t.head? as n): println(n.value)
+}
+```
+
+The compiler checks that `head?` and the nodes only ever refer to something in that arena. The arena can't be reset or replaced on its own, so to clear the stack, replace all of it.
+
+### Phases
+
 Use nested blocks to delimit phases. After the block that allocated, no reference is left, and the arena can be reset for the next phase.
 
 ## Pools

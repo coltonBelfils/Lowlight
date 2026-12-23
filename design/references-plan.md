@@ -129,7 +129,7 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 ## Task 8: fields scoped to a sibling
 
-- [ ] **8a.** `field: scoped(other) T` in a struct, `@unsafe_guarantee(Stable)`, and the four rules of section 8.3. Test: `Stack[T]`, written without `unsafe`, under AddressSanitizer. Dropped if it can't be made sound; the design allows that.
+- [x] **8a.** `field: scoped(other) T` in a struct, `@unsafe_guarantee(Stable)`, and the four rules of section 8.3. Test: `Stack[T]`, written without `unsafe`, under AddressSanitizer. Dropped if it can't be made sound; the design allows that.
 
 ## Task 9: words
 

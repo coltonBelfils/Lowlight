@@ -1962,7 +1962,7 @@ func (a *Analyzer) leadsToBorrowSlot(t types.Type, seen map[types.Type]bool) boo
 	case *types.Enum:
 		return v.IsTagged && slices.ContainsFunc(v.Variants, func(vr types.EnumVariant) bool { return vr.Kind == types.VariantTuple && leads(vr.Payload) })
 	case *types.Struct:
-		return slices.ContainsFunc(v.Fields, func(f types.StructField) bool { return leads(f.Type) })
+		return slices.ContainsFunc(outerFields(v), func(f types.StructField) bool { return leads(f.Type) })
 	}
 	return false
 }
@@ -2270,7 +2270,9 @@ func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, throughRef, isO
 	inf.BuiltinName = "struct.field"
 	inf.ResolvedField = sf.Name
 	inf.TupleFieldIdx = fieldIdx
-	return wrapRet(sf.Type)
+	res := wrapRet(sf.Type)
+	fc.useSiblingScoped(call, res)
+	return res
 }
 
 func (fc *funcChecker) checkGenericElemAccess(recvTy types.Type, throughRef, isOptChain bool, mem *ast.MemberExpr, call *ast.CallExpr, inf *ExprInfo, wrapRet func(types.Type) types.Type) types.Type {

@@ -84,7 +84,7 @@ bind main = fn(): {}
 bind main = fn(): {
 	let x: scoped int = 1
 }
-`, "`scoped` is only valid on a function parameter or return type"},
+`, "`scoped` is only valid on a parameter, a result or a struct field"},
 		{"scoped_void", `
 define Pool struct [n: int]
 bind Pool.f = fn(self) scoped void: {}
