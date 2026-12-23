@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"slices"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/sema"
@@ -844,7 +845,10 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 		file, line := formatSpanLoc(v)
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
 			ptr := fl.lowerExprRead(v.Base)
-			return &ExprBinary{Op: token.Plus, Left: EnsureExpr(ptr, baseTy), Right: EnsureExpr(idxExpr, types.TypeInt), Typ: baseTy}
+			if runsCode(idxExpr) {
+				ptr = fl.settle(ptr, baseTy)
+			}
+			return &ExprBinary{Op: token.Plus, Left: EnsureExpr(ptr, baseTy), Right: EnsureExpr(fl.settle(idxExpr, types.TypeInt), types.TypeInt), Typ: baseTy}
 		}
 		basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
 		if mutable {
@@ -941,6 +945,9 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 		}
 	case *types.StackArray:
 		lenExpr := NewLitInt(uint64(c.Size), false, types.TypeInt)
+		if runsCode(idxExpr) {
+			colPtr = saveColPtr(&types.Ptr{Elem: c})
+		}
 		checkedIdx := fl.checkedIndexExpr(idxExpr, lenExpr, file, line)
 		dataPtr := &ExprField{Base: EnsureExpr(colPtr, &types.Ptr{Elem: c}), FieldName: "data", Typ: &types.Ptr{Elem: c.Elem}, IsPtr: true}
 		return &ExprAddrOf{
@@ -994,7 +1001,10 @@ func (fl *funcLowerer) indexElementPtr(colTy types.Type, colPtr, idxExpr Expr, f
 	return EnsureExpr(colPtr, &types.Ptr{Elem: colTy})
 }
 
+// checkedIndexExpr checks an index against lenExpr. Computing the index may change that and what is indexed,
+// so that is done first. The address of what is indexed must be in a slot by then.
 func (fl *funcLowerer) checkedIndexExpr(idxExpr, lenExpr Expr, file string, line int) Expr {
+	idxExpr = fl.settle(idxExpr, types.TypeInt)
 	return &ExprCall{
 		Callee: &ExprFuncRef{Name: "ll_check_bounds"},
 		Args: []Expr{
@@ -1005,6 +1015,42 @@ func (fl *funcLowerer) checkedIndexExpr(idxExpr, lenExpr Expr, file string, line
 		},
 		Typ: types.TypeInt,
 	}
+}
+
+// settle computes e now if that can run code, so that what is read after it sees what that changed.
+func (fl *funcLowerer) settle(e Expr, t types.Type) Expr {
+	if !runsCode(e) {
+		return e
+	}
+	slot := fl.allocSlot("_ll_index", t)
+	fl.assignLocal(slot, EnsureExpr(e, t))
+	return NewLocalExpr(slot)
+}
+
+// runsCode reports whether computing e can call a function that changes something.
+func runsCode(e Expr) bool {
+	switch v := e.(type) {
+	case nil, *ExprLocal, *ExprLitInt, *ExprLitBool, *ExprLitChar, *ExprConst:
+		return false
+	case *ExprUnary:
+		return runsCode(v.Operand)
+	case *ExprBinary:
+		return runsCode(v.Left) || runsCode(v.Right)
+	case *ExprCast:
+		return runsCode(v.Val)
+	case *ExprField:
+		return runsCode(v.Base)
+	case *ExprDeref:
+		return runsCode(v.Ptr)
+	case *ExprAddrOf:
+		return runsCode(v.Place)
+	case *ExprIndex:
+		return runsCode(v.Base) || runsCode(v.Index)
+	case *ExprCall:
+		f, ok := v.Callee.(*ExprFuncRef)
+		return !ok || f.Name != "ll_check_bounds" || slices.ContainsFunc(v.Args[:2], runsCode)
+	}
+	return true
 }
 
 // -----------------------------------------------------------------------------

@@ -9,9 +9,10 @@ func TestFieldRule(t *testing.T) {
 define Item struct [ name: string, n: int, ]
 define Pos struct [ x: int, label: string, ]
 define E enum [ s: string, i: int, ]
+define F enum [ a: int, b: int, ]
 define Node struct [
 	name: string, depth: int, pos: Pos, e: E,
-	kids: [Ref[Node]], items: [string], things: [Item],
+	kids: [Ref[Node]], items: [string], things: [Item], ns: [F],
 	note?: ?string, parent?: ?Ref[Node],
 ]
 define Box[T] struct [ items: [T], ]
@@ -26,14 +27,16 @@ bind Handle.target = fn(self) raw.Ptr[Node]: self._at
 
 bind node = fn(a: Arena) scoped(a) Ref[Node]: a.alloc(Node[
 	name: "n", depth: 0, pos: Pos[x: 1, label: "l"], e: E.s("x"),
-	kids: [], items: ["a", "b"], things: [], note?: "n", parent?: none,
+	kids: [], items: ["a", "b"], things: [], ns: [], note?: "n", parent?: none,
 ])
 bind Cleaner.drop = fn(&self): self.n.items.clear()
 bind Wiper.visit = fn(&self): self.n.items.clear()
 bind Counter.visit = fn(&self): { self.n += 1 }
 
-bind put = fn(n: Ref[Node], from: Ref[Node]): { *n = Node[name: from.name.copy(), depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], note?: none, parent?: none] }
+bind put = fn(n: Ref[Node], from: Ref[Node]): { *n = Node[name: from.name.copy(), depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], ns: [], note?: none, parent?: none] }
 bind wipe = fn(n: Ref[Node]): { let q = n; q.items.clear() }
+bind wipe_ns = fn(n: Ref[Node]) int: { let q = n; q.ns.clear(); 1 }
+bind wipe_things = fn(n: Ref[Node]) int: { let q = n; q.things.clear(); 1 }
 bind wipe_deep = fn(n: Ref[Node]): wipe(n)
 bind Node.clear_items = fn(&self) int: { self.items.clear(); 1 }
 bind Node.set_depths = fn(self) void: for(k in self.kids): { let c = k; c.depth = self.depth + 1; c.set_depths() }
@@ -57,6 +60,16 @@ bind twice = fn(f: cl()): { f(); f() }
 		// The programs of LOW-715.
 		{"loop", `for(x in l.items): { m.items.clear(); println(x) }`, same},
 		{"match", `match(l.e): when s(t): { m.e = E.i(5); println(t) } default i(n): println(n)`, same},
+		{"match, pattern", `match(l.items[0]): when { m.items.clear(); "q" }: println(1) default: println(2)`, same},
+		{"match, later pattern", `match(l.items[0]): when "a": println(1) when "b", { wipe(m); "q" }: println(2) default: println(3)`, same},
+		{"match, later subject", `match(l.items[0], m.clear_items()): when "a", 1: println(1) default: println(2)`, same},
+		{"match, in", `match(l.items[0]): when in { m.items.clear(); ["q"] }: println(1) default: println(2)`, same},
+		{"match, method", `match(l.items[0]): when starts_with({ m.items.clear(); "q" }): println(1) default: println(2)`, same},
+		{"match, number in a list", `match(l.things[0].n, wipe_things(m)): when 1, 1: println(1) default: println(2)`, ""},
+		{"match, changed number in a list", `match(l.ns[0], wipe_ns(m)): when a(&x), 1: { x = 2 } default: println(2)`, same},
+		{"match, number", `match(l.depth, { m.depth = 2; 1 }): when 1, 1: println(1) default: println(2)`, ""},
+		{"match, body", `match(l.items[0], 1): when "a", 1: m.items.clear() default: m.items.push("z")`, ""},
+		{"match, another field", `match(l.name, m.clear_items()): when { wipe(m); "q" }, 1: println(1) default: println(2)`, ""},
 		{"if as", `if(l.note? as n): { m.note? = none; println(n) }`, same},
 		{"slice argument", `show_and_wipe(l.items[0..2], m)`, same},
 		{"argument", `l.rename_parent(m.name)`, same},
@@ -99,7 +112,7 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"destructor", `for(x in l.items): { { let g = Cleaner[n: m] }; println(x) }`, same},
 
 		{"whole value as an argument", `l.merge(m)`, "while it reads this argument, `Node`"},
-		{"whole value replaced", `for(k in l.kids): { *m = Node[name: "z", depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], note?: none, parent?: none]; println(k.name) }`, same},
+		{"whole value replaced", `for(k in l.kids): { *m = Node[name: "z", depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], ns: [], note?: none, parent?: none]; println(k.name) }`, same},
 		{"whole value replaced in a function", `for(k in l.kids): { put(m, l); println(k.name) }`, same},
 		{"list replaced", `for(x in l.items): { let i = m; i.items = []; println(x) }`, same},
 		{"plain value replaced", `let n = a.alloc(1); let o = n; for(x in l.items): { *o = 2; println(x) }`, ""},
@@ -126,6 +139,8 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"tree walk", `l.set_depths(); l.deepen(0)`, ""},
 		{"own list", `let mine: [string] = []; for(x in l.items): mine.push(x.copy()); for(x in mine): l.items.push(x.copy())`, ""},
 		{"index", `println(l.items[m.clear_items()])`, ""},
+		{"index, set", `l.items[m.clear_items()] = "z"; l.items[m.clear_items()] += "z"`, ""},
+		{"index of what the index changes", `println(l.things[wipe_things(m)].name[0]); println(l.items[0][m.clear_items()])`, same},
 		{"generic instances", `let p = a.alloc(Box[int][items: [1]]); let q = a.alloc(Box[string][items: ["a"]]); for(x in q.items): { p.items.push(1); println(x) }`, ""},
 		{"same generic instance", `let p = a.alloc(Box[string][items: ["b"]]); let q = a.alloc(Box[string][items: ["a"]]); for(x in q.items): { p.items.push("c"); println(x) }`, same},
 	} {

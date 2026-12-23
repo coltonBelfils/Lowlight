@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -9009,6 +9010,33 @@ func (fc *funcChecker) checkMatchExpr(me *ast.MatchExpr, expected types.Type, ne
 	return t
 }
 
+// bindsMut reports whether a pattern of me binds a part of its subject i, which is a t, with `&`.
+func bindsMut(me *ast.MatchExpr, i int, t types.Type) bool {
+	en, isEnum := t.(*types.Enum)
+	if !isEnum {
+		return false
+	}
+	for _, arm := range me.Arms {
+		for _, c := range arm.Cases {
+			if i >= len(c.Patterns) {
+				continue
+			}
+			switch p := c.Patterns[i].(type) {
+			case *ast.VariantPattern:
+				if slices.ContainsFunc(p.Bindings, func(b ast.VariantPatternBinding) bool { return b.Mode == ast.PatternBindMut }) {
+					return true
+				}
+			case *ast.MethodPattern: // a variant without its enum: `when some_variant(&x)`
+				isVariant := slices.ContainsFunc(en.Variants, func(v types.EnumVariant) bool { return v.Name == p.Method })
+				if isVariant && slices.ContainsFunc(p.Args, func(e ast.Expr) bool { u, ok := e.(*ast.UnaryExpr); return ok && u.Op == token.Amp }) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Type, needValue bool) (ckRes types.Type) {
 	inf := fc.a.infoFor(me)
 	id := fc.a.allocTargetID()
@@ -9026,6 +9054,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 	enumScrut := make([]*types.Enum, numScrut)
 
 	unlockScruts := func() {}
+	var comparedRoots []*Symbol // of what the patterns read where it is
 	for i, s := range me.Scrutinees {
 		st := fc.checkExpr(s, true)
 		if at := fc.throughMark(s, st); at != st {
@@ -9036,9 +9065,10 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 		if u, isOwn := s.(*ast.UnaryExpr); isOwn && u.Op == token.KwOwn {
 			isExplicitOwnScrut[i] = true
 			fc.consumeValue(s, st, false)
-		} else if st != nil && st != types.TypeInvalid && !st.IsPlain() {
+		} else if st != nil && st != types.TypeInvalid && (!st.IsPlain() || bindsMut(me, i, st)) {
 			rest, unlock := unlockScruts, fc.lock(scrutRoots[i])
 			unlockScruts = func() { unlock(); rest() }
+			comparedRoots = append(comparedRoots, scrutRoots[i]...)
 		} else if st != nil && !typeMayHoldArenaRef(st) {
 			fc.endResult(s, s) // a copy
 		}
@@ -9152,7 +9182,9 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 					fc.scrutOuter = fc.outerDepth(me.Scrutinees[i], scrutArenaDepths[i])
 					fc.scrutFrom = fc.lendersOnly(me.Scrutinees[i])
 					fc.scrutValue = me.Scrutinees[i]
+					unlock := fc.lock(comparedRoots)
 					pHasBind, pHasMut, pHasOwnRes := fc.checkMatchPattern(pat, scrutTys[i], enumScrut[i], scrutArenaDepths[i], covMap)
+					unlock()
 					if pHasBind {
 						hasBindings = true
 					}

@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -1185,6 +1186,14 @@ func (fl *funcLowerer) lowerMatchExpr(me *ast.MatchExpr, needValue bool) Expr {
 		sTy := fl.info(s).Type
 		fl.tc.visit(sTy)
 		info := scrutLowerInfo{scrutTy: sTy}
+		if sTy.IsPlain() && !scrutNeedsMut[i] && !fl.info(s).WrapOptional && fl.changesLater(me, arms, i) {
+			slot := fl.allocSlot("_ll_scrut", sTy)
+			fl.assignLocal(slot, EnsureExpr(fl.lowerExprRead(s), sTy))
+			info.scrutValExpr = NewLocalExpr(slot)
+			info.scrutPtrExpr = &ExprAddrOf{Place: info.scrutValExpr, Typ: &types.Ptr{Elem: sTy}}
+			scrutInfos[i] = info
+			continue
+		}
 		if !fl.info(s).WrapOptional && fl.isAddressable(s) && !fl.involvesPackedStruct(s) {
 			ptrSlot := fl.allocSlot("_ll_scrutp", &types.Ptr{Elem: sTy})
 			fl.assignLocal(ptrSlot, fl.lowerLValueAddrMode(s, scrutNeedsMut[i]))
@@ -2280,6 +2289,66 @@ func (fl *funcLowerer) lowerOptChainBorrowMode(recv ast.Expr, optRecv *types.Opt
 	return true
 }
 
+// changesLater reports whether something may change subject i of me before an arm is found, so that a plain
+// one has to be copied.
+func (fl *funcLowerer) changesLater(me *ast.MatchExpr, arms []ast.MatchArm, i int) bool {
+	runs := func(e ast.Expr) bool { return !fl.readsOnly(e) }
+	if slices.ContainsFunc(me.Scrutinees[i+1:], runs) {
+		return true
+	}
+	for _, arm := range arms {
+		for _, c := range arm.Cases {
+			for _, pat := range c.Patterns {
+				switch p := pat.(type) {
+				case *ast.ExprPattern:
+					if runs(p.Expr) {
+						return true
+					}
+				case *ast.ContainsPattern:
+					return true
+				case *ast.MethodPattern:
+					if fl.bm.BareVariantPatterns[p] == nil {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// readsOnly reports whether e is so simple that computing it changes nothing.
+func (fl *funcLowerer) readsOnly(e ast.Expr) bool {
+	if inf := fl.info(e); inf.Pointer != nil || inf.ResolvedBase != nil {
+		return false
+	}
+	switch v := fl.unwrapASTWrappers(e).(type) {
+	case *ast.IdentExpr, *ast.IntLit, *ast.FloatLit, *ast.BoolLit, *ast.CharLit, *ast.StringLit, *ast.NoneLit:
+		return true
+	case *ast.MemberExpr:
+		inf := fl.info(v)
+		return inf.EnumVariant != nil || inf.Sym != nil || fl.readsOnly(v.Base)
+	case *ast.UnaryExpr:
+		return v.Op == token.Minus && fl.readsOnly(v.Operand)
+	}
+	return false
+}
+
+// byteOf returns the byte at idx in the string str.
+func (fl *funcLowerer) byteOf(str, idx Expr, file string, line int) Expr {
+	sTmp := fl.allocSlot("_ll_sv", types.TypeString)
+	fl.assignLocal(sTmp, str)
+	iTmp := fl.allocSlot("_ll_si", types.TypeInt)
+	lenExpr := &ExprField{Base: NewLocalExpr(sTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}
+	fl.assignLocal(iTmp, fl.checkedIndexExpr(idx, lenExpr, file, line))
+	dataPtr := &ExprField{Base: NewLocalExpr(sTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeU8}, IsPtr: false}
+	return &ExprCast{
+		Val:  &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: types.TypeU8},
+		From: types.TypeU8,
+		To:   types.TypeU8,
+	}
+}
+
 func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ bool) Expr {
 	// `c[k]` on a map or an `Indexable` / `KeyIndexable` type is the call `c.must_get(k)`.
 	if inf.IndexPlace {
@@ -2353,18 +2422,12 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
 
 	case *types.Primitive: // `string` O(1) byte index `s[i] -> u8`
-		bVal := fl.lowerExprRead(idx.Base)
-		sTmp := fl.allocSlot("_ll_sv", types.TypeString)
-		fl.assignLocal(sTmp, bVal)
-		iTmp := fl.allocSlot("_ll_si", types.TypeInt)
-		lenExpr := &ExprField{Base: NewLocalExpr(sTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}
-		fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
-		dataPtr := &ExprField{Base: NewLocalExpr(sTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeU8}, IsPtr: false}
-		return &ExprCast{
-			Val:  &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: types.TypeU8},
-			From: types.TypeU8,
-			To:   types.TypeU8,
+		if runsCode(idxVal) && fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
+			at := fl.settle(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: baseTy})
+			idxVal = fl.settle(idxVal, types.TypeInt)
+			return fl.byteOf(&ExprDeref{Ptr: at, Typ: baseTy}, idxVal, file, line)
 		}
+		return fl.byteOf(fl.lowerExprRead(idx.Base), idxVal, file, line)
 
 	case *types.Map:
 		fl.tc.visit(baseTy)
@@ -2374,7 +2437,10 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 
 	case *types.Ptr:
 		ptr := fl.lowerExprRead(idx.Base)
-		return &ExprIndex{Base: EnsureExpr(ptr, v), Index: EnsureExpr(idxVal, types.TypeInt), Typ: v.Elem}
+		if runsCode(idxVal) {
+			ptr = fl.settle(ptr, v)
+		}
+		return &ExprIndex{Base: EnsureExpr(ptr, v), Index: EnsureExpr(fl.settle(idxVal, types.TypeInt), types.TypeInt), Typ: v.Elem}
 
 	case *types.Struct:
 		if elemTy, ok := types.SliceRefElem(v); ok {
@@ -2404,7 +2470,14 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		}
 		if v.Lang == "array" && len(v.TypeArgs) >= 1 {
 			elemTy := v.TypeArgs[len(v.TypeArgs)-1]
-			bVal := fl.lowerExprRead(idx.Base)
+			var bVal Expr
+			if runsCode(idxVal) && fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
+				at := fl.settle(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: v})
+				idxVal = fl.settle(idxVal, types.TypeInt)
+				bVal = &ExprDeref{Ptr: at, Typ: v}
+			} else {
+				bVal = fl.lowerExprRead(idx.Base)
+			}
 			bTmp := fl.allocSlot("_ll_av", v)
 			fl.assignLocal(bTmp, bVal)
 			iTmp := fl.allocSlot("_ll_ai", types.TypeInt)

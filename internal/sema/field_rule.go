@@ -359,9 +359,9 @@ func (w *fieldWalker) inLoop(fn func()) {
 
 // scoped runs fn and then forgets what it started to hold.
 func (w *fieldWalker) scoped(fn func()) {
-	n := len(w.holds)
+	prev := w.holds
 	fn()
-	w.holds = w.holds[:n]
+	w.holds = prev
 }
 
 // block is scoped for what the borrow checker treats as a block of its own.
@@ -1004,11 +1004,16 @@ func (w *fieldWalker) match(v *ast.MatchExpr) {
 	if m, ok := w.bm.MatchArms[v]; ok {
 		arms = m
 	}
-	for _, s := range v.Scrutinees {
+	// The subjects are read where they are, until the patterns have found an arm.
+	outer := w.holds
+	defer func() { w.holds = outer }()
+	for i, s := range v.Scrutinees {
 		made := len(w.made)
 		w.expr(s)
 		w.destroyBefore(made, s, "this `match`")
+		w.holdSubject(s, bindsMut(v, i, w.info(s).Type))
 	}
+	subjects := len(w.holds)
 	chosen, comptime := w.bm.ComptimeMatchArm[v]
 	for i, arm := range arms {
 		if comptime && i != chosen {
@@ -1024,9 +1029,30 @@ func (w *fieldWalker) match(v *ast.MatchExpr) {
 					w.pattern(pat, s)
 				}
 			}
+			w.holds = append(outer[:len(outer):len(outer)], w.holds[subjects:]...)
 			w.branch(arm.Body)
 		})
 	}
+}
+
+// holdSubject holds a subject of a `match`. A plain one is copied, or if its patterns change it, it only has
+// to stay where it is.
+func (w *fieldWalker) holdSubject(e ast.Expr, changed bool) {
+	const what = "this `match`"
+	if p, ok := w.basePlace(e); ok && isPlain(p.typ()) {
+		if !changed {
+			return
+		}
+		for _, q := range p.all() {
+			for _, c := range q.shells() {
+				if q.base != baseOwned {
+					w.hold(c, e.GetSpan(), what)
+				}
+			}
+		}
+		return
+	}
+	w.holdPlace(e, what)
 }
 
 func (w *fieldWalker) pattern(pat ast.Pattern, subject ast.Expr) {
