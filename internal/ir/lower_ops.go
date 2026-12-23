@@ -2357,25 +2357,6 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 	if inf.IndexCall != nil {
 		return fl.lowerRawExpr(inf.IndexCall, inf.Type, false)
 	}
-	if inf.TargetFunc != nil {
-		var baseVal Expr
-		if inf.TargetFunc.Sig.Params[0].Mode == types.ModeMut {
-			baseVal = fl.lowerLValueAddrMut(idx.Base)
-		} else {
-			baseVal = fl.lowerExprRead(idx.Base)
-		}
-		idxVal := fl.lowerExprRead(idx.Index)
-		args := []Expr{baseVal, EnsureExpr(idxVal, inf.TargetFunc.Sig.Params[1].Type)}
-		if inf.TargetFunc.TrackCaller {
-			args = fl.appendTrackCallerArgs(args, idx)
-		}
-		return &ExprCall{
-			Callee: &ExprFuncRef{Name: inf.TargetFunc.CName, TargetFunc: inf.TargetFunc, FuncType: inf.TargetFunc.Sig},
-			Args:   args,
-			Typ:    inf.TargetFunc.Sig.Ret,
-		}
-	}
-
 	baseTy := fl.info(idx.Base).Type
 
 	file, line := formatSpanLoc(idx)
@@ -2429,12 +2410,6 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		}
 		return fl.byteOf(fl.lowerExprRead(idx.Base), idxVal, file, line)
 
-	case *types.Map:
-		fl.tc.visit(baseTy)
-		fl.tc.visit(inf.Type)
-		recv := EnsureExpr(fl.lowerExprRead(idx.Base), baseTy)
-		return fl.callMethod(baseTy, "get", recv, EnsureExpr(idxVal, v.Key))
-
 	case *types.Ptr:
 		ptr := fl.lowerExprRead(idx.Base)
 		if runsCode(idxVal) {
@@ -2485,29 +2460,6 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 			fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
 			dataPtr := &ExprField{Base: NewLocalExpr(bTmp), FieldName: "data", Typ: &types.Ptr{Elem: elemTy}, IsPtr: false}
 			return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: elemTy}
-		}
-
-	case *types.Interface:
-		recvVal := fl.lowerExprRead(idx.Base)
-		recvTmp := fl.allocSlot("_ll_ifc_idx", v)
-		fl.assignLocal(recvTmp, recvVal)
-		fl.tc.visit(v)
-		fl.tc.visit(inf.Type)
-		var m *types.InterfaceMethod
-		for i := range v.Methods {
-			if v.Methods[i].Name == "get" {
-				m = &v.Methods[i]
-				break
-			}
-		}
-		if m != nil {
-			cArgs := []Expr{
-				&ExprField{Base: NewLocalExpr(recvTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}},
-				EnsureExpr(idxVal, m.Params[0].Type),
-			}
-			vtField := &ExprField{Base: NewLocalExpr(recvTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
-			fnField := &ExprField{Base: vtField, FieldName: "m_get", Typ: &types.Func{Params: m.Params, Ret: m.Ret, Loan: m.Loan}}
-			return &ExprCall{Callee: fnField, Args: cArgs, Typ: m.Ret}
 		}
 	}
 	return nil

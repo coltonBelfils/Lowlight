@@ -1594,7 +1594,7 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 			return
 		}
 		vInf := fc.a.infoFor(v)
-		if vInf.IndexCall != nil && !vInf.IndexPlace || vInf.TargetFunc != nil {
+		if vInf.IndexCall != nil && !vInf.IndexPlace {
 			return
 		}
 		hint := "write `.copy()` to duplicate the element, or `.remove(i)` / `.swap_remove(i)` / `.pop()` to extract ownership"
@@ -4204,7 +4204,7 @@ func (fc *funcChecker) checkExprExpect(e ast.Expr, expected types.Type, needValu
 						`provide a fallback with ?? (e.g. "${val? ?? "none"}")`,
 					)
 				} else {
-					fc.a.Rep.Errorf(sub.GetSpan(), "interpolated value of type %s does not implement `Printable` (`to_string`)", subTy.String())
+					fc.a.Rep.ErrorWithHint(sub.GetSpan(), fmt.Sprintf("interpolated value of type %s does not implement `Printable` (`to_string`)", subTy), fc.a.standardHint(subTy, "to_string"))
 				}
 			} else if subTy != types.TypeInvalid && fc.inConstContext() {
 				fc.checkInterpConst(subTy, sub.GetSpan())
@@ -4658,7 +4658,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 			}
 			if matched {
 				if !fc.a.supportsEq(lty) {
-					fc.a.Rep.Errorf(b.Span, "equality `%s` is not defined on type %s", b.Op.String(), lty.String())
+					fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("equality `%s` is not defined on type %s", b.Op, lty), fc.a.standardHint(lty, "eq"))
 				} else {
 					if fc.inConstContext() {
 						fc.checkConstBinaryMethod(lty, true, b.Span)
@@ -4696,7 +4696,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 					fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), fc.a.pointerOperandHint(lty, rty))
 				}
 			} else if !fc.a.supportsCmp(lty) {
-				fc.a.Rep.Errorf(b.Span, "ordering operator `%s` is not defined on %s (type does not implement Comparable)", b.Op.String(), lty.String())
+				fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("ordering operator `%s` is not defined on %s (type does not implement Comparable)", b.Op, lty), fc.a.standardHint(lty, "cmp"))
 			} else {
 				if fc.inConstContext() {
 					fc.checkConstBinaryMethod(lty, false, b.Span)
@@ -5667,6 +5667,12 @@ func (fc *funcChecker) checkIndexViaMustGet(idx *ast.IndexExpr, baseTy types.Typ
 		Span:   idx.Span,
 	}
 	ty := fc.checkExpr(call, true)
+	if fc.a.infoFor(call).Loan {
+		fc.a.Rep.ErrorWithHint(idx.Span,
+			fmt.Sprintf("`c[k]` gives a copy of an element, but `must_get` of %s lends it", baseTy),
+			"for a `c[k]` that is the element itself, define `must_at` and `must_ref` of `Places[K, V]`; or call `.must_get(k)` by name")
+		ty = types.TypeInvalid
+	}
 	inf.IndexCall = call
 	inf.Type = ty
 	return ty

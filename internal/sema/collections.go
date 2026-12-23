@@ -1,6 +1,8 @@
 package sema
 
 import (
+	"fmt"
+
 	"lowlight/internal/diag"
 	"lowlight/internal/types"
 )
@@ -13,7 +15,7 @@ func (a *Analyzer) operatorMethod(t types.Type, name string, span diag.Span) *Fu
 		return nil
 	}
 	fi := a.LookupMethod(t, name, nil, span)
-	if fi == nil || fi.IsStaticAssoc || len(fi.Sig.Params) != 2 || fi.Sig.Params[1].Mode != types.ModeRead || !fi.Sig.Params[1].Type.Equals(t) {
+	if fi == nil || fi.IsStaticAssoc || fi.Sig.Loan || len(fi.Sig.Params) != 2 || fi.Sig.Params[1].Mode != types.ModeRead || !fi.Sig.Params[1].Type.Equals(t) {
 		return nil
 	}
 	ret := a.ensureFuncRetResolved(fi, span)
@@ -140,16 +142,17 @@ func (a *Analyzer) checkCollMethodElems(recvTy types.Type, method string, span d
 	}
 	for _, t := range need {
 		var ok bool
+		uses := "copy"
 		switch what {
 		case "Printable":
-			ok = a.supportsToString(t)
+			ok, uses = a.supportsToString(t), "to_string"
 		case "Equatable":
-			ok = a.supportsEq(t)
+			ok, uses = a.supportsEq(t), "eq"
 		default:
 			ok = a.supportsCopy(t)
 		}
 		if !ok {
-			a.Rep.Errorf(span, "`%s` on %s requires %s to implement `%s`", method, recvTy.String(), t.String(), what)
+			a.Rep.ErrorWithHint(span, fmt.Sprintf("`%s` on %s requires %s to implement `%s`", method, recvTy, t, what), a.standardHint(t, uses))
 			return false
 		}
 	}

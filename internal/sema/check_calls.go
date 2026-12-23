@@ -156,7 +156,7 @@ func (fc *funcChecker) checkInterpConst(ty types.Type, span diag.Span) {
 	if ty == nil || ty == types.TypeInvalid {
 		return
 	}
-	if fn := fc.a.LookupMethod(ty, "to_string", nil, span); fn != nil {
+	if fn := fc.a.standardMethod(ty, "to_string"); fn != nil {
 		fc.checkFuncConstAndComptimeAccess(fn, span)
 		return
 	}
@@ -176,16 +176,16 @@ func (fc *funcChecker) checkInterpConst(ty types.Type, span diag.Span) {
 
 func (fc *funcChecker) checkConstBinaryMethod(ty types.Type, isEq bool, span diag.Span) {
 	for ty != nil && ty != types.TypeInvalid {
-		if fn := fc.a.LookupMethod(ty, "cmp", nil, span); !isEq && fn != nil {
+		if fn := fc.a.standardMethod(ty, "cmp"); !isEq && fn != nil {
 			fc.checkFuncConstAndComptimeAccess(fn, span)
 			return
 		}
 		if isEq {
-			if fn := fc.a.LookupMethod(ty, "eq", nil, span); fn != nil {
+			if fn := fc.a.standardMethod(ty, "eq"); fn != nil {
 				fc.checkFuncConstAndComptimeAccess(fn, span)
 				return
 			}
-			if fn := fc.a.LookupMethod(ty, "cmp", nil, span); fn != nil {
+			if fn := fc.a.standardMethod(ty, "cmp"); fn != nil {
 				fc.checkFuncConstAndComptimeAccess(fn, span)
 				return
 			}
@@ -2623,7 +2623,7 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, throughRef, isO
 	// Universal `.copy()` and `.to_string()`
 	if mem.Member == "copy" && len(call.Args) == 0 {
 		if !fc.a.supportsCopy(recvTy) {
-			fc.a.Rep.Errorf(call.Span, "type %s does not implement `Copyable` (`.copy()`)", recvTy.String())
+			fc.a.Rep.ErrorWithHint(call.Span, fmt.Sprintf("type %s does not implement `Copyable` (`.copy()`)", recvTy), fc.a.standardHint(recvTy, "copy"))
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
@@ -2638,7 +2638,7 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, throughRef, isO
 	}
 	if mem.Member == "to_string" && len(call.Args) == 0 {
 		if !fc.a.supportsToString(recvTy) {
-			fc.a.Rep.Errorf(call.Span, "type %s does not implement `Printable` (`.to_string()`)", recvTy.String())
+			fc.a.Rep.ErrorWithHint(call.Span, fmt.Sprintf("type %s does not implement `Printable` (`.to_string()`)", recvTy), fc.a.standardHint(recvTy, "to_string"))
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
@@ -2799,7 +2799,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 		if aty.Equals(types.TypeString) {
 			fc.markViewIfApplicable(call.Args[0], types.TypeString)
 		} else if aty != types.TypeInvalid && !fc.a.supportsToString(aty) {
-			fc.a.Rep.Errorf(call.Args[0].GetSpan(), "`%s` argument of type %s does not implement `Printable`", name, aty.String())
+			fc.a.Rep.ErrorWithHint(call.Args[0].GetSpan(), fmt.Sprintf("`%s` argument of type %s does not implement `Printable`", name, aty), fc.a.standardHint(aty, "to_string"))
 		}
 		inf.CallKind = CallBuiltinFunc
 		inf.BuiltinName = name

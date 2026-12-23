@@ -5405,15 +5405,15 @@ func (a *Analyzer) supportsToString(t types.Type) bool {
 	// Check a list, set, or map's element types before instantiating its `to_string`,
 	// whose body calls `to_string` on them.
 	if view := types.CollView(t); view != t {
-		return a.supportsToString(view) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
+		return a.supportsToString(view) && a.standardMethod(t, "to_string") != nil
 	}
 	if vec, ok := t.(*types.Vector); ok {
 		return a.supportsToString(vec.Elem)
 	}
 	if st, ok := t.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
-		return a.supportsToString(st.TypeArgs[0]) && a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil
+		return a.supportsToString(st.TypeArgs[0]) && a.standardMethod(t, "to_string") != nil
 	}
-	if a.LookupMethod(t, "to_string", nil, diag.Span{}) != nil {
+	if a.standardMethod(t, "to_string") != nil {
 		return true
 	}
 	if en, ok := t.(*types.Enum); ok && !en.IsTagged && a.isCompBuiltinEnum(en) {
@@ -5460,15 +5460,15 @@ func (a *Analyzer) supportsCopy(t types.Type) bool {
 	// Check a list, set, or map's element types before instantiating its `copy`,
 	// whose body copies them.
 	if view := types.CollView(t); view != t {
-		return a.supportsCopy(view) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
+		return a.supportsCopy(view) && a.standardMethod(t, "copy") != nil
 	}
 	if vec, ok := t.(*types.Vector); ok {
 		return a.supportsCopy(vec.Elem)
 	}
 	if st, ok := t.(*types.Struct); ok && st.Lang == "list" && len(st.TypeArgs) == 1 {
-		return a.supportsCopy(st.TypeArgs[0]) && a.LookupMethod(t, "copy", nil, diag.Span{}) != nil
+		return a.supportsCopy(st.TypeArgs[0]) && a.standardMethod(t, "copy") != nil
 	}
-	if a.LookupMethod(t, "copy", nil, diag.Span{}) != nil {
+	if a.standardMethod(t, "copy") != nil {
 		return true
 	}
 	if st, ok := t.(*types.Struct); ok && a.isCompBuiltinStruct(st) {
@@ -5521,12 +5521,12 @@ func (a *Analyzer) supportsEq(t types.Type) bool {
 	}
 	switch v := t.(type) {
 	case *types.Optional, *types.Tuple:
-		if a.LookupMethod(t, "eq", nil, diag.Span{}) != nil {
+		if a.standardMethod(t, "eq") != nil {
 			return true
 		}
-		return a.LookupMethod(t, "cmp", nil, diag.Span{}) != nil
+		return a.standardMethod(t, "cmp") != nil
 	case *types.Distinct:
-		if a.LookupMethod(t, "eq", nil, diag.Span{}) != nil || a.LookupMethod(t, "cmp", nil, diag.Span{}) != nil {
+		if a.standardMethod(t, "eq") != nil || a.standardMethod(t, "cmp") != nil {
 			return true
 		}
 		return a.supportsEq(v.Base)
@@ -5540,10 +5540,10 @@ func (a *Analyzer) supportsEq(t types.Type) bool {
 	if st, ok := t.(*types.Struct); ok && a.isCompBuiltinStruct(st) {
 		return true
 	}
-	if a.LookupMethod(t, "eq", nil, diag.Span{}) != nil {
+	if a.standardMethod(t, "eq") != nil {
 		return true
 	}
-	if a.LookupMethod(t, "cmp", nil, diag.Span{}) != nil {
+	if a.standardMethod(t, "cmp") != nil {
 		return true
 	}
 	if tp, isTP := t.(*types.TypeParamVar); isTP {
@@ -5566,7 +5566,7 @@ func (a *Analyzer) supportsCmp(t types.Type) bool {
 	if en, ok := t.(*types.Enum); ok && !en.IsTagged && a.isCompBuiltinEnum(en) {
 		return true
 	}
-	if a.LookupMethod(t, "cmp", nil, diag.Span{}) != nil {
+	if a.standardMethod(t, "cmp") != nil {
 		return true
 	}
 	if d, isDist := t.(*types.Distinct); isDist {
@@ -5588,14 +5588,14 @@ func (a *Analyzer) supportsHash(t types.Type) bool {
 	}
 	switch v := t.(type) {
 	case *types.Tuple:
-		return a.LookupMethod(t, "hash", nil, diag.Span{}) != nil
+		return a.standardMethod(t, "hash") != nil
 	case *types.Distinct:
-		if a.LookupMethod(t, "hash", nil, diag.Span{}) != nil {
+		if a.standardMethod(t, "hash") != nil {
 			return true
 		}
 		return a.supportsHash(v.Base)
 	}
-	return types.IsHashable(t) || a.LookupMethod(t, "hash", nil, diag.Span{}) != nil
+	return types.IsHashable(t) || a.standardMethod(t, "hash") != nil
 }
 
 // cRepresentable reports whether values of `t` can cross into C unchanged: numbers, `bool`,

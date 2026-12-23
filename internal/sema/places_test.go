@@ -91,6 +91,12 @@ bind Box.insert = fn(&self, key: own int, v: own int): self.v.push(v)
 		{"must_at gives", box + "bind Box.must_at = fn(self, k: int) int: self.v[k]\n" + ref, `println(b[0])`, "must_at"},
 		{"must_ref gives a copy", box + at + "bind Box.must_ref = fn(&self, k: int) int: self.v[k]\n", `b[0] = 2`, "must_ref"},
 		{"must_ref only reads", box + at + "bind Box.must_ref = fn(self, k: int) scoped Ref[int]: unsafe raw.ref_at(raw.addr_of(self.v[k]))\n", `b[0] = 2`, "must_ref"},
+		{"must_get lends", box + "bind Box.must_get = fn(self, k: int) scoped int: self.v[k]\n", `println(b[0])`, "`must_get` of Box lends"},
+		{"must_get lends a resource", box + "define All struct [xs: [[int]]]\nbind All.must_get = fn(self, k: int) scoped [int]: self.xs[k]\n",
+			`let all = All[xs: [[1]]]; println(all[0].len())`, "`must_get` of All lends"},
+		{"must_get lends in an interface", box + "define Gets interface [must_get: fn(self, k: int) scoped [int]]\n" +
+			"bind f = fn(g: Gets) int: g[0].len()\nbind h[T: Gets] = fn(g: T) int: g[0].len()\n", ``, "`must_get` of Gets lends"},
+		{"called by name", box + "bind Box.must_get = fn(self, k: int) scoped int: self.v[k]\n", `println(b.must_get(0))`, ""},
 		{"interface", box + at + ref + `
 bind first = fn(p: Places[int, int]) int: p[0]
 bind set = fn(p: &Places[int, int]): { p[0] = 7; p[0] += 1 }

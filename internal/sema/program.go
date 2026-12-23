@@ -2400,15 +2400,17 @@ func (a *Analyzer) infoFor(e ast.Expr) *ExprInfo {
 	return inf
 }
 
-// LookupConcreteMethod returns a concrete or monomorphized user method (`drop`, `copy`, `to_string`, etc.) on `t`, if any.
+// LookupConcreteMethod returns a concrete or monomorphized method that something other than a call by name
+// uses (`drop`, `copy`, `to_string`, etc.) on `t`, if it has one with the right signature.
 func (p *CheckedProgram) LookupConcreteMethod(t types.Type, methodName string) *FuncInstance {
 	if p == nil || t == nil {
 		return nil
 	}
-	if m, ok := p.MethodTable[TypeMethodKey(t)]; ok {
-		return m[methodName]
+	fi := p.MethodTable[TypeMethodKey(t)][methodName]
+	if fi == nil || !isStandard(fi, methodName, fi.Sig.Ret) {
+		return nil
 	}
-	return nil
+	return fi
 }
 
 // TypeMethodKey returns the lookup key used in `Analyzer.methods` for a given type.

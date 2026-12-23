@@ -9629,7 +9629,7 @@ func (s *ctState) valToStringDepth(v *ctVal, span diag.Span, depth int) (string,
 	}
 	if v.kind == ctFloat {
 		if _, isDist := v.ty.(*types.Distinct); isDist {
-			if m := s.a.LookupMethod(v.ty, "to_string", nil, span); m != nil && s.isCallable(m) {
+			if m := s.a.standardMethod(v.ty, "to_string"); m != nil && s.isCallable(m) {
 				res, sig := s.callFuncInstance(m, valArgs(v), span)
 				if sig.kind != sigNone {
 					return "", sig
@@ -9642,7 +9642,7 @@ func (s *ctState) valToStringDepth(v *ctVal, span diag.Span, depth int) (string,
 		return s.formatFloat(v.f, v.prim, span)
 	}
 	if v.ty != nil {
-		if m := s.a.LookupMethod(v.ty, "to_string", nil, span); m != nil && s.isCallable(m) {
+		if m := s.a.standardMethod(v.ty, "to_string"); m != nil && s.isCallable(m) {
 			res, sig := s.callFuncInstance(m, valArgs(v), span)
 			if sig.kind != sigNone {
 				return "", sig
