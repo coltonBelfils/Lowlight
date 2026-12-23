@@ -6478,24 +6478,25 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 		return newCtVoid(), okSig()
 	}
 
+	// The right side runs first, then the target.
+	val, sig := s.evalExpr(as.Value)
+	if sig.kind != sigNone {
+		return nil, sig
+	}
+	if as.FallbackUnwind != nil {
+		var ok bool
+		val, ok = unwrapFallbackOrUnwind(val, as.FallbackUnwind, s)
+		if !ok {
+			_, uwSig := s.evalStmt(as.FallbackUnwind)
+			return nil, uwSig
+		}
+	}
 	pl, sig := s.evalPlace(as.Target)
 	if sig.kind != sigNone {
 		return nil, sig
 	}
 
 	if as.Op == token.Assign {
-		val, sig := s.evalExpr(as.Value)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		if as.FallbackUnwind != nil {
-			var ok bool
-			val, ok = unwrapFallbackOrUnwind(val, as.FallbackUnwind, s)
-			if !ok {
-				_, uwSig := s.evalStmt(as.FallbackUnwind)
-				return nil, uwSig
-			}
-		}
 		if sig := s.allocCloneMem(val, as.Span); sig.kind != sigNone {
 			return nil, sig
 		}
@@ -6507,11 +6508,8 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt) (*ctVal, ctSignal) {
 	}
 
 	// Compound assignment
+	rhs := val
 	cur, sig := pl.get()
-	if sig.kind != sigNone {
-		return nil, sig
-	}
-	rhs, sig := s.evalExpr(as.Value)
 	if sig.kind != sigNone {
 		return nil, sig
 	}

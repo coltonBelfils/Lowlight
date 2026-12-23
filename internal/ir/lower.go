@@ -1183,9 +1183,24 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 
 	// Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`)
 	fi := fl.info(s.Target).OpMethod
+	right := func() Expr { return fl.lowerExprRead(s.Value) }
+	if valTy := fl.info(s.Value).Type; valTy.IsPlain() {
+		// The right side runs before the target's address is taken: it may change what that leads through,
+		// as in `n.xs[0] += n.grow()`. For values that aren't plain the checker rules that out.
+		val := EnsureExpr(right(), valTy)
+		switch val.(type) {
+		case *ExprLitInt, *ExprLitFloat, *ExprLitBool, *ExprLitChar:
+		default:
+			tmp := fl.allocSlot("_ll_rhs", valTy)
+			tmp.NoZeroInit = true
+			fl.assignLocal(tmp, val)
+			val = NewLocalExpr(tmp)
+		}
+		right = func() Expr { return val }
+	}
 	if fi == nil || (len(fi.Sig.Params) > 0 && fi.Sig.Params[0].Mode != types.ModeMut) {
 		if dstPlace, ok := fl.lowerPackedDirectPlace(s.Target); ok {
-			rhsExpr := fl.lowerExprRead(s.Value)
+			rhsExpr := right()
 			if fi != nil {
 				ref := &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig}
 				rhs := EnsureExpr(rhsExpr, targetTy)
@@ -1226,7 +1241,7 @@ func (fl *funcLowerer) lowerAssignStmt(s *ast.AssignStmt) {
 		fl.assignLocal(dst, EnsureExpr(lhsPtr, ptrTy))
 		lhsPtr = NewLocalExpr(dst)
 	}
-	rhsExpr := fl.lowerExprRead(s.Value)
+	rhsExpr := right()
 	if fi != nil {
 		fl.emitOperatorAssign(fi, targetTy, lhsPtr, rhsExpr)
 		fl.flushStmtTemps()

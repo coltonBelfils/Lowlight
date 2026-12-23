@@ -1458,7 +1458,7 @@ Place  = Name | Place "." Name | Place "[" Expr "]" | "*" Expr ;
 
 1. The target must be a **mutable place**: a `let` variable, a field or element of one, a field reached through `&self`, a `&T` parameter or a reference, `*r` for a reference, or (in `unsafe`) a pointer dereference. A character of a string isn't one: `s[0] = x` is an error.
 2. `a op= b` means `a = a op b`, with `a` evaluated once.
-3. The right side is evaluated first. Assigning to a place that holds a resource releases the old value after the new one is computed, so `s = s + "!"` is safe.
+3. The right side is evaluated first, then the target, also for `a op= b`: that uses the value that `a` has after `b` was evaluated. Assigning to a place that holds a resource releases the old value after the new one is computed, so `s = s + "!"` is safe.
 4. Assigning an existing resource variable moves it, so write `own`: `slot = own value`.
 5. `a, b = unpack t` assigns each element of a tuple; `a, b = unpack +[b, a]` swaps.
 6. A leading `&` (`&total += n`) marks a change to a variable captured by a scoped closure ([§7.7](#77-closures-and-captures)); anywhere else it is an error.
