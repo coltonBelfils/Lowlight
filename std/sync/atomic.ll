@@ -46,7 +46,7 @@ bind Atomic[T].load_with = fn(self, order: Ordering) T:
 		when Ordering.relaxed: unsafe raw.atomic_load(self._cell.get(), Ordering.relaxed)
 		when Ordering.acquire: unsafe raw.atomic_load(self._cell.get(), Ordering.acquire)
 		when Ordering.seq_cst: unsafe raw.atomic_load(self._cell.get(), Ordering.seq_cst)
-		default: panic("Atomic.load_with: can't use `Ordering.$order`")
+		default: panic("Atomic.load_with: can't use `$order`")
 
 // Replaces the value.
 bind Atomic[T].store = fn(self, value: T): unsafe raw.atomic_store(self._cell.get(), value, Ordering.seq_cst)
@@ -61,7 +61,7 @@ bind Atomic[T].store_with = fn(self, value: T, order: Ordering):
 		when Ordering.relaxed: unsafe raw.atomic_store(self._cell.get(), value, Ordering.relaxed)
 		when Ordering.release: unsafe raw.atomic_store(self._cell.get(), value, Ordering.release)
 		when Ordering.seq_cst: unsafe raw.atomic_store(self._cell.get(), value, Ordering.seq_cst)
-		default: panic("Atomic.store_with: can't use `Ordering.$order`")
+		default: panic("Atomic.store_with: can't use `$order`")
 
 // Replaces the value and returns the old one.
 bind Atomic[T].swap = fn(self, value: T) T: unsafe raw.atomic_swap(self._cell.get(), value, Ordering.seq_cst)
@@ -198,7 +198,7 @@ bind Atomic[T].compare_exchange_with = fn(self, expected: T, value: T, success: 
 			when Ordering.release: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.release, Ordering.seq_cst)
 			when Ordering.acq_rel: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.acq_rel, Ordering.seq_cst)
 			default: unsafe raw.atomic_compare_exchange(p, expected, value, Ordering.seq_cst, Ordering.seq_cst)
-		default: panic("Atomic.compare_exchange_with: failure can't use `Ordering.$failure`")
+		default: panic("Atomic.compare_exchange_with: failure can't use `$failure`")
 	_exchanged(seen, expected)
 }
 
@@ -216,7 +216,7 @@ bind fence = fn(order: Ordering):
 		when Ordering.release: unsafe raw.atomic_fence(Ordering.release)
 		when Ordering.acq_rel: unsafe raw.atomic_fence(Ordering.acq_rel)
 		when Ordering.seq_cst: unsafe raw.atomic_fence(Ordering.seq_cst)
-		default: panic("sync.fence can't use `Ordering.$order`")
+		default: panic("sync.fence can't use `$order`")
 
 @test("Atomic integers, bools and pointers")
 bind test_atomic_ops = fn(): {

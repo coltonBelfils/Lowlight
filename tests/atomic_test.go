@@ -138,3 +138,18 @@ bind main = fn(): {
 }
 `, "42 42")
 }
+
+func TestAtomicOrderingPanicsNameTheOrdering(t *testing.T) {
+	t.Parallel()
+	for call, want := range map[string]string{
+		"let _ = a.load_with(Ordering.release)":                                     "Atomic.load_with: can't use `Ordering.release`",
+		"a.store_with(1, Ordering.acquire)":                                         "Atomic.store_with: can't use `Ordering.acquire`",
+		"let _ = a.compare_exchange_with(0, 1, Ordering.seq_cst, Ordering.release)": "Atomic.compare_exchange_with: failure can't use `Ordering.release`",
+		"sync.fence(Ordering.relaxed)":                                              "sync.fence can't use `Ordering.relaxed`",
+	} {
+		src := "import \"std/sync\"\nbind main = fn(): {\n\tlet a = sync.Atomic[int].new(0)\n\t" + call + "\n\tprintln(a.load())\n}\n"
+		if code, _, stderr := runPanicking(t, "ordering", src, driver.BackendLLVM); code == 0 || !strings.Contains(stderr, want) {
+			t.Errorf("%s: exit code %d:\n%s", call, code, stderr)
+		}
+	}
+}
