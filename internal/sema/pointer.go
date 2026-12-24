@@ -26,10 +26,13 @@ type PointerType struct {
 type PointerUse struct {
 	Own   types.Type     // the expression's own type
 	Steps []*PointerType // the pointers to follow; more than one for a pointer to a pointer
-	// Opt: the expression is an optional pointer, used so by `?.`. ExprInfo.Type is still Own.
+	// Opt: the expression is an optional pointer, used so by `?.` or, if Copied, for an optional of the
+	// value. ExprInfo.Type is still Own, or that optional.
 	Opt bool
 	// Raw: the operand of `*`. ExprInfo.Type is the raw pointer that `target` returns.
 	Raw bool
+	// Copied: the value is copied out, so the result doesn't borrow what the pointer does.
+	Copied bool
 }
 
 // Elem is the type of the value the pointer is used for.
@@ -153,15 +156,27 @@ func (a *Analyzer) pointee(t types.Type) (types.Type, bool) {
 	return nil, false
 }
 
+// maxSteps is how many pointers in a row are followed; a type can point at itself.
+const maxSteps = 16
+
+// chain returns t and the types it leads to: Ref[Ref[int]], Ref[int] and int.
+func (a *Analyzer) chain(t types.Type) []types.Type {
+	ts := []types.Type{t}
+	for len(ts) <= maxSteps {
+		p := a.pointerType(t)
+		if p == nil {
+			break
+		}
+		t = p.Elem
+		ts = append(ts, t)
+	}
+	return ts
+}
+
 // followed returns the type of the value t leads to, following any pointers.
 func (a *Analyzer) followed(t types.Type) types.Type {
-	for {
-		el, ok := a.pointee(t)
-		if !ok {
-			return t
-		}
-		t = el
-	}
+	ts := a.chain(t)
+	return ts[len(ts)-1]
 }
 
 // through returns the type e has where it is used like the value it points at: as the base of `.` and
@@ -172,7 +187,7 @@ func (fc *funcChecker) through(e ast.Expr, t types.Type, stop func(types.Type) b
 	var steps []*PointerType
 	for {
 		p := fc.a.pointerType(t)
-		if p == nil || stop != nil && stop(t) || len(steps) == 16 {
+		if p == nil || stop != nil && stop(t) || len(steps) == maxSteps {
 			break
 		}
 		steps = append(steps, p)
@@ -234,26 +249,134 @@ func (fc *funcChecker) hasOwnField(t types.Type, name string) bool {
 	return f != nil && fc.a.Prog.CanUseField(fc.mod, st, f.Name)
 }
 
+// throughTo is through for a place that needs a value of a type that fits accepts. If neither t nor
+// anything it leads to fits, it returns t, which is then reported as a mismatch.
+func (fc *funcChecker) throughTo(e ast.Expr, t types.Type, fits func(types.Type) bool) types.Type {
+	if fc.a.pointerType(t) == nil {
+		return t
+	}
+	ts := fc.a.chain(t)
+	if i := slices.IndexFunc(ts, fits); i > 0 {
+		return fc.through(e, t, func(s types.Type) bool { return s == ts[i] })
+	}
+	return t
+}
+
 // throughArg is through for an argument of type t where a parameter of type want is expected. The
 // pointer itself is passed if it fits.
 func (fc *funcChecker) throughArg(arg ast.Expr, t, want types.Type) types.Type {
-	if want == nil || want == types.TypeInvalid || fc.a.pointerType(t) == nil || fc.a.fitsParam(t, want) {
+	if want == nil || want == types.TypeInvalid {
 		return t
 	}
-	at := t
-	for {
-		p := fc.a.pointerType(at)
-		if p == nil {
-			return t // reported as a mismatch
-		}
-		if at = p.Elem; fc.a.fitsParam(at, want) {
-			return fc.through(arg, t, func(s types.Type) bool { return s == at })
-		}
-	}
+	return fc.throughTo(arg, t, func(s types.Type) bool { return fc.a.fitsParam(s, want) })
 }
 
-// fitsParam reports whether a value of type got can be passed for a parameter of type want.
-func (a *Analyzer) fitsParam(got, want types.Type) bool {
+// throughCopy is through for a place that takes a value of type want for itself. That goes through a
+// pointer if the value can simply be copied; one that owns something needs a `.copy()`.
+func (fc *funcChecker) throughCopy(e ast.Expr, t, want types.Type) types.Type {
+	at := fc.throughTo(e, t, func(s types.Type) bool {
+		return (s == t || s.IsPlain()) && fc.a.fitsValue(s, want)
+	})
+	if at != t {
+		if !typeMayHoldArenaRef(at) {
+			fc.endResult(e, e)
+		}
+		inner := unwrapExprWrappers(e)
+		use := fc.a.infoFor(inner).Pointer
+		if use.Copied = true; use.Opt {
+			for opt := types.NewOptional(at); ; e = unwrapOnce(e) {
+				if fc.a.infoFor(e).Type = opt; e == inner {
+					break
+				}
+			}
+		}
+	}
+	return at
+}
+
+// throughAssigned is through for a value that is assigned to a place of type want. If it stays with its
+// owner (loans.go), it needn't be copied.
+func (fc *funcChecker) throughAssigned(e ast.Expr, t, want types.Type) types.Type {
+	if fc.lentExprs[e] == notLent {
+		return fc.throughCopy(e, t, want)
+	}
+	return fc.throughTo(e, t, func(s types.Type) bool { return fc.a.fitsValue(s, want) })
+}
+
+// throughPayload is throughCopy for the value of type elem in e, if that is an optional.
+func (fc *funcChecker) throughPayload(e ast.Expr, t, elem, want types.Type) types.Type {
+	if !isOptional(t) || want == nil || typeMayHoldArenaRef(want) {
+		return elem
+	}
+	return fc.throughCopy(e, elem, want)
+}
+
+// checkBool checks e where a `bool` is needed.
+func (fc *funcChecker) checkBool(e ast.Expr) types.Type {
+	return fc.throughMark(e, fc.checkExprExpect(e, types.TypeBool, true))
+}
+
+// throughSame is through for the operands of `==`: two pointers of one type are compared themselves,
+// and otherwise each is followed as far as it takes to compare them.
+func (fc *funcChecker) throughSame(l ast.Expr, lt types.Type, r ast.Expr, rt types.Type) (types.Type, types.Type) {
+	if fc.a.pointerType(lt) == nil && fc.a.pointerType(rt) == nil {
+		return lt, rt
+	}
+	ls, rs := fc.a.chain(lt), fc.a.chain(rt)
+	for n := range len(ls) + len(rs) - 1 {
+		for i := max(0, n-len(rs)+1); i <= min(n, len(ls)-1); i++ {
+			if li, ri := ls[i], rs[n-i]; comparable(li, ri) {
+				is := func(t types.Type) func(types.Type) bool { return func(s types.Type) bool { return s == t } }
+				return fc.through(l, lt, is(li)), fc.through(r, rt, is(ri))
+			}
+		}
+	}
+	return lt, rt
+}
+
+// comparable reports whether `==` can have operands of the types a and b, one of which may be the
+// optional of the other.
+func comparable(a, b types.Type) bool {
+	if a.Equals(b) {
+		return true
+	}
+	if o, ok := a.(*types.Optional); ok && o.Elem.Equals(b) {
+		return true
+	}
+	o, ok := b.(*types.Optional)
+	return ok && o.Elem.Equals(a)
+}
+
+// Whether a type has an operator itself, so that a pointer type that does isn't followed.
+
+func (a *Analyzer) hasPlus(t types.Type) bool {
+	return isNumber(t) || a.operatorMethod(t, "add", diag.Span{}) != nil || a.typeParamHasBound(t, a.Prog.IfaceAddable)
+}
+
+func (a *Analyzer) hasPlusAssign(t types.Type) bool {
+	return a.hasPlus(t) || a.operatorMethod(t, "add_assign", diag.Span{}) != nil || a.typeParamHasBound(t, a.Prog.IfaceAddAssignable)
+}
+
+func isNumber(t types.Type) bool {
+	p := types.UnderlyingPrimitive(t)
+	return p != nil && p.IsNumeric()
+}
+
+// hasOperator returns the stop function of through for an operand of op, which isn't `==`.
+func (a *Analyzer) hasOperator(op token.Kind) func(types.Type) bool {
+	switch op {
+	case token.Plus:
+		return a.hasPlus
+	case token.PlusEq:
+		return a.hasPlusAssign
+	case token.Lt, token.Lte, token.Gt, token.Gte:
+		return a.supportsCmp
+	}
+	return isNumber
+}
+
+// fitsValue reports whether a value of type got can be assigned to a place of type want.
+func (a *Analyzer) fitsValue(got, want types.Type) bool {
 	if got.Equals(want) || types.DropsProps(got, want) {
 		return true
 	}
@@ -262,6 +385,14 @@ func (a *Analyzer) fitsParam(got, want types.Type) bool {
 	}
 	if ifc, ok := want.(*types.Interface); ok && !ifc.UsesSelf {
 		return a.ImplementsInterface(got, ifc)
+	}
+	return false
+}
+
+// fitsParam reports whether a value of type got can be passed for a parameter of type want.
+func (a *Analyzer) fitsParam(got, want types.Type) bool {
+	if a.fitsValue(got, want) {
+		return true
 	}
 	elem, isList := a.listOrVecElem(want)
 	if view, ok := a.isArrayViewStruct(want); ok {
@@ -366,13 +497,23 @@ func (fc *funcChecker) methodIsOwn(recv ast.Expr, name string, args int) func(ty
 	}
 }
 
-// inferFromArg infers type parameters from an argument of type got for a parameter of type pat. A
-// pointer that doesn't match pat stands for what it points at.
-func (a *Analyzer) inferFromArg(pat ast.TypeExpr, got types.Type, tpNames map[string]bool, out map[string]types.Type) {
-	n := len(out)
-	matchTypeExprForInference(pat, got, tpNames, out)
-	for p := a.pointerType(got); p != nil && len(out) == n; p = a.pointerType(p.Elem) {
-		matchTypeExprForInference(pat, p.Elem, tpNames, out)
+// inferFromArg infers the type parameters tps, declared in mod, from an argument of type got for a parameter
+// of type pat. A pointer that doesn't match pat, or lacks the methods a T must have, stands for what it points at.
+func (a *Analyzer) inferFromArg(mod *Module, tps []ast.TypeParam, pat ast.TypeExpr, got types.Type, tpNames map[string]bool, out map[string]types.Type) {
+	if a.pointerType(got) == nil {
+		matchTypeExprForInference(pat, got, tpNames, out)
+		return
+	}
+	ts := a.chain(got)
+	if nt, ok := pat.(*ast.NamedType); ok && nt.Module == "" && out[nt.Name] == nil {
+		if i := slices.IndexFunc(tps, func(tp ast.TypeParam) bool { return tp.Name == nt.Name }); i >= 0 {
+			if n := slices.IndexFunc(ts, func(t types.Type) bool { return a.hasBoundMethods(mod, tps[i], t) }); n > 0 {
+				ts = ts[n:]
+			}
+		}
+	}
+	for n := len(out); len(ts) > 0 && len(out) == n; ts = ts[1:] {
+		matchTypeExprForInference(pat, ts[0], tpNames, out)
 	}
 }
 
@@ -383,11 +524,11 @@ func (a *Analyzer) isPointerInterface(ifc *types.Interface) bool {
 
 // pointerHint returns how to get a value of type want from a pointer of type got, or "".
 func (a *Analyzer) pointerHint(got, want types.Type) string {
-	if a.pointerType(got) == nil || !a.fitsParam(a.followed(got), want) {
+	if a.pointerType(got) == nil || !a.fitsValue(a.followed(got), want) {
 		return ""
 	}
 	if want.IsPlain() {
-		return "write `*r` for the value that a pointer `r` points at"
+		return "name the pointer first, `let r = ...`: `*r` is the value it points at"
 	}
 	hint := fmt.Sprintf("a %s doesn't own what it points at", got)
 	if a.supportsCopy(a.followed(got)) {
@@ -396,12 +537,17 @@ func (a *Analyzer) pointerHint(got, want types.Type) string {
 	return hint
 }
 
-// pointerOperandHint is pointerHint for the operands of an operator.
-func (a *Analyzer) pointerOperandHint(l, r types.Type) string {
-	if a.pointerType(l) != nil && a.followed(l).Equals(a.followed(r)) || a.pointerType(r) != nil && a.followed(r).Equals(l) {
-		return "write `*r` for the value that a pointer `r` points at"
+// replaceHint returns how to replace the value that target, a place holding a pointer of type t, points at,
+// if that is what assigning val, of type got, to it was meant to do.
+func (fc *funcChecker) replaceHint(target ast.Expr, t types.Type, val ast.Expr, got types.Type) string {
+	el := fc.a.followed(t)
+	if fc.a.pointerType(t) == nil || !fc.a.fitsValue(got, el) && !(val != nil && isAdaptableLiteral(val) && isNumber(el)) {
+		return ""
 	}
-	return ""
+	if name, ok := samePlaceExpr(target, target); ok {
+		return fmt.Sprintf("write `*%s = ...` to replace the value that `%s` points at", name, name)
+	}
+	return "write `*` before the target to replace the value it points at"
 }
 
 // checkPointerDecl checks the `target` method of a type marked `@unsafe_guarantee(Pointer)`.

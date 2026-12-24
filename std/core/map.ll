@@ -791,8 +791,8 @@ bind test_map_in_place = fn(): {
 	assert(found == 0, "removed keys give none")
 
 	let counts = #["a": 1]
-	*counts.must_ref("a") += 4
+	counts.must_ref("a") += 4
 	let copy = counts["a"]
-	*counts.must_ref("a") += 1
+	counts.must_ref("a") += 1
 	assert(copy == 5 and counts["a"] == 6, "m[k] is a copy")
 }

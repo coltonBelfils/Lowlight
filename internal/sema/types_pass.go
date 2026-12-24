@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -5005,6 +5006,15 @@ func (a *Analyzer) verifyBounds(mod *Module, tp ast.TypeParam, concrete types.Ty
 		}
 	}
 	return ok
+}
+
+// hasBoundMethods reports whether concrete has the interfaces that bound tp. Properties such as `Sendable`
+// don't count.
+func (a *Analyzer) hasBoundMethods(mod *Module, tp ast.TypeParam, concrete types.Type) bool {
+	return tp.IsConst || !slices.ContainsFunc(tp.Bounds, func(name string) bool {
+		ifc, ok := a.lookupTypeInModule(mod, "", name).(*types.Interface)
+		return ok && !a.ImplementsInterface(concrete, ifc)
+	})
 }
 
 // isGuarded reports whether fi, a method of t, is one that not everyone may call: a hook of a lock or a

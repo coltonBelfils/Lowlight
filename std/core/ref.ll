@@ -1,8 +1,9 @@
 // std/core/ref — [`Ref[T]`], a reference to a value, and [`Pointer[T]`], which makes a type one.
 
 // Types whose values can be used like the value they point at. For a pointer `r` to a T, `r.field`,
-// `r.method()`, `r[i]` and `for(x in r)` read and change that T, `*r` is the T itself, and `r` can be
-// passed for a parameter of type `T`, or `&r` for one of type `&T`. A method that the pointer type
+// `r.method()`, `r[i]` and `for(x in r)` read and change that T, and `r` stands for it wherever a T is
+// needed: `r + 1`, `let n: int = r`, an argument of type `T`, or `&r` for one of type `&T`. Where the
+// pointer itself would fit too, `*r` is the T: `let n = *r`, `*r = v`. A method that the pointer type
 // itself declares comes before the T's method of the same name.
 //
 // The implementing type must be marked `@unsafe_guarantee(Pointer)`: the compiler can't check that the

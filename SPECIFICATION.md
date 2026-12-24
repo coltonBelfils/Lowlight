@@ -1480,7 +1480,7 @@ Assign = [ "&" ] Place ( "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | 
 Place  = Name | Place "." Name | Place "[" Expr "]" | "*" Expr ;
 ```
 
-1. The target must be a **mutable place**: a `let` variable, a field or element of one, a field reached through `&self`, a `&T` parameter or a reference, `*r` for a reference, or (in `unsafe`) a pointer dereference. A character of a string isn't one: `s[0] = x` is an error.
+1. The target must be a **mutable place**: a `let` variable, a field or element of one, a field reached through `&self`, a `&T` parameter or a reference, `*r` for a reference `r` (with `op=`, also `r` itself), or (in `unsafe`) a pointer dereference. A character of a string isn't one: `s[0] = x` is an error.
 2. `a op= b` means `a = a op b`, with `a` evaluated once.
 3. The right side is evaluated first, then the target, also for `a op= b`: that uses the value that `a` has after `b` was evaluated. Assigning to a place that holds a resource releases the old value after the new one is computed, so `s = s + "!"` is safe.
 4. Assigning an existing resource variable moves it, so write `own`: `slot = own value`.
@@ -2028,18 +2028,22 @@ bind main = fn(): {
 | Written | Means |
 |---|---|
 | `r.field`, `r.method()`, `r[i]`, `for(x in r)`, `match(r)`, `lock(&v in r)` | the same on the value, to read or to change it |
-| `*r` | the value itself: `let n = *r` copies a plain value, `*r = v` replaces it. This isn't `unsafe` |
+| `r + 1`, `r < q`, `-r`, `r += 1`, `xs[r]`, `0..r`, `if(r)`, `float(r)`, `r == 1`, `let n: int = r` | the value, as wherever a `T` is needed |
+| `*r` | the value itself, where `r` would mean the reference: `let n = *r` copies a plain value, `*r = v` replaces it. This isn't `unsafe` |
 | `"$r"` | the value's text, if `T` is `Printable` |
 | `f(r)`, where `f` takes `x: T` | lets `f` read the value |
 | `f(&r)`, where `f` takes `x: &T` | lets `f` change the value |
 | `r.copy()` | a copy of the value |
 | `let q = r` | a second reference to the same value |
-| `r == q`, `#[r]`, `#[r: 1]` | compares and hashes the address: two references are equal if they refer to the same value |
+| `r == q`, `#[r]`, `#[r: 1]` | compares and hashes the address: two references are equal if they refer to the same value. `*r == *q` compares the values |
 
 - A change through one reference is seen by every other. A read-only parameter `r: Ref[T]`, or a `bind`, only fixes *which* value is referred to; the value can still be changed through it.
 - A reference doesn't own its value, so the value can't be moved out of it: `own r.name`, `f(own r)` for an `x: own T`, and `own self` methods are errors.
-- `*r` is needed where the reference itself would also be possible, or where nothing says that the value is meant: `let n: int = *r`, `*r + 1`, `*r == 5`.
-- A parameter of type `Ref[T]`, or a type parameter that is inferred, gets the reference itself.
+- **Where a `T` is needed, `r` stands for the `T`.** That goes for operators, indexes, range bounds, conditions, conversions, and every place whose type is known: a declared variable, a field, an argument, an element, a result. If one branch of an `if` or `match` gives a `T` and another a reference to one, both give the `T`, and so do both sides of `??`.
+- The reference itself is used where it fits, so `*r` is written where both would: `let q = r` refers to the same value and `let n = *r` copies it, `r = q` makes `r` refer to another value and `*r = v` replaces the value. `r = 5` is an error. `==` and `!=` between two references of one type compare the references, and every other operator uses the values.
+- A place that takes the value for itself gets a copy, so the value must be plain. Otherwise write `r.copy()`: `let s: string = name.copy()` for a `name: Ref[string]`.
+- A type parameter that is inferred is the type of the reference itself, unless a bound asks for methods that it doesn't have: `max(r, 3)` compares numbers.
+- A reference to a reference is followed as far as is needed: for `rr: Ref[Ref[int]]`, `rr + 1` reads the number, and `rr == r` compares the reference that `rr` leads to with `r`.
 - A reference that may be missing is a `?Ref[T]`, as in `node.parent?.name`. `T` can't be optional ([§8.3](#83-type-parameters-are-never-optional)).
 
 Functions take, store and return references without a word in their signature. The result is scoped to whatever the arguments were:

@@ -1,6 +1,6 @@
 # References, loans and raw memory
 
-**Status:** tentatively approved by the author on 2026-12-22, without a full read. Section 15 lists the choices still to be checked. Being built on the branch `references`.
+**Status:** tentatively approved by the author on 2026-12-22, without a full read. The author went through the choices in section 15 on 2026-12-24. Built on the branch `references`.
 **Date:** 2026-12-21. **ptm:** epic LOW-741, this document is LOW-742.
 
 ## 1. Why
@@ -62,14 +62,18 @@ For a value `r` whose type is a pointer to `T`:
 | Written | Means |
 |---|---|
 | `r.field`, `r.method()`, `r[i]`, `for(x in r)` | the same on the value it points at, both to read and to change |
-| `*r` | the value itself. `let n = *r` copies a plain value, `*r = v` replaces it. No `unsafe` needed |
+| `r + 1`, `r < q`, `r += 1`, `xs[r]`, `if(r)`, `r == 1`, `let n: int = r` | the value, as wherever a `T` is needed |
+| `*r` | the value itself, where `r` would mean the reference. `let n = *r` copies a plain value, `*r = v` replaces it. No `unsafe` needed |
 | `"$r"` | prints the value, if `T` is `Printable` |
 | `f(r)` where `f` takes `x: T` | reads the value during the call |
 | `f(&r)` where `f` takes `x: &T` | changes the value during the call |
 | `f(own r)` where `f` takes `x: own T` | error: a reference doesn't own its value |
 
 - If the pointer type and `T` both have a method with the same name, the pointer type's own method wins. `(*r).name()` reaches the other one. In the same way, `match` on a pointer type that is an enum matches its own variants.
-- An exact type match is tried first. `f(&r)` passes the reference itself when `f` takes `x: &Ref[T]`, and a generic `f[U](x: U)` gets `U = Ref[T]`.
+- An exact type match is tried first. `f(&r)` passes the reference itself when `f` takes `x: &Ref[T]`, and a generic `f[U](x: U)` gets `U = Ref[T]`, unless a bound of `U` asks for methods that `Ref[T]` doesn't have (`max(r, 3)`).
+- So `*` is only written where both would fit. `r = 5` is an error, not a way to replace the value: `r = q` makes `r` refer to something else, and whether an assignment does one or the other shouldn't depend on the type of the right side.
+- A place that takes the value for itself copies it, so the value must be plain. For one that owns something the error suggests `r.copy()`.
+- A `Ref[Ref[int]]` goes through as many references as it takes: `rr + 1` reads the number, `rr == r` compares the inner reference with `r`.
 - `Ref[T]` has two public methods of its own, `equals` and `hash`. Both go by address, so `a == b` asks "is it the same object?", as today, and references can be set elements and map keys, which is new.
 - `r.copy()` copies the value it points at, as today. Copying the reference is `let q = r`.
 
@@ -447,20 +451,20 @@ LOW-715, LOW-743 and LOW-749 belong to the audit epic (LOW-588), which stays off
 - **Taking `&x` locks `x` until the block ends**, even after the last use of the reference. An inner block ends it sooner.
 - **Loans rely on cells living on the heap**, because a loan may be a bitwise copy of the value. LOW-478 (inline cells) has to keep this in mind.
 
-## 15. Choices to check
+## 15. Choices
 
-These are mine, not the author's. The first five differ from what we discussed.
+I made these while writing this document. The author went through them on 2026-12-24.
 
-1. **`Arena.alloc` keeps the word `scoped`.** I had suggested dropping it from methods that return a `Ref`. But then `Node.up`, which only passes on a reference it holds, couldn't be told apart from `alloc`, and every call to it would lock the node.
-2. **Changing a pool element is `pool.ref(h)`, not `pool.at(h)`.** `at` now lends for reading, as on `Map`.
-3. **Reading numbers from bytes is `read_le` and `read_be`, for integers and floats only.** I had written `bytes.read[u32](at)` for all plain types, which isn't safe.
-4. **`raw.ref_at` has one form.** The read-only one isn't needed now that functions lend.
-5. **`raw.Condvar` works with `raw.Lock`, not with a `Mutex`,** and `std/raw` is compiled together with `std/core`. The approved layout would otherwise be an import cycle.
-6. **`*r` needs no `unsafe` on a `Ref`.** Something is needed for `Ref[int]`, which has no fields to go through.
-7. **Names:** `Pointer` and `target` for the hook, `PlaceIndexable` for `pool[h]`, `Stable`, `process.Kept`, `at` / `must_at`, `ref` / `must_ref`.
-8. **`let scoped` follows the signature**, so it is needed even for a lent `int`.
-9. **References can be set elements and map keys**, compared by address.
-10. **5%** is the slowdown I'd accept for `Arena.alloc` before asking.
+1. **`Arena.alloc` keeps the word `scoped`.** Kept, with a better hint for a missing one (LOW-895). I had suggested dropping it from methods that return a `Ref`. But then `Node.up`, which only passes on a reference it holds, couldn't be told apart from `alloc`, and every call to it would lock the node.
+2. **Changing a pool element is `pool.ref(h)`, not `pool.at(h)`.** Kept. `at` lends for reading, as on `Map`.
+3. **Reading numbers from bytes is `read_le` and `read_be`, for integers and floats only.** Kept. I had written `bytes.read[u32](at)` for all plain types, which isn't safe.
+4. **`raw.ref_at` has one form.** Kept. The read-only one isn't needed now that functions lend.
+5. **`raw.Condvar` works with `raw.Lock`, not with a `Mutex`,** and `std/raw` is compiled together with `std/core`. Kept. The approved layout would otherwise be an import cycle.
+6. **A reference goes through to its value wherever a `T` is needed.** Changed (LOW-896). `*r` was needed for `n + 1` and `let q: int = n` too; now it is only written where the reference would fit as well. It needs no `unsafe`.
+7. **Names:** `Pointer` and `target` for the hook, `PlaceIndexable` for `pool[h]` (it was `Places`, LOW-900), `Stable`, `process.Kept`, `at` / `must_at`, `ref` / `must_ref`.
+8. **A lent value of a plain type is copied** without `let scoped`. Changed (LOW-901): it was needed even for a lent `int`.
+9. **References can be set elements and map keys**, compared by address. Kept. `a == b` on two references also compares the addresses, and `*a == *b` the values.
+10. **5%** was the slowdown I'd accept for `Arena.alloc` before asking, and it stayed below that ([section 18](#18-measured)). What did get slower is compiling: `lowlight check` takes 5 to 10 ms longer on a small program, and a build 2 to 5%. Accepted; making it faster is LOW-902.
 
 ## 16. Left to the builder
 

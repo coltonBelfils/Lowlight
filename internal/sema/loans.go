@@ -565,6 +565,9 @@ func (fc *funcChecker) checkLoanVar(s *ast.VarStmt) types.Type {
 	fc.markLent(s.Value, lentVar)
 	fc.markLent(value, lentVar)
 	ty := fc.checkExprExpect(s.Value, expect, true)
+	if declTy != nil && s.FallbackUnwind == nil {
+		ty = fc.throughAssigned(s.Value, ty, declTy)
+	}
 	valTy := ty
 	if ty != types.TypeInvalid && ty != types.TypeNever {
 		fc.consumeValue(value, ty, false)

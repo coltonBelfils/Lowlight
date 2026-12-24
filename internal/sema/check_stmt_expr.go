@@ -1037,7 +1037,7 @@ func (fc *funcChecker) checkFuncBodyAndReturn(name string, body ast.Expr, expRet
 		return types.TypeVoid
 	}
 
-	inferred := unifyYieldTypes(valTypes)
+	inferred := fc.a.unifyYieldTypes(valTypes)
 	if inferred == types.TypeInvalid {
 		return types.TypeInvalid
 	}
@@ -1507,20 +1507,19 @@ func (fc *funcChecker) consumeValue(expr ast.Expr, ty types.Type, requireExplici
 		}
 	}
 
-	switch v := inner.(type) {
-	case *ast.UnaryExpr:
-		if use := fc.a.infoFor(unwrapExprWrappers(v.Operand)).Pointer; v.Op == token.Star && use != nil && use.Raw {
-			d := diag.Diagnostic{
-				Severity: diag.Error,
-				Span:     expr.GetSpan(),
-				Full:     expr.GetSpan(),
-				Message:  fmt.Sprintf("cannot move a value of type %s out of a %s, which doesn't own it", ty, use.Own),
-			}
-			if fc.a.supportsCopy(ty) {
-				d.Hint = "write `r.copy()` instead of `*r` to copy the value"
-			}
-			fc.a.Rep.Report(d)
+	at, hint := inner, "write `r.copy()` to copy the value"
+	if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.Star {
+		at, hint = unwrapExprWrappers(u.Operand), "write `r.copy()` instead of `*r` to copy the value"
+	}
+	if use := fc.a.infoFor(at).Pointer; use != nil && !use.Opt {
+		if !fc.a.supportsCopy(ty) {
+			hint = ""
 		}
+		fc.a.Rep.ErrorWithHint(expr.GetSpan(), fmt.Sprintf("cannot move a value of type %s out of a %s, which doesn't own it", ty, use.Own), hint)
+		return
+	}
+
+	switch v := inner.(type) {
 
 	case *ast.IdentExpr:
 		sym := fc.a.infoFor(v).Sym
@@ -2201,7 +2200,12 @@ func (fc *funcChecker) arenaDepthOfExpr(e ast.Expr) int {
 	if d == 0 {
 		return 0
 	}
-	if t := fc.a.infoFor(e).OwnType(); t != nil && t != types.TypeInvalid && !typeIsTypeParam(t) && !typeMayHoldArenaRef(t) {
+	inf := fc.a.infoFor(e)
+	t := inf.OwnType()
+	if inf.Pointer != nil && inf.Pointer.Copied {
+		t = inf.Type
+	}
+	if t != nil && t != types.TypeInvalid && !typeIsTypeParam(t) && !typeMayHoldArenaRef(t) {
 		return 0
 	}
 	return d
@@ -2388,6 +2392,11 @@ func (fc *funcChecker) arenaDepthOfExprRaw(e ast.Expr) int {
 // verifyAssignable checks whether `got` can be used where `expected` is required,
 // recording implicit `T -> ?T` wrapping or `Concrete -> Interface` coercion on `expr`!
 func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr, span diag.Span, context string) bool {
+	return fc.verifyAssignableHint(got, expected, expr, span, context, "")
+}
+
+// verifyAssignableHint is verifyAssignable with a hint for the error, "" for the usual one.
+func (fc *funcChecker) verifyAssignableHint(got, expected types.Type, expr ast.Expr, span diag.Span, context, hint string) bool {
 	if got == nil || expected == nil || got == types.TypeInvalid || expected == types.TypeInvalid {
 		return true
 	}
@@ -2396,6 +2405,12 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 	}
 	if got.Equals(expected) || types.DropsProps(got, expected) {
 		return true
+	}
+	if expr != nil {
+		got = fc.throughAssigned(expr, got, expected)
+		if got.Equals(expected) || types.DropsProps(got, expected) {
+			return true
+		}
 	}
 
 	// An `fn` converts implicitly to a closure with the same signature.
@@ -2443,9 +2458,12 @@ func (fc *funcChecker) verifyAssignable(got, expected types.Type, expr ast.Expr,
 		span = fc.a.firstLine(span)
 	}
 	printable := expected.Equals(types.TypeString) && fc.a.Prog != nil && fc.a.Prog.IfacePrintable != nil && fc.a.ImplementsInterface(got, fc.a.Prog.IfacePrintable)
-	hint, fix := mismatchHint(expected, got, fc.a.ImplementsInterface, printable)
-	if h := fc.a.pointerHint(got, expected); h != "" {
-		hint, fix = h, ""
+	var fix string
+	if hint == "" {
+		hint = fc.a.pointerHint(got, expected)
+	}
+	if hint == "" {
+		hint, fix = mismatchHint(expected, got, fc.a.ImplementsInterface, printable)
 	}
 	fc.a.Rep.Report(diag.Diagnostic{
 		Severity: diag.Error,
@@ -2691,7 +2709,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 		}
 		fc.keepLent(blockScopeDepth-1, tailAd, b.Tail)
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
-		resTy := unifyYieldTypes(append(tgt.yieldTypes, tailTy))
+		resTy := fc.a.unifyYieldTypes(append(tgt.yieldTypes, tailTy))
 		fc.consumeValue(b.Tail, resTy, false)
 		inf.Type = resTy
 		return resTy
@@ -2709,7 +2727,7 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 	if tgt.hitValueExit {
 		resTy := blkExp
 		if resTy == nil {
-			resTy = unifyYieldTypes(tgt.yieldTypes)
+			resTy = fc.a.unifyYieldTypes(tgt.yieldTypes)
 		}
 		if !diverged {
 			fc.a.Rep.Errorf(b.Span, "not all execution paths in value-producing block yield a value")
@@ -2737,7 +2755,9 @@ func (fc *funcChecker) checkBlockExpr(b *ast.BlockExpr, expected types.Type, nee
 	return types.TypeInvalid
 }
 
-func unifyYieldTypes(ts []types.Type) types.Type {
+// unifyYieldTypes returns the type of an expression whose branches have the types ts. A pointer beside a
+// value that it can point at stands for that value.
+func (a *Analyzer) unifyYieldTypes(ts []types.Type) types.Type {
 	var concrete types.Type
 	hasOpt := false
 	for _, t := range ts {
@@ -2749,7 +2769,7 @@ func unifyYieldTypes(ts []types.Type) types.Type {
 			if concrete == nil && opt.Elem != nil && opt.Elem != types.TypeNever && opt.Elem != types.TypeInvalid {
 				concrete = opt.Elem
 			}
-		} else if concrete == nil {
+		} else if concrete == nil || a.pointerType(concrete) != nil && !t.Equals(concrete) && slices.ContainsFunc(a.chain(concrete), t.Equals) {
 			concrete = t
 		}
 	}
@@ -2958,7 +2978,7 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 		}
 		finalTy := unwrapped
 		if declTy != nil && declTy != types.TypeInvalid {
-			fc.verifyAssignable(unwrapped, declTy, nil, s.Value.GetSpan(), "variable declaration")
+			fc.verifyAssignable(fc.throughPayload(s.Value, optTy, unwrapped, declTy), declTy, nil, s.Value.GetSpan(), "variable declaration")
 			finalTy = declTy
 		}
 		fc.a.checkOptionalIdentRule(s.Name, s.IsOptName, finalTy, s.Span, "variable")
@@ -3366,7 +3386,12 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		targetTy = sym.Type
 		rootSym = sym
 	} else {
-		later = fc.later(func() { targetTy = fc.checkExpr(s.Target, true) })
+		later = fc.later(func() {
+			targetTy = fc.checkExpr(s.Target, true)
+			if s.Op != token.Assign && targetTy != nil {
+				targetTy = fc.through(s.Target, targetTy, fc.a.hasOperator(s.Op))
+			}
+		})
 		if u, isUnary := s.Target.(*ast.UnaryExpr); isUnary && u.Op == token.KwOwn {
 			fc.a.Rep.Errorf(s.Target.GetSpan(), "cannot assign to `own` expression: `own` marks a value as taken, so change part of it or call a method on it")
 			return types.TypeVoid
@@ -3416,7 +3441,8 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 		optTy := fc.checkExprExpect(s.Value, types.NewOptional(targetTy), true)
 		fc.checkFallbackUnwindStmt(s.FallbackUnwind)
 		if elem, ok := guardUnwrapElem(optTy); ok {
-			fc.verifyAssignable(elem, targetTy, nil, s.Value.GetSpan(), "assignment")
+			fc.verifyAssignableHint(fc.throughPayload(s.Value, optTy, elem, targetTy), targetTy, nil, s.Value.GetSpan(), "assignment",
+				fc.replaceHint(s.Target, targetTy, nil, elem))
 		} else if optTy != types.TypeInvalid {
 			fc.reportBadFallbackSubject(s.Value.GetSpan(), optTy)
 		}
@@ -3439,7 +3465,7 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 				Hint:     "did you mean to assign a different value or parameter?",
 			})
 		}
-		fc.verifyAssignable(valTy, targetTy, s.Value, s.Value.GetSpan(), "assignment")
+		fc.verifyAssignableHint(valTy, targetTy, s.Value, s.Value.GetSpan(), "assignment", fc.replaceHint(s.Target, targetTy, s.Value, valTy))
 		fc.storeValue(s.Value, targetTy, false)
 		fc.checkLater(later, s.Value, false)
 		checkTargetArenaEscape(s.Value)
@@ -3457,6 +3483,13 @@ func (fc *funcChecker) checkAssignStmtInner(s *ast.AssignStmt) types.Type {
 	valTy := fc.checkExprExpect(s.Value, targetTy, true)
 	if lockLHS {
 		fc.activeBorrows[rootSym]--
+	}
+	if valTy != nil && targetTy != nil {
+		fits := targetTy.Equals
+		if s.Op == token.ShlEq || s.Op == token.ShrEq {
+			fits = isNumber
+		}
+		valTy = fc.throughTo(s.Value, valTy, fits)
 	}
 	if s.Op == token.PlusEq && targetTy != types.TypeInvalid && valTy != types.TypeInvalid && targetTy.Equals(valTy) {
 		if lp := types.UnderlyingPrimitive(targetTy); lp == nil || !lp.IsNumeric() {
@@ -4464,6 +4497,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
+		sub = fc.through(u.Operand, sub, isNumber)
 		p := types.UnderlyingPrimitive(sub)
 		if p == nil || (!p.IsSignedInt() && !p.IsFloat()) {
 			fc.a.Rep.Errorf(u.Span, "unary `-` requires signed integer or float, got %s", sub.String())
@@ -4472,7 +4506,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 		return sub
 
 	case token.KwNot:
-		sub := fc.checkExprExpect(u.Operand, types.TypeBool, true)
+		sub := fc.checkBool(u.Operand)
 		if sub == nil || sub == types.TypeInvalid {
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
@@ -4489,6 +4523,7 @@ func (fc *funcChecker) checkUnaryExpr(u *ast.UnaryExpr, expected types.Type) typ
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
+		sub = fc.through(u.Operand, sub, isNumber)
 		p := types.UnderlyingPrimitive(sub)
 		if p == nil || !p.IsInteger() {
 			fc.a.Rep.Errorf(u.Span, "bitwise `~` requires integer operand, got %s", sub.String())
@@ -4569,8 +4604,12 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 				rExpect = expected
 			}
 		}
+		if isAdaptableLiteral(b.Right) || variantShorthandOf(b.Right) != nil {
+			rExpect = fc.a.followed(rExpect)
+		}
 		preRightMoves := fc.cloneMoves()
 		rty := fc.checkExprExpect(b.Right, rExpect, true)
+		elem := fc.throughPayload(b.Left, lty, optL.Elem, rty)
 		if rty == types.TypeNever {
 			fc.moves = preRightMoves
 		}
@@ -4581,26 +4620,25 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 				"name the result with `let scoped x = ... ?? ...` to borrow it, or write `.copy()` after both sides to get your own")
 		}
 
-		if rty.Equals(optL.Elem) || rty == types.TypeNever {
-			fc.consumeValue(b.Right, optL.Elem, false)
-			inf.Type = optL.Elem
-			return optL.Elem
+		if rty.Equals(elem) || rty == types.TypeNever {
+			fc.consumeValue(b.Right, elem, false)
+			inf.Type = elem
+			return elem
 		}
-		if rOpt, isROpt := rty.(*types.Optional); isROpt && rOpt.Elem.Equals(optL.Elem) {
+		if rOpt, isROpt := rty.(*types.Optional); isROpt && rOpt.Elem.Equals(elem) {
 			fc.consumeValue(b.Right, rOpt, false)
 			inf.Type = rOpt
 			return rOpt
 		}
-		fc.verifyAssignable(rty, optL.Elem, b.Right, b.Right.GetSpan(), "`??` fallback")
-		fc.consumeValue(b.Right, optL.Elem, false)
-		inf.Type = optL.Elem
-		return optL.Elem
+		fc.verifyAssignable(rty, elem, b.Right, b.Right.GetSpan(), "`??` fallback")
+		fc.consumeValue(b.Right, elem, false)
+		inf.Type = elem
+		return elem
 	}
 
 	// Logical `and` / `or`
 	if b.Op == token.KwAnd || b.Op == token.KwOr {
-		lty := fc.checkExprExpect(b.Left, types.TypeBool, true)
-		rty := fc.checkExprExpect(b.Right, types.TypeBool, true)
+		lty, rty := fc.checkBool(b.Left), fc.checkBool(b.Right)
 		if lty != types.TypeInvalid && !lty.Equals(types.TypeBool) {
 			fc.a.Rep.Errorf(b.Left.GetSpan(), "`%s` requires `bool` left operand, got %s", b.Op.String(), lty.String())
 		}
@@ -4645,8 +4683,9 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 			return types.TypeBool
 		}
 
-		lty, rty = fc.checkOperandPairWithAdaptation(b.Left, b.Right, nil)
+		lty, rty = fc.checkOperandPairWithAdaptation(b.Left, b.Right, nil, nil)
 		if lty != nil && rty != nil && lty != types.TypeInvalid && rty != types.TypeInvalid {
+			lty, rty = fc.throughSame(b.Left, lty, b.Right, rty)
 			matched := true
 			if !lty.Equals(rty) {
 				// Allow `T == ?T` or `?T == T` by wrapping the `T` side
@@ -4665,7 +4704,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 							fmt.Sprintf("numbers never convert implicitly; convert one side, e.g. `%s(...)`", lty.String()),
 						)
 					} else {
-						fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), fc.a.pointerOperandHint(lty, rty))
+						fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), "")
 					}
 				}
 			}
@@ -4696,7 +4735,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 
 	// Ordering `<`, `<=`, `>`, `>=`
 	if b.Op == token.Lt || b.Op == token.Lte || b.Op == token.Gt || b.Op == token.Gte {
-		lty, rty := fc.checkOperandPairWithAdaptation(b.Left, b.Right, nil)
+		lty, rty := fc.checkOperandPairWithAdaptation(b.Left, b.Right, nil, fc.a.hasOperator(b.Op))
 		if lty != nil && rty != nil && lty != types.TypeInvalid && rty != types.TypeInvalid {
 			if !lty.Equals(rty) {
 				if lp, rp := types.UnderlyingPrimitive(lty), types.UnderlyingPrimitive(rty); lp != nil && rp != nil && lp.IsNumeric() && rp.IsNumeric() {
@@ -4706,7 +4745,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 						fmt.Sprintf("numbers never convert implicitly; convert one side, e.g. `%s(...)`", lty.String()),
 					)
 				} else {
-					fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), fc.a.pointerOperandHint(lty, rty))
+					fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("cannot compare mismatched types %s and %s", lty, rty), "")
 				}
 			} else if !fc.a.supportsCmp(lty) {
 				fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("ordering operator `%s` is not defined on %s (type does not implement Comparable)", b.Op, lty), fc.a.standardHint(lty, "cmp"))
@@ -4739,6 +4778,7 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
+		lty, rty = fc.through(b.Left, lty, isNumber), fc.through(b.Right, rty, isNumber)
 		lp := types.UnderlyingPrimitive(lty)
 		rp := types.UnderlyingPrimitive(rty)
 		if lp == nil || !lp.IsInteger() {
@@ -4752,17 +4792,12 @@ func (fc *funcChecker) checkBinaryExprInner(b *ast.BinaryExpr, expected types.Ty
 	}
 
 	// Arithmetic & Bitwise (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`)
-	lty, rty := fc.checkOperandPairWithAdaptation(b.Left, b.Right, expected)
+	lty, rty := fc.checkOperandPairWithAdaptation(b.Left, b.Right, expected, fc.a.hasOperator(b.Op))
 	if lty == nil || rty == nil || lty == types.TypeInvalid || rty == types.TypeInvalid {
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
 	if !lty.Equals(rty) {
-		if h := fc.a.pointerOperandHint(lty, rty); h != "" {
-			fc.a.Rep.ErrorWithHint(b.Span, fmt.Sprintf("mismatched operand types %s and %s for `%s`", lty, rty, b.Op), h)
-			inf.Type = lty
-			return lty
-		}
 		fc.a.Rep.Errorf(b.Span, "mismatched operand types %s and %s for `%s` (use explicit conversion like `%s(...)`)",
 			lty.String(), rty.String(), b.Op.String(), lty.String())
 		inf.Type = lty
@@ -4814,23 +4849,35 @@ func isAdaptableLiteral(e ast.Expr) bool {
 }
 
 // checkOperandPairWithAdaptation allows `x + 1` where `x: u8` to adapt `1` to `u8` (and `1 + x` symmetrically)!
-func (fc *funcChecker) checkOperandPairWithAdaptation(left, right ast.Expr, expected types.Type) (types.Type, types.Type) {
+// A pointer is followed to its value, up to a type for which stop says that it has the operator itself. For
+// `==`, stop is nil, and only what a literal is compared with is followed.
+func (fc *funcChecker) checkOperandPairWithAdaptation(left, right ast.Expr, expected types.Type, stop func(types.Type) bool) (types.Type, types.Type) {
 	lLit := isAdaptableLiteral(left) || variantShorthandOf(left) != nil
 	rLit := isAdaptableLiteral(right) || variantShorthandOf(right) != nil
+	check := func(e ast.Expr, expected types.Type, beside bool) types.Type {
+		t := fc.checkExprExpect(e, expected, true)
+		switch {
+		case t == nil:
+			return nil
+		case stop != nil:
+			return fc.through(e, t, stop)
+		case beside:
+			return fc.through(e, t, isEnum)
+		}
+		return t
+	}
 	if !lLit && rLit {
-		lty := fc.checkExprExpect(left, expected, true)
-		rty := fc.checkExprExpect(right, lty, true)
-		return lty, rty
+		lty := check(left, expected, true)
+		return lty, check(right, lty, false)
 	}
 	if lLit && !rLit {
-		rty := fc.checkExprExpect(right, expected, true)
-		lty := fc.checkExprExpect(left, rty, true)
-		return lty, rty
+		rty := check(right, expected, true)
+		return check(left, rty, false), rty
 	}
-	lty := fc.checkExprExpect(left, expected, true)
+	lty := check(left, expected, false)
 	var rty types.Type
 	fc.withActiveBorrowSym(func() bool { return lty != nil && !lty.IsPlain() && fc.copiedIndexIn(left) == nil }, left, func() {
-		rty = fc.checkExprExpect(right, expected, true)
+		rty = check(right, expected, false)
 	})
 	return lty, rty
 }
@@ -5773,7 +5820,7 @@ func (fc *funcChecker) checkRangeExpr(re *ast.RangeExpr, expected types.Type) ty
 		}
 	}
 
-	loTy, hiTy := fc.checkOperandPairWithAdaptation(re.Low, re.High, hintTy)
+	loTy, hiTy := fc.checkOperandPairWithAdaptation(re.Low, re.High, hintTy, isNumber)
 	if loTy == types.TypeInvalid || hiTy == types.TypeInvalid {
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
@@ -6872,7 +6919,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 	var unwrapSym *Symbol
 	switch ie.CondKind {
 	case ast.IfCondBool:
-		cty := fc.checkExprExpect(ie.Cond, types.TypeBool, true)
+		cty := fc.checkBool(ie.Cond)
 		fc.endResult(ie.Cond, ie.Cond)
 		if cty != types.TypeInvalid && cty != types.TypeNever && !cty.Equals(types.TypeBool) {
 			if _, isOpt := cty.(*types.Optional); isOpt {
@@ -7151,7 +7198,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		}
 		elemTy := branchExp
 		if elemTy == nil {
-			elemTy = unifyYieldTypes(append(tgt.yieldTypes, thenTy))
+			elemTy = fc.a.unifyYieldTypes(append(tgt.yieldTypes, thenTy))
 		}
 		resOpt := types.NewOptional(elemTy)
 		inf.YieldArenaDepth = tgt.maxYieldArenaDepth
@@ -7203,7 +7250,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 		if elseTy != types.TypeVoid && elseTy != types.TypeNever && elseTy != types.TypeInvalid {
 			thenHint = types.NewOptional(elseTy)
 		} else if len(tgt.yieldTypes) > 0 {
-			if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
+			if yt := fc.a.unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
 				thenHint = types.NewOptional(yt)
 			}
 		}
@@ -7265,7 +7312,7 @@ func (fc *funcChecker) checkIfExpr(ie *ast.IfExpr, expected types.Type, needValu
 
 	resTy := branchExp
 	if resTy == nil {
-		resTy = unifyYieldTypes(append(tgt.yieldTypes, thenTy, elseTy))
+		resTy = fc.a.unifyYieldTypes(append(tgt.yieldTypes, thenTy, elseTy))
 	}
 	if branchExp == nil {
 		if thenTy != types.TypeVoid && thenTy != types.TypeNever && thenTy != types.TypeInvalid {
@@ -7317,7 +7364,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 	}
 	switch ie.CondKind {
 	case ast.IfCondBool:
-		cty := fc.checkExprExpect(ie.Cond, types.TypeBool, true)
+		cty := fc.checkBool(ie.Cond)
 		if cty == types.TypeInvalid {
 			condOK = false
 		} else if !cty.Equals(types.TypeBool) {
@@ -7469,7 +7516,7 @@ func (fc *funcChecker) checkComptimeIfExpr(ie *ast.IfExpr, expected types.Type, 
 
 	resTy := branchExp
 	if resTy == nil {
-		resTy = unifyYieldTypes(append(tgt.yieldTypes, chosenTy))
+		resTy = fc.a.unifyYieldTypes(append(tgt.yieldTypes, chosenTy))
 	} else if chosenTy != types.TypeNever && chosenTy != types.TypeInvalid {
 		fc.verifyAssignable(chosenTy, branchExp, chosenExpr, chosenExpr.GetSpan(), "`comptime if` branch")
 		fc.consumeValue(chosenExpr, branchExp, false)
@@ -7516,14 +7563,14 @@ func (fc *funcChecker) checkLoopHeader(h *loopHeaderInfo, id int) (sym1, sym2 *S
 		if bl, ok := h.condOrIter.(*ast.BoolLit); ok && bl.Val {
 			isInfiniteTrue = true
 		}
-		cty := fc.checkExprExpect(h.condOrIter, types.TypeBool, true)
+		cty := fc.checkBool(h.condOrIter)
 		if cty != types.TypeInvalid && !cty.Equals(types.TypeBool) {
 			fc.a.reportTruthiness(h.condOrIter, cty, "loop")
 		}
 		fc.endResult(h.condOrIter, h.condOrIter)
 
 	case ast.ForRange:
-		loTy, hiTy := fc.checkOperandPairWithAdaptation(h.condOrIter, h.rangeEnd, types.TypeInt)
+		loTy, hiTy := fc.checkOperandPairWithAdaptation(h.condOrIter, h.rangeEnd, types.TypeInt, isNumber)
 		p := types.UnderlyingPrimitive(loTy)
 		if loTy != types.TypeInvalid && hiTy != types.TypeInvalid && (p == nil || (!p.IsInteger() && p.Kind != types.PrimChar) || !loTy.Equals(hiTy)) {
 			fc.a.Rep.Errorf(h.span, "range bounds in loop `(%s in a..b)` must be matching integer or `char` types, got %s and %s",
@@ -7946,13 +7993,13 @@ func (fc *funcChecker) checkForExprOnce(fe *ast.ForExpr, expected types.Type, ne
 		}
 		if bodyTy == types.TypeNever {
 			if len(tgt.yieldTypes) > 0 {
-				yt := unifyYieldTypes(tgt.yieldTypes)
+				yt := fc.a.unifyYieldTypes(tgt.yieldTypes)
 				if yt != types.TypeVoid && yt != types.TypeNever && yt != types.TypeInvalid {
 					targetColTy = &types.Vector{Elem: yt}
 					expectedItemTy = yt
 				}
 			} else if len(tgt.breakColTypes) > 0 {
-				bt := unifyYieldTypes(tgt.breakColTypes)
+				bt := fc.a.unifyYieldTypes(tgt.breakColTypes)
 				if bt != types.TypeVoid && bt != types.TypeNever && bt != types.TypeInvalid && fc.a.isCollectableType(bt) {
 					targetColTy = bt
 					expectedItemTy = fc.a.collectableItemType(bt)
@@ -8533,7 +8580,7 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 				hasBodyInvalid = true
 			case bty == types.TypeNever:
 				if isVectorInferred && expectedItemTy == nil && len(tgt.yieldTypes) > 0 {
-					if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeVoid && yt != types.TypeNever && yt != types.TypeInvalid {
+					if yt := fc.a.unifyYieldTypes(tgt.yieldTypes); yt != types.TypeVoid && yt != types.TypeNever && yt != types.TypeInvalid {
 						expectedItemTy = yt
 						targetColTy = &types.Vector{Elem: yt}
 						tgt.expectedType = expectedItemTy
@@ -8595,14 +8642,14 @@ func (fc *funcChecker) checkComptimeForExpr(fe *ast.ForExpr, expected types.Type
 
 	if isVectorInferred && targetColTy == nil {
 		if len(tgt.yieldTypes) > 0 {
-			if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeVoid && yt != types.TypeNever && yt != types.TypeInvalid {
+			if yt := fc.a.unifyYieldTypes(tgt.yieldTypes); yt != types.TypeVoid && yt != types.TypeNever && yt != types.TypeInvalid {
 				expectedItemTy = yt
 				targetColTy = &types.Vector{Elem: yt}
 				tgt.expectedType = yt
 				tgt.collectColType = targetColTy
 			}
 		} else if !hasBodyVoid && len(tgt.breakColTypes) > 0 {
-			if bt := unifyYieldTypes(tgt.breakColTypes); bt != types.TypeVoid && bt != types.TypeNever && bt != types.TypeInvalid {
+			if bt := fc.a.unifyYieldTypes(tgt.breakColTypes); bt != types.TypeVoid && bt != types.TypeNever && bt != types.TypeInvalid {
 				if !fc.a.isCollectableType(bt) {
 					fc.a.Rep.Errorf(fe.Span, "type %s does not implement Collectable", bt.String())
 					inf.Type = types.TypeInvalid
@@ -8867,7 +8914,7 @@ func (fc *funcChecker) checkWhileExprOnce(we *ast.WhileExpr, expected types.Type
 		}
 		cands = append(cands, tgt.yieldTypes...)
 		if len(cands) > 0 {
-			inferredElem = unifyYieldTypes(cands)
+			inferredElem = fc.a.unifyYieldTypes(cands)
 		}
 	}
 	if bodyTy != types.TypeVoid && bodyTy != types.TypeNever && bodyTy != types.TypeInvalid && inferredElem != nil {
@@ -9325,7 +9372,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 				}
 			}
 			if hint == nil && len(tgt.yieldTypes) > 0 {
-				if yt := unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
+				if yt := fc.a.unifyYieldTypes(tgt.yieldTypes); yt != types.TypeNever && yt != types.TypeInvalid {
 					hint = yt
 					if _, isNone := arm.Body.(*ast.NoneLit); isNone {
 						hint = types.NewOptional(hint)
@@ -9415,7 +9462,7 @@ func (fc *funcChecker) checkMatchExprInner(me *ast.MatchExpr, expected types.Typ
 
 	resTy := armExp
 	if resTy == nil {
-		resTy = unifyYieldTypes(append(tgt.yieldTypes, armTypes...))
+		resTy = fc.a.unifyYieldTypes(append(tgt.yieldTypes, armTypes...))
 		if len(deferredNoneArms) > 0 && resTy != types.TypeNever && resTy != types.TypeInvalid && resTy != types.TypeVoid {
 			resTy = types.NewOptional(resTy)
 		}
@@ -9765,7 +9812,7 @@ func (fc *funcChecker) checkComptimeMatchExpr(me *ast.MatchExpr, expected types.
 
 	resTy := armExp
 	if resTy == nil {
-		resTy = unifyYieldTypes(append(tgt.yieldTypes, aty))
+		resTy = fc.a.unifyYieldTypes(append(tgt.yieldTypes, aty))
 	} else if aty != types.TypeNever && aty != types.TypeInvalid {
 		fc.verifyAssignable(aty, armExp, chosenArm.Body, chosenArm.Body.GetSpan(), "`comptime match` arm")
 		fc.consumeValue(chosenArm.Body, armExp, false)

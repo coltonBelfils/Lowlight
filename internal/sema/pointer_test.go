@@ -38,14 +38,10 @@ func TestPointerTypes(t *testing.T) {
 		{"optional chain", r + `r.next? = r; let n = r.next?.id ?? 0; r.next?.bump(); let m = r.next?.id_of() ?? 0; println("$n $m")`, ""},
 
 		{"own argument", r + `take(own r)`, "a P[Node] doesn't own what it points at"},
-		{"own plain argument", r + `take_int(i)`, "write `*r` for the value that a pointer `r` points at"},
 		{"own self method", r + `let _ = r.eat()`, "cannot call consuming `own self` method \"eat\" through P[Node]"},
 		{"move out by star", r + `let whole = *r; println(whole.name)`, "cannot move a value of type Node out of a P[Node], which doesn't own it"},
 		{"move out a field", r + `let s = own r.name; println(s)`, "cannot move Resource field \"name\""},
 		{"wrong type", r + `let _ = on_str(r)`, "argument 1 expects `string`, but this is `P[Node]`"},
-		{"declared type", r + `let n: int = i; println("$n")`, "write `*r` for the value"},
-		{"operands", r + `let _ = i + 1`, "write `*r` for the value"},
-		{"comparison", r + `let _ = i == 1`, "write `*r` for the value"},
 		{"unknown field", r + `let _ = r.nothing`, "struct Node has no field \"nothing\""},
 		{"raw pointers stay unsafe", `let n = 1; let p = unsafe raw.addr_of(n); let _ = *p`, "requires `unsafe`"},
 		{"outlives its value", r + `let keep = r; { let b = node(); keep = unsafe P[Node][_at: raw.addr_of(b)] }; println(keep.name)`, ""}, // made in unsafe code
@@ -70,6 +66,60 @@ func TestPointerDeclarations(t *testing.T) {
 		{"condition", "@unsafe_guarantee(Pointer when T: Plain)\n" + st, "`Pointer` can't have a `when` condition"},
 	} {
 		runPropCase(t, c.name, pointerDecls+c.decls, "", c.want)
+	}
+}
+
+// A pointer goes through to its value wherever a value is needed, and `*` says so where the pointer itself is
+// possible too.
+func TestPointerAsValue(t *testing.T) {
+	const decls = pointerDecls + `
+define V struct [x: int]
+bind V.add = fn(self, o: V) V: V[x: self.x + o.x]
+bind least[T: Comparable + Copyable] = fn(a: T, b: T) T: if(a < b): a.copy() else: b.copy()
+bind first = fn(rs: [Ref[int]]) scoped(rs) ?Ref[int]: if(rs.len() > 0): rs[0] else: none
+bind show = fn(p: Printable): println(p.to_string())
+bind part = fn(n: Ref[int]) int: n
+define Name string
+define Meters int
+`
+	const r = `let a = 1; let b = 2; let n = &a; let k = &b; let s = "x".copy(); let str = &s; let node_ = node(); let nd = &node_; `
+	for _, c := range []struct{ name, body, want string }{
+		{"operands", r + `let x: int = n + 1; let y: int = 1 + n * k; let z = n < k and n == 1 and 1 == n; println("$x $y $z")`, ""},
+		{"inferred bound", r + `let x: int = least(n, 3); let y: int = least(n, k); println("$x $y")`, ""},
+		{"identity", r + `let same: bool = n == k; println("$same")`, ""},
+		{"interface", r + `let p: Printable = n; show(p); show(n)`, ""},
+		{"replace", r + `n = 5`, "write `*n = ...` to replace the value that `n` points at"},
+		{"replace a smaller one", `let u: u8 = 1; let m = &u; m = 5`, "write `*m = ...` to replace"},
+		{"replace an owner", r + `str = "y"`, "write `*str = ...` to replace"},
+		{"replace in a list", r + `let ns = [n]; ns[0] = 5`, "write `*` before the target to replace the value it points at"},
+		{"replace with a wrong type", r + `n = "y"`, "cannot assign `string` to a place of type `Ref[int]`"},
+		{"own a string", r + `let t: string = str; println(t)`, "a Ref[string] doesn't own what it points at; write `r.copy()` for a copy"},
+		{"assign a string", r + `let t = ""; t = str; println(t)`, "a Ref[string] doesn't own what it points at; write `r.copy()` for a copy"},
+		{"return a string", r + `let f = fn(r: Ref[string]) string: r; println(f(str))`, "write `r.copy()` for a copy"},
+		{"convert", r + `let m = Meters(n); let mr = &m; println("${float(n)} ${int(mr)} ${u8(mr)}")`, ""},
+		{"convert an owner", r + `let m = Name(s.copy()); let mr = &m; println(string(mr))`, "cannot move a value of type string out of a Ref[Name], which doesn't own it"},
+		{"no operator", r + `let _ = nd + nd`, "operator `+` is not defined on Node"},
+		{"mixed operands", r + `let _ = str + n`, "mismatched operand types string and int"},
+		{"mixed equality", r + `let _ = str == n`, "cannot compare mismatched types Ref[string] and Ref[int]"},
+		{"condition", r + `if(n): {}`, "must have type `bool`, got `int`"},
+		{"wrong type", r + `let t: string = n; println(t)`, "this is `Ref[int]`"},
+		{"branches", r + `let x: int = if(n > 0): n else: 0; let y: int = if(n > 0): 0 else: n; println("$x $y")`, ""},
+		{"optional", r + `let ns = [n]; let x: int = first(ns) ?? 0; let y: int = first(ns) ?? func <-; y = first(ns) ?? func <-; println("$x $y")`, ""},
+
+		{"lent", r + `let f = fn(r: Ref[string]) scoped(r) string: r; let scoped w: string = str; println("${f(str)} $w")`, ""},
+		{"lent by another", r + `let f = fn(r: Ref[string], q: Ref[string]) scoped(r) string: q; println("${f(str, str)}")`, "the result is borrowed from \"r\", but this value belongs to \"q\""},
+
+		{"copies outlive the pointer", `let x = 0; { let a = 1; let n = &a; x = n; x += n; x = if(true): n else: 0 }; println("$x")`, ""},
+		{"copies don't borrow", r + `let ns = [n]; let x: int = first(ns) ?? 0; ns.push(k); println("$x")`, ""},
+		{"a copied pointer borrows", `let b = 1; let x = &b; { let a = 1; let n = &a; let rr = &n; x = rr }; println("$x")`, "a"},
+		{"a pointer as a value borrows", `let b = 1; let x = &b; { let a = 1; let n = &a; let rr = &n; let q: Ref[int] = rr; x = q }; println("$x")`, "a"},
+		{"nested", r + `let rr = &n; let x: int = rr; let same = rr == k; rr += 1; *rr = k; println("$x $same ${rr + 1}")`, ""},
+
+		{"by-field rule", `let a = node(); let r = unsafe P[[int]][_at: raw.addr_of(a.kids)]; let q = r; for(k in r): { q += [k] }`, "while"},
+		{"by-field rule on what is read", `let a = node(); let r = unsafe P[string][_at: raw.addr_of(a.name)]; let q = r; r += q`, "while"},
+		{"by-field rule on a number", `let a = node(); let r = unsafe P[int][_at: raw.addr_of(a.id)]; for(k in a.kids): { r += k }`, ""},
+	} {
+		runPropCase(t, c.name, decls, c.body, c.want)
 	}
 }
 

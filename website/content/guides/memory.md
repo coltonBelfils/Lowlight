@@ -45,7 +45,7 @@ a -> b
 b -> a
 ```
 
-`link` changes the node that `from` refers to, although `from` is a read-only parameter: read-only means that `from` can't be made to refer to another node. Where you need the value itself rather than the reference, write `*r`: `let n = *count`, `*count += 1`. Two references are equal (`a == b`) if they refer to the same value.
+`link` changes the node that `from` refers to, although `from` is a read-only parameter: read-only means that `from` can't be made to refer to another node. A reference stands for its value wherever that is what's needed: `count + 1`, `count += 1`, `if(done)`, `let n: int = count`. Where the reference itself would fit too, write `*` for the value: `let n = *count` copies the number, `*count = 5` replaces it. Two references are equal (`a == b`) if they refer to the same value.
 
 When the arena is destroyed (or `reset()`), every value in it is destroyed, in reverse order of allocation. Allocation is a pointer bump, so arenas are also the fastest way to create many small values.
 

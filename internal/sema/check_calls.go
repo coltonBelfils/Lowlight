@@ -469,7 +469,7 @@ func (fc *funcChecker) checkTypeConversionOrBox(targetTy types.Type, call *ast.C
 			inf.Type = types.TypeInvalid
 			return types.TypeInvalid
 		}
-		argTy := fc.checkExpr(arg, true)
+		argTy := fc.throughCopy(arg, fc.checkExpr(arg, true), ifc)
 		if argTy != types.TypeInvalid {
 			if argTy.Equals(ifc) {
 				fc.consumeValue(arg, argTy, false)
@@ -489,7 +489,9 @@ func (fc *funcChecker) checkTypeConversionOrBox(targetTy types.Type, call *ast.C
 
 	// Distinct derived type conversion: `UserID(x)` or `int(my_id)`
 	if dist, isDist := targetTy.(*types.Distinct); isDist {
-		argTy := fc.checkExprExpect(arg, dist.Base, true)
+		argTy := fc.throughTo(arg, fc.checkExprExpect(arg, dist.Base, true), func(t types.Type) bool {
+			return t.Equals(dist.Base) || isNumber(t) && isNumber(dist.Base)
+		})
 		if argTy != types.TypeInvalid && !argTy.Equals(dist.Base) {
 			// Also allow numeric conversion directly into Distinct numeric (`Port(8080)` where `8080: int` and `Port` wraps `u16`)!
 			pTarget := types.UnderlyingPrimitive(dist.Base)
@@ -512,7 +514,10 @@ func (fc *funcChecker) checkTypeConversionOrBox(targetTy types.Type, call *ast.C
 		}
 	}
 	if argTy == nil {
-		argTy = fc.checkExpr(arg, true)
+		argTy = fc.through(arg, fc.checkExpr(arg, true), func(t types.Type) bool {
+			d, ok := t.(*types.Distinct)
+			return ok && d.Base.Equals(targetTy)
+		})
 	}
 	if argTy == types.TypeInvalid {
 		inf.CallKind = CallTypeConvert
@@ -1005,7 +1010,7 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 					}
 					fc.markScopedLit(probe, decl.Params[i].Type)
 					aty := fc.probe(probe)
-					fc.a.inferFromArg(decl.Params[i].Type, aty, tpNames, inferred)
+					fc.a.inferFromArg(gtmpl.Mod, decl.TypeParams, decl.Params[i].Type, aty, tpNames, inferred)
 				}
 				if expected != nil && decl.Ret != nil {
 					matchTypeExprForInference(decl.Ret, expected, tpNames, inferred)
@@ -1442,7 +1447,7 @@ func (fc *funcChecker) checkGenericFuncCall(genFn *GenericFuncTemplate, call *as
 			}
 			fc.markScopedLit(probe, fl.Params[i].Type)
 			aty := fc.probe(probe)
-			fc.a.inferFromArg(fl.Params[i].Type, aty, tpNames, inferred)
+			fc.a.inferFromArg(genFn.Mod, decl.TypeParams, fl.Params[i].Type, aty, tpNames, inferred)
 		}
 		if expected != nil && fl.Ret != nil {
 			matchTypeExprForInference(fl.Ret, expected, tpNames, inferred)
@@ -2938,7 +2943,7 @@ func (fc *funcChecker) tryCheckBuiltinFunc(name string, call *ast.CallExpr) (boo
 			inf.Type = types.TypeInvalid
 			return true, types.TypeInvalid
 		}
-		lty, rty := fc.checkOperandPairWithAdaptation(call.Args[0], call.Args[1], nil)
+		lty, rty := fc.checkOperandPairWithAdaptation(call.Args[0], call.Args[1], nil, isNumber)
 		if lty != types.TypeInvalid && rty != types.TypeInvalid {
 			p := types.UnderlyingPrimitive(lty)
 			if !lty.Equals(rty) || p == nil || !p.IsNumeric() {

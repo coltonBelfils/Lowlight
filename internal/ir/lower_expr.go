@@ -611,8 +611,8 @@ func isPartCall(inf *sema.ExprInfo) bool {
 }
 
 func (fl *funcLowerer) isAddressable(e ast.Expr) bool {
-	if p := fl.info(e).Pointer; p != nil && !p.Opt {
-		return !p.Raw
+	if p := fl.info(e).Pointer; p != nil && (!p.Opt || p.Copied) {
+		return !p.Raw && !p.Opt
 	}
 	if fl.info(e).Loan {
 		return true
@@ -1063,7 +1063,9 @@ func runsCode(e Expr) bool {
 
 func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bool) Expr {
 	inf := fl.info(e)
-	if p := inf.Pointer; p != nil && !p.Opt {
+	if p := inf.Pointer; p != nil && p.Opt && p.Copied {
+		return fl.followedOpt(e)
+	} else if p != nil && !p.Opt {
 		if p.Raw {
 			return fl.followedAddr(e)
 		}

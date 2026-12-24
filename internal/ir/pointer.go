@@ -17,6 +17,28 @@ func (fl *funcLowerer) follows(e ast.Expr) bool {
 
 // followedAddr lowers e, a pointer, to the address of the value it is used for.
 func (fl *funcLowerer) followedAddr(e ast.Expr) Expr {
+	return fl.followSteps(e, fl.info(e).Pointer.Steps, fl.ownValue(e))
+}
+
+// followedOpt lowers e, an optional pointer, to an optional copy of the value it is used for.
+func (fl *funcLowerer) followedOpt(e ast.Expr) Expr {
+	use := fl.info(e).Pointer
+	from, to := use.Own.(*types.Optional), types.NewOptional(use.Elem())
+	fl.tc.visit(from)
+	fl.tc.visit(to)
+	ptr := fl.allocSlot("_ll_optref", from)
+	fl.assignLocal(ptr, fl.ownValue(e))
+	val := fl.allocSlot("_ll_optval", to)
+	fl.assignLocal(val, NewLitNone(to))
+	fl.pushInstrBuf()
+	at := fl.followSteps(e, use.Steps, optUnwrapValExpr(ptr, from))
+	fl.assignLocal(val, fl.wrapInOptionalExpr(&ExprDeref{Ptr: at, Typ: use.Elem()}, to))
+	fl.emit(&InstrIf{Cond: optHasValueExpr(ptr, from), Then: fl.popInstrBuf()})
+	return NewLocalExpr(val)
+}
+
+// ownValue lowers e, a pointer, to its own value.
+func (fl *funcLowerer) ownValue(e ast.Expr) Expr {
 	use := fl.info(e).Pointer
 	own := *fl.info(e)
 	own.Type, own.Pointer = use.Own, nil
@@ -27,7 +49,7 @@ func (fl *funcLowerer) followedAddr(e ast.Expr) Expr {
 	fl.ownInfos[e] = &own
 	val := fl.lowerExprRead(e)
 	delete(fl.ownInfos, e)
-	return fl.followSteps(e, use.Steps, EnsureExpr(val, use.Own))
+	return EnsureExpr(val, use.Own)
 }
 
 // followSteps returns the address that val, the value of e of type steps[0].Type, leads to.
