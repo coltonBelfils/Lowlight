@@ -585,7 +585,7 @@ func (x *exitOrder) reportCycle(cycle []topDep) {
 		hint = "top-level values are destroyed in the reverse of the order in which they are initialized, so a destructor can only use ones that need nothing from its own value"
 	}
 	if kept {
-		hint = "all values kept with `process.keep` are destroyed together, before anything that one of their destructors uses; make the one that uses it a top-level value instead"
+		hint = "all values kept with `process.keep` are destroyed together, before every top-level value that one of their destructors uses; don't keep a value in an initializer, make it a top-level value itself"
 	}
 	x.a.Rep.Report(diag.Diagnostic{
 		Severity: diag.Error,

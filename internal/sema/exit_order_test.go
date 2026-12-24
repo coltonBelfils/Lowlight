@@ -106,7 +106,7 @@ func TestTopLevelCycles(t *testing.T) {
 		{"behind an interface", orderDecls + "bind LOG = sync.Mutex[[string]].new([])\nbind ALL = sync.Mutex[[Named + Sendable]].new([])\nbind main2 = fn(): { lock(&a in ALL): a.push(Conn[id: 1]); lock(&a in ALL): a.push(Peek[n: 1]) }\ndefine Peek struct [n: int]\nbind Peek.name = fn(self) string: \"peek\"\nbind Peek.drop = fn(&self): lock(a in ALL): println(a.len())", []string{
 			"(ALL -> ALL)", "when `ALL` is destroyed through `Cell[[Named + Sendable]].drop -> Peek.drop`"}},
 		{"kept", orderDecls + "bind CONFIG = process.keep([1])\nbind LOG = sync.Mutex[[string]].new([\"${CONFIG.get().len()}\"])\nbind SERVER = process.keep(Conn[id: 1])", []string{
-			"(LOG -> CONFIG -> process._kept -> LOG)", "`LOG` is used here when `process._kept` is destroyed through", "make the one that uses it a top-level value instead"}},
+			"(LOG -> CONFIG -> process._kept -> LOG)", "`LOG` is used here when `process._kept` is destroyed through", "don't keep a value in an initializer"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got := checkSrcWithStd(t, c.src+"\nbind main = fn(): {}\n").Format()
