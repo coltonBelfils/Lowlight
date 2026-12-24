@@ -17,6 +17,7 @@ func TestLoans(t *testing.T) {
 		{"derived", loanDerivedSrc, loanDerivedWant},
 		{"discarded", loanDiscardedSrc, loanDiscardedWant},
 		{"converted", loanConvertedSrc, loanConvertedWant},
+		{"plain", loanPlainSrc, loanPlainWant},
 	} {
 		for _, release := range []bool{false, true} {
 			name := c.name
@@ -789,6 +790,82 @@ const loanConvertedWant = "<ada>\n<ada>\n<ada>\n<bob>\n<ada>\n<ada>\n<bob>\ntext
 	"<ada>\na\n" + "block\na\nb\na\nb\nno\n" + "a\nb\nada\nno\nno\nno\n" +
 	"drop di\ndrop cy\ndrop b\ndrop a\n<cy><cy>\ndrop di\ndrop cy\ndrop b\ndrop a\nnone\n" +
 	"drop bob\ndrop ada\ndrop b\ndrop a\n"
+
+// A lent value of a plain type is copied where a value is needed, so its source can change right after.
+const loanPlainSrc = `
+import "std/sync"
+
+define Size struct [ w: int, h: int, ]
+define Box struct [ size: Size, n: int, o?: ?int, name: string, sizes: #[string: Size], ]
+define Report struct [ size: Size, n: int, last?: ?int, ]
+bind Box.get_size = fn(self) scoped Size: self.size
+const Box.get_n = fn(self) scoped int: self.n
+bind Box.get_o = fn(self) scoped ?int: self.o?
+bind Box.grown = fn(&self) scoped int: { self.n += 1; self.n }
+bind Box.twice = fn(self) int: { if(self.n < 0): { func <- self.get_n() }; self.get_n() * 2 }
+bind Box.plain_n = fn(self) int: self.get_n()
+define Sized interface [ get_size: fn(self) scoped Size, ]
+bind size_of = fn(s: Sized) Size: s.get_size()
+bind add_one = fn(x: own int) int: { x += 1; x }
+bind pick[T] = fn(a: T, b: T, l: bool) scoped(a, b) T: if(l): a else: b
+const at_compile_time = fn() int: {
+	let b = Box[size: Size[w: 1, h: 2], n: 4, o?: none, name: "c".copy(), sizes: #[]]
+	let n = b.get_n()
+	b.n = 9
+	let xs = [b.get_n()]
+	n * 100 + xs[0]
+}
+
+bind main = fn(): {
+	let b = Box[size: Size[w: 1, h: 2], n: 1, o?: 7, name: "b".copy(), sizes: #["a": Size[w: 5, h: 6]]]
+	let size = b.get_size()
+	b.size.w = 10
+	size.h += 20                                   // a copy, so this changes only it
+	println("${size.w} ${size.h} ${b.size.w} ${b.size.h}")
+
+	let n = b.get_n()
+	b.n = 5
+	let r = Report[size: b.get_size(), n: b.get_n(), last?: b.get_o()]
+	let list = [b.get_n(), b.grown(), b.grown()]
+	list.push(b.get_n())
+	b.n = b.get_n() + 1
+	n = b.get_n()
+	b.o? = none
+	println("$n ${r.size.w} ${r.n} ${r.last? ?? 0} $list ${b.twice()} ${b.plain_n()} ${add_one(b.get_n())}")
+
+	let o = b.get_o() ?? -1
+	b.o? = 3
+	let p? = b.get_o()
+	b.o? = none
+	let from_if = if(b.n > 1): b.get_n() else: 0
+	let from_block = { b.get_n() }
+	let all = for(i in 0..2): b.grown()
+	b.n = 0
+	println("$o ${p? ?? 0} $from_if $from_block $all ${size_of(b).w}")
+
+	let s = b.sizes.must_at("a")
+	b.sizes.insert("b", s)
+	s.w = 1
+	let t = b.sizes.at("b") ?? func <-
+	b.sizes.clear()
+	println("${s.w} ${t.w} ${b.sizes.len()}")
+
+	let x = 1
+	let y = pick(x, 2, true)
+	x = 3
+	let read = cl() int: b.get_n()
+	let cell = sync.OnceCell[int].new()
+	let stored = cell.get_or_init(cl() int: 8)
+	println("$y ${read()} $stored ${comptime at_compile_time()}")
+}
+`
+
+const loanPlainWant = `1 22 10 2
+8 10 5 7 [5, 6, 7, 7] 16 8 9
+-1 3 8 8 [9, 10] 10
+1 5 0
+1 0 8 409
+`
 
 // Two function types can differ only in whether they lend: `scoped ?V` lends for every V, and a
 // `scoped ?Node[Ref[int]]` is a new value. They pass the result back in different ways.

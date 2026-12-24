@@ -181,12 +181,12 @@ bind main = fn(): {
 
 Read it, call read-only methods on it, pass it wherever a parameter is `x: T`, compare it, print it, copy it, and lend part of it on (`scoped string: self.owner.name`).
 
-You can't change it, move it, pass it as `own` or `&`, store it in a variable without `scoped`, a field or a collection, return it without `scoped`, or capture it in a closure that isn't `scoped`.
+You can't change it, move it, pass it as `own` or `&`, store it in a variable without `scoped`, a field or a collection, return it without `scoped`, or capture it in a closure that isn't `scoped`. A lent value of a plain type, such as an `int`, is copied in these places, as a field is.
 
 ### 6.2 `let scoped`
 
 - `let` with a loan must be `let scoped`, and `let scoped` must have a loan. The compiler checks both.
-- **The signature decides, not the type.** A method declared `scoped ?V` needs `let scoped` even when `V` is `int`, so generic code reads the same for every type. `get` and `m[k]` still give copies.
+- **Plain values are copied.** `let n = m.must_at(k)` gives an `int` of your own when `V` is `int`, just as `let n = dir.count` does, and `m` stays free. `let scoped n` still borrows it. `get` and `m[k]` still give copies of any value.
 - It also works on a place: `let scoped boss = dir.owner` gives a read-only name to a field, which is an error today because it would move the field.
 - A loan variable can't be reassigned.
 - A `Ref[T]` or `SliceRef[T]` doesn't take the word. Its type already says it.

@@ -115,7 +115,7 @@ Ada has 2 tags
 2
 ```
 
-- `let scoped` names a lent value. Plain `let lead = team.get_lead()` is an error, so you always see that `lead` isn't yours: you can read it, pass it on, and copy it, but not change, move, or store it.
+- `let scoped` names a lent value. Plain `let lead = team.get_lead()` is an error, so you always see that `lead` isn't yours: you can read it, pass it on, and copy it, but not change, move, or store it. A lent number or other plain value is copied instead, as a field of that type is.
 - While `lead` is in use, `team` is borrowed by it. You can still read `team`, but not change or move it.
 - A lent value can't leave the block that its source was declared in.
 - A function without `self` names the parameters that its result is borrowed from: `fn(a: User, b: User) scoped(a, b) User`.

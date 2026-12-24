@@ -2256,7 +2256,9 @@ bind main = fn(): {
 
 A lent value can be read, compared, printed and copied, passed wherever a parameter is `x: T`, and lent on, whole or in part, by a function with a `scoped` result of its own. It can't be changed, moved, passed as `own` or `&`, stored in an ordinary variable, a field or a collection, returned without `scoped`, or captured by a closure that isn't `scoped`. `.copy()` gives an ordinary value.
 
-`let scoped` names a lent value, and is required for one: `let boss = dir.get_owner()` is an error. The signature decides, not the type. A `scoped int` needs `let scoped` as well, so generic code reads the same for every `T`; only `let n = f().copy()` gives an `int` of your own. A result of a scoped type, such as `Ref[T]`, doesn't take the word, because its type already says that it is borrowed.
+A lent value of a plain type ([§3.17](#317-type-properties)) is copied where a value is needed, as a field of such a type is. After `let n = dir.get_count()`, `n` is an `int` of your own, and `dir` can change.
+
+`let scoped` names a lent value, and is required for one that isn't plain: `let boss = dir.get_owner()` is an error. For a plain one, `let scoped n = dir.get_count()` borrows it instead of copying it. In generic code, use `let scoped` or `.copy()` for a value of a type parameter: without them the function only works for plain types. A result of a scoped type, such as `Ref[T]`, doesn't take the word, because its type already says that it is borrowed.
 
 - `let scoped` also names a place, as in `let scoped boss = dir.owner`, and it takes an `if`, `match`, block, label or `??` that gives one of these. It can't have a new value, which nothing else owns, and it can't be used with `unpack`.
 - The variable can't be reassigned, and a scoped closure can use it but can't change it.

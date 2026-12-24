@@ -276,11 +276,11 @@ func (fc *funcChecker) loanName(call *ast.CallExpr) string {
 	return fmt.Sprintf("the result of `.%s(%s)`", mem.Member, args)
 }
 
-// rejectLoan reports taking what a call only lends, if e is such a call. name is the variable it was
-// meant for, if any.
+// rejectLoan reports taking what a call only lends, if e is such a call. A plain value is copied instead, as
+// one in a field is. name is the variable it was meant for, if any.
 func (fc *funcChecker) rejectLoan(e ast.Expr, name string) bool {
 	call := fc.loanCall(e)
-	if call == nil {
+	if call == nil || fc.a.infoFor(call).Type.IsPlain() {
 		return false
 	}
 	hint := "write `.copy()` after it to get your own"
