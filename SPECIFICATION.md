@@ -1109,7 +1109,7 @@ Target  = ( Name | "_" ) [ ":" Type ] ;
 - `let scoped x = value` names a value that something else owns, instead of taking or copying it ([§7.6](#76-references-and-scoped-results)).
 - A local binding may shadow an outer one in an inner block.
 
-**Top-level constants** (`bind`) are evaluated before `main` runs, in dependency order; top-level `const` bindings are evaluated at compile time and require acyclic compile-time dependencies. Resource-valued `bind` constants are released at program exit in reverse order of initialization.
+**Top-level constants** (`bind`) are evaluated before `main` runs, in dependency order; top-level `const` bindings are evaluated at compile time and require acyclic compile-time dependencies. Resource-valued `bind` constants are released at program exit in reverse order of initialization. A constant depends on everything that its initializer or its destructor uses, also through what they call ([§19](#19-the-runtime-contract)), so that is there both times.
 
 ### 4.3 Functions
 
@@ -1978,7 +1978,7 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 - A value that has been moved is not destroyed by its old owner.
 - When a `match` arm moves one payload out with `own`, the rest of the subject is destroyed at that point.
 - Temporaries are destroyed at the end of the statement that created them.
-- Resource constants are destroyed at program exit, in reverse order of initialization, unless another thread is still running ([§19](#19-the-runtime-contract)).
+- Resource constants are destroyed at program exit, in reverse order of initialization, unless another thread is still running ([§19](#19-the-runtime-contract)). A constant that a `drop` method uses is destroyed after the values that need it.
 - A panic ends the process **without** running destruction ([§9.3](#93-panics)).
 
 **References in a `drop` method.** If a type's `drop` method, or a function it calls, uses the value behind a reference ([§7.6](#76-references-and-scoped-results)) or calls a closure, that value must be destroyed later than the one being dropped. So what the type refers to must be declared before it, or in an outer block, and can't be in the same arena:
@@ -3350,7 +3350,7 @@ Name resolution is **order-independent** within a package. The reference analyze
 5. **Signatures & `@derive` attachment.** Register functions, `const` functions, methods, constants, `@derive`-generated methods, and `extern` declarations, and check for duplicates and conflicting method names on a type.
 6. **Bodies & compile-time evaluation.** Check every function body (`types`, `?`/`!`/`_`, ownership, borrowing, exhaustiveness, unwind targets, `@comptime_only` boundaries), evaluate `const` initializers and inline `comptime` blocks/control flow in the simulated interpreter, unroll `comptime for` and prune local `comptime if`/`comptime match`, and validate runtime crossings. Generic declarations are checked once in generic form against their bounds, and then each instantiation (including const generics) is created on demand (§17.4).
 
-Top-level constants whose initializers depend on each other are initialized in dependency order (or evaluated at compile time for `const`); a cycle is an error.
+Top-level constants whose initializers depend on each other are initialized in dependency order (or evaluated at compile time for `const`); a cycle is an error. Which ones an initializer uses through a function, and which ones a destructor uses, is only known once all bodies are checked, so the order is settled then ([§19](#19-the-runtime-contract)).
 
 ### 17.2 Ownership checking
 
@@ -3470,9 +3470,15 @@ The LLVM backend emits textual LLVM IR, which `clang` compiles and links with th
 
 These behaviors are observable and **Required**.
 
-1. **Program start.** Before `main` runs, top-level constants are initialized in dependency order. `args()` returns the arguments as given to the process.
+1. **Program start.** Before `main` runs, top-level constants are initialized in dependency order. A constant is initialized after every other one that is used
+   - by its initializer, or by a function that runs then, or
+   - by the destructor of a value that it holds, or by a function that this calls, if the other one is destroyed at program end or refers to something that is.
+
+   A call of a closure or of a method of an interface value counts as a call of everything of that type that it could reach: during initialization, what was made on the way or by the initializers of the constants used; in a destructor, whatever the program uses as such a value. Two constants that would each have to come first are a compile error that names the uses. Otherwise the order is that of the declarations, with what a constant depends on just before it.
+
+   `args()` returns the arguments as given to the process.
 2. **Program end.** When `main` returns, the runtime checks its count of running threads ([§21.1](#211-layered-model)). A thread leaves the count as its very last action, after all Lowlight code in it has finished, so one that was joined has left it.
-   - If the count is zero, which it always is in programs that join every thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, newest first (before the constants of packages initialized ahead of `std/process`), and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
+   - If the count is zero, which it always is in programs that join every thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, newest first (before the constants of packages initialized ahead of `std/process`, and before every constant that the destructor of a kept value uses), and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
    - Otherwise those destructors are skipped, because a running thread may still be using the values, and the values are excluded from leak checking. That holds for a detached thread, and for one whose handle a top-level value still holds. Exit does not wait for running threads; they end with the process. The thread behind `process.interrupt_token` uses no such values and is not counted.
 
    In both cases standard output is flushed and the process exits with `0` (or the `int` `main` returned). `exit(code)` flushes standard output and exits immediately with `code`, without destruction.
@@ -3622,7 +3628,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 
   To give each task one chunk, move it in: `scope.spawn(cl(): (own c).sort())`. A `mid` outside `0..=len` or a `size` below 1 panics.
 - **No user-visible `Arc[T]` / `Shared[T]`.** Lowlight does not expose shared-ownership handles. Cross-thread sharing uses moves (`Sendable`), scoped borrows (`Shareable`), `Mutex[T]`/`Atomic[T]` declared before a scope, channels, join results, or the actor pattern. Standard library concurrency types (such as channel endpoints and `Thread` handles) may use atomic reference counts internally without exposing user-visible shared ownership.
-- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns a `process.Kept[T]`: a small handle that can be copied, stored and used by any thread, detached ones included. `kept.get()` lends the value. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if another thread is still running at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope, or join every thread, and flush files and commit transactions explicitly.
+- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns a `process.Kept[T]`: a small handle that can be copied, stored and used by any thread, detached ones included. `kept.get()` lends the value. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if another thread is still running at exit ([§19](#19-the-runtime-contract)). Otherwise they are destroyed newest first. The compiler can't order them, so if the destructor of a kept value uses one that was kept later, `get` panics. When cleanup must run, use a scope, or join every thread, and flush files and commit transactions explicitly.
 
 ### 21.5 Interior mutability, `raw.Cell`, and lock blocks
 

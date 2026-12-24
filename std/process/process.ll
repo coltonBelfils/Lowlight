@@ -59,40 +59,82 @@ define _PollFd struct [
 
 extern ll_rt_note_kept as _note_kept: fn(by: int)
 
-// The kept values. Each closure owns one, and destroying the closure destroys the value.
+// Where a kept value lives. The memory stays until all destructors that could look at it have run.
+define _Slot[T] struct [
+	value: T,
+	// Whether the value was destroyed, or is being destroyed.
+	gone: bool,
+]
+
+@unsafe_guarantee(Sendable when T: Sendable)
+define _KeptSlot[T] struct [_at: raw.Ptr[_Slot[T]]]
+
+bind _KeptSlot[T].new = fn(value: own T) _KeptSlot[T]: unsafe {
+	let at = raw.alloc_uninit[_Slot[T]](1)
+	at.write(_Slot[T][value: own value, gone: false])
+	_KeptSlot[T][_at: at]
+}
+
+// Destroys the value.
+bind _KeptSlot[T].end = fn(self, ended: _EndedSlots): unsafe {
+	(*self._at).gone = true
+	(*ended._slots.get()).push(self._at.cast[u8]())
+	let _ = raw.addr_of((*self._at).value).read()
+}
+
+// The memory of the slots whose value is gone. Only destructors that run at exit use it, one at a time.
+@unsafe_guarantee(Sendable, Shareable)
+define _EndedSlots struct [_slots: raw.Cell[[raw.Ptr[u8]]]]
+
+@track_caller
+bind _EndedSlots.refuse = fn(self): panic("a value from `process.keep` was used after it was destroyed at exit")
+
+bind _EndedSlots.drop = fn(&self): unsafe { for(slot in *self._slots.get()): raw.free(slot) }
+
+bind _ended = _EndedSlots[_slots: raw.Cell[[raw.Ptr[u8]]].new([])]
+
+// The kept values. Each closure destroys one. No other closure has a type like theirs, so the compiler
+// knows which destructors this one runs.
 define _KeptList struct [
-	owners: sync.Mutex[[cl() + Sendable]]
+	enders: sync.Mutex[[cl(_EndedSlots) + Sendable]]
 ]
 
 // Newest first, because a value may refer to ones kept before it. The lock is free while a value is
 // destroyed, because its destructor may keep another one.
 bind _KeptList.drop = fn(&self):
 	while(true): {
-		let newest? = lock(&owners in self.owners): owners.pop()
-		if(newest? == none): while <-
+		let newest? = lock(&enders in self.enders): enders.pop()
+		if(newest?): newest(_ended) else: while <-
 	}
 
-bind _kept = _KeptList[owners: sync.Mutex[[cl() + Sendable]].new([])]
+bind _kept = _KeptList[enders: sync.Mutex[[cl(_EndedSlots) + Sendable]].new([])]
 
-bind _touch[T] = fn(v: T): {}
-
-bind _hold = fn(owner: own cl() + Sendable): lock(&owners in _kept.owners): owners.push(own owner)
+bind _hold = fn(ender: own cl(_EndedSlots) + Sendable): lock(&enders in _kept.enders): enders.push(own ender)
 
 // A value that lives until the process exits, made by [`keep`]. A copy refers to the same value, and
 // any thread can use it, including detached ones.
 @unsafe_guarantee(Sendable when T: Shareable, Shareable when T: Shareable)
 define Kept[T] struct [
-	_at: raw.Ptr[T],
+	_at: raw.Ptr[_Slot[T]],
 ]
 
 // Returns the value.
-bind Kept[T].get = fn(self) scoped T: unsafe *self._at
+//
+// Panics if the value was destroyed already. Only a destructor that runs at exit can find that: the one of
+// a kept value that uses one kept after it.
+@track_caller
+bind Kept[T].get = fn(self) scoped T: unsafe {
+	// Everything that can call this is destroyed before `_ended`, which it uses, so the slot is still there.
+	if((*self._at).gone): _ended.refuse()
+	(*self._at).value
+}
 
 // Moves `value` into storage that lives until the process exits. Use it for setup and configuration,
 // not for data made per request: nothing frees a kept value earlier. The value can't hold a borrow.
 //
 // Kept values are destroyed when `main` returns, newest first, unless another thread is still
-// running. If cleanup must happen, such as flushing a file, do it explicitly.
+// running. The program's top-level values are destroyed before all of them, except for those that the
+// destructor of a kept value uses. If cleanup must happen, such as flushing a file, do it explicitly.
 //
 // # Example
 // ```lowlight
@@ -102,11 +144,10 @@ bind Kept[T].get = fn(self) scoped T: unsafe *self._at
 // bind port = fn() int: CONFIG.get().port
 // ```
 bind keep[T: Sendable + Shareable] = fn(value: own T) Kept[T]: {
-	let cell = raw.Cell[T].new(own value)
-	let at = cell.get()
-	_hold(cl(): _touch(cell))
+	let slot = _KeptSlot[T].new(own value)
+	_hold(cl(ended: _EndedSlots): slot.end(ended))
 	unsafe _note_kept(1)
-	Kept[T][_at: at]
+	Kept[T][_at: slot._at]
 }
 
 // -----------------------------------------------------------------------------

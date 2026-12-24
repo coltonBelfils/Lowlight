@@ -17,7 +17,7 @@ Every soundness hole found is localized and straightforward to fix; none indicat
 
 ## Status after the fixes
 
-Everything in sections 1 to 3 is fixed on this branch, with a test for every change in behaviour (tasks under `LOW-805`, which also has the bugs found on the way). One of those is still open: destructors that run at exit can use a top-level value that is already gone, on `main` too (`LOW-854`, waiting for `LOW-855`). The checklist in section 7 names the commits. `P1` to `P3` from section 4 are fixed too. For `P2`, the author chose to refuse the send (`LOW-857`, `LOW-833`).
+Everything in sections 1 to 3 is fixed on this branch, with a test for every change in behaviour (tasks under `LOW-805`, which also has the bugs found on the way). One of those was that destructors that run at exit could use a top-level value that is already gone, on `main` too: such a value is now destroyed later (`LOW-854`, as decided in `LOW-855`). The checklist in section 7 names the commits. `P1` to `P3` from section 4 are fixed too. For `P2`, the author chose to refuse the send (`LOW-857`, `LOW-833`).
 
 Some findings turned out differently than described:
 

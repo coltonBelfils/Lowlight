@@ -427,6 +427,9 @@ func (a *Analyzer) runBodyChecking() {
 			a.checkLinks()
 		}
 	}
+	if !a.Rep.HasErrors() {
+		a.orderTopVars()
+	}
 	// Propagate conditional generic downgrades across mutually recursive cycles.
 	a.propagateConstGenericDowngrades()
 }
