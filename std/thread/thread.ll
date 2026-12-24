@@ -13,7 +13,8 @@ extern ll_rt_thread_detach as _thread_detach: fn(t: raw.Ptr[u8])
 bind _start = fn(run: own cl(), name: string) raw.Ptr[u8]: unsafe {
 	let arg = raw.alloc[cl()](1)
 	arg.write(own run)
-	let handle = _thread_start(_entry, arg.cast[u8](), raw.c_str(name))
+	let name_z = name._nul_terminated()
+	let handle = _thread_start(_entry, arg.cast[u8](), raw.c_str(name_z))
 	if(handle.is_null()): panic("cannot start a thread: the system refused")
 	handle
 }
@@ -58,8 +59,9 @@ define Thread[T] struct [
 // Starts a thread that runs `f`. Join it to get the result.
 //
 // `f` can't borrow local variables, because the thread may outlive them; use a [`Scope`] for that.
-// When `main` returns, the process ends without waiting for threads that were not joined. Panics if
-// the system refuses to start another thread.
+// When `main` returns, the process ends without waiting for threads that were not joined, and while
+// one is running, top-level values are not destroyed. Panics if the system refuses to start another
+// thread.
 //
 // # Example
 // ```lowlight

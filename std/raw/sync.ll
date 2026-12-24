@@ -194,6 +194,16 @@ bind _drop_local = fn(at: Ptr[Ptr[_Local]]): unsafe {
 	free(l)
 }
 
+// The calling thread's value of the [`ThreadLocal`] with this key, or null.
+bind _find_local = fn(key: Ptr[int]) Ptr[u8]: unsafe {
+	let l = *_locals()
+	while(not l.is_null()): {
+		if((*l).key == key): func <- (*l).value
+		l = (*l).next
+	}
+	null[u8]()
+}
+
 // Destroys all of the calling thread's [`ThreadLocal`] values, newest first, including any their
 // destructors make. Threads from `std/thread` do this when they end; one that C code started has to
 // do it itself. Nothing may use a pointer from [`ThreadLocal.get`] afterwards.
@@ -229,14 +239,18 @@ bind ThreadLocal[T].new = fn(init: own cl() T + Shareable) ThreadLocal[T]: unsaf
 
 // Returns a pointer to the calling thread's value. Use it only on this thread, and not after the
 // value is destroyed.
+//
+// If the function that makes the value calls this itself, the value made by that inner call stays,
+// and the other one is destroyed.
 bind ThreadLocal[T].get = fn(self) Ptr[T]: unsafe {
-	let l = *_locals()
-	while(not l.is_null()): {
-		if((*l).key == self._key): func <- (*l).value.cast[T]()
-		l = (*l).next
-	}
+	let found = _find_local(self._key)
+	if(not found.is_null()): func <- found.cast[T]()
+	let made = self._init()
+	// The function may have asked for the value itself. Then pointers to that one may be in use.
+	let nested = _find_local(self._key)
+	if(not nested.is_null()): func <- nested.cast[T]()
 	let value = alloc[T](1)
-	value.write(self._init())
+	value.write(own made)
 	let fresh = alloc[_Local](1)
 	fresh.write(_Local[
 		key: self._key,

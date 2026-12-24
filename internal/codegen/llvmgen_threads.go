@@ -16,7 +16,7 @@ func (g *llvmEmitter) emitThreadGlobals() {
 		linkage = ""
 	}
 	g.line("@ll_rt_threads = %sglobal i64%s, align 8", linkage, zero)
-	g.line("@ll_rt_detached = %sglobal i64%s, align 8", linkage, zero)
+	g.line("@ll_rt_running = %sglobal i64%s, align 8", linkage, zero)
 	g.line("@ll_rt_panicking = %sglobal i32%s, align 4", linkage, zero)
 	g.line("@ll_rt_thread_name = %sthread_local global ptr%s, align 8", linkage, null)
 	g.line("@ll_rt_locals = %sthread_local global ptr%s, align 8", linkage, null)
@@ -124,9 +124,9 @@ named:
     ret { ptr, ptr, ptr } %r
 }
 
-define internal void @ll_end_if_detached(i32 %code) {
+define internal void @ll_end_if_running(i32 %code) {
 entry:
-    %n = load atomic i64, ptr @ll_rt_detached acquire, align 8
+    %n = load atomic i64, ptr @ll_rt_running acquire, align 8
     %none = icmp eq i64 %n, 0
     br i1 %none, label %done, label %end
 end:
@@ -174,7 +174,7 @@ entry:
 	}
 	g.emitDeadlines(tgt)
 	for _, name := range []string{
-		"thread_id", "lock_owner", "note_kept", "thread_locals", "thread_start", "thread_join", "thread_detach", "thread_yield",
+		"thread_id", "lock_owner", "note_kept", "thread_locals", "thread_start", "thread_start_service", "thread_join", "thread_detach", "thread_yield",
 		"mutex_new", "mutex_free", "mutex_lock", "mutex_try_lock", "mutex_unlock",
 		"rwlock_new", "rwlock_free", "rwlock_read", "rwlock_try_read", "rwlock_read_unlock",
 		"rwlock_write", "rwlock_try_write", "rwlock_write_unlock",
@@ -238,7 +238,7 @@ entry:
 // emitThreadLifecycle emits thread start, join, and detach for POSIX and Windows.
 func (g *llvmEmitter) emitThreadLifecycle(tgt manifest.TargetInfo) {
 	// A thread record: OS handle, entry, argument, state (0 running, 1 finished, 2 detached),
-	// signal stack, name.
+	// whether it is counted in ll_rt_running, signal stack, name.
 	repl := []string{
 		"$SIZE_T", g.cSizeType(),
 		"$NUMBERED", g.internString("thread-%lld").symbol,
@@ -286,7 +286,7 @@ func (g *llvmEmitter) emitThreadLifecycle(tgt manifest.TargetInfo) {
     %own_stack = and i1 %is_off, %is_got
     br i1 %own_stack, label %set_stack, label %run
 set_stack:
-    %alt = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 4
+    %alt = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 5
     store ptr %alt, ptr %ss, align 8
     store i64 65536, ptr %ss_size, align 8
     store i32 0, ptr %ss_flags, align 8
@@ -336,11 +336,11 @@ create:
 `,
 		)
 	}
-	g.raw(strings.NewReplacer(repl...).Replace(`%ll_thread = type { i64, ptr, ptr, i32, [$ALT x i8], [0 x i8] }
+	g.raw(strings.NewReplacer(repl...).Replace(`%ll_thread = type { i64, ptr, ptr, i32, i32, [$ALT x i8], [0 x i8] }
 
 define internal $MAIN_TY @ll_thread_main(ptr %th) {
 entry:
-    %p_name = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 5
+    %p_name = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 6
     store ptr %p_name, ptr @ll_rt_thread_name, align 8
 $SET_STACK    %p_entry = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 1
     %p_arg = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 2
@@ -349,19 +349,33 @@ $SET_STACK    %p_entry = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 
     call void %fn(ptr %arg)
 $UNSET_STACK    store ptr null, ptr @ll_rt_thread_name, align 8
     %p_state = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 3
+    %p_counted = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 4
+    %counted32 = load i32, ptr %p_counted, align 4
+    %counted = zext i32 %counted32 to i64
     %old = atomicrmw xchg ptr %p_state, i32 1 acq_rel, align 4
     %detached = icmp eq i32 %old, 2
     br i1 %detached, label %release, label %done
 release:
     call void @ll_free(ptr %th)
-    atomicrmw sub ptr @ll_rt_detached, i64 1 release, align 8
     br label %done
 done:
+    atomicrmw sub ptr @ll_rt_running, i64 %counted release, align 8
     ret $MAIN_RET
 }
 
 define internal ptr @ll_rt_thread_start(ptr %entry_fn, ptr %arg, ptr %name) {
+    %th = call ptr @ll_thread_start(ptr %entry_fn, ptr %arg, ptr %name, i32 1)
+    ret ptr %th
+}
+
+define internal ptr @ll_rt_thread_start_service(ptr %entry_fn, ptr %arg, ptr %name) {
+    %th = call ptr @ll_thread_start(ptr %entry_fn, ptr %arg, ptr %name, i32 0)
+    ret ptr %th
+}
+
+define internal ptr @ll_thread_start(ptr %entry_fn, ptr %arg, ptr %name, i32 %counted32) {
 entry:
+    %counted = zext i32 %counted32 to i64
     %numbered = alloca [32 x i8], align 1
     %before = atomicrmw add ptr @ll_rt_threads, i64 1 monotonic, align 8
     %n = add i64 %before, 1
@@ -383,15 +397,19 @@ $STRLEN    %label_size = add i64 %len, 1
     %p_entry = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 1
     %p_arg = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 2
     %p_state = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 3
-    %p_name = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 5
+    %p_counted = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 4
+    %p_name = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 6
     store ptr %entry_fn, ptr %p_entry, align 8
     store ptr %arg, ptr %p_arg, align 8
     store i32 0, ptr %p_state, align 4
+    store i32 %counted32, ptr %p_counted, align 4
     call void @llvm.memcpy.p0.p0.i64(ptr %p_name, ptr %label, i64 %label_size, i1 false)
+    atomicrmw add ptr @ll_rt_running, i64 %counted monotonic, align 8
 $CREATE    br i1 %ok, label %started, label %fail
 started:
     ret ptr %th
 fail:
+    atomicrmw sub ptr @ll_rt_running, i64 %counted monotonic, align 8
     call void @ll_free(ptr %th)
     ret ptr null
 }
@@ -410,14 +428,12 @@ fail:
 
 define internal void @ll_rt_thread_detach(ptr %th) {
 entry:
-    atomicrmw add ptr @ll_rt_detached, i64 1 monotonic, align 8
 $DETACH    %p_state = getelementptr inbounds %ll_thread, ptr %th, i32 0, i32 3
     %old = atomicrmw xchg ptr %p_state, i32 2 acq_rel, align 4
     %finished = icmp eq i32 %old, 1
     br i1 %finished, label %release, label %done
 release:
     call void @ll_free(ptr %th)
-    atomicrmw sub ptr @ll_rt_detached, i64 1 release, align 8
     br label %done
 done:
     ret void
@@ -723,6 +739,7 @@ entry:
 
 const noThreadLocks = `define internal void @ll_rt_thread_yield() { ret void }
 define internal ptr @ll_rt_thread_start(ptr %entry_fn, ptr %arg, ptr %name) { ret ptr null }
+define internal ptr @ll_rt_thread_start_service(ptr %entry_fn, ptr %arg, ptr %name) { ret ptr null }
 define internal void @ll_rt_thread_join(ptr %th) { ret void }
 define internal void @ll_rt_thread_detach(ptr %th) { ret void }
 define internal ptr @ll_rt_mutex_new() {

@@ -86,6 +86,20 @@ bind main = fn(): {
 empty`))
 }
 
+// An empty list has no memory, so its parts must not compute addresses in it.
+func TestSliceRefOfEmptyList(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "slice_ref_empty", `bind main = fn(): {
+	let xs: [int] = []
+	{ let r = &xs[..]; println(r.len()) }
+	{ let r = &xs[0..0]; println("${r[..].len()} ${r.to_list().len()}"); let q = &r[0..0]; println(q.len()) }
+	{ let l, r = unpack xs.split_at_mut(0); println("${l.len()} ${r.len()}") }
+	{ let r = &xs[..]; let a, b = unpack r.split_at_mut(0); println("${a.len()} ${b.len()}") }
+	{ let it = xs.chunks_mut(2); if(it.next() as part): println(part.len()) else: println("done") }
+}
+`, "0\n0 0\n0\n0 0\n0 0\ndone")
+}
+
 // Two threads change the two halves of one list.
 func TestSliceRefThreads(t *testing.T) {
 	t.Parallel()

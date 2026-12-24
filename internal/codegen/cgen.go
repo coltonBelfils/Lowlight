@@ -1996,7 +1996,7 @@ func (g *cEmitter) emitCMain() {
 		g.line("    _ll_rc = (int)%s();", g.prog.MainFunc.CName)
 	}
 
-	g.line("    ll_end_if_detached(_ll_rc);")
+	g.line("    ll_end_if_running(_ll_rc);")
 	// Deterministically drop top-level runtime `bind` Resource constants in reverse initialization order!
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]
@@ -2086,10 +2086,10 @@ func (g *cEmitter) emitCTestMain() {
 			g.line("            %s();", fn.CName)
 			g.line("            clock_gettime(CLOCK_MONOTONIC, &_ll_t1);")
 			g.line("            int64_t _ll_elapsed_us = (_ll_t1.tv_sec - _ll_t0.tv_sec) * 1000000LL + (_ll_t1.tv_nsec - _ll_t0.tv_nsec) / 1000LL;")
-			g.line("            int64_t _ll_detached = __atomic_load_n(&ll_rt_detached, __ATOMIC_ACQUIRE); // still using memory")
+			g.line("            int64_t _ll_running = __atomic_load_n(&ll_rt_running, __ATOMIC_ACQUIRE); // still using memory")
 			g.line("            int64_t _ll_allocs_after = __atomic_load_n(&ll_rt_live_allocs, __ATOMIC_ACQUIRE);")
 			g.line("            int64_t _ll_leaked = _ll_allocs_after - _ll_allocs_before;")
-			g.line("            if (_ll_leaked > 0 && _ll_detached == 0 && __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED) == _ll_kept_before) {")
+			g.line("            if (_ll_leaked > 0 && _ll_running == 0 && __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED) == _ll_kept_before) {")
 			g.line("                printf(\"--- FAIL: %%s (leaked %%lld heap allocation(s))\\n\", %s, (long long)_ll_leaked);", quotedDesc)
 			g.line("                _ll_test_failed++;")
 			g.line("            } else {")
@@ -2115,7 +2115,7 @@ func (g *cEmitter) emitCTestMain() {
 		g.line("    int _ll_rc = (_ll_test_failed > 0) ? 1 : 0;")
 	}
 
-	g.line("    ll_end_if_detached(_ll_rc);")
+	g.line("    ll_end_if_running(_ll_rc);")
 	// Deterministically drop top-level runtime `bind` Resource constants in reverse initialization order!
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]

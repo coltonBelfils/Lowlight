@@ -4036,7 +4036,7 @@ func (g *llvmEmitter) emitMain() {
 }
 
 func (g *llvmEmitter) emitMainCleanup(rcVal string) {
-	g.indentLine(1, "call void @ll_end_if_detached(i32 %s)", rcVal)
+	g.indentLine(1, "call void @ll_end_if_running(i32 %s)", rcVal)
 	// Drop top-level runtime `bind` globals in reverse declaration order (`const` globals are in `.rodata`)
 	for i := len(g.prog.Globals) - 1; i >= 0; i-- {
 		gl := g.prog.Globals[i]

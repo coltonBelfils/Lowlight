@@ -14,6 +14,21 @@ import (
 	"lowlight/internal/driver"
 )
 
+// The thread that waits for signals doesn't keep top-level values from being destroyed at exit.
+func TestInterruptTokenAtExit(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "interrupt_exit", `import "std/process"
+define R struct [n: int]
+bind R.drop = fn(&self): println("drop ${self.n}")
+bind TOP = R[n: 1]
+bind KEPT = process.keep(R[n: 2])
+bind main = fn(): {
+	let stop = process.interrupt_token()
+	println("${TOP.n} ${KEPT.get().n} ${stop.is_cancelled()}")
+}
+`, "1 2 false\ndrop 1\ndrop 2")
+}
+
 // The first SIGTERM lets the program shut down by itself, destructors included; a second one ends it.
 func TestInterruptToken(t *testing.T) {
 	t.Parallel()

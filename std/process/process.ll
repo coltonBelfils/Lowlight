@@ -25,7 +25,6 @@ import "std/io"
 import "std/os"
 import "std/raw"
 import "std/sync"
-import "std/thread"
 
 comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 	extern fork as _proc_fork: fn() i32
@@ -62,20 +61,22 @@ extern ll_rt_note_kept as _note_kept: fn()
 
 // The kept values. Each closure owns one, and destroying the closure destroys the value.
 define _KeptList struct [
-	owners: [cl() + Sendable]
+	owners: sync.Mutex[[cl() + Sendable]]
 ]
 
-// Newest first, because a value may refer to ones kept before it.
+// Newest first, because a value may refer to ones kept before it. The lock is free while a value is
+// destroyed, because its destructor may keep another one.
 bind _KeptList.drop = fn(&self):
-	while(self.owners.len() > 0): {
-		let _ = self.owners.pop()
+	while(true): {
+		let newest? = lock(&owners in self.owners): owners.pop()
+		if(newest? == none): while <-
 	}
 
-bind _kept = sync.Mutex[_KeptList].new(_KeptList[owners: []])
+bind _kept = _KeptList[owners: sync.Mutex[[cl() + Sendable]].new([])]
 
 bind _touch[T] = fn(v: T): {}
 
-bind _hold = fn(owner: own cl() + Sendable): lock(&k in _kept): k.owners.push(own owner)
+bind _hold = fn(owner: own cl() + Sendable): lock(&owners in _kept.owners): owners.push(own owner)
 
 // A value that lives until the process exits, made by [`keep`]. A copy refers to the same value, and
 // any thread can use it, including detached ones.
@@ -90,7 +91,7 @@ bind Kept[T].get = fn(self) scoped T: unsafe *self._at
 // Moves `value` into storage that lives until the process exits. Use it for setup and configuration,
 // not for data made per request: nothing frees a kept value earlier. The value can't hold a borrow.
 //
-// Kept values are destroyed when `main` returns, newest first, unless a detached thread is still
+// Kept values are destroyed when `main` returns, newest first, unless another thread is still
 // running. If cleanup must happen, such as flushing a file, do it explicitly.
 //
 // # Example
@@ -132,14 +133,43 @@ comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.Tar
 			let _ = _proc_signal(i32(2), default_action)
 			let _ = _proc_signal(i32(15), default_action)
 		}
+
+	// Waits for a byte in the pipe: a signal, or 0 to stop. It runs beside the destructors of
+	// top-level values, so it may only use what it was given.
+	bind _watch = extern fn(arg: raw.Ptr[u8]): unsafe {
+		let p = arg.cast[_Watch]()
+		{
+			let w = p.read()
+			raw.free(p)
+			let sig = u8(0)
+			while(_proc_read(w.from, raw.addr_of(sig), 1) < 0): {}
+			if(sig != u8(0)): {
+				_default_signals()
+				w.source.cancel()
+			}
+		}
+		raw.drop_thread_locals()
+	}
 }
 
-// The thread that turns a signal into a cancelled token.
+// Starts a thread that doesn't keep top-level values from being destroyed when `main` returns.
+extern ll_rt_thread_start_service as _service_start: fn(entry: extern fn(raw.Ptr[u8]), arg: raw.Ptr[u8], name: raw.Ptr[u8]) raw.Ptr[u8]
+extern ll_rt_thread_join as _service_join: fn(t: raw.Ptr[u8])
+
+// The thread that turns a signal into a cancelled token. Only the destructor uses its handle.
+@unsafe_guarantee(Sendable, Shareable)
 define _Watcher struct [
 	token: sync.CancelToken,
 	// Read end and write end. Empty on targets without signals.
 	pipe: [i32],
-	threads: [thread.Thread[bool]],
+	// Null on targets without signals.
+	thread: raw.Ptr[u8],
+]
+
+// What the thread gets: the pipe to read from, and what to cancel.
+define _Watch struct [
+	from: i32,
+	source: sync.CancelSource,
 ]
 
 bind _Watcher.start = fn() _Watcher: {
@@ -147,38 +177,27 @@ bind _Watcher.start = fn() _Watcher: {
 	let token = source.token()
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		let pipe = _cloexec_pipe() ?? panic("cannot watch for signals: no file descriptors left")
-		let from = pipe[0]
-		let watching = thread.spawn_named(
-			"signals",
-			cl() bool: {
-				let sig = u8(0)
-				while(unsafe _proc_read(from, raw.addr_of(sig), 1) < 0): {}
-				if(sig != u8(0)): {
-					_default_signals()
-					source.cancel()
-				}
-				sig != u8(0)
-			},
-		)
+		let running = unsafe {
+			let arg = raw.alloc[_Watch](1)
+			arg.write(_Watch[from: pipe[0], source: own source])
+			_service_start(_watch, arg.cast[u8](), raw.c_str("signals"))
+		}
+		if(unsafe running.is_null()): panic("cannot watch for signals: the system refused a thread")
 		_signal_fd.store(int(pipe[1]))
 		unsafe {
 			let _ = _proc_signal(i32(2), _on_signal)
 			let _ = _proc_signal(i32(15), _on_signal)
 		}
-		_Watcher[token: own token, pipe: own pipe, threads: [own watching]]
-	} else: _Watcher[token: own token, pipe: [], threads: []]
+		_Watcher[token: own token, pipe: own pipe, thread: running]
+	} else: _Watcher[token: own token, pipe: [], thread: unsafe raw.null[u8]()]
 }
 
-// At exit: a thread left running would keep top-level values from being destroyed.
 bind _Watcher.drop = fn(&self):
 	comptime if(comp.TARGET.os == comp.TargetOs.darwin or comp.TARGET.os == comp.TargetOs.linux): {
 		_default_signals()
 		let stop = u8(0)
 		let _ = unsafe _proc_write(self.pipe[1], raw.addr_of(stop), 1)
-		while(not self.threads.is_empty()): {
-			let t = self.threads.pop() ?? panic("no watcher")
-			let _ = t.join()
-		}
+		unsafe _service_join(self.thread)
 		for(fd in self.pipe): _close_fd(fd)
 	}
 

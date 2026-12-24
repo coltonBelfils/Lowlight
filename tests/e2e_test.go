@@ -28,6 +28,7 @@ var strictCFlags = []string{
 	"-Wextra",
 	"-Werror",
 	"-fsanitize=address,undefined",
+	"-fno-sanitize-recover=undefined", // else a report goes to stderr, where no test looks
 }
 
 func runInlineStrictBackend(t *testing.T, name string, src string, release bool, backend driver.BackendKind) string {

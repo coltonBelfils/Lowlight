@@ -2302,14 +2302,14 @@ run_test:
     %%t1 = call i64 @ll_test_monotonic_nanos()
     %%dt_ns = sub i64 %%t1, %%t0
     %%elapsed_us = sdiv i64 %%dt_ns, 1000
-    %%detached = load atomic i64, ptr @ll_rt_detached acquire, align 8
+    %%running = load atomic i64, ptr @ll_rt_running acquire, align 8
     %%allocs_after = load atomic i64, ptr @ll_rt_live_allocs acquire, align 8
     %%leaked = sub i64 %%allocs_after, %%allocs_before
     %%kept_after = load atomic i64, ptr @ll_rt_kept monotonic, align 8
     %%none_kept = icmp eq i64 %%kept_after, %%kept_before
     %%grew = icmp sgt i64 %%leaked, 0
-    %%none_detached = icmp eq i64 %%detached, 0
-    %%none_held = and i1 %%none_kept, %%none_detached
+    %%none_running = icmp eq i64 %%running, 0
+    %%none_held = and i1 %%none_kept, %%none_running
     %%has_leak = and i1 %%grew, %%none_held
     br i1 %%has_leak, label %%on_leak, label %%on_pass
 on_leak:

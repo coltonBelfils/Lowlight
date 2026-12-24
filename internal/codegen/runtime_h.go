@@ -93,7 +93,7 @@ extern int64_t ll_rt_kept;
 extern int ll_rt_argc;
 extern char** ll_rt_argv;
 extern int64_t ll_rt_threads;
-extern int64_t ll_rt_detached;
+extern int64_t ll_rt_running;
 extern int32_t ll_rt_panicking;
 extern _Thread_local const char* ll_rt_thread_name;
 extern _Thread_local uint8_t* ll_rt_locals;
@@ -103,7 +103,7 @@ LL_RT_GLOBAL int64_t ll_rt_kept = 0;       /* values stored that may live until 
 LL_RT_GLOBAL int ll_rt_argc = 0;
 LL_RT_GLOBAL char** ll_rt_argv = NULL;
 LL_RT_GLOBAL int64_t ll_rt_threads = 0;    /* threads ever started */
-LL_RT_GLOBAL int64_t ll_rt_detached = 0;   /* detached threads still running */
+LL_RT_GLOBAL int64_t ll_rt_running = 0;    /* threads still running, except services */
 LL_RT_GLOBAL int32_t ll_rt_panicking = 0;  /* set by the first thread to panic */
 LL_RT_GLOBAL _Thread_local const char* ll_rt_thread_name = NULL;
 LL_RT_GLOBAL _Thread_local uint8_t* ll_rt_locals = NULL;
@@ -177,10 +177,10 @@ static inline const char* ll_panic_begin(void) {
 /* The thread part of a panic message, as arguments for "lowlight panic%s%s%s". */
 #define LL_IN_THREAD(t) (t) ? " in thread '" : "", (t) ? (t) : "", (t) ? "'" : ""
 
-/* Ends the process at the end of main if detached threads still run: they may be using top-level
+/* Ends the process at the end of main if other threads still run: they may be using top-level
  * values, so those are not destroyed, and exit handlers must not run beside them. */
-static inline void ll_end_if_detached(int code) {
-    if (__atomic_load_n(&ll_rt_detached, __ATOMIC_ACQUIRE) == 0) return;
+static inline void ll_end_if_running(int code) {
+    if (__atomic_load_n(&ll_rt_running, __ATOMIC_ACQUIRE) == 0) return;
     fflush(stdout);
     _Exit(code);
 }
@@ -452,6 +452,7 @@ typedef struct {
     void (*entry)(uint8_t*);
     uint8_t* arg;
     int32_t state;
+    int32_t counted;
     char name[];
 } ll_thread;
 
@@ -493,10 +494,9 @@ static inline void ll_thread_run(ll_thread* th) {
     ll_rt_thread_name = NULL;
     /* Whoever comes second, this or ll_rt_thread_detach, frees a detached thread's record.
      * Leaving the count is the thread's last action: main may then destroy top-level values. */
-    if (__atomic_exchange_n(&th->state, LL_THREAD_FINISHED, __ATOMIC_ACQ_REL) == LL_THREAD_DETACHED) {
-        ll_free(th);
-        __atomic_fetch_sub(&ll_rt_detached, 1, __ATOMIC_RELEASE);
-    }
+    int32_t counted = th->counted;
+    if (__atomic_exchange_n(&th->state, LL_THREAD_FINISHED, __ATOMIC_ACQ_REL) == LL_THREAD_DETACHED) ll_free(th);
+    __atomic_fetch_sub(&ll_rt_running, counted, __ATOMIC_RELEASE);
 }
 
 #if defined(_WIN32)
@@ -511,9 +511,7 @@ static inline void* ll_thread_main(void* p) {
 }
 #endif
 
-/* Starts a thread that calls entry(arg). name may be NULL and is copied. Returns a handle to pass
- * to exactly one of ll_rt_thread_join and ll_rt_thread_detach, or NULL if the OS refuses. */
-static inline uint8_t* ll_rt_thread_start(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name) {
+static inline uint8_t* ll_thread_start(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name, int32_t counted) {
     int64_t n = __atomic_add_fetch(&ll_rt_threads, 1, __ATOMIC_RELAXED);
     char numbered[32];
     snprintf(numbered, sizeof(numbered), "thread-%lld", (long long)n);
@@ -523,7 +521,9 @@ static inline uint8_t* ll_rt_thread_start(void (*entry)(uint8_t*), uint8_t* arg,
     th->entry = entry;
     th->arg = arg;
     th->state = LL_THREAD_RUNNING;
+    th->counted = counted;
     memcpy(th->name, label, label_size);
+    __atomic_fetch_add(&ll_rt_running, counted, __ATOMIC_RELAXED);
 #if defined(_WIN32)
     th->native = ll_win_CreateThread(NULL, LL_THREAD_STACK, ll_thread_main, th, 0x10000ul /* the size is a reservation */, NULL);
     bool ok = th->native != NULL;
@@ -537,10 +537,23 @@ static inline uint8_t* ll_rt_thread_start(void (*entry)(uint8_t*), uint8_t* arg,
     }
 #endif
     if (!ok) {
+        __atomic_fetch_sub(&ll_rt_running, counted, __ATOMIC_RELAXED);
         ll_free(th);
         return NULL;
     }
     return (uint8_t*)th;
+}
+
+/* Starts a thread that calls entry(arg). name may be NULL and is copied. Returns a handle to pass
+ * to exactly one of ll_rt_thread_join and ll_rt_thread_detach, or NULL if the OS refuses. */
+static inline uint8_t* ll_rt_thread_start(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name) {
+    return ll_thread_start(entry, arg, name, 1);
+}
+
+/* Like ll_rt_thread_start, for a thread that may still run at the end of main: the destructor of a
+ * top-level value joins it, and it never uses a top-level value that needs destruction. */
+static inline uint8_t* ll_rt_thread_start_service(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name) {
+    return ll_thread_start(entry, arg, name, 0);
 }
 
 static inline void ll_rt_thread_join(uint8_t* handle) {
@@ -557,16 +570,12 @@ static inline void ll_rt_thread_join(uint8_t* handle) {
 
 static inline void ll_rt_thread_detach(uint8_t* handle) {
     ll_thread* th = (ll_thread*)handle;
-    __atomic_fetch_add(&ll_rt_detached, 1, __ATOMIC_RELAXED);
 #if defined(_WIN32)
     ll_win_CloseHandle(th->native);
 #else
     pthread_detach(th->native);
 #endif
-    if (__atomic_exchange_n(&th->state, LL_THREAD_DETACHED, __ATOMIC_ACQ_REL) == LL_THREAD_FINISHED) {
-        ll_free(th);
-        __atomic_fetch_sub(&ll_rt_detached, 1, __ATOMIC_RELEASE);
-    }
+    if (__atomic_exchange_n(&th->state, LL_THREAD_DETACHED, __ATOMIC_ACQ_REL) == LL_THREAD_FINISHED) ll_free(th);
 }
 
 #endif
@@ -609,6 +618,7 @@ static inline int32_t ll_rt_cond_wait_timeout(uint8_t* c, uint8_t* m, int64_t na
 /* No threads: starting one fails, locks are always free, and an unbounded wait can never end. */
 static inline void ll_rt_thread_yield(void) {}
 static inline uint8_t* ll_rt_thread_start(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name) { (void)entry; (void)arg; (void)name; return NULL; }
+static inline uint8_t* ll_rt_thread_start_service(void (*entry)(uint8_t*), uint8_t* arg, const uint8_t* name) { return ll_rt_thread_start(entry, arg, name); }
 static inline void ll_rt_thread_join(uint8_t* handle) { (void)handle; }
 static inline void ll_rt_thread_detach(uint8_t* handle) { (void)handle; }
 static inline uint8_t* ll_rt_mutex_new(void) { return (uint8_t*)ll_alloc(1); }

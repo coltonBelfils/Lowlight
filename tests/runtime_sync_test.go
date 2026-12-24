@@ -320,9 +320,9 @@ bind main = fn(): unsafe {
 	})
 }
 
-// While a detached thread runs, the end of main skips destruction and leak checking, and keeps
-// both buffered output and the exit code.
-func TestRuntimeSyncDetachedAtExit(t *testing.T) {
+// While another thread runs, detached or not, the end of main skips destruction and leak checking,
+// and keeps both buffered output and the exit code.
+func TestRuntimeSyncRunningAtExit(t *testing.T) {
 	t.Parallel()
 	const src = `
 define Noisy struct [tag: string]
@@ -343,11 +343,13 @@ bind main = fn() int: unsafe {
 	program := func(which, finish, rc string) string {
 		return strings.NewReplacer("WHICH", which, "FINISH", finish, "RC", rc).Replace(src)
 	}
-	runSync(t, program("forever", "thread_detach", "7"), 7, func(t *testing.T, stdout, _ string) {
-		if stdout != "end top\n" {
-			t.Errorf("stdout %q", stdout)
-		}
-	})
+	for _, finish := range []string{"thread_detach", "let _ = "} {
+		runSync(t, program("forever", finish, "7"), 7, func(t *testing.T, stdout, _ string) {
+			if stdout != "end top\n" {
+				t.Errorf("%s: stdout %q", finish, stdout)
+			}
+		})
+	}
 	runSync(t, program("brief", "thread_join", "0"), 0, func(t *testing.T, stdout, _ string) {
 		if stdout != "end top\ndropped top\n" {
 			t.Errorf("stdout %q", stdout)

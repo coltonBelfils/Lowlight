@@ -1976,7 +1976,7 @@ This prints `drop c`, `end of main`, `drop b`, `drop a`.
 - A value that has been moved is not destroyed by its old owner.
 - When a `match` arm moves one payload out with `own`, the rest of the subject is destroyed at that point.
 - Temporaries are destroyed at the end of the statement that created them.
-- Resource constants are destroyed at program exit, in reverse order of initialization, unless a detached thread is still running ([§19](#19-the-runtime-contract)).
+- Resource constants are destroyed at program exit, in reverse order of initialization, unless another thread is still running ([§19](#19-the-runtime-contract)).
 - A panic ends the process **without** running destruction ([§9.3](#93-panics)).
 
 **References in a `drop` method.** If a type's `drop` method, or a function it calls, uses the value behind a reference ([§7.6](#76-references-and-scoped-results)) or calls a closure, that value must be destroyed later than the one being dropped. So what the type refers to must be declared before it, or in an outer block, and can't be in the same arena:
@@ -3458,9 +3458,9 @@ The LLVM backend emits textual LLVM IR, which `clang` compiles and links with th
 These behaviors are observable and **Required**.
 
 1. **Program start.** Before `main` runs, top-level constants are initialized in dependency order. `args()` returns the arguments as given to the process.
-2. **Program end.** When `main` returns, the runtime checks its count of live detached threads ([§21.1](#211-layered-model)). A detached thread leaves the count as its very last action, after all Lowlight code in it has finished.
-   - If the count is zero, which it always is in programs that never detach a thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, newest first (before the constants of packages initialized ahead of `std/process`), and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
-   - Otherwise those destructors are skipped, because a detached thread may still be using the values, and the values are excluded from leak checking. Exit does not wait for detached threads; they end with the process.
+2. **Program end.** When `main` returns, the runtime checks its count of running threads ([§21.1](#211-layered-model)). A thread leaves the count as its very last action, after all Lowlight code in it has finished, so one that was joined has left it.
+   - If the count is zero, which it always is in programs that join every thread, resource constants are destroyed in reverse initialization order, then `process.keep` values are destroyed, newest first (before the constants of packages initialized ahead of `std/process`), and leak checking (`LOWLIGHT_CHECK_LEAKS=1`) runs.
+   - Otherwise those destructors are skipped, because a running thread may still be using the values, and the values are excluded from leak checking. That holds for a detached thread, and for one whose handle a top-level value still holds. Exit does not wait for running threads; they end with the process. The thread behind `process.interrupt_token` uses no such values and is not counted.
 
    In both cases standard output is flushed and the process exits with `0` (or the `int` `main` returned). `exit(code)` flushes standard output and exits immediately with `code`, without destruction.
 3. **Panics and traps.** A panic, from `panic`, `assert`, a failed `unwrap`/`expect`, `default panic`, or a runtime trap ([Appendix D](#appendix-d-runtime-traps)):
@@ -3540,7 +3540,7 @@ Lowlight enforces compile-time data-race freedom in safe code through ownership,
 
 Lowlight's concurrency model is layered:
 
-1. **OS threads and structured scopes (primary safe layer).** Threads are 1:1 OS threads (`pthreads` on POSIX, Win32 threads on Windows). The primary safe primitive is a structured `Scope`, whose spawned tasks may borrow stack data and are always joined before the scope's block ends. Detached threads are allowed only when every captured value is owned and `Sendable`. A detached thread still running when the process exits is terminated with it; its pending destructors do not run.
+1. **OS threads and structured scopes (primary safe layer).** Threads are 1:1 OS threads (`pthreads` on POSIX, Win32 threads on Windows). The primary safe primitive is a structured `Scope`, whose spawned tasks may borrow stack data and are always joined before the scope's block ends. Detached threads are allowed only when every captured value is owned and `Sendable`. A thread still running when the process exits is terminated with it; its pending destructors do not run.
 2. **Stackless `async`/`await` (future I/O layer).** Nonblocking I/O is designed around a shared kernel reactor (`epoll` / `kqueue`, with `poll` fallback and future IOCP support) so stackless `async`/`await` state machines can later migrate tasks across executor threads without changing `Reader`/`Writer` or socket abstractions or requiring lifetime annotations across suspension points.
 
 ### 21.2 Memory model and data-race freedom
@@ -3607,7 +3607,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 
   To give each task one chunk, move it in: `scope.spawn(cl(): (own c).sort())`. A `mid` outside `0..=len` or a `size` below 1 panics.
 - **No user-visible `Arc[T]` / `Shared[T]`.** Lowlight does not expose shared-ownership handles. Cross-thread sharing uses moves (`Sendable`), scoped borrows (`Shareable`), `Mutex[T]`/`Atomic[T]` declared before a scope, channels, join results, or the actor pattern. Standard library concurrency types (such as channel endpoints and `Thread` handles) may use atomic reference counts internally without exposing user-visible shared ownership.
-- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns a `process.Kept[T]`: a small handle that can be copied, stored and used by any thread, detached ones included. `kept.get()` lends the value. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if a detached thread is still live at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope instead of a detached thread, and flush files and commit transactions explicitly.
+- **Process-lifetime values (`process.keep`).** `process.keep(v)` moves a `Sendable` and `Shareable` value that holds no borrow into storage that lives until the process exits and returns a `process.Kept[T]`: a small handle that can be copied, stored and used by any thread, detached ones included. `kept.get()` lends the value. It is meant for setup and configuration data, not per-request data. Kept values are not destroyed if another thread is still running at exit ([§19](#19-the-runtime-contract)). When cleanup must run, use a scope, or join every thread, and flush files and commit transactions explicitly.
 
 ### 21.5 Interior mutability, `raw.Cell`, and lock blocks
 

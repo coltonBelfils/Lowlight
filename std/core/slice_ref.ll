@@ -179,11 +179,14 @@ bind _slice[T] = fn(data: Ptr[T], len: int, lo: int, hi?: ?int, incl: bool) Slic
 	let end = hi? ?? len
 	if(lo < 0 or end > len or lo > end or incl and end == len):
 		panic("slice $lo${if(incl): "..=" else: ".."}$end is out of range for length $len")
-	SliceRef[T][_data: unsafe data.add(lo), _len: (if(incl): end + 1 else: end) - lo]
+	SliceRef[T][_data: _at(data, lo), _len: (if(incl): end + 1 else: end) - lo]
 }
 
 bind _split[T] = fn(data: Ptr[T], len: int, mid: int) +[SliceRef[T], SliceRef[T]]:
-	+[SliceRef[T][_data: data, _len: mid], SliceRef[T][_data: unsafe data.add(mid), _len: len - mid]]
+	+[SliceRef[T][_data: data, _len: mid], SliceRef[T][_data: _at(data, mid), _len: len - mid]]
+
+// Where element `idx` is. An empty list has no memory, and even adding 0 to null is undefined.
+bind _at[T] = fn(data: Ptr[T], idx: int) Ptr[T]: if(idx == 0): data else: unsafe data.add(idx)
 
 // The [`Iterator`] of `SliceRef`s returned by `chunks_mut`.
 @unsafe_guarantee(Sendable, Shareable)

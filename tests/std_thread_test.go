@@ -53,13 +53,51 @@ bind main = fn(): {
 
 func TestStdThreadPanicNamesThread(t *testing.T) {
 	t.Parallel()
-	runSync(t, `import "std/thread"
-bind main = fn(): { let t = thread.spawn_named("worker", cl(): panic("boom")); t.join() }
+	for _, name := range []string{`"worker"`, `"worker-42"[0..6]`} {
+		runSync(t, `import "std/thread"
+bind main = fn(): { let t = thread.spawn_named(`+name+`, cl(): panic("boom")); t.join() }
 `, 1, func(t *testing.T, stdout, stderr string) {
-		if !strings.Contains(stderr, "in thread 'worker'") || !strings.Contains(stderr, "boom") {
-			t.Errorf("stderr: %s", stderr)
-		}
-	})
+			if !strings.Contains(stderr, "in thread 'worker'") || !strings.Contains(stderr, "boom") {
+				t.Errorf("%s: stderr: %s", name, stderr)
+			}
+		})
+	}
+}
+
+// A thread whose handle a top-level value holds may still use other top-level values when main
+// returns, so none of them is destroyed then. Once it has finished, they are.
+func TestStdThreadHeldAtExit(t *testing.T) {
+	t.Parallel()
+	const src = `import "std/process"
+import "std/sync"
+import "std/thread"
+define Noisy struct [tag: string]
+bind Noisy.drop = fn(&self): println("dropped ${self.tag}")
+bind HELD = sync.Mutex[[thread.Thread[int]]].new([])
+bind DATA = sync.Mutex[[string]].new(["a".copy(), "b".copy()])
+bind NOISY = Noisy[tag: "top".copy()]
+bind KEPT = process.keep(Noisy[tag: "kept".copy()])
+bind STARTED = sync.Atomic[bool].new(false)
+bind work = fn(rounds: int) int: {
+	let n = 0
+	while(n != rounds): {
+		lock(d in DATA): n += d[0].len()
+		if(KEPT.get().tag.len() != 4 or NOISY.tag.len() != 3): panic("destroyed")
+		STARTED.store(true)
+	}
+	n
+}
+bind main = fn(): {
+	let t = thread.spawn(cl() int: work(ROUNDS))
+	while(not STARTED.load()): {}
+	FINISH
+}
+`
+	program := func(rounds, finish string) string {
+		return strings.NewReplacer("ROUNDS", rounds, "FINISH", finish).Replace(src)
+	}
+	runAtomicProgram(t, "held_running", program("-1", "lock(&h in HELD): h.push(own t)"), "")
+	runAtomicProgram(t, "held_joined", program("3", "println(t.join())"), "3\ndropped top\ndropped kept")
 }
 
 func TestStdSyncBarrierLatchOnce(t *testing.T) {
@@ -137,4 +175,43 @@ bind main = fn(): {
 	println(seen)
 }
 `, "1 800 1\n9\nlate saw 7\ndrop 7")
+}
+
+// A kept value's destructor may itself keep a value: that one is destroyed as well.
+func TestKeepWhileKeptValuesAreDestroyed(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "rekeep", `import "std/process"
+define D struct [n: int]
+bind D.drop = fn(&self): {
+	println("drop ${self.n}")
+	if(self.n < 3): { let k = process.keep(D[n: self.n + 1]); println("kept ${k.get().n}") }
+}
+bind main = fn(): {
+	let first = process.keep(D[n: 1])
+	let _ = process.keep(D[n: 7])
+	println(first.get().n)
+}
+`, "1\ndrop 7\ndrop 1\nkept 2\ndrop 2\nkept 3\ndrop 3")
+}
+
+// If the function that makes a thread's value asks for that value itself, the thread keeps the one
+// made first, because pointers to it may be in use.
+func TestThreadLocalMadeWhileMakingIt(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "thread_local_nested", `import "std/raw"
+import "std/sync"
+define D struct [n: int]
+bind D.drop = fn(&self): println("drop ${self.n}")
+bind MADE = sync.Atomic[int].new(0)
+bind LOCAL: raw.ThreadLocal[D] = raw.ThreadLocal[D].new(cl(): make())
+bind make = fn() D: {
+	let n = MADE.add(1)
+	if(n == 0): unsafe { println("inner ${(*LOCAL.get()).n}") }
+	D[n: n]
+}
+bind main = fn(): unsafe {
+	println("outer ${(*LOCAL.get()).n}")
+	println("again ${(*LOCAL.get()).n}")
+}
+`, "inner 1\ndrop 0\nouter 1\nagain 1\ndrop 1")
 }
