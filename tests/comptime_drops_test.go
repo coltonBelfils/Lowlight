@@ -192,7 +192,13 @@ const e = fn() E: E.one([1, 2])
 // if(&x?) changes the value in x.
 func TestComptimeIfChangesOptional(t *testing.T) {
 	t.Parallel()
-	comptimeAgrees(t, "comptime_if_mut", "", []comptimeCase{
+	comptimeAgrees(t, "comptime_if_mut", `const bump = fn(x?: &?int): { if(&x?): { x += 5 } }
+define Holder struct [n?: ?int]
+`, []comptimeCase{
+		{`{ let o?: ?int = 1; bump(&o?); "${o? ?? 0}" }`, "6"},
+		{`{ let o?: ?int = none; bump(&o?); "${o? ?? 0}" }`, "0"},
+		{`{ let h = Holder[n?: 1]; if(&h.n? as n): n += 5; "${h.n? ?? 0}" }`, "6"},
+		{`{ let h = Holder[n?: 1]; bump(&h.n?); "${h.n? ?? 0}" }`, "6"},
 		{`{ let o?: ?[int] = [1]; if(&o?): o.push(2); if(o?): "$o" else: "" }`, "[1, 2]"},
 		{`{ let o?: ?int = 1; if(&o?): o += 2; if(o?): "$o" else: "" }`, "3"},
 		{`{ let o?: ?int = none; if(&o?): o += 2 else: o? = 7; if(o?): "$o" else: "" }`, "7"},
