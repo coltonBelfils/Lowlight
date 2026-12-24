@@ -1385,7 +1385,7 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 | `m[k]` | map `#[K: V]` | a copy of the value, via `m.must_get(k)`; **traps** when `k` is absent; assignment `m[k] = v` inserts or replaces |
 | `c[i]` | a type implementing `Indexable[T]` | a copy of the element, via `c.must_get(i)`; assignment `c[i] = v` calls `c.must_set(i, v)` (`IndexAssignable[T]`) |
 | `c[k]` | a type implementing `KeyIndexable[K, V]` | a copy of the value, via `c.must_get(k)`; assignment `c[k] = v` calls `c.insert(k, v)` (`KeyIndexAssignable[K, V]`) |
-| `c[k]` | a type implementing `Places[K, V]`, such as `Pool[T]` | the value itself, read through `c.must_at(k)` and changed through `c.must_ref(k)` |
+| `c[k]` | a type implementing `PlaceIndexable[K, V]`, such as `Pool[T]` | the value itself, read through `c.must_at(k)` and changed through `c.must_ref(k)` |
 | `p[i]` | `raw.Ptr[T]` (in `unsafe`) | the element at `p + i * type.size_of[T]()`, unchecked |
 | `xs[lo..hi]`, `xs[lo..=hi]` | list, array, string | the elements from `lo` up to `hi`; **traps** unless `0 <= lo <= hi <= len` |
 | `xs[..hi]`, `xs[lo..]` | list, array, string | a missing bound is `0` or `len` |
@@ -1393,7 +1393,7 @@ In generic code, `==` needs the bound `T: Equatable` and `<` needs `T: Comparabl
 
 `[]` means one thing everywhere: the element itself, trapping when it is absent; `.get(k)` is the optional form. On lists, arrays, and strings the element is read and assigned in place. On maps and most user types `c[k]` is a copy returned by `must_get`, so it can't be changed in place: `m[k].push(x)`, `m[k].field = v`, and `m[k] += 1` are compile errors. Assign the whole element, or change it through a reference: `m.must_ref(k).push(x)`. In `c[k] = v`, the key and the value are moved into the container.
 
-**Your own places.** On a type with the methods `must_at` and `must_ref` of `Places[K, V]` ([§12.1](#121-core-interfaces)), `c[k]` works like `xs[i]` on a list. Reading it reads the value that `must_at` lends, without copying it. Changing it, as in `c[k].name = "b"`, `c[k].push(1)`, `c[k] += 1`, `c[k] = v` and `&c[k]`, changes the value that `must_ref` refers to. Either way all of `c` is in use meanwhile, by the rules for an element of a list ([§7.4](#74-borrowing-rules)).
+**Your own places.** On a type with the methods `must_at` and `must_ref` of `PlaceIndexable[K, V]` ([§12.1](#121-core-interfaces)), `c[k]` works like `xs[i]` on a list. Reading it reads the value that `must_at` lends, without copying it. Changing it, as in `c[k].name = "b"`, `c[k].push(1)`, `c[k] += 1`, `c[k] = v` and `&c[k]`, changes the value that `must_ref` refers to. Either way all of `c` is in use meanwhile, by the rules for an element of a list ([§7.4](#74-borrowing-rules)).
 
 ```lowlight
 define Cell struct [alive: bool, age: int]
@@ -2855,7 +2855,7 @@ The prelude is ordinary Lowlight source in `std/core`. Where the language relies
 | `IndexAssignable[T]` | `set: fn(&self, idx: int, val: own T) Status`, `must_set: fn(&self, idx: int, val: own T)` (panics when out of range) | — | `v[i] = x` on user types |
 | `KeyIndexable[K, V]` | `len`, `has: fn(self, key: K) bool`, `get: fn(self, key: K) ?V`, `must_get: fn(self, key: K) V` (panics when absent) | `key_indexable` | `v[k]` on user types |
 | `KeyIndexAssignable[K, V]` | `insert: fn(&self, key: own K, val: own V)` | — | `v[k] = x` on user types |
-| `Places[K, V]` | `must_at: fn(self, key: K) scoped V`, `must_ref: fn(&self, key: K) scoped Ref[V]` (both panic when absent) | — | `v[k]` as a place on user types without `insert` ([§5.7](#57-indexing-and-slicing)) |
+| `PlaceIndexable[K, V]` | `must_at: fn(self, key: K) scoped V`, `must_ref: fn(&self, key: K) scoped Ref[V]` (both panic when absent) | — | `v[k]` as a place on user types without `insert` ([§5.7](#57-indexing-and-slicing)) |
 | `Containable[T]` | `contains: fn(self, item: T) bool` | `containable` | `when in v:` patterns |
 | `Pointer[T]` | `target: fn(self) raw.Ptr[T]`, with `@unsafe_guarantee(Pointer)` | `pointer` | using a value like the one it points at ([§7.6](#76-references-and-scoped-results)) |
 
@@ -3078,7 +3078,7 @@ The standard library is a set of ordinary packages under `std/`. Import each by 
 | `std/net` | `TcpStream` (`connect`, `send`/`recv` for strings and `send_bytes`/`recv_bytes` for `[u8]`, `shutdown`, `peer_addr`, `local_addr`, `set_nodelay`, `close`), `TcpListener` (`listen`, `accept`, `port`), `dial_tcp`, `listen_tcp`, `socketpair`, `format_ipv6`. `connect` separates `not_found` (an unresolvable host), `refused`, and `timeout`; `recv` separates `eof` and `timeout`; `accept` separates `timeout`; `listen` separates `in_use` |
 | `std/http` | URL parsing, `Request` and `Response`, a client (`get`, `post`, `put`, ...; a `RequestResult` separating `unreachable` and `timeout`), a server with routing (`ServeMux`, `listen_and_serve`; `Server.listen` separates `in_use`, `serve_one` separates `timeout`), and `STATUS_*` constants |
 | `std/json` | JSON values and conversion (work in progress) |
-| `std/pool` | `Pool[T]` with generational `Handle[T]`s: `alloc`, `get`, `at`, `ref`, `with_mut`, `set`, `take`, `free`, iteration. `pool[h]` is the value itself and can be changed in place (`Places`, [§5.7](#57-indexing-and-slicing)); a freed handle panics there, while `at(h)` and `ref(h)` give `none` |
+| `std/pool` | `Pool[T]` with generational `Handle[T]`s: `alloc`, `get`, `at`, `ref`, `with_mut`, `set`, `take`, `free`, iteration. `pool[h]` is the value itself and can be changed in place (`PlaceIndexable`, [§5.7](#57-indexing-and-slicing)); a freed handle panics there, while `at(h)` and `ref(h)` give `none` |
 | `std/collections` | `Deque[T]` (a ring buffer: `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`), `Queue[T]` (first in, first out: `push`, `pop`, `peek`), `BitSet` (non-negative `int`s, one bit each, with `union`, `intersection`, `difference`, `is_subset`), `PriorityQueue[T]` (a binary heap ordered by a closure; `min_first` and `max_first` for `Comparable` elements; `push`, `pop`, `peek`, `drain`), `StringInterner` (`intern`, `id_of`, `name_of`), and `BTreeMap[K: Comparable, V]` (an ordered map: `insert`, `get`, `at`, `ref`, `remove`, `update`, `with`, `first`, `last`, `range`, `entries` of `Entry[K, V]`) |
 | `std/test` | assertions for tests: `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_gt`/`lt`/`ge`/`le`, `assert_approx_eq`, `assert_contains`, `assert_starts_with`, `assert_ends_with`, `assert_some`, `assert_none`, result assertions (`assert_is_ok`, `assert_is_err`, `assert_ok_eq`, `assert_err_contains`, ...), batch forms (`assert_all_*`, `assert_any_eq`), and a `_msg` variant of each |
 

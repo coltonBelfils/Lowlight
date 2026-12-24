@@ -33,7 +33,7 @@ class LowlightLexer : LexerBase() {
         private val INTERFACES = setOf(
             "Plain", "Sendable", "Shareable", "Printable", "Copyable", "Drop", "Equatable", "Comparable",
             "Hashable", "Addable", "AddAssignable", "Iterator", "Iterable",
-            "Collectable", "Indexable", "KeyIndexable", "Containable", "Pointer", "Places", "Stable"
+            "Collectable", "Indexable", "KeyIndexable", "Containable", "Pointer", "PlaceIndexable", "Stable"
         )
 
         private val BUILTINS = setOf(

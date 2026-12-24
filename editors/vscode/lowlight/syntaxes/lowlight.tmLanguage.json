@@ -404,7 +404,7 @@
         },
         {
           "name": "entity.name.type.interface.lowlight",
-          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable|Pointer|Places|Stable|Plain|Sendable|Shareable)(?!\\?)\\b"
+          "match": "\\b(Printable|Copyable|Drop|Equatable|Comparable|Hashable|Addable|AddAssignable|Iterator|Iterable|Collectable|Indexable|KeyIndexable|Containable|Pointer|PlaceIndexable|Stable|Plain|Sendable|Shareable)(?!\\?)\\b"
         },
         {
           "name": "entity.name.type.lowlight",

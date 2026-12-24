@@ -53,7 +53,7 @@ syn match   lowlightType             "\<raw\.Ptr\>"
 syn keyword lowlightInterface        Plain Sendable Shareable
 syn keyword lowlightInterface        Printable Copyable Drop Equatable Comparable Hashable Addable AddAssignable
 syn keyword lowlightInterface        Iterator Iterable Collectable Indexable KeyIndexable Containable
-syn keyword lowlightInterface        Pointer Places Stable
+syn keyword lowlightInterface        Pointer PlaceIndexable Stable
 
 " Built-in Literals
 syn keyword lowlightBoolean          true false

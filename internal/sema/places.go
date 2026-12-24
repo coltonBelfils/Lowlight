@@ -8,7 +8,7 @@ import (
 	"lowlight/internal/types"
 )
 
-// `x[k]` is a place, like an element of a list, if x's type has the methods of `Places[K, V]` (§5.7).
+// `x[k]` is a place, like an element of a list, if x's type has the methods of `PlaceIndexable[K, V]` (§5.7).
 // ExprInfo.IndexCall is then the call that finds it, and ExprInfo.IndexPlace is set. Where `x[k]` is read,
 // that is `x.must_at(k)`, which lends the element. Where it is changed, that is `x.must_ref(k)`, whose
 // ExprInfo.Pointer says to use the `Ref[V]` it returns for the element.
@@ -55,7 +55,7 @@ func (fc *funcChecker) placeCall(idx *ast.IndexExpr, method string) (*ast.CallEx
 	}
 	if !good {
 		fc.a.Rep.ErrorWithHint(idx.Span,
-			fmt.Sprintf("cannot index value of type %s: its method `%s` is not the one of `Places[K, V]`", fc.a.infoFor(idx.Base).Type, method),
+			fmt.Sprintf("cannot index value of type %s: its method `%s` is not the one of `PlaceIndexable[K, V]`", fc.a.infoFor(idx.Base).Type, method),
 			"`x[k]` needs `must_at: fn(self, key: K) scoped V` and `must_ref: fn(&self, key: K) scoped Ref[V]`")
 		return call, types.TypeInvalid
 	}

@@ -98,8 +98,8 @@ bind Box.insert = fn(&self, key: own int, v: own int): self.v.push(v)
 			"bind f = fn(g: Gets) int: g[0].len()\nbind h[T: Gets] = fn(g: T) int: g[0].len()\n", ``, "`must_get` of Gets lends"},
 		{"called by name", box + "bind Box.must_get = fn(self, k: int) scoped int: self.v[k]\n", `println(b.must_get(0))`, ""},
 		{"interface", box + at + ref + `
-bind first = fn(p: Places[int, int]) int: p[0]
-bind set = fn(p: &Places[int, int]): { p[0] = 7; p[0] += 1 }
+bind first = fn(p: PlaceIndexable[int, int]) int: p[0]
+bind set = fn(p: &PlaceIndexable[int, int]): { p[0] = 7; p[0] += 1 }
 `, `set(&b); println(first(b))`, ""},
 	} {
 		runPropCase(t, c.name, c.decls, `let b = Box[v: [1]]; `+c.body, c.want)

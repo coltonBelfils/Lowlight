@@ -187,7 +187,7 @@ define KeyIndexAssignable[K, V] interface [
 //
 // grid[p].alive = true
 // ```
-define Places[K, V] interface [
+define PlaceIndexable[K, V] interface [
 	// Lends the value at `key`, panicking if there is none.
 	must_at: fn(self, key: K) scoped V,
 	// Returns a reference to the value at `key`, panicking if there is none.

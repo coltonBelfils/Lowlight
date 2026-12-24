@@ -5691,7 +5691,7 @@ func (fc *funcChecker) checkIndexViaMustGet(idx *ast.IndexExpr, baseTy types.Typ
 	if fc.a.infoFor(call).Loan {
 		fc.a.Rep.ErrorWithHint(idx.Span,
 			fmt.Sprintf("`c[k]` gives a copy of an element, but `must_get` of %s lends it", baseTy),
-			"for a `c[k]` that is the element itself, define `must_at` and `must_ref` of `Places[K, V]`; or call `.must_get(k)` by name")
+			"for a `c[k]` that is the element itself, define `must_at` and `must_ref` of `PlaceIndexable[K, V]`; or call `.must_get(k)` by name")
 		ty = types.TypeInvalid
 	}
 	inf.IndexCall = call

@@ -55,7 +55,7 @@ What the design implies but doesn't spell out, most likely to hurt first. Each h
 | `internal/sema/scoped_from.go` (new) | `scoped(a, b)` on results and `scoped(x)` on parameters and fields |
 | `internal/sema/raw_names.go` (new) | which files see the `std/raw` names |
 | `std/raw/*.ll` (new) | section 10 |
-| `std/core/ref.ll` (new) | `Pointer[T]`, `Ref[T]`, `Places[K, T]` |
+| `std/core/ref.ll` (new) | `Pointer[T]`, `Ref[T]`, `PlaceIndexable[K, T]` |
 | `std/core/slice_ref.ll` (renamed from `mut_view.ll`) | `SliceRef[T]` |
 | `tests/{pointer_hook,field_rule,loans,raw,outside_arena,take_ref,pool_in_place,sibling_scope}_test.go` (new) | end-to-end tests of tasks 1 to 8 |
 | `benchmarks/lowlight/arena.ll` (new) | builds and walks a large tree |
@@ -124,7 +124,7 @@ Throwaway code, on branches named `proto/...` that are deleted afterwards. Each 
 
 ## Task 7: places in `Pool`, `Map` and `BTreeMap`
 
-- [x] **7a.** `Places[K, T]`: `x[k]` is a place when its type has it. Reading uses `must_at`, changing uses `must_ref`.
+- [x] **7a.** `PlaceIndexable[K, T]`: `x[k]` is a place when its type has it. Reading uses `must_at`, changing uses `must_ref`.
 - [x] **7b.** `Pool.at`, `must_at`, `ref`, `must_ref`, and the same four on `Map` and `BTreeMap`. `m[k]` still copies.
 
 ## Task 8: fields scoped to a sibling

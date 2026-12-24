@@ -136,7 +136,7 @@ bind Pool[T].at = fn(self, h: Handle[T]) scoped ?T: {
 }
 
 // Lends the value referenced by `h`, like [`Pool.at`], for a handle known to be live. `pool[h]`
-// reads this value (satisfies [`Places`]).
+// reads this value (satisfies [`PlaceIndexable`]).
 //
 // # Panics
 // If `h` is out of bounds or stale (attributed to the caller).
@@ -161,7 +161,7 @@ bind Pool[T].ref = fn(&self, h: Handle[T]) scoped ?Ref[T]: {
 }
 
 // Returns a reference to the value referenced by `h`, like [`Pool.ref`], for a handle known to be
-// live. Changing `pool[h]` changes this value (satisfies [`Places`]).
+// live. Changing `pool[h]` changes this value (satisfies [`PlaceIndexable`]).
 //
 // # Panics
 // If `h` is out of bounds or stale (attributed to the caller).

@@ -328,7 +328,7 @@ if(pool.at(h) as n): println(n.name)        // reads without copying
 
 - `ref: fn(&self, h: Handle[T]) scoped ?Ref[T]`, and `must_ref` without the `?`.
 - `pool[h]` becomes a place, like `xs[i]` on a list: reading uses `must_at` and changing uses `must_ref`. An unnamed `pool[h]` borrows the pool for one statement.
-- The compiler gets this from a prelude interface, `Places[K, T]`, so user types can do the same.
+- The compiler gets this from a prelude interface, `PlaceIndexable[K, T]`, so user types can do the same.
 - The normal borrow rules cover it: `for(k in pool[a].kids): pool[k].depth = 1` is an error, because the pool is being read.
 
 `Map` and `BTreeMap` get `at`, `must_at`, `ref` and `must_ref`, but `m[k]` keeps giving a copy. Changing that would break working code, so it is a separate decision. `with`, `with_mut` and `update` stay for now.
@@ -457,7 +457,7 @@ These are mine, not the author's. The first five differ from what we discussed.
 4. **`raw.ref_at` has one form.** The read-only one isn't needed now that functions lend.
 5. **`raw.Condvar` works with `raw.Lock`, not with a `Mutex`,** and `std/raw` is compiled together with `std/core`. The approved layout would otherwise be an import cycle.
 6. **`*r` needs no `unsafe` on a `Ref`.** Something is needed for `Ref[int]`, which has no fields to go through.
-7. **Names:** `Pointer` and `target` for the hook, `Places` for `pool[h]`, `Stable`, `process.Kept`, `at` / `must_at`, `ref` / `must_ref`.
+7. **Names:** `Pointer` and `target` for the hook, `PlaceIndexable` for `pool[h]`, `Stable`, `process.Kept`, `at` / `must_at`, `ref` / `must_ref`.
 8. **`let scoped` follows the signature**, so it is needed even for a lent `int`.
 9. **References can be set elements and map keys**, compared by address.
 10. **5%** is the slowdown I'd accept for `Arena.alloc` before asking.
@@ -501,7 +501,7 @@ The implementation follows the sections above, except for what is listed here. S
 
 - `Ref[T]`'s equality method is `eq`, as on every other type, not `equals`.
 - `SliceRef[T]` is an ordinary std struct, but indexing and slicing it is built into the compiler (`@lang("slice_ref")`), as for `List[T]`.
-- **9.** A type has `Places` by having its methods. One that also has `insert`, such as a map, keeps copying for `x[k]`. If its `must_get` lends, `x[k]` is an error that suggests `must_at` and `must_ref`.
+- **9.** A type has `PlaceIndexable` by having its methods. One that also has `insert`, such as a map, keeps copying for `x[k]`. If its `must_get` lends, `x[k]` is an error that suggests `must_at` and `must_ref`.
 - **Methods the compiler calls by itself**, such as `to_string`, `copy`, `eq`, `cmp`, `hash` and `must_get`, are used only if they have the signature of the interface in std. Any other method with such a name is an ordinary one (LOW-836).
 - **Copies in generic code.** Where a type parameter stands for a `Ref[X]`, `v.copy()` copies the reference. Written on a `Ref[X]` itself, `r.copy()` copies the `X`. `[Ref[Node]].get` needs the first.
 - **The fields of lists, arrays, sets and maps** are private to std: `xs.len()`, not `xs.len`. Safe code could change `len` and read past the end (LOW-832).

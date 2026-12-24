@@ -39,7 +39,7 @@ var highlightCases = []struct{ line, at, want string }{
 	{"let p: raw.Ptr[u8] = q", "Ptr", "type"},
 	{"@unsafe_guarantee(Pointer)", "unsafe_guarantee", "other"},
 	{"let f = fn[P: Pointer](p: P): {}", "Pointer", "type"},
-	{"bind Shelf.kept = fn(p: Places[int, Item]): {}", "Places", "type"},
+	{"bind Shelf.kept = fn(p: PlaceIndexable[int, Item]): {}", "PlaceIndexable", "type"},
 	{"bind f = fn(pin: int) int: pin", "pin", "other"},
 	{"let view = xs[1..3]", "view", "other"},
 	{"let ref = 1", "ref", "other"},

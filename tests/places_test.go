@@ -207,11 +207,11 @@ import "std/pool"
 define Box struct [ v: [int], ]
 const Box.must_at = fn(self, k: int) scoped int: self.v[k]
 const Box.must_ref = fn(&self, k: int) scoped Ref[int]: &self.v[k]
-bind first = fn(p: Places[int, int]) int: p[0]
-bind set = fn(p: &Places[int, int]): { p[0] = 7; p[0] += 1 }
+bind first = fn(p: PlaceIndexable[int, int]) int: p[0]
+bind set = fn(p: &PlaceIndexable[int, int]): { p[0] = 7; p[0] += 1 }
 const calc = fn() int: { let b = Box[v: [1, 2]]; b[1] = 5; b[1] += b[0]; b[1] }
 const K = comptime calc()
-bind set2 = fn(p: &Places[pool.Handle[int], int], h: pool.Handle[int]): { p[h] += 100 }
+bind set2 = fn(p: &PlaceIndexable[pool.Handle[int], int], h: pool.Handle[int]): { p[h] += 100 }
 bind main = fn(): {
 	let b = Box[v: [1]]
 	set(&b)
@@ -220,7 +220,7 @@ bind main = fn(): {
 	let h = p.alloc(3)
 	p[h] += 9; set2(&p, h); println(p[h])
 	println(K)
-	let q: Places[int, int] = own b
+	let q: PlaceIndexable[int, int] = own b
 	q[0] += 1
 	println(q[0])
 }
