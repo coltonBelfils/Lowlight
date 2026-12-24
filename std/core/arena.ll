@@ -19,6 +19,9 @@ define _ArenaDrop struct [
 // and the arena frees everything at once when it is dropped or [`Arena.reset`]. The checker
 // guarantees no `Ref[T]` outlives its arena.
 //
+// An arena can go to another thread, unless it may hold a value that only its own thread can destroy: one
+// with a `drop` whose type isn't `Sendable`.
+//
 // Values with a destructor are dropped newest first. Memory comes in chunks, each twice the size
 // of the last; the first isn't allocated until the first `alloc`.
 //

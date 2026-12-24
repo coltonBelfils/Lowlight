@@ -1,0 +1,258 @@
+package sema_test
+
+import "testing"
+
+const boundDecls = `
+import "std/channel"
+import "std/process"
+import "std/raw"
+import "std/sync"
+import "std/thread"
+define Handle struct [ _p: raw.Ptr[int], ]
+bind Handle.new = fn() Handle: Handle[_p: unsafe raw.null[int]()]
+bind Handle.drop = fn(&self): println("handle destroyed")
+define Job interface [ run: fn(self), ]
+define Work struct [ a: Arena, ]
+bind Work.run = fn(self): println(self.a.bytes_used())
+bind fill = fn(a: Arena): { let _ = a.alloc(Handle.new()) }
+bind filled = fn() Arena: { let a = Arena.new(); fill(a); a }
+bind twice = fn(f: scoped cl()): { f(); f() }
+bind used = fn(): {
+	let _ = channel.unbounded[int]()
+	let _ = process.keep(1)
+	let _ = sync.Mutex[int].new(1)
+	thread.spawn(cl(): twice(cl(): {})).detach()
+	let j: Job = Work[a: filled()]
+	j.run()
+}
+`
+
+// An arena is Sendable whatever is in it. If that includes a value that only its own thread may destroy, the
+// arena can't go to another one, whichever way it takes.
+func TestThreadBoundValues(t *testing.T) {
+	const bound = "it can hold a value of type Handle, which only the thread that made it may destroy"
+	for _, c := range []struct{ name, decls, body, want string }{
+		// Allowed.
+		{"stays here", "", `
+let a = filled()
+let xs = [filled(), own a]
+xs[0].reset()
+`, ""},
+		{"stays here, beside a channel", `
+define Worker struct [ a: Arena, tx: channel.Sender[int], ]
+`, `
+let tx, rx = unpack channel.bounded[int](1)
+let w = Worker[a: Arena.new(), tx: own tx]
+fill(w.a)
+let _ = w.tx.send(1)
+let m: Map[string, Arena] = Map.new()
+m["x"] = own w.a
+println(rx.recv() ?? 0)
+`, ""},
+		{"ordinary values", `
+define Node struct [ name: string, next?: ?Ref[Node], ]
+`, `
+let a = Arena.new()
+{ let x = a.alloc(Node[name: "a".copy(), next?: none]); let _ = a.alloc(Node[name: "b".copy(), next?: x]) }
+thread.spawn(cl(): { let _ = a.alloc(1) }).join()
+`, ""},
+		{"a raw pointer without a destructor", `
+define Plain struct [ p: raw.Ptr[int], name: string, ]
+`, `
+let a = Arena.new()
+{ let _ = a.alloc(Plain[p: unsafe raw.null[int](), name: "a".copy()]) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"a type that says it is Sendable", `
+@unsafe_guarantee(Sendable)
+define Own struct [ p: raw.Ptr[int], ]
+bind Own.drop = fn(&self): println("own")
+`, `
+let a = Arena.new()
+{ let _ = a.alloc(Own[p: unsafe raw.null[int]()]) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"an arena in an arena", "", `
+let a = Arena.new()
+{ let _ = a.alloc(Arena.new()) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"made and destroyed by the other thread", "", `
+thread.spawn(cl(): { let a = filled(); println(a.bytes_used()) }).join()
+`, ""},
+		{"put in by the other thread, which destroys it", "", `
+let a = Arena.new()
+thread.spawn(cl(): { fill(a); twice(cl(): fill(a)) }).join()
+`, ""},
+
+		// Threads.
+		{"thread", "", `
+let a = Arena.new()
+{ let _ = a.alloc(Handle.new()) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, bound},
+		{"in functions", `
+bind go = fn(a: own Arena): thread.spawn(cl(): println(a.bytes_used())).join()
+`, `
+go(filled())
+`, bound},
+		{"a closure from a function", `
+bind make = fn(a: own Arena) (cl() + Sendable): cl(): println(a.bytes_used())
+`, `
+thread.spawn(make(filled())).join()
+`, bound},
+		{"a closure that also runs here", "", `
+let a = Arena.new()
+let f: cl() + Sendable = cl(): fill(a)
+f()
+thread.spawn(own f).join()
+`, bound},
+		{"a closure that a function also runs here", `
+bind both = fn(f: own cl() + Sendable): { f(); thread.spawn(own f).join() }
+`, `
+let a = Arena.new()
+both(cl(): fill(a))
+`, bound},
+		{"the result of a thread", "", `
+let a = thread.spawn(cl() Arena: filled()).join()
+println(a.bytes_used())
+`, bound},
+		{"from one thread to the next", "", `
+thread.spawn(cl(): { let a = filled(); thread.spawn(cl(): println(a.bytes_used())).join() }).join()
+`, bound},
+		{"in a nested closure", "", `
+let a = filled()
+thread.spawn(cl(): twice(cl(): println(a.bytes_used()))).join()
+`, bound},
+		{"in an interface value", "", `
+let j: Job + Sendable = Work[a: filled()]
+thread.spawn(cl(): j.run()).join()
+`, bound},
+		{"in the default of a field", `
+define Box struct [ n: int, a: Arena = filled(), ]
+`, `
+let b = Box[n: 1]
+thread.spawn(cl(): println(b.a.bytes_used())).join()
+`, bound},
+		{"a closure in the arena", "", `
+let a = Arena.new()
+let h = Handle.new()
+{ let _ = a.alloc[cl()](cl(): println(unsafe h._p.is_null())) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, bound},
+		{"through a reference", "", `
+let outer = Arena.new()
+{ let a = outer.alloc(Arena.new()); let _ = a.alloc(Handle.new()) }
+thread.spawn(cl(): println(outer.bytes_used())).join()
+`, bound},
+
+		// Tasks that borrow.
+		{"a task resets it", "", `
+let a = filled()
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, bound},
+		{"a task puts it in", "", `
+let a = Arena.new()
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): { (&a).reset(); fill(a) })
+`, bound},
+		{"a task gets one of a list", "", `
+let xs = [filled(), filled()]
+let l, _r = unpack xs.split_at_mut(1)
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&l[0]).reset())
+`, bound},
+		{"a task locks it", "", `
+let m = sync.Mutex[Arena].new(filled())
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): lock(&a in m): a.reset())
+`, bound},
+
+		// Places that threads share.
+		{"channel", "", `
+let tx, _rx = unpack channel.bounded[Arena](1)
+let _ = tx.send(filled())
+`, bound},
+		{"channel in a function", `
+bind put = fn(tx: channel.Sender[Arena], a: own Arena): { let _ = tx.send(own a) }
+`, `
+let tx, _rx = unpack channel.bounded[Arena](1)
+put(tx, filled())
+`, bound},
+		{"channel of interface values", "", `
+let tx, _rx = unpack channel.bounded[Job + Sendable](1)
+let _ = tx.send(Work[a: filled()])
+`, bound},
+		{"process.keep", "", `
+let _ = process.keep(sync.Mutex[Arena].new(filled()))
+`, bound},
+		{"a top-level variable", `
+bind store = sync.Mutex[Arena].new(filled())
+`, `println(1)`, "stores a value in a top-level variable, which any thread can use, but " + bound},
+		{"put in a top-level variable", `
+bind store = sync.Mutex[Arena].new(Arena.new())
+`, `
+lock(&a in store): fill(a)
+`, "stores a value in a top-level variable, which any thread can use, but " + bound},
+		{"a lazy top-level variable", `
+bind store = sync.Lazy[sync.Mutex[Arena]].new(cl(): sync.Mutex[Arena].new(filled()))
+`, `println(1)`, bound},
+	} {
+		runLinkCase(t, c.name, boundDecls+c.decls, c.body, c.want)
+	}
+}
+
+// A type of the program's own that hides what is in it needs no references for that.
+func TestThreadBoundInErasedBox(t *testing.T) {
+	const decls = `
+import "std/raw"
+import "std/thread"
+define Handle struct [ _p: raw.Ptr[int], ]
+bind Handle.drop = fn(&self): println("handle destroyed")
+@unsafe_guarantee(Sendable)
+define Box struct [ p: raw.Ptr[u8], d: fn(raw.Ptr[u8]), ]
+bind Box.drop = fn(&self): unsafe { let d = self.d; d(self.p) }
+bind box[T] = fn(v: own T) Box: unsafe {
+	let p = raw.alloc_uninit[T](1)
+	p.write(own v)
+	Box[p: p.cast[u8](), d: fn(q: raw.Ptr[u8]): unsafe { { let _ = q.cast[T]().read() }; raw.free(q) }]
+}
+bind look = fn(b: Box): println(unsafe b.p.is_null())
+`
+	runLinkCase(t, "string", decls, `
+let b = box("a".copy())
+thread.spawn(cl(): look(b)).join()
+`, "")
+	runLinkCase(t, "handle", decls, `
+let b = box(Handle[_p: unsafe raw.null[int]()])
+thread.spawn(cl(): look(b)).join()
+`, "it can hold a value of type Handle")
+}
+
+// The closure takes the arena along, and with it what follows its references when it is destroyed.
+func TestDropFollowsArenaInReturnedClosure(t *testing.T) {
+	const decls = `
+import "std/thread"
+define Counter struct [ n: int, ]
+define Guard struct [ c: Ref[Counter], ]
+bind Guard.drop = fn(&self): { self.c.n += 1 }
+bind make = fn(a: own Arena) (cl() + Sendable): cl(): println(a.bytes_used())
+bind add = fn(fs: &[cl() + Sendable], a: own Arena): fs.push(cl(): println(a.bytes_used()))
+bind start = fn(fs: own [cl() + Sendable]): thread.spawn(cl(): { for(f in fs): f() }).detach()
+`
+	const guarded = `
+let outer = Arena.new()
+let c = outer.alloc(Counter[n: 0])
+let a = Arena.new()
+{ let _ = a.alloc(Guard[c: c]) }
+`
+	const want = "hands a value to another thread or handle"
+	runLinkCase(t, "returned", decls, guarded+"thread.spawn(make(own a)).detach()\n", want)
+	runLinkCase(t, "stored", decls, guarded+"let fs: [cl() + Sendable] = []\nadd(&fs, own a)\nstart(own fs)\n", want)
+	runLinkCase(t, "nothing follows", decls, `
+let a = Arena.new()
+{ let _ = a.alloc(Counter[n: 0]) }
+thread.spawn(make(own a)).detach()
+`, "")
+}

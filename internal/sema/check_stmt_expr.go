@@ -421,7 +421,7 @@ func (a *Analyzer) runBodyChecking() {
 	a.checkFuncBodies()
 	a.checkSiblingFields()
 	a.checkKeptParams()
-	if !a.Rep.HasErrors() && a.hasPointerTypes() {
+	if !a.Rep.HasErrors() && (a.hasPointerTypes() || a.mayHideDrops()) {
 		a.checkFieldRule()
 		if !a.Rep.HasErrors() {
 			a.checkLinks()

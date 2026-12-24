@@ -61,12 +61,15 @@ const (
 	linkResult                 // what a closure returns that the argument home.idx is or leads to
 	linkArena                  // only in a linkPlace: the field `sib`, which a sibling is scoped to (sibling_fields.go)
 	linkSlot                   // only in a linkPlace: that sibling, whose type is typ
+	linkBound                  // values of type typ that only the thread they are on may destroy (thread_bound.go)
 )
 
 type link struct {
 	kind linkKind
 	home linkHome
 	typ  string // typeKey; "" if only the running program knows, linkFn for a function value
+	// code is the closure or function of a linkCode. For a linkBound, it is the closure that put it there, if one
+	// did.
 	code *linkBody
 	// via is the type of the value that the values are in, if that was itself reached through a
 	// reference: with a `Ref[Ctx]` in c, `c.arena.alloc(...)` makes a value in a Ctx that is in home.
@@ -110,6 +113,7 @@ type linkPlace struct {
 	vars map[*Symbol]bool
 	in   links
 	held bool // only for as long as a lock is held or a call lasts
+	top  bool // also in a top-level variable, which any thread can use
 }
 
 type linkScope struct {
@@ -141,6 +145,7 @@ type linkBody struct {
 	state *linkState
 	facts *fieldFacts
 	out   links // what it returns
+	here  bool  // a closure that this thread may call (runsHere)
 }
 
 type linkCall struct {
@@ -174,6 +179,8 @@ type linkState struct {
 	params map[*Symbol]int
 	stores map[[2]link]diag.Span // [into, value], both from arguments
 	kept   links                 // from arguments: what something out of sight destroys (keptForGood)
+	sent   links                 // from arguments: what may go to another thread (handOver)
+	runs   links                 // from arguments: closures that this function calls (runsHere)
 	calls  map[link]*linkCall    // of closures from arguments
 	holdState
 	inited bool
@@ -189,7 +196,9 @@ type linker struct {
 	follows map[*FuncInstance]bool
 	refs    map[types.Type]bool
 	loading map[link]bool // see contents
-	settled bool          // what borrowing variables stand for is known
+	binds   bool          // the program has destructors that may only run on one thread (thread_bound.go)
+	bound   boundDrops
+	settled bool // what borrowing variables stand for is known
 	report  bool
 	errs    []linkError
 	seen    map[string]bool
@@ -211,6 +220,7 @@ type linkWalk struct {
 func (a *Analyzer) checkLinks() {
 	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[string]*pointees{},
 		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, loading: map[link]bool{}, seen: map[string]bool{}}
+	l.binds = l.findBoundDrops()
 	// Like the by-field rule, this only looks at the instances of std's generic functions that something
 	// calls.
 	var roots []*linkState
@@ -252,7 +262,10 @@ func (a *Analyzer) checkLinks() {
 			cmp.Compare(d.Span.End.Offset, e.Span.End.Offset), d.rank-e.rank, cmp.Compare(d.Message, e.Message))
 	})
 	for i, d := range l.errs {
-		if i == 0 || d.Span != l.errs[i-1].Span {
+		inner := func(e linkError) bool {
+			return e.Span != d.Span && e.Span.Start.File == d.Span.Start.File && contains(d.Span, e.Span)
+		}
+		if (i == 0 || d.Span != l.errs[i-1].Span) && !(d.loose && slices.ContainsFunc(l.errs, inner)) {
 			a.Rep.Report(d.Diagnostic)
 		}
 	}
@@ -267,7 +280,9 @@ func (l *linker) hasReferences(fi *FuncInstance) bool {
 		}
 		has, ok := l.refs[t]
 		if !ok {
-			for k := range l.pointees(t).types {
+			p := l.pointees(t)
+			has = l.binds && (p.drops || anyPart(t, map[types.Type]bool{}, isSentClosure))
+			for k := range p.types {
 				has = has || k != linkFn
 			}
 			l.refs[t] = has
@@ -292,7 +307,7 @@ func (l *linker) stateOf(fi *FuncInstance) *linkState {
 	}
 	st := &linkState{vars: map[*Symbol]links{}, alias: map[*Symbol]linkPlace{}, values: map[link]links{},
 		inside: map[link]linkPlace{}, yields: map[int]links{}, decls: map[*Symbol]linkDecl{}, scopes: map[linkScopeKey]*linkScope{}, lits: map[litKey]*linkBody{},
-		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, kept: links{}, calls: map[link]*linkCall{}, holdState: newHoldState()}
+		params: map[*Symbol]int{}, stores: map[[2]link]diag.Span{}, kept: links{}, sent: links{}, runs: links{}, calls: map[link]*linkCall{}, holdState: newHoldState()}
 	f := l.a.reach(fi)
 	st.fn = &linkBody{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params, body: fi.Body, bm: fi.BodyMaps, scope: &linkScope{}, state: st, facts: f, out: links{}}
 	st.unsafe = f == nil || f.unsafe
@@ -323,7 +338,11 @@ func (l *linker) walk(st *linkState) {
 	}
 	st.inited = true
 	w.stmtAt = st.fn.body.GetSpan()
-	w.returned(w.expr(st.fn.body), st.fn.body.GetSpan())
+	vals := w.expr(st.fn.body)
+	w.returned(vals, st.fn.body.GetSpan())
+	if fi := st.fn.fi; w.binds && fi.TopVar != nil {
+		w.handOver(w.fit(vals, fi.TopVar.Type), st.fn.body.GetSpan(), "", howTop)
+	}
 }
 
 // ----------------------------------------------------------------------------
@@ -516,10 +535,17 @@ func join(sets ...links) links {
 
 func (p linkPlace) empty() bool { return len(p.vars) == 0 && len(p.in) == 0 }
 
+// sameAs reports whether p, which was made by adding to q, is no more than that.
+func (p linkPlace) sameAs(q linkPlace) bool {
+	return len(p.vars) == len(q.vars) && len(p.in) == len(q.in) && p.top == q.top
+}
+
 func varPlace(s *Symbol) linkPlace { return linkPlace{vars: map[*Symbol]bool{s: true}} }
 
 func (p linkPlace) with(q linkPlace) linkPlace {
+	p.top = p.top || q.top
 	if p.empty() {
+		q.top = p.top
 		return q
 	}
 	if q.empty() {
@@ -532,16 +558,16 @@ func (p linkPlace) with(q linkPlace) linkPlace {
 	for s := range q.vars {
 		vars[s] = true
 	}
-	return linkPlace{vars: vars, in: join(p.in, q.in), held: p.held || q.held}
+	return linkPlace{vars: vars, in: join(p.in, q.in), held: p.held || q.held, top: p.top}
 }
 
 // standFor makes a borrowing variable stand for a place.
 func (w *linkWalk) standFor(s *Symbol, p linkPlace) {
-	if s == nil || p.empty() || len(p.vars) == 1 && p.vars[s] {
+	if s == nil || p.empty() && !p.top || len(p.vars) == 1 && p.vars[s] {
 		return
 	}
 	old := w.st.alias[s]
-	if sum := old.with(p); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) || sum.held != old.held {
+	if sum := old.with(p); !sum.sameAs(old) || sum.held != old.held {
 		w.st.alias[s] = sum
 		w.grew = true
 	}
@@ -722,7 +748,7 @@ func (w *linkWalk) made(p linkPlace, typ, path string, stays, excl bool) links {
 			continue // there is only one thing it can hold
 		}
 		old := w.st.inside[l]
-		if sum := old.with(at); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) {
+		if sum := old.with(at); !sum.sameAs(old) {
 			w.st.inside[l] = sum
 			w.grew = true
 		}
@@ -743,6 +769,9 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 	if len(vals) == 0 {
 		return
 	}
+	if p.top {
+		w.handOver(vals, span, via, howTop)
+	}
 	for s := range p.vars {
 		if s == nil || seen[s] || s.IsTopLevel {
 			continue
@@ -759,6 +788,7 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			w.checkVar(s, v, span, via)
 			w.checkShared(s.Type, v, span, via)
 		}
+		w.storeShared(s.Type, fit, span, via)
 	}
 	for l := range p.in {
 		if l.kind == linkCode || seen[l] {
@@ -789,6 +819,7 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			w.check(l, v, span, via)
 			w.checkShared(w.typs[l.typ], v, span, via)
 		}
+		w.storeShared(w.typs[l.typ], fit, span, via)
 		if l.home.kind != homeVar {
 			for v := range fit {
 				if v.kind == linkCode {
@@ -1045,7 +1076,8 @@ func (w *linkWalk) failDrop(span diag.Span, holder types.Type, val link, from *S
 // linkError is an error with its rank among others for the same place, which is lower if it says more.
 type linkError struct {
 	diag.Diagnostic
-	rank int
+	rank  int
+	loose bool // only counts if there is no other error in its span
 }
 
 func (l *linker) add(d diag.Diagnostic) { l.addRanked(0, d) }
@@ -1054,7 +1086,7 @@ func (l *linker) addRanked(rank int, d diag.Diagnostic) {
 	k := fmt.Sprintf("%s:%d:%d %s", d.Span.Start.File, d.Span.Start.Offset, d.Span.End.Offset, d.Message)
 	if !l.seen[k] {
 		l.seen[k] = true
-		l.errs = append(l.errs, linkError{d, rank})
+		l.errs = append(l.errs, linkError{Diagnostic: d, rank: rank})
 	}
 }
 
@@ -1554,7 +1586,7 @@ func (w *linkWalk) own(e ast.Expr) links {
 			out = join(out, vals)
 		}
 		if st := inf.StructType; st != nil && len(v.Fields) < len(st.Fields) {
-			out = join(out, links{someCode: true}) // from a default
+			out = join(out, links{someCode: true}, w.boundDefaults(v, st)) // from a default
 		}
 		return out
 	case *ast.RangeExpr:
@@ -1891,7 +1923,10 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 	inf := w.info(e)
 	switch v := e.(type) {
 	case *ast.IdentExpr:
-		if s := inf.Sym; s != nil && s.FuncInst == nil && s.GenFunc == nil && s.ExternFn == nil && !s.IsTopLevel {
+		if s := inf.Sym; s != nil && s.FuncInst == nil && s.GenFunc == nil && s.ExternFn == nil {
+			if s.IsTopLevel {
+				return linkPlace{top: true}
+			}
 			return linkPlace{vars: map[*Symbol]bool{s: true}}
 		}
 	case *ast.UnsafeExpr:
@@ -1915,7 +1950,7 @@ func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
 		}
 	case *ast.MemberExpr:
 		if inf.EnumVariant != nil || inf.EnumType != nil || inf.Sym != nil && inf.Sym.IsTopLevel {
-			return linkPlace{}
+			return linkPlace{top: inf.Sym != nil && inf.Sym.FuncInst == nil}
 		}
 		return w.member(v)
 	case *ast.IndexExpr:
@@ -2061,7 +2096,9 @@ func (w *linkWalk) callWith(v *ast.CallExpr, inf *ExprInfo, callee ast.Expr, arg
 			return w.callFunc(inf.TargetFunc, args, inf.OwnType(), v.Span)
 		}
 	case CallClosureValue:
-		return w.callValue(w.expr(callee), args, inf.OwnType(), v.Span)
+		fns := w.expr(callee)
+		w.runsHere(fns)
+		return w.callValue(fns, args, inf.OwnType(), v.Span)
 	case CallInterfaceMethod:
 		if m := inf.InterfaceMeth; m != nil {
 			t := w.a.followed(w.info(inf.MethodRecv).Type)
@@ -2095,7 +2132,7 @@ func (w *linkWalk) callWith(v *ast.CallExpr, inf *ExprInfo, callee ast.Expr, arg
 // matters reports whether a call with these arguments can do anything to links.
 func (w *linkWalk) matters(args []linkArg) bool {
 	for _, a := range args {
-		if len(a.vals) > 0 || !a.at.empty() {
+		if len(a.vals) > 0 || !a.at.empty() || a.at.top {
 			return true
 		}
 	}
@@ -2103,7 +2140,7 @@ func (w *linkWalk) matters(args []linkArg) bool {
 }
 
 func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, span diag.Span) links {
-	if !w.matters(args) && !w.hasCode(ret) {
+	if !w.matters(args) && !w.hasCode(ret) && !(w.binds && w.pointees(ret).drops) {
 		return nil
 	}
 	f := w.a.reach(fi)
@@ -2156,6 +2193,14 @@ func (w *linkWalk) applyStores(st *linkState, args []linkArg, results map[linkHo
 			w.keptForGood(l, span, name)
 		}
 	}
+	for v := range st.runs {
+		if i := v.home.idx; i < len(args) && !(st.unsafe && w.a.inStd(st.fn.fi.DeclSpan.Start.File) && runsAway(args[i].par.Type)) {
+			w.runsHere(w.substitute(st, v, args, results))
+		}
+	}
+	for v := range st.sent {
+		w.handOver(w.substitute(st, v, args, results), span, name, howSent)
+	}
 	for i, s := range st.fn.syms {
 		if s == nil || i >= len(args) || args[i].at.empty() {
 			continue
@@ -2180,8 +2225,15 @@ func (w *linkWalk) substituteAll(st *linkState, ls links, args []linkArg, result
 
 // substitute returns what l, seen from inside the function of st called with args, is here.
 func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map[linkHome]links) links {
-	if l.kind == linkCode || l == someCode {
+	switch {
+	case l.kind == linkCode:
+		w.bring(st, l, args, results)
 		return links{l: true}
+	case l == someCode:
+		return links{l: true}
+	case l.kind == linkBound:
+		l.code = nil
+		return w.putHere(links{l: true})
 	}
 	if l.home.kind == homeVar || l.home.kind == homeNowhere || l.home.idx >= len(args) {
 		return nil // it ends with the function; reported there
@@ -2248,7 +2300,7 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 
 func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, results map[linkHome]links) linkPlace {
 	in := links{}
-	out := linkPlace{in: in, held: p.held}
+	out := linkPlace{in: in, held: p.held, top: p.top}
 	for s := range p.vars {
 		if i, ok := st.params[s]; ok && i < len(args) {
 			out = out.with(args[i].at)
@@ -2292,7 +2344,7 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 				c.args[i].par, c.args[i].source = args[i].par, args[i].source
 				w.addTo(&c.args[i].vals, args[i].vals)
 				old := c.args[i].at
-				if sum := old.with(w.known(args[i].at)); len(sum.vars) != len(old.vars) || len(sum.in) != len(old.in) {
+				if sum := old.with(w.known(args[i].at)); !sum.sameAs(old) {
 					c.args[i].at = sum
 					w.grew = true
 				}
@@ -2310,7 +2362,7 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 
 // known replaces the borrowing variables in p by what they stand for.
 func (w *linkWalk) known(p linkPlace) linkPlace {
-	out := linkPlace{in: p.in}
+	out := linkPlace{in: p.in, top: p.top}
 	for s := range p.vars {
 		if _, isParam := w.st.params[s]; !isParam {
 			if al, ok := w.st.alias[s]; ok && s.BindKind != BindOwned {
@@ -2428,6 +2480,11 @@ func (w *linkWalk) link(args []linkArg, changes []*changeCause, name string, spa
 func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code *unknownCode, span diag.Span) links {
 	if code == nil {
 		code = &unknownCode{}
+	} else if w.binds {
+		w.handOverArgs(args, span, name)
+	}
+	if w.binds {
+		args = w.withBound(args)
 	}
 	if !w.matters(args) && !(code.named && w.hasCode(ret)) {
 		return nil
@@ -2447,6 +2504,9 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 	}
 	var results links
 	for i, a := range args {
+		if code.named || !runsAway(a.par.Type) {
+			w.runsHere(a.vals)
+		}
 		for v := range a.vals {
 			if v.kind != linkCode {
 				if (v.typ == "" || v.typ == linkFn) && v.home.kind != homeVar && isClosure(a.par.Type) {
@@ -2470,7 +2530,7 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 	}
 	all = join(all, results)
 	for i, a := range args {
-		if a.at.empty() || a.par.Type == nil {
+		if a.at.empty() && !a.at.top || a.par.Type == nil {
 			continue
 		}
 		if a.par.Mode == types.ModeMut || w.a.sharesBorrowSlot(a.par.Type) || holdsCellOfBorrowing(a.par.Type) || isRawPtr(a.par.Type) {

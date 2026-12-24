@@ -17,7 +17,7 @@ Every soundness hole found is localized and straightforward to fix; none indicat
 
 ## Status after the fixes
 
-Everything in sections 1 to 3 is fixed on this branch, with a test for every change in behaviour (tasks under `LOW-805`, which also has the bugs found on the way). One of those is still open: destructors that run at exit can use a top-level value that is already gone, on `main` too (`LOW-854`, waiting for `LOW-855`). The checklist in section 7 names the commits. From section 4, `P1` and `P3` are fixed. `P2` waits for a decision by the author (`LOW-857`).
+Everything in sections 1 to 3 is fixed on this branch, with a test for every change in behaviour (tasks under `LOW-805`, which also has the bugs found on the way). One of those is still open: destructors that run at exit can use a top-level value that is already gone, on `main` too (`LOW-854`, waiting for `LOW-855`). The checklist in section 7 names the commits. `P1` to `P3` from section 4 are fixed too. For `P2`, the author chose to refuse the send (`LOW-857`, `LOW-833`).
 
 Some findings turned out differently than described:
 
@@ -606,4 +606,4 @@ These already exist on `main` (`5d8736f`) and are **not** regressions introduced
 ### Author sign-off (`LOW-799`)
 
 - [ ] Review [references.md §15](references.md#15-choices-to-check) (10 choices, especially #1–#5), [§17](references.md#17-as-built), and [§18](references.md#18-measured) (`lowlight check` +13% to +26% instructions).
-- [ ] Decide how an `Arena` should treat values that must be destroyed on their own thread (`P2`, `LOW-857`). `P1` and `P3` are fixed.
+- [x] Decide how an `Arena` should treat values that must be destroyed on their own thread (`P2`, `LOW-857`): an arena that can hold one can't go to another thread (`LOW-833`). `P1` and `P3` are fixed.

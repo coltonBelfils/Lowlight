@@ -497,6 +497,7 @@ The implementation follows the sections above, except for what is listed here. S
 - **7.1, closures.** A closure that changes a captured `&` parameter can't be called with something that overlaps it. A function records what it calls its closure parameters with, and the caller, who knows both, checks it (LOW-812).
 - A `match` borrows its subjects until an arm is found, so a later subject or a pattern can't change them (LOW-810).
 - `a ?? b` where `a` is a lent `result` is an error, since the failure belongs to someone else (LOW-807).
+- **Arenas and threads.** An arena that can hold a value which only its own thread may destroy (one with a `drop` whose type isn't `Sendable`) can't go to another thread. `Arena` stays `Sendable`, and `alloc` still takes any type; the error is where the arena leaves (LOW-857, LOW-833). `main` allows this.
 - An assignment runs its right side before its target. A target that uses what the right side moves or borrows is an error (LOW-838, LOW-839).
 - `let scoped _ = ...` is an error (LOW-822).
 - `target` of a pointer type, the hooks of a lock, and the unsafe methods of `std/raw` can't be reached through an interface (LOW-814).
@@ -514,10 +515,6 @@ The implementation follows the sections above, except for what is listed here. S
 - `x[i] op= f()` now runs `f()` before it takes the address of `x[i]` (LOW-782). It wrote to freed memory if `f` changed `x`.
 - `sync.Atomic[raw.Ptr[T]]` can be shared between threads, like every other atomic (LOW-834).
 - A pointer type that isn't `scoped`, such as a reference-counted `Rc[T]`, owns what it points at. What is made from it is scoped to it.
-
-**Open**
-
-- An `Arena` can carry a value to another thread that must be destroyed on its own, because `alloc` accepts any type. `main` has this too. The author decides how to stop it (LOW-857).
 
 ## 18. Measured
 

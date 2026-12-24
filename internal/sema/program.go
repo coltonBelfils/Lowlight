@@ -177,6 +177,10 @@ type FuncInstance struct {
 	RetInferred    bool
 	InferState     int // 0 = unvisited, 1 = inferring, 2 = resolved
 	IsDrop         bool
+	// For the ones that bodies makes: the top-level variable it is the initializer of, or the struct with the
+	// field that it is the default of.
+	TopVar    *Symbol
+	DefaultOf *types.Struct
 	Intrinsic      string // the operation of std/raw it names; see raw_names.go
 	IsMain         bool
 	IsTestMain     bool

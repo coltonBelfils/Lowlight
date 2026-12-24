@@ -131,6 +131,7 @@ type propQuery struct {
 type propSeen struct {
 	in    map[propQuery]bool
 	order []propQuery
+	but   func(Type) bool // see MissingPropBut
 }
 
 func (s *propSeen) add(q propQuery) int {
@@ -159,8 +160,13 @@ func MissingProp(t Type, p Prop) *Missing {
 	return missingProp(t, p, &propSeen{in: map[propQuery]bool{}})
 }
 
+// MissingPropBut is MissingProp, but takes the parts that satisfy but to have the property.
+func MissingPropBut(t Type, p Prop, but func(Type) bool) *Missing {
+	return missingProp(t, p, &propSeen{in: map[propQuery]bool{}, but: but})
+}
+
 func missingProp(t Type, p Prop, seen *propSeen) *Missing {
-	if t == nil || t == TypeInvalid {
+	if t == nil || t == TypeInvalid || seen.but != nil && seen.but(t) {
 		return nil
 	}
 	if p == PropPlain {
