@@ -673,7 +673,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 			}
 			fi := fc.lookupMethod(recvTy, mem.Member, mTypeArgs, call.Span)
 			if fi == nil {
-				hint, cands := fc.a.unknownMethodHint(recvTy, mem.Member)
+				hint, cands := fc.a.unknownMethodHint(fc.mod, recvTy, mem.Member)
 				fc.a.errorWithRename(fc.a.focusSpan(mem), fmt.Sprintf("type %s has no method %q", recvTy.String(), mem.Member), mem.Member, hint, cands)
 				inf.Type = types.TypeInvalid
 				return types.TypeInvalid
@@ -733,7 +733,7 @@ func (fc *funcChecker) checkMemberCallExpr(mem *ast.MemberExpr, call *ast.CallEx
 					}
 					fi := fc.lookupMethod(recvTy, mem.Member, mTypeArgs, call.Span)
 					if fi == nil {
-						hint, cands := fc.a.unknownMethodHint(recvTy, mem.Member)
+						hint, cands := fc.a.unknownMethodHint(fc.mod, recvTy, mem.Member)
 						fc.a.errorWithRename(fc.a.focusSpan(mem), fmt.Sprintf("type %s has no method %q", recvTy.String(), mem.Member), mem.Member, hint, cands)
 						for _, a := range call.Args {
 							_ = fc.checkExpr(a, true)
@@ -846,9 +846,9 @@ func (fc *funcChecker) checkInstanceMethodCall(recvTy types.Type, mem *ast.Membe
 					fc.a.infoFor(mem).ResolvedField = plainName
 				}
 			}
-			if sf != nil {
-				if !IsExported(sf.Name) && !fc.a.SamePackageDir(fc.mod, st.PkgDir, "") && !fc.a.SamePackage(fc.mod, fc.a.typeModule(st)) {
-					fc.a.Rep.Errorf(mem.Span, "cannot access unexported field %q of struct %s outside its package", sf.Name, st.String())
+			// The fields of a collection aren't functions: `xs.len()` is the method.
+			if sf != nil && !isCollectionStruct(st) {
+				if !fc.checkFieldUse(st, sf.Name, mem.Span) {
 					inf.Type = types.TypeInvalid
 					return types.TypeInvalid
 				}
@@ -2238,8 +2238,7 @@ func (fc *funcChecker) checkGenericFieldAccess(st *types.Struct, throughRef, isO
 		return types.TypeInvalid
 	}
 
-	if !IsExported(sf.Name) && !fc.a.SamePackageDir(fc.mod, st.PkgDir, "") && !fc.a.SamePackage(fc.mod, fc.a.typeModule(st)) && !fc.hasDeriveAccess(st) {
-		fc.a.Rep.Errorf(call.Span, "cannot access unexported field %q of struct %s outside its package", sf.Name, st.String())
+	if !fc.hasDeriveAccess(st) && !fc.checkFieldUse(st, sf.Name, call.Span) {
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
@@ -2760,7 +2759,7 @@ func (fc *funcChecker) checkBuiltinMethodCall(recvTy types.Type, throughRef, isO
 		}
 	}
 
-	hint, cands := fc.a.unknownMethodHint(recvTy, mem.Member)
+	hint, cands := fc.a.unknownMethodHint(fc.mod, recvTy, mem.Member)
 	fc.a.errorWithRename(fc.a.focusSpan(mem), fmt.Sprintf("type %s has no method %q", recvTy.String(), mem.Member), mem.Member, hint, cands)
 	for _, a := range call.Args {
 		_ = fc.checkExpr(a, true)

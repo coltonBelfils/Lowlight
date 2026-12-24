@@ -231,7 +231,7 @@ func (fc *funcChecker) hasOwnField(t types.Type, name string) bool {
 		return false
 	}
 	f, _ := st.FieldByName(name)
-	return f != nil && (IsExported(f.Name) || fc.a.SamePackageDir(fc.mod, st.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(st)))
+	return f != nil && fc.a.Prog.CanUseField(fc.mod, st, f.Name)
 }
 
 // throughArg is through for an argument of type t where a parameter of type want is expected. The

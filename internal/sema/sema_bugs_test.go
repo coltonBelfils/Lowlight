@@ -116,17 +116,15 @@ func TestOptionalSliceMeta(t *testing.T) {
 	rep := checkSrc(`
 bind main = fn(): {
 	let xs?: ?[int] = [1, 2, 3]
-	let n? = xs?.len
-	let c? = xs?.cap
-	let p? = xs?.data
+	let n? = xs?.len()
+	let c? = xs?.cap()
 	let arr?: ?[2: int] = [2: 10, 20]
-	let al? = arr?.len
-	let ap? = arr?.data
-	assert(n? == 3 and (c? ?? 0) >= 3 and p? != none and al? == 2 and ap? != none, "ok")
+	let al? = arr?.len()
+	assert(n? == 3 and (c? ?? 0) >= 3 and al? == 2, "ok")
 }
 `)
 	if rep.HasErrors() {
-		t.Fatalf("expected ?[T] / ?[N: T] optional metadata checks to pass, got:\n%s", rep.Format())
+		t.Fatalf("expected ?[T] / ?[N: T] `len` and `cap` to work through `?.`, got:\n%s", rep.Format())
 	}
 }
 

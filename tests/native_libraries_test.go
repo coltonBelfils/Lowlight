@@ -342,7 +342,7 @@ bind main = fn(): {
     assert(not nums.is_sorted())
     nums.sort()
     assert(nums.is_sorted())
-    assert(nums.len == 9)
+    assert(nums.len() == 9)
     assert((nums.get(0) ?? 0) == 1)
     assert((nums.get(1) ?? 0) == 2)
     assert((nums.get(2) ?? 0) == 3)
@@ -378,13 +378,13 @@ bind main = fn(): {
     // 4. Edge cases: empty and single element
     let empty_list = List[int].new()
     empty_list.sort()
-    assert(empty_list.len == 0)
+    assert(empty_list.len() == 0)
     assert(empty_list.is_sorted())
 
     let single = List[int].new()
     single.push(42)
     single.sort()
-    assert(single.len == 1 and (single.get(0) ?? 0) == 42)
+    assert(single.len() == 1 and (single.get(0) ?? 0) == 42)
     assert(single.is_sorted())
 
     // 5. Duplicates
@@ -402,7 +402,7 @@ bind main = fn(): {
     dups.push(5)
     dups.sort()
     assert(dups.is_sorted())
-    assert((dups.get(0) ?? 0) == 1 and (dups.get(1) ?? 0) == 1 and (dups.get(dups.len - 1) ?? 0) == 9)
+    assert((dups.get(0) ?? 0) == 1 and (dups.get(1) ?? 0) == 1 and (dups.get(dups.len() - 1) ?? 0) == 9)
 
     // 6. String list sorting (lexicographical)
     let words = List[string].new()
@@ -484,7 +484,7 @@ bind main = fn(): {
     set.insert(20)
     let sorted_set = set.to_sorted_list()
     assert(sorted_set.is_sorted())
-    assert(sorted_set.len == 3)
+    assert(sorted_set.len() == 3)
     assert((sorted_set.get(0) ?? 0) == 10)
     assert((sorted_set.get(1) ?? 0) == 20)
     assert((sorted_set.get(2) ?? 0) == 30)
@@ -496,7 +496,7 @@ bind main = fn(): {
     map.insert("bob", 2)
     let sorted_keys = map.to_sorted_keys()
     assert(sorted_keys.is_sorted())
-    assert(sorted_keys.len == 3)
+    assert(sorted_keys.len() == 3)
     assert((sorted_keys.get(0) ?? "") == "alice")
     assert((sorted_keys.get(1) ?? "") == "bob")
     assert((sorted_keys.get(2) ?? "") == "charlie")

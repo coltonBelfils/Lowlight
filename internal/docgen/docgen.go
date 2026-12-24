@@ -408,7 +408,7 @@ func (idx *SymbolIndex) ValidateLinks(targetMods map[string]bool) []BrokenLink {
 					}
 					checkText(p, line, v.Name, v.Name, tps, v.Doc)
 					for _, fld := range v.Fields {
-						if !strings.HasPrefix(fld.Name, "_") {
+						if !isPrivateField(v, fld.Name) {
 							checkText(p, fld.Span.Start.Line, v.Name+"."+fld.Name, v.Name, tps, fld.Doc)
 						}
 					}

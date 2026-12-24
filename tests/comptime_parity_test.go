@@ -95,11 +95,11 @@ func TestComptimeStaticRodataWriteTraps(t *testing.T) {
 	// Intentional unsafe write into the static .rodata backing of a baked List (cap == 0)
 	// must compile cleanly and fault at runtime when dereferencing read-only static storage.
 	src := `
+import "std/raw"
+
 bind main = fn(): {
 	let xs = comptime [10, 20, 30]
-	unsafe {
-		xs.data.write(999)
-	}
+	unsafe raw.addr_of(xs[0]).write(999)
 	println(xs[0])
 }
 `

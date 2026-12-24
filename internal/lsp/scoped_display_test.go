@@ -1,6 +1,7 @@
 package lsp_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -262,6 +263,43 @@ define Dir struct [owner: User]
 	for _, d := range after.h.waitDiagnostics(after.uri) {
 		if d.Severity == 1 {
 			t.Errorf("the methods don't check: %+v\n%s", d, text)
+		}
+	}
+}
+
+// The fields of the prelude's collections are private to std, so only the methods are offered.
+func TestCompletionLeavesOutCollectionFields(t *testing.T) {
+	src := `define Doc struct [data: string, len: int]
+bind use = fn(xs: [int], m: #[string: int], s: #[int], a: [2: int], d: Doc): {
+	xs.len()
+	m.len()
+	s.len()
+	a.len()
+	d.len
+}
+`
+	rh := newResultHarness(t, src)
+	for _, at := range []string{"\txs.", "\tm.", "\ts.", "\ta.", "\td."} {
+		var list lsp.CompletionList
+		rh.h.request("textDocument/completion", lsp.CompletionParams{
+			TextDocument: lsp.TextDocumentIdentifier{URI: rh.uri}, Position: rh.at(at, 0, len(at)),
+		}, &list)
+		var fields []string
+		methods := map[string]bool{}
+		for _, it := range list.Items {
+			if it.Kind == lsp.KindField {
+				fields = append(fields, it.Label)
+			} else {
+				methods[it.Label] = true
+			}
+		}
+		slices.Sort(fields)
+		if at == "\td." {
+			if !slices.Equal(fields, []string{"data", "len"}) {
+				t.Errorf("%q offers the fields %v", at, fields)
+			}
+		} else if len(fields) > 0 || !methods["len"] {
+			t.Errorf("%q offers the fields %v, and the method len: %v", at, fields, methods["len"])
 		}
 	}
 }

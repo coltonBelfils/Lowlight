@@ -1648,14 +1648,13 @@ func (s *Server) buildPopulateStructLitAction(
 	for _, f := range foundLit.Fields {
 		present[f.Name] = true
 	}
-	samePkg := prog == nil || prog.SamePackageDir(mod, foundStruct.PkgDir, "") || prog.SamePackage(mod, prog.StructMods[foundStruct])
 
 	var missingFields []string
 	for _, sf := range foundStruct.Fields {
 		if present[sf.Name] {
 			continue
 		}
-		if !samePkg && !sema.IsExported(sf.Name) {
+		if prog != nil && !prog.CanUseField(mod, foundStruct, sf.Name) {
 			continue
 		}
 		if sf.HasDefault && diagPtr != nil {

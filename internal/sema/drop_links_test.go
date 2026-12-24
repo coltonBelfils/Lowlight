@@ -67,7 +67,7 @@ for(i in 0..3): {
 	{ let n = a.alloc(N[n: i, r?: none]); let _ = a.alloc(N[n: 1, r?: n]) }
 	out.push(own a)
 }
-println(out.len)
+println(out.len())
 `, ""},
 		{"in a node", `
 define _N struct [ value: Arena, next?: ?Ref[_N] ]

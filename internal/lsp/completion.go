@@ -593,13 +593,12 @@ func (s *Server) completeValueMembers(
 
 	// 1. Struct fields
 	if st, isSt := recvTy.(*types.Struct); isSt {
-		samePkg := curMod == nil || prog == nil || prog.SamePackageDir(curMod, st.PkgDir, "") || prog.SamePackage(curMod, prog.StructMods[st])
 		stModPath := curModPath
 		if prog != nil && prog.StructMods[st] != nil && prog.StructMods[st].Path != "" {
 			stModPath = prog.StructMods[st].Path
 		}
 		for idx, f := range st.Fields {
-			if !samePkg && !sema.IsExported(f.Name) {
+			if curMod != nil && prog != nil && !prog.CanUseField(curMod, st, f.Name) {
 				continue
 			}
 			if !matchesPrefix(f.Name, prefix) {
@@ -1311,9 +1310,8 @@ func (s *Server) tryCompleteStructLitFields(
 	var fields []structFieldCandidate
 	if nom := lookupNominalType(mod, modAlias, typeName); nom != nil {
 		if st, ok := nom.(*types.Struct); ok {
-			samePkg := mod == nil || prog == nil || prog.SamePackageDir(mod, st.PkgDir, "") || prog.SamePackage(mod, prog.StructMods[st])
 			for _, f := range st.Fields {
-				if !samePkg && !sema.IsExported(f.Name) {
+				if mod != nil && prog != nil && !prog.CanUseField(mod, st, f.Name) {
 					continue
 				}
 				fields = append(fields, structFieldCandidate{

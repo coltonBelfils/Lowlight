@@ -20,10 +20,8 @@ func TestStdHasNoPublicPointers(t *testing.T) {
 		// The hooks of a lock block.
 		"Lockable.acquire", "SharedLockable.acquire_shared", "Mutex.acquire", "RwLock.acquire", "RwLock.acquire_shared",
 		"Pointer.target", "Ref.target", // how `*r` finds its value
-		// Fields that should be private (LOW-770).
-		"List.data", "Array.data", "Map.buckets", "Map.entries", "Set.buckets", "Set.entries",
 	}
-	ptr := regexp.MustCompile(`\bPtr\[|\braw\.(Cell|Buffer|Lock|Condvar|WaitList)\b`)
+	ptr := regexp.MustCompile(`\bPtr\[|\braw\.(Cell|Buffer|Lock|Condvar|ThreadLocal|WaitList)\b`)
 	raw := filepath.Join(root, "std", "raw")
 	ld, err := docgen.Load([]string{filepath.Join(root, "std")}, root)
 	if err != nil {

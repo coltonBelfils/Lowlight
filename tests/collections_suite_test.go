@@ -37,7 +37,7 @@ bind sum_iter = fn(it_obj: Iterable[int]) int: {
 bind main = fn(): {
     // 1. Creation & initial state
     let list = List[int].new()
-    assert(list.len == 0)
+    assert(list.len() == 0)
     assert(list.is_empty())
 
     // 2. Push & dynamic reallocation
@@ -46,7 +46,7 @@ bind main = fn(): {
         list.push(i * 10)
         i += 1
     }
-    assert(list.len == 20)
+    assert(list.len() == 20)
     assert(not list.is_empty())
 
     // 3. Get with bounds check
@@ -64,15 +64,15 @@ bind main = fn(): {
     assert((p1? ?? 0) == 200)
     let p2? = list.pop()
     assert((p2? ?? 0) == 190)
-    assert(list.len == 18)
+    assert(list.len() == 18)
 
     // 5. Deep Copy
     let list2 = list.copy()
-    assert(list2.len == 18)
+    assert(list2.len() == 18)
     let l2_pop? = list2.pop()
     assert((l2_pop? ?? 0) == 180)
-    assert(list2.len == 17)
-    assert(list.len == 18) // original unchanged
+    assert(list2.len() == 17)
+    assert(list.len() == 18) // original unchanged
 
     // 6. Printable interface & to_string
     let short_list = List[int].new()
@@ -96,13 +96,13 @@ bind main = fn(): {
 
     // 8. Collection comprehension (Collectable[int])
     let collected: List[int] = for (x in 1..=5) List[int]: x * 100
-    assert(collected.len == 5)
+    assert(collected.len() == 5)
     assert((collected.get(0) ?? 0) == 100)
     assert((collected.get(4) ?? 0) == 500)
 
     // 9. Clear
     short_list.clear()
-    assert(short_list.len == 0)
+    assert(short_list.len() == 0)
     assert(short_list.is_empty())
     assert(short_list.pop() == none)
 
@@ -111,10 +111,10 @@ bind main = fn(): {
     str_list.push("apple")
     str_list.push("banana")
     str_list.push("cherry")
-    assert(str_list.len == 3)
+    assert(str_list.len() == 3)
     assert((str_list.get(1) ?? "") == "banana")
     let str_cp = str_list.copy()
-    assert(str_cp.len == 3)
+    assert(str_cp.len() == 3)
     assert(str_cp.to_string() == "[apple, banana, cherry]")
 }
 `
@@ -142,17 +142,17 @@ bind sum_iter = fn(it_obj: Iterable[int]) int: {
 bind main = fn(): {
     // 1. Creation & initial state
     let s = Set[int].new()
-    assert(s.len == 0)
+    assert(s.len() == 0)
     assert(s.is_empty())
 
     // 2. Insertion & Deduplication
     assert(s.insert(10))
     assert(s.insert(20))
     assert(s.insert(30))
-    assert(s.len == 3)
+    assert(s.len() == 3)
     assert(not s.insert(20)) // Duplicate rejected
     assert(not s.insert(10)) // Duplicate rejected
-    assert(s.len == 3)
+    assert(s.len() == 3)
 
     // 3. Query Membership
     assert(s.has(10))
@@ -164,17 +164,17 @@ bind main = fn(): {
 
     // 4. Removal (tombstone preservation)
     assert(s.remove(20))
-    assert(s.len == 2)
+    assert(s.len() == 2)
     assert(not s.has(20))
     assert(not s.remove(20)) // Already removed
     assert(not s.remove(999))
-    assert(s.len == 2)
+    assert(s.len() == 2)
     assert(s.has(10))
     assert(s.has(30))
 
     // Re-inserting previously removed item succeeds
     assert(s.insert(20))
-    assert(s.len == 3)
+    assert(s.len() == 3)
     assert(s.has(20))
 
     // 5. Growth & Rehash across many elements
@@ -184,7 +184,7 @@ bind main = fn(): {
         assert(set_large.insert(i))
         i += 1
     }
-    assert(set_large.len == 50)
+    assert(set_large.len() == 50)
     let j = 1
     for (j <= 50): {
         assert(set_large.has(j))
@@ -195,7 +195,7 @@ bind main = fn(): {
 
     // 6. Deep Copy
     let s_copy = s.copy()
-    assert(s_copy.len == 3)
+    assert(s_copy.len() == 3)
     assert(s_copy.has(10))
     assert(s_copy.has(20))
     assert(s_copy.has(30))
@@ -205,7 +205,7 @@ bind main = fn(): {
 
     // 7. Conversion to List
     let list_view = s.to_list()
-    assert(list_view.len == 3)
+    assert(list_view.len() == 3)
 
     // 8. Printable interface
     let s_print = Set[int].new()
@@ -230,7 +230,7 @@ bind main = fn(): {
 
     // 10. Collection Comprehension (Collectable[int])
     let collected: Set[int] = for (x in 1..=4) Set[int]: x * 5
-    assert(collected.len == 4)
+    assert(collected.len() == 4)
     assert(collected.has(5))
     assert(collected.has(10))
     assert(collected.has(15))
@@ -238,7 +238,7 @@ bind main = fn(): {
 
     // 11. Clear
     s.clear()
-    assert(s.len == 0)
+    assert(s.len() == 0)
     assert(s.is_empty())
     assert(not s.has(10))
 
@@ -247,13 +247,13 @@ bind main = fn(): {
     assert(str_set.insert("alpha"))
     assert(str_set.insert("beta"))
     assert(str_set.insert("gamma"))
-    assert(str_set.len == 3)
+    assert(str_set.len() == 3)
     assert(str_set.has("beta"))
     assert(not str_set.has("delta"))
     assert(not str_set.insert("beta"))
     assert(str_set.remove("beta"))
     assert(not str_set.has("beta"))
-    assert(str_set.len == 2)
+    assert(str_set.len() == 2)
 }
 `
 	runInlineStrict(t, "set_comprehensive", src, false)
@@ -280,14 +280,14 @@ bind count_iter = fn(it_obj: Iterable[MapEntry[string, int]]) int: {
 bind main = fn(): {
     // 1. Creation & initial state
     let m = Map[string, int].new()
-    assert(m.len == 0)
+    assert(m.len() == 0)
     assert(m.is_empty())
 
     // 2. Insertion & Membership
     m.insert("Alice", 100)
     m.insert("Bob", 200)
     m.insert("Charlie", 300)
-    assert(m.len == 3)
+    assert(m.len() == 3)
     assert(not m.is_empty())
     assert(m.has("Alice"))
     assert(m.has("Bob"))
@@ -305,22 +305,22 @@ bind main = fn(): {
 
     // 4. Overwrite existing key in-place
     m.insert("Alice", 999)
-    assert(m.len == 3) // length does not change
+    assert(m.len() == 3) // length does not change
     let val_a2? = m.get("Alice")
     assert((val_a2? ?? 0) == 999)
 
     // 5. Removal
     let rem_b? = m.remove("Bob")
     assert((rem_b? ?? 0) == 200)
-    assert(m.len == 2)
+    assert(m.len() == 2)
     assert(not m.has("Bob"))
     let rem_b_again? = m.remove("Bob")
     assert(rem_b_again? == none)
-    assert(m.len == 2)
+    assert(m.len() == 2)
 
     // Re-inserting previously removed key
     m.insert("Bob", 250)
-    assert(m.len == 3)
+    assert(m.len() == 3)
     assert(m.has("Bob"))
     assert((m.get("Bob") ?? 0) == 250)
 
@@ -331,7 +331,7 @@ bind main = fn(): {
         map_large.insert(i, i * 10)
         i += 1
     }
-    assert(map_large.len == 40)
+    assert(map_large.len() == 40)
     let j = 1
     for (j <= 40): {
         assert(map_large.has(j))
@@ -342,13 +342,13 @@ bind main = fn(): {
 
     // 7. Keys & Values projection
     let keys = m.keys()
-    assert(keys.len == 3)
+    assert(keys.len() == 3)
     let values = m.values()
-    assert(values.len == 3)
+    assert(values.len() == 3)
 
     // 8. Deep Copy
     let m_copy = m.copy()
-    assert(m_copy.len == 3)
+    assert(m_copy.len() == 3)
     assert(m_copy.has("Alice"))
     assert(m_copy.has("Bob"))
     assert(m_copy.has("Charlie"))
@@ -375,14 +375,14 @@ bind main = fn(): {
         key: if (x == 1): "one" else if (x == 2): "two" else: "three",
         value: x * 10,
     ]
-    assert(collected.len == 3)
+    assert(collected.len() == 3)
     assert((collected.get("one") ?? 0) == 10)
     assert((collected.get("two") ?? 0) == 20)
     assert((collected.get("three") ?? 0) == 30)
 
     // 12. Clear
     m.clear()
-    assert(m.len == 0)
+    assert(m.len() == 0)
     assert(m.is_empty())
     assert(not m.has("Alice"))
 }
@@ -419,20 +419,20 @@ bind main = fn(): {
     let s = Set[UserId].new()
     assert(s.insert(u1))
     assert(s.insert(u2))
-    assert(s.len == 2)
+    assert(s.len() == 2)
     assert(s.has(u1))
     assert(s.has(u2))
     assert(not s.has(u3))
     assert(not s.insert(u1)) // duplicate rejected
     assert(s.remove(u1))
     assert(not s.has(u1))
-    assert(s.len == 1)
+    assert(s.len() == 1)
 
     // 2. Map with custom Hashable key
     let m = Map[UserId, string].new()
     m.insert(u1, "Alice")
     m.insert(u2, "Bob")
-    assert(m.len == 2)
+    assert(m.len() == 2)
     assert(m.has(u1))
     assert((m.get(u1) ?? "") == "Alice")
     assert((m.get(u2) ?? "") == "Bob")
@@ -440,7 +440,7 @@ bind main = fn(): {
     let rem? = m.remove(u1)
     assert((rem? ?? "") == "Alice")
     assert(not m.has(u1))
-    assert(m.len == 1)
+    assert(m.len() == 1)
 }
 `
 	runInlineStrict(t, "custom_hashable", src, false)
@@ -578,7 +578,7 @@ bind sum_fixed = fn(arr: [4: int]) int: {
 bind sum_list = fn(lst: List[int]) int: {
     let sum = 0
     let i = 0
-    for (i < lst.len): {
+    for (i < lst.len()): {
         sum += lst.get(i) ?? 0
         i += 1
     }
@@ -589,7 +589,7 @@ bind main = fn(): {
     // 1. Fixed Array: explicit elements
     let arr1: [4: int] = [4: 1, 2, 3, 4]
     assert(sum_fixed(arr1) == 10)
-    assert(arr1.len == 4)
+    assert(arr1.len() == 4)
     assert(arr1.len() == 4)
 
     // 2. Fixed Array: repeat constructor
@@ -598,12 +598,12 @@ bind main = fn(): {
     assert(arr2[1] == 7)
     assert(arr2[2] == 7)
     assert(arr2[3] == 7)
-    assert(arr2.len == 4)
+    assert(arr2.len() == 4)
     assert(sum_fixed(arr2) == 28)
 
     // 2b. Array[T] syntax sugar unification
     let arr3: Array[4, int] = [4: 1, 2, 3, 4]
-    assert(arr3.len == 4)
+    assert(arr3.len() == 4)
     assert(arr3[0] == 1)
     assert(sum_fixed(arr3) == 10)
 
@@ -612,7 +612,7 @@ bind main = fn(): {
     l1.push(10)
     l1.push(20)
     l1.push(30)
-    assert(l1.len == 3)
+    assert(l1.len() == 3)
     assert(sum_list(l1) == 60)
 
     // 4. Dynamic List syntax shorthand [int]
@@ -626,7 +626,7 @@ bind main = fn(): {
     assert(l1[0] == 10)
     assert(l1[1] == 20)
     assert(l1.len() == 3)
-    assert(l2.len == 3)
+    assert(l2.len() == 3)
     assert(sum_list(l2) == 60)
 }
 `

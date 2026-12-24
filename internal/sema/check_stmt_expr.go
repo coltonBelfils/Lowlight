@@ -5355,6 +5355,14 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		inf.Type = resTy
 		return resTy
 	}
+	switch innerTy.(type) {
+	case *types.Vector, *types.StackArray:
+		if (m.Member == "len" || m.Member == "cap" || m.Member == "data") && !fc.inStd() {
+			fc.reportCollectionField(innerTy, m.Member, m.Span)
+			inf.Type = types.TypeInvalid
+			return types.TypeInvalid
+		}
+	}
 	if vec, isVec := innerTy.(*types.Vector); isVec {
 		if m.Member == "len" || m.Member == "cap" {
 			return wrapOptMeta(types.TypeInt)
@@ -5410,7 +5418,8 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 
 	st, isSt := innerTy.(*types.Struct)
 	if !isSt {
-		fc.a.Rep.Errorf(m.Span, "type %s has no field %q", innerTy.String(), m.Member)
+		hint, cands := fc.a.unknownFieldHint(fc.mod, innerTy, m.Member)
+		fc.a.errorWithRename(fc.a.focusSpan(m), fmt.Sprintf("type %s has no field %q", innerTy, m.Member), m.Member, hint, cands)
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
@@ -5430,13 +5439,12 @@ func (fc *funcChecker) checkMemberExprInner(m *ast.MemberExpr, expected types.Ty
 		}
 	}
 	if f == nil {
-		hint, cands := fc.a.unknownFieldHint(st, m.Member)
+		hint, cands := fc.a.unknownFieldHint(fc.mod, st, m.Member)
 		fc.a.errorWithRename(fc.a.focusSpan(m), fmt.Sprintf("struct %s has no field %q", st.String(), m.Member), m.Member, hint, cands)
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
-	if !IsExported(f.Name) && !fc.a.SamePackageDir(fc.mod, st.PkgDir, "") && !fc.a.SamePackage(fc.mod, fc.a.typeModule(st)) {
-		fc.a.Rep.Errorf(m.Span, "cannot access unexported field %q of struct %s outside its package", f.Name, st.String())
+	if !fc.checkFieldUse(st, f.Name, m.Span) {
 		inf.Type = types.TypeInvalid
 		return types.TypeInvalid
 	}
@@ -6166,10 +6174,9 @@ func (fc *funcChecker) checkStructLit(sl *ast.StructLit, expected types.Type) ty
 		)
 	}
 
-	samePkg := fc.a.SamePackageDir(fc.mod, st.PkgDir, "") || fc.a.SamePackage(fc.mod, fc.a.typeModule(st))
-	if !samePkg {
+	if !isCollectionStruct(st) {
 		for _, sf := range st.Fields {
-			if !IsExported(sf.Name) && !sf.HasDefault {
+			if !fc.a.Prog.CanUseField(fc.mod, st, sf.Name) && !sf.HasDefault {
 				if _, isOpt := sf.Type.(*types.Optional); !isOpt {
 					fc.a.Rep.Errorf(sl.Span, "cannot construct struct %s outside its package: unexported field %q has no default value (use a constructor function)", st.String(), sf.Name)
 					break
@@ -6180,8 +6187,12 @@ func (fc *funcChecker) checkStructLit(sl *ast.StructLit, expected types.Type) ty
 
 	provided := make(map[string]bool)
 	for _, fi := range sl.Fields {
-		if !samePkg && !IsExported(fi.Name) {
-			fc.a.Rep.Errorf(fi.Span, "cannot initialize unexported field %q of struct %s outside its package", fi.Name, st.String())
+		if !fc.a.Prog.CanUseField(fc.mod, st, fi.Name) {
+			if isCollectionStruct(st) {
+				fc.reportCollectionField(st, fi.Name, fi.Span)
+			} else {
+				fc.a.Rep.Errorf(fi.Span, "cannot initialize unexported field %q of struct %s outside its package", fi.Name, st.String())
+			}
 		}
 		if provided[fi.Name] {
 			fc.a.Rep.Errorf(fi.Span, "duplicate field %q in %s literal", fi.Name, st.String())
@@ -6190,7 +6201,7 @@ func (fc *funcChecker) checkStructLit(sl *ast.StructLit, expected types.Type) ty
 		provided[fi.Name] = true
 		sf, _ := st.FieldByName(fi.Name)
 		if sf == nil {
-			hint, cands := fc.a.unknownFieldHint(st, fi.Name)
+			hint, cands := fc.a.unknownFieldHint(fc.mod, st, fi.Name)
 			fc.a.errorWithRename(fi.Span, fmt.Sprintf("struct %s has no field %q", st.String(), fi.Name), fi.Name, hint, cands)
 			_ = fc.checkExpr(fi.Value, true)
 			continue

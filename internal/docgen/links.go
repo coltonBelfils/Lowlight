@@ -408,7 +408,7 @@ func (idx *SymbolIndex) indexDecls(decls []ast.Decl, absPath, src, modName, slug
 				ComptimeOnly: ast.FindAttribute(v.Attributes, "comptime_only") != nil,
 			})
 			for _, fld := range v.Fields {
-				if strings.HasPrefix(fld.Name, "_") {
+				if isPrivateField(v, fld.Name) {
 					continue
 				}
 				fAnchor := v.Name + "." + fld.Name
@@ -747,6 +747,17 @@ func stripLinkDecorations(s string) string {
 		}
 	}
 	return sb.String()
+}
+
+// isPrivateField reports whether only the package of st, or std for its collections, can use a field.
+func isPrivateField(st *ast.StructDecl, name string) bool {
+	if la := ast.FindAttribute(st.Attributes, "lang"); la != nil && len(la.Args) > 0 {
+		switch strings.Trim(la.Args[0], "\"") {
+		case "list", "array", "set", "map":
+			return true
+		}
+	}
+	return strings.HasPrefix(name, "_")
 }
 
 func isPrivateOrTestOnly(name string, attrs []ast.Attribute) bool {

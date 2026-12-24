@@ -808,6 +808,8 @@ An array can be passed where a read-only `[T]` is expected.
 
 **Maps** `#[K: V]` (`Map[K, V]`): hash maps that iterate in insertion order; `K` must be `Hashable`. Literal `#["a": 1, "b": 2]`; `#[]` needs a type from context. `m[k]` is the value itself and **traps** when `k` is absent (it means `m.must_get(k)`); `m.get(k)` yields `?V`. `m[k] = v` means `m.insert(k, v)`. Iterating a map yields `MapEntry[K, V]` values (fields `key` and `value`), or two variables with `for(k, v in m)`.
 
+The fields of lists, arrays, sets, and maps are private to the standard library, since they say where the elements are and how many there are. Use the methods ([§12.6](#126-collections)): `xs.len()`, not `xs.len`.
+
 **Tuples** `+[A, B, ...]`: fixed groups of two or more values of any types, stored inline. Literal `+[1, "a"]`. Elements are accessed by position, `t.0` and `t.1`; `t[0]` is not allowed. Unpack with `let a, b = unpack t` ([§4.2](#42-bind-const-and-let)). A tuple is plain if all its elements are, and is `Printable` (as `+[1, a]`), equatable, and `Hashable` when all its elements are.
 
 **Ranges** `Range[T]`: `lo..hi` (excludes `hi`) and `lo..=hi` (includes `hi`) over integer types, integer-based distinct types, and `char`. Float ranges are rejected. A range is a plain value: it can be stored, passed, iterated, and used in `when in` patterns. Methods: `contains`, `is_empty`, `len`, `iter`, `to_string`.

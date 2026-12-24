@@ -1393,21 +1393,21 @@ bind main = fn(): {
 	assert(b[2] == 7)
 
 	let c: [(1 + 2) * dims.HEIGHT: u8] = [dims.WIDTH * dims.HEIGHT: u8(9)]
-	assert(c.len == 6)
+	assert(c.len() == 6)
 	assert(c[5] == u8(9))
 
 	let d: [LOCAL_N: int] = [LOCAL_N: 4]
-	assert(d.len == 4)
+	assert(d.len() == 4)
 
 	let nested: [[dims.HEIGHT: int]] = [[1, 2], [3, 4]]
 	assert(nested[1][1] == 4)
 
 	let generic_arr = pass_through[[dims.HEIGHT: int]]([5, 6])
-	assert(generic_arr.len == 2)
+	assert(generic_arr.len() == 2)
 	assert(generic_arr[1] == 6)
 
 	let buf = dims.Buf[data: [dims.WIDTH + dims.HEIGHT: 11]]
-	assert(buf.data.len == 5)
+	assert(buf.data.len() == 5)
 	assert(buf.data[4] == 11)
 
 	println("ok_const_array_sizes")
@@ -1483,15 +1483,15 @@ bind N = 3
 
 bind main = fn(): {
 	let a: [3: int] = [N: { let base = 7; base + 5 }]
-	assert(a.len == 3)
+	assert(a.len() == 3)
 	assert(a[0] == 12 and a[1] == 12 and a[2] == 12)
 
 	let b = [N: { 10 }, { 20 }, { 30 }]
-	assert(b.len == 3)
+	assert(b.len() == 3)
 	assert(b[0] + b[1] + b[2] == 60)
 
 	let s_arr = [1 + 1: { "hi".copy() }]
-	assert(s_arr.len == 2)
+	assert(s_arr.len() == 2)
 	assert(s_arr[0] == "hi" and s_arr[1] == "hi")
 
 	let k1 = "alpha"

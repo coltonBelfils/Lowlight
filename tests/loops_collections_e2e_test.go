@@ -381,12 +381,12 @@ bind main = fn(): {
     v.push(10)
     v.push(20)
     v.push(30)
-    assert(v.len == 3)
+    assert(v.len() == 3)
     let p? = v.pop()
     assert((p? ?? 0) == 30)
-    assert(v.len == 2)
+    assert(v.len() == 2)
     let v2 = v.copy()
-    assert(v2.len == 2)
+    assert(v2.len() == 2)
     let v2p? = v2.pop()
     assert((v2p? ?? 0) == 20)
     assert(v.to_string() == "[10, 20]")
@@ -401,7 +401,7 @@ bind main = fn(): {
     assert(sum_iterable(v) == 30)
 
     let collected: List[int] = for (x in 1..=4) List[int]: x * 10
-    assert(collected.len == 4)
+    assert(collected.len() == 4)
     let c1? = collected.pop()
     assert((c1? ?? 0) == 40)
     let c2? = collected.pop()
@@ -446,21 +446,21 @@ func TestPureLowlightSet(t *testing.T) {
 	src := `
 bind main = fn(): {
     let s = Set[int].new()
-    assert(s.len == 0)
+    assert(s.len() == 0)
     assert(s.is_empty())
     assert(s.insert(10))
     assert(s.insert(20))
     assert(s.insert(30))
-    assert(s.len == 3)
+    assert(s.len() == 3)
     assert(not s.insert(20))
-    assert(s.len == 3)
+    assert(s.len() == 3)
     assert(s.has(10))
     assert(s.has(20))
     assert(s.has(30))
     assert(not s.has(40))
 
     assert(s.remove(20))
-    assert(s.len == 2)
+    assert(s.len() == 2)
     assert(not s.has(20))
     assert(s.has(10))
     assert(s.has(30))
@@ -474,12 +474,12 @@ func TestPureLowlightMap(t *testing.T) {
 	src := `
 bind main = fn(): {
     let m = Map[string, int].new()
-    assert(m.len == 0)
+    assert(m.len() == 0)
     assert(m.is_empty())
     m.insert("Alice", 100)
     m.insert("Bob", 200)
     m.insert("Charlie", 300)
-    assert(m.len == 3)
+    assert(m.len() == 3)
     assert(m.has("Alice"))
     assert(m.has("Bob"))
     assert(not m.has("Dave"))
@@ -490,14 +490,14 @@ bind main = fn(): {
 
     // Overwrite existing key
     m.insert("Alice", 999)
-    assert(m.len == 3)
+    assert(m.len() == 3)
     let v_alice2? = m.get("Alice")
     assert((v_alice2? ?? 0) == 999)
 
     // Remove key
     let rem_bob? = m.remove("Bob")
     assert((rem_bob? ?? 0) == 200)
-    assert(m.len == 2)
+    assert(m.len() == 2)
     assert(not m.has("Bob"))
 }
 `

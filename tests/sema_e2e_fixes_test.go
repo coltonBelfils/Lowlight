@@ -15,19 +15,15 @@ func TestOptionalSliceMeta(t *testing.T) {
 bind main = fn(): {
 	let xs?: ?[int] = [10, 20, 30]
 	let empty_xs?: ?[int] = none
-	assert(xs?.len == 3, "xs len")
-	assert((xs?.cap ?? 0) >= 3, "xs cap")
-	assert(xs?.data != none, "xs data")
-	assert(empty_xs?.len == none, "empty xs len")
-	assert(empty_xs?.cap == none, "empty xs cap")
-	assert(empty_xs?.data == none, "empty xs data")
+	assert(xs?.len() == 3, "xs len")
+	assert((xs?.cap() ?? 0) >= 3, "xs cap")
+	assert(empty_xs?.len() == none, "empty xs len")
+	assert(empty_xs?.cap() == none, "empty xs cap")
 
 	let arr?: ?[2: int] = [2: 7, 8]
 	let empty_arr?: ?[2: int] = none
-	assert(arr?.len == 2, "arr len")
-	assert(arr?.data != none, "arr data")
-	assert(empty_arr?.len == none, "empty arr len")
-	assert(empty_arr?.data == none, "empty arr data")
+	assert(arr?.len() == 2, "arr len")
+	assert(empty_arr?.len() == none, "empty arr len")
 	println("ok")
 }
 `

@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -191,6 +192,14 @@ var builtinMethodNames = []string{
 // methodNames lists the methods callable on `recv` that the analyzer knows about.
 func (a *Analyzer) methodNames(recv types.Type) []string {
 	out := append([]string(nil), builtinMethodNames...)
+	switch v := recv.(type) {
+	case *types.Struct:
+		if !isCollectionStruct(v) {
+			out = []string{"copy", "to_string"}
+		}
+	case *types.Enum:
+		out = []string{"copy", "to_string"}
+	}
 	if mset, ok := a.methods[TypeMethodKey(recv)]; ok {
 		for n := range mset {
 			out = append(out, n)
@@ -207,9 +216,10 @@ func (a *Analyzer) methodNames(recv types.Type) []string {
 }
 
 // unknownMethodHint explains `x.name()` when `name` is not a method of `recv`.
-func (a *Analyzer) unknownMethodHint(recv types.Type, name string) (string, []string) {
+// `mod` is where the code is.
+func (a *Analyzer) unknownMethodHint(mod *Module, recv types.Type, name string) (string, []string) {
 	if st, ok := recv.(*types.Struct); ok {
-		if f, _ := st.FieldByName(name); f != nil {
+		if f, _ := st.FieldByName(name); f != nil && a.Prog.CanUseField(mod, st, name) {
 			return fmt.Sprintf("`%s` is a field of type %s, not a method; drop the `()`", name, f.Type.String()), nil
 		}
 	}
@@ -219,22 +229,31 @@ func (a *Analyzer) unknownMethodHint(recv types.Type, name string) (string, []st
 	return "", nil
 }
 
-// unknownFieldHint explains `x.name` when `name` is not a field of struct `st`.
-func (a *Analyzer) unknownFieldHint(st *types.Struct, name string) (string, []string) {
-	for _, n := range a.methodNames(st) {
-		if n == name {
-			return fmt.Sprintf("`%s` is a method; call it: `.%s()`", name, name), nil
-		}
+// unknownFieldHint explains `x.name` in `mod` when `name` is not a field of `recv`, the type of `x`.
+func (a *Analyzer) unknownFieldHint(mod *Module, recv types.Type, name string) (string, []string) {
+	methods := a.methodNames(recv)
+	if slices.Contains(methods, name) {
+		return fmt.Sprintf("`%s` is a method; call it: `.%s()`", name, name), nil
 	}
 	var fields []string
-	for _, f := range st.Fields {
-		fields = append(fields, f.Name)
+	if st, ok := recv.(*types.Struct); ok {
+		for _, f := range st.Fields {
+			if a.Prog.CanUseField(mod, st, f.Name) {
+				fields = append(fields, f.Name)
+			}
+		}
+		if c := closestNames(name, fields); len(c) > 0 {
+			return fmt.Sprintf("did you mean `.%s`?", strings.Join(c, "` or `.")), c
+		}
+		if len(fields) > 0 && len(fields) <= 8 {
+			return fmt.Sprintf("%s has fields: %s", st.Name, "`"+strings.Join(fields, "`, `")+"`"), nil
+		}
 	}
-	if c := closestNames(name, fields); len(c) > 0 {
+	if c := closestNames(name, methods); len(fields) == 0 && len(c) > 0 {
+		for i := range c {
+			c[i] += "()"
+		}
 		return fmt.Sprintf("did you mean `.%s`?", strings.Join(c, "` or `.")), c
-	}
-	if len(fields) > 0 && len(fields) <= 8 {
-		return fmt.Sprintf("%s has fields: %s", st.Name, "`"+strings.Join(fields, "`, `")+"`"), nil
 	}
 	return "", nil
 }
