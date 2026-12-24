@@ -27,7 +27,7 @@ bind Deque[T].new = fn() Deque[T]: Deque[T][_data: unsafe raw.null[T](), _cap: 0
 // Constructs an empty [`Deque`] with room for `cap` elements before it grows.
 bind Deque[T].with_capacity = fn(cap: int) Deque[T]: {
 	if(cap <= 0): func <- Deque[T].new()
-	Deque[T][_data: unsafe raw.alloc[T](cap), _cap: cap, _head: 0, _len: 0]
+	Deque[T][_data: unsafe raw.alloc_uninit[T](cap), _cap: cap, _head: 0, _len: 0]
 }
 
 // Returns the number of elements.
@@ -48,7 +48,7 @@ bind Deque[T]._grow = fn(&self): {
 // Moves the elements to the start of a new buffer with room for `ncap >= len` elements.
 bind Deque[T]._realloc = fn(&self, ncap: int): {
 	unsafe {
-		let nd = raw.alloc[T](ncap)
+		let nd = raw.alloc_uninit[T](ncap)
 		for(i in 0..self._len):
 			nd.add(i).write(self._data.add(self._slot(i)).read())
 		if(self._cap > 0): raw.free(self._data)

@@ -685,12 +685,6 @@ type CheckedProgram struct {
 	IfaceHashable        *types.Interface
 	IfaceEquatable       *types.Interface
 	IfaceComparable      *types.Interface
-	IfaceCollectable     *types.Interface
-	IfaceIterable        *types.Interface
-	IfaceIterator        *types.Interface
-	IfaceIndexable       *types.Interface
-	IfaceKeyIndexable    *types.Interface
-	IfaceContainable     *types.Interface
 	IfaceAddable         *types.Interface // `@lang("addable")`: `a + b` calls `add`
 	IfaceAddAssignable   *types.Interface // `@lang("add_assignable")`: `a += b` calls `add_assign`
 	GenIfaceCollectable  *GenericInterfaceTemplate
@@ -2685,12 +2679,6 @@ func (p *CheckedProgram) AllInterfaces() []*types.Interface {
 	add(p.IfaceHashable)
 	add(p.IfaceEquatable)
 	add(p.IfaceComparable)
-	add(p.IfaceCollectable)
-	add(p.IfaceIterable)
-	add(p.IfaceIterator)
-	add(p.IfaceIndexable)
-	add(p.IfaceKeyIndexable)
-	add(p.IfaceContainable)
 	for _, ifc := range p.Interfaces {
 		add(ifc)
 	}

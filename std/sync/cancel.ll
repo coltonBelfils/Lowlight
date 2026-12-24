@@ -15,7 +15,7 @@ define _CancelState struct [
 ]
 
 bind _new_state = fn(parent: raw.Ptr[_CancelState]) raw.Ptr[_CancelState]: unsafe {
-	let s = raw.alloc[_CancelState](1)
+	let s = raw.alloc_uninit[_CancelState](1)
 	s.write(_CancelState[
 		refs: Atomic[int].new(1),
 		cancelled: Atomic[bool].new(false),

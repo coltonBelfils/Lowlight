@@ -104,7 +104,7 @@ define Sender[T] struct [_chan: raw.Ptr[_Chan[T]]]
 define Receiver[T] struct [_chan: raw.Ptr[_Chan[T]]]
 
 bind _new[T] = fn(capacity: int) +[Sender[T], Receiver[T]]: unsafe {
-	let c = raw.alloc[_Chan[T]](1)
+	let c = raw.alloc_uninit[_Chan[T]](1)
 	c.write(_Chan[T][
 		refs: sync.Atomic[int].new(2),
 		capacity: capacity,
@@ -354,6 +354,8 @@ bind Receiver[T].recv_until = fn(self, tok: sync.CancelToken) RecvResult[T]: sel
 bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) RecvResult[T]: unsafe {
 	let c = self._chan
 	let s = (*c).state.get()
+	// Set while `tok` has to wake it.
+	let waiting?: ?raw.Parker = none
 	(*c).lock.lock()
 	if((*s).len() == 0 and (*s).senders > 0 and nanos != 0): {
 		let deadline = if(nanos < 0): -1 else: _deadline(nanos)
@@ -373,13 +375,14 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) Re
 		}
 		(*s).receiving -= 1
 		(*s).recv_waiters.remove(parker)
-		if(not tok.is_null()): (*tok).remove_waiter(parker)
+		if(not tok.is_null()): waiting? = own parker
 	}
 	let v? = (*s).pop()
 	let open = (*s).senders > 0
 	if((*c).capacity == 0): (*s).send_waiters.wake_all()
 	else: (*s).send_waiters.wake_one()
 	(*c).lock.unlock()
+	if(waiting? as p): (*tok).remove_waiter(p)
 	let got = v? ?? func <- (if(open): !.empty else: !.closed)
 	!.value(own got)
 }

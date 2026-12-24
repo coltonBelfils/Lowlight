@@ -19,7 +19,7 @@ extern ll_rt_cond_notify_one as _cond_notify_one: fn(c: Ptr[u8])
 extern ll_rt_deadline as _deadline: fn(nanos: int) int
 extern ll_rt_time_left as _time_left: fn(deadline: int) int
 extern ll_rt_thread_locals as _thread_locals: fn() Ptr[Ptr[u8]]
-extern ll_rt_note_kept as _note_kept: fn()
+extern ll_rt_note_kept as _note_kept: fn(by: int)
 
 // A plain operating-system lock, for library code that guards its own data. Most code wants
 // `sync.Mutex`, which ties the lock to the value it protects.
@@ -55,7 +55,7 @@ define Parker struct [_state: Ptr[_Parked]]
 
 // Creates a parker for the current thread.
 bind Parker.new = fn() Parker: unsafe {
-	let state = alloc[_Parked](1)
+	let state = alloc_uninit[_Parked](1)
 	state.write(_Parked[refs: 1, lock: Lock.new(), cond: _cond_new(), woken: false])
 	Parker[_state: state]
 }
@@ -192,6 +192,7 @@ bind _drop_local = fn(at: Ptr[Ptr[_Local]]): unsafe {
 	destroy((*l).value)
 	_release_key((*l).key)
 	free(l)
+	_note_kept(-1)
 }
 
 // The calling thread's value of the [`ThreadLocal`] with this key, or null.
@@ -232,8 +233,8 @@ define ThreadLocal[T] struct [
 
 // Creates one whose values are made by `init`, which may run on several threads at once.
 bind ThreadLocal[T].new = fn(init: own cl() T + Shareable) ThreadLocal[T]: unsafe {
-	let key = alloc[int](1)
-	*key = 1
+	let key = alloc_uninit[int](1)
+	key.write(1)
 	ThreadLocal[T][_key: key, _init: own init]
 }
 
@@ -249,9 +250,9 @@ bind ThreadLocal[T].get = fn(self) Ptr[T]: unsafe {
 	// The function may have asked for the value itself. Then pointers to that one may be in use.
 	let nested = _find_local(self._key)
 	if(not nested.is_null()): func <- nested.cast[T]()
-	let value = alloc[T](1)
+	let value = alloc_uninit[T](1)
 	value.write(own made)
-	let fresh = alloc[_Local](1)
+	let fresh = alloc_uninit[_Local](1)
 	fresh.write(_Local[
 		key: self._key,
 		value: value.cast[u8](),
@@ -263,7 +264,7 @@ bind ThreadLocal[T].get = fn(self) Ptr[T]: unsafe {
 	])
 	let _ = atomic_add(self._key, 1, Ordering.relaxed)
 	*_locals() = fresh
-	_note_kept()
+	_note_kept(1)
 	value
 }
 

@@ -215,3 +215,24 @@ const X = spin()
 		t.Fatalf("expected IDEMode to warn about capping steps at 100000, got:\n%s", ideRep.Format())
 	}
 }
+
+// Moving a pointer by 0 checks it as any other distance does.
+func TestComptimeAddZeroToDeadPointer(t *testing.T) {
+	st := newCtState(&Analyzer{Rep: diag.NewReporter(), Prog: &CheckedProgram{}}, nil, 0)
+	distance := &ast.IdentExpr{Name: "n"}
+	sym := &Symbol{Name: "n", Type: types.TypeInt}
+	alive, dead := true, false
+	for _, off := range []int64{0, 1} {
+		st.frames = []ctFrame{{
+			mod:    &Module{Pkg: &Package{IsStd: true, ID: "std/core"}},
+			bm:     &BodyMaps{ExprInfos: map[ast.Expr]*ExprInfo{distance: {Sym: sym, Type: types.TypeInt}}},
+			alive:  &alive,
+			locals: map[*Symbol]*ctSlot{sym: {ty: types.TypeInt, val: newCtInt(uint64(off), types.TypeInt), frameAlive: &alive}},
+		}}
+		ptr := &ctVal{kind: ctPointer, ty: &types.Ptr{Elem: types.TypeInt}, ptrVal: &ctPtr{place: &ctPlace{}, frameAlive: &dead}}
+		_, sig := st.evalPtrMethod(&ast.CallExpr{Args: []ast.Expr{distance}}, &ExprInfo{BuiltinName: "ptr.add"}, ptr)
+		if sig.kind != sigAbort || !strings.Contains(sig.errMsg, "use-after-return") {
+			t.Errorf("add(%d): got %+v", off, sig)
+		}
+	}
+}

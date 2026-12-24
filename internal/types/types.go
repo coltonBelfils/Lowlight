@@ -931,11 +931,11 @@ type ParamSet uint64
 const MaxParamSet = 64
 
 // Has reports whether parameter i is in the set.
-func (s ParamSet) Has(i int) bool { return i < MaxParamSet && s&(1<<i) != 0 }
+func (s ParamSet) Has(i int) bool { return i >= 0 && i < MaxParamSet && s&(1<<i) != 0 }
 
 // With returns the set with parameter i added.
 func (s ParamSet) With(i int) ParamSet {
-	if i >= MaxParamSet {
+	if i < 0 || i >= MaxParamSet {
 		return s
 	}
 	return s | 1<<i

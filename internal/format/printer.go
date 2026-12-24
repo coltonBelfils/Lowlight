@@ -1267,6 +1267,12 @@ func (p *printer) printTypeCore(t ast.TypeExpr) {
 	case *ast.ScopedType:
 		p.write(v.Word() + " ")
 		p.printTypeCore(v.Elem)
+	case *ast.OwnType:
+		p.write("own ")
+		p.printTypeCore(v.Elem)
+	case *ast.MutBorrowType:
+		p.write("&")
+		p.printTypeCore(v.Elem)
 	default:
 		p.printTypeExpr(t)
 	}
@@ -1294,7 +1300,15 @@ func (p *printer) printTypeExpr(t ast.TypeExpr) {
 			p.write("]")
 		}
 	case *ast.PropType:
-		p.printTypeCore(v.Elem)
+		switch v.Elem.(type) {
+		case *ast.ScopedType, *ast.OwnType, *ast.MutBorrowType, *ast.PropType:
+			// Without parentheses the suffix would belong to the type inside.
+			p.write("(")
+			p.printTypeExpr(v.Elem)
+			p.write(")")
+		default:
+			p.printTypeExpr(v.Elem)
+		}
 		for _, pr := range v.Props {
 			p.write(" + " + pr.Name)
 		}

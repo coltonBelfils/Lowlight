@@ -218,7 +218,7 @@ bind Pool[T].take = fn(&self, h: Handle[T]) ?T: {
 	let out? = unsafe {
 		let p = raw.addr_of(self._slots[h.index].value?)
 		let v? = p.read()
-		raw.zero_bytes(p.cast[u8](), type.size_of[?T]())
+		p.write(none)
 		v?
 	}
 	self._slots[h.index].alive = false

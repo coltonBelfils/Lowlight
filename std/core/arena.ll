@@ -39,9 +39,9 @@ define _ArenaState struct [
 	chunks: [_ArenaChunk],
 	// Addresses in the last chunk: its start, the next free byte, and its end (all `0` before the
 	// first chunk).
-	start: int,
-	next: int,
-	end: int,
+	start: u64,
+	next: u64,
+	end: u64,
 	// Bytes handed out from the chunks before the last one.
 	done: int,
 	// Values to drop, in allocation order.
@@ -70,13 +70,14 @@ bind Arena.with_capacity = fn(bytes: int) Arena: Arena[
 // fit in the current one.
 @inline
 bind _ArenaState.bump = fn(&self, size: int, align: int) Ptr[u8]: {
-	let at = self.next + align - 1 & ~(align - 1)
-	if(at + size > self.end): {
+	let low = u64(align - 1)
+	let at = self.next + low & ~low
+	if(at + u64(size) > self.end): {
 		self.new_chunk(size + align)
-		at = self.next + align - 1 & ~(align - 1)
+		at = self.next + low & ~low
 	}
-	self.next = at + size
-	unsafe from_addr[u8](u64(at))
+	self.next = at + u64(size)
+	unsafe from_addr[u8](at)
 }
 
 // Starts a chunk with room for at least `need` bytes: twice the last chunk's size, or the first
@@ -85,12 +86,12 @@ bind _ArenaState.bump = fn(&self, size: int, align: int) Ptr[u8]: {
 bind _ArenaState.new_chunk = fn(&self, need: int): {
 	let n = self.chunks.len()
 	let cap = max(if(n > 0): self.chunks[n - 1].cap * 2 else: self.first_cap, need * 2)
-	let data = unsafe alloc[u8](cap)
+	let data = unsafe alloc_uninit[u8](cap)
 	self.chunks.push(_ArenaChunk[data: data, cap: cap])
-	self.done += self.next - self.start
-	self.start = int(unsafe data.addr())
+	self.done += int(self.next - self.start)
+	self.start = unsafe data.addr()
 	self.next = self.start
-	self.end = self.start + cap
+	self.end = self.start + u64(cap)
 }
 
 // Moves `value` into the arena and returns a reference to it, valid as long as the arena (and
@@ -109,16 +110,14 @@ bind Arena.alloc[T] = fn(self, value: own T) scoped Ref[T]: unsafe {
 	Ref[T][_at: at.cast[T]()]
 }
 
-// Drops the values that have destructors, newest first.
+// Drops the values that have destructors, newest first, including any that those destructors put in the
+// arena.
 bind _ArenaState.run_drops = fn(&self): {
-	let i = self.drops.len() - 1
-	while(i >= 0): {
-		let d = self.drops[i]
+	while(true): {
+		let d = self.drops.pop() ?? while <-
 		let run = d.run
 		run(d.at)
-		i -= 1
 	}
-	self.drops.clear()
 }
 
 // Drops everything in the arena and makes its memory available again, keeping the largest chunk
@@ -138,9 +137,9 @@ bind _ArenaState.reset = fn(&self): {
 	let last = self.chunks[n - 1]
 	self.chunks.clear()
 	self.chunks.push(last)
-	self.start = int(unsafe last.data.addr())
+	self.start = unsafe last.data.addr()
 	self.next = self.start
-	self.end = self.start + last.cap
+	self.end = self.start + u64(last.cap)
 	self.done = 0
 }
 
@@ -148,7 +147,7 @@ bind _ArenaState.reset = fn(&self): {
 // alignment padding.
 bind Arena.bytes_used = fn(self) int: unsafe {
 	let state = self._state.get()
-	(*state).done + (*state).next - (*state).start
+	(*state).done + int((*state).next - (*state).start)
 }
 
 // Drops everything in the arena and frees its memory.

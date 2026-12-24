@@ -109,3 +109,16 @@ func TestSupportsEqRejectsResourceAndDropStructs(t *testing.T) {
 		t.Fatal("expected struct wrapping Drop struct to reject derived ==")
 	}
 }
+
+func TestParamSetBounds(t *testing.T) {
+	s := types.ParamSet(0).With(0).With(63)
+	if !s.Has(0) || !s.Has(63) || s.Has(1) {
+		t.Fatalf("got %b", s)
+	}
+	// A caller that found no parameter has the position -1.
+	for _, i := range []int{-1, types.MaxParamSet} {
+		if s.Has(i) || s.With(i) != s {
+			t.Errorf("%d is no position in the set", i)
+		}
+	}
+}

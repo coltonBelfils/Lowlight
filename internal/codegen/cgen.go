@@ -2089,7 +2089,7 @@ func (g *cEmitter) emitCTestMain() {
 			g.line("            int64_t _ll_running = __atomic_load_n(&ll_rt_running, __ATOMIC_ACQUIRE); // still using memory")
 			g.line("            int64_t _ll_allocs_after = __atomic_load_n(&ll_rt_live_allocs, __ATOMIC_ACQUIRE);")
 			g.line("            int64_t _ll_leaked = _ll_allocs_after - _ll_allocs_before;")
-			g.line("            if (_ll_leaked > 0 && _ll_running == 0 && __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED) == _ll_kept_before) {")
+			g.line("            if (_ll_leaked > 0 && _ll_running == 0 && __atomic_load_n(&ll_rt_kept, __ATOMIC_RELAXED) <= _ll_kept_before) {")
 			g.line("                printf(\"--- FAIL: %%s (leaked %%lld heap allocation(s))\\n\", %s, (long long)_ll_leaked);", quotedDesc)
 			g.line("                _ll_test_failed++;")
 			g.line("            } else {")

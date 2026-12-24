@@ -248,12 +248,7 @@ const Map[K, V].insert = fn(&self, key: own K, val: own V): {
 	let h = key.hash()
 	let existing = self._find_entry(key, h)
 	if(existing >= 0): {
-		// Writing through a raw pointer does not drop what it overwrites, so drop the old value first.
-		unsafe {
-			let vp = addr_of(self.entries[existing].val)
-			let _ = vp.read()
-			vp.write(own val)
-		}
+		unsafe self.entries[existing].val = own val
 		func <-
 	}
 

@@ -99,7 +99,7 @@ extern _Thread_local const char* ll_rt_thread_name;
 extern _Thread_local uint8_t* ll_rt_locals;
 #else
 LL_RT_GLOBAL int64_t ll_rt_live_allocs = 0;
-LL_RT_GLOBAL int64_t ll_rt_kept = 0;       /* values stored that may live until exit */
+LL_RT_GLOBAL int64_t ll_rt_kept = 0;       /* live values that may stay until exit */
 LL_RT_GLOBAL int ll_rt_argc = 0;
 LL_RT_GLOBAL char** ll_rt_argv = NULL;
 LL_RT_GLOBAL int64_t ll_rt_threads = 0;    /* threads ever started */
@@ -434,10 +434,11 @@ static inline int64_t ll_rt_lock_owner(void) {
 #endif
 }
 
-/* Called when std stores a value that may live until exit (process.keep, a global Lazy). A test that
- * does so skips its own leak check; the check at exit still covers it. */
-static inline void ll_rt_note_kept(void) {
-    __atomic_fetch_add(&ll_rt_kept, 1, __ATOMIC_RELAXED);
+/* Called with 1 when std stores a value that may live until exit (process.keep, a global Lazy), and with
+ * -1 when one is destroyed. A test that leaves more of them behind skips its own leak check; the check at
+ * exit still covers it. */
+static inline void ll_rt_note_kept(int64_t by) {
+    __atomic_fetch_add(&ll_rt_kept, by, __ATOMIC_RELAXED);
 }
 
 #if !defined(__wasm__)

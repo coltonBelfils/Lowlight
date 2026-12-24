@@ -1224,7 +1224,7 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 							a.Rep.Errorf(td.Span, "duplicate lang item @lang(\"comp_distinct_info\")")
 						}
 					default:
-						a.Rep.Errorf(td.Span, "unknown struct lang item @lang(%q); supported struct lang items: \"list\", \"array\", \"set\", \"map\", \"range\", \"arena\", \"target_info\", \"comp_*\"", langItem)
+						a.Rep.Errorf(td.Span, "unknown struct lang item @lang(%q); supported struct lang items: \"list\", \"array\", \"slice_ref\", \"set\", \"map\", \"range\", \"ptr\", \"raw_cell\", \"target_info\", \"comp_attr_info\", \"comp_field_info\", \"comp_variant_info\", \"comp_elem_info\", \"comp_distinct_info\"", langItem)
 					}
 				}
 			}
@@ -1562,8 +1562,8 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				continue
 			}
 
-			if langItem != "" && langItem != "collectable" && langItem != "iterable" && langItem != "iterator" && langItem != "addable" && langItem != "add_assignable" {
-				a.Rep.Errorf(td.Span, "unknown interface lang item @lang(%q); supported interface lang items: \"printable\", \"copyable\", \"drop\", \"hashable\", \"equatable\", \"comparable\", \"addable\", \"add_assignable\", \"collectable\", \"iterable\", \"iterator\"", langItem)
+			if langItem != "" && langItem != "addable" && langItem != "add_assignable" {
+				a.Rep.Errorf(td.Span, "unknown interface lang item @lang(%q); supported interface lang items: \"printable\", \"copyable\", \"drop\", \"hashable\", \"equatable\", \"comparable\", \"addable\", \"add_assignable\"", langItem)
 				continue
 			}
 
@@ -1580,17 +1580,10 @@ func (a *Analyzer) registerModuleTypeHeaders(mod *Module) {
 				PkgDir: mod.Dir,
 				Doc:    td.Doc,
 			}
-			if langItem == "collectable" || td.Name == "Collectable" {
-				a.Prog.IfaceCollectable = ifc
-			} else if langItem == "iterable" || td.Name == "Iterable" {
-				a.Prog.IfaceIterable = ifc
-			} else if langItem == "iterator" || td.Name == "Iterator" {
-				a.Prog.IfaceIterator = ifc
-			} else if langItem == "containable" || td.Name == "Containable" {
-				a.Prog.IfaceContainable = ifc
-			} else if langItem == "addable" {
+			switch langItem {
+			case "addable":
 				a.Prog.IfaceAddable = ifc
-			} else if langItem == "add_assignable" {
+			case "add_assignable":
 				a.Prog.IfaceAddAssignable = ifc
 			}
 			a.checkAttributes(td.Attributes, ifc, td.Span, "interface")
@@ -4041,14 +4034,14 @@ func (a *Analyzer) registerFunctionsAndMethods(mod *Module) {
 			rawOp := a.rawOp(mod, decl.Attributes, rawFuncOps)
 			if langAttr := ast.FindAttribute(decl.Attributes, "lang"); langAttr != nil && !a.inRaw(mod) {
 				if len(langAttr.Args) == 0 {
-					a.Rep.Errorf(langAttr.Span, "@lang attribute requires a string argument (e.g. @lang(\"panic\"))")
+					a.Rep.Errorf(langAttr.Span, "@lang attribute requires a string argument (e.g. @lang(\"format_loc\"))")
 				} else {
 					kind := strings.Trim(langAttr.Args[0], "\"")
 					switch kind {
-					case "panic", "assert", "format_loc", "ref_to":
+					case "format_loc", "ref_to":
 						// valid function lang item
 					default:
-						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"panic\", \"assert\", \"format_loc\"", kind)
+						a.Rep.Errorf(langAttr.Span, "unknown function lang item @lang(%q); supported function lang items: \"format_loc\", \"ref_to\"", kind)
 					}
 				}
 			}

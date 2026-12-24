@@ -2306,7 +2306,7 @@ run_test:
     %%allocs_after = load atomic i64, ptr @ll_rt_live_allocs acquire, align 8
     %%leaked = sub i64 %%allocs_after, %%allocs_before
     %%kept_after = load atomic i64, ptr @ll_rt_kept monotonic, align 8
-    %%none_kept = icmp eq i64 %%kept_after, %%kept_before
+    %%none_kept = icmp sle i64 %%kept_after, %%kept_before
     %%grew = icmp sgt i64 %%leaked, 0
     %%none_running = icmp eq i64 %%running, 0
     %%none_held = and i1 %%none_kept, %%none_running

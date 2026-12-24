@@ -65,19 +65,24 @@ func (fc *funcChecker) recordTargetFunc(inf *ExprInfo, fi *FuncInstance, span di
 	}
 }
 
-// checkSliceRefElem rejects a `SliceRef` of borrowing elements. It can be made in an inner block, and storing
-// a value that belongs to that block through it would leave the value in the outer collection.
+// checkSliceRefElem rejects a `SliceRef` of borrowing elements, or a `MutChunks`: any `scoped` struct of
+// std/core that has a destructor, so that it is the only way to change what it leads to. It can be made in
+// an inner block, and storing a value that belongs to that block through it would leave the value in the
+// outer collection.
 func (fc *funcChecker) checkSliceRefElem(fi *FuncInstance, span diag.Span) {
-	if fi.Mod == nil || fi.Mod.Pkg == nil || fi.Mod.Pkg.ID != "std/core" || fi.Sig == nil || fi.Sig.Ret == nil ||
-		!slices.Contains([]string{"split_at_mut", "chunks_mut", sliceRefMethod}, baseName(fi.Name)) {
+	if fi.Mod == nil || fi.Mod.Pkg == nil || fi.Mod.Pkg.ID != "std/core" || fi.Sig == nil || fi.Sig.Ret == nil {
 		return
 	}
 	ret := fi.Sig.Ret
 	if tup, ok := ret.(*types.Tuple); ok {
 		ret = tup.Elems[0]
 	}
-	if st, ok := ret.(*types.Struct); ok && len(st.TypeArgs) == 1 && !typeIsTypeParam(st.TypeArgs[0]) && typeMayHoldArenaRef(st.TypeArgs[0]) {
-		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot make a `SliceRef` of %s elements: it is a borrowing type", st.TypeArgs[0]),
+	st, ok := ret.(*types.Struct)
+	if !ok || !st.Borrowing || len(st.TypeArgs) != 1 || st.IsPlain() {
+		return
+	}
+	if elem := st.TypeArgs[0]; !typeIsTypeParam(elem) && typeMayHoldArenaRef(elem) {
+		fc.a.Rep.ErrorWithHint(span, fmt.Sprintf("cannot make a `SliceRef` of %s elements: it is a borrowing type", elem),
 			"a value stored through it could outlive what it borrows; change the collection directly")
 	}
 }

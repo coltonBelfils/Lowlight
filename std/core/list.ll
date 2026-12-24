@@ -41,7 +41,7 @@ const List[T].new = fn() List[T]:
 // - `cap`: Number of element slots to allocate immediately when positive.
 const List[T].with_capacity = fn(cap: int) List[T]: {
 	if(cap <= 0): func <- List[T].new()
-	let p = unsafe alloc[T](cap)
+	let p = unsafe alloc_uninit[T](cap)
 	List[T][
 		data: p,
 		len: 0,

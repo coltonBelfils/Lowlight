@@ -401,3 +401,39 @@ bind mutate_field = fn(b: &Box): {
 		}
 	}
 }
+
+// A loan is never moved or destroyed, so it has no flag that says whether it was moved.
+func TestLoanHasNoMovedFlag(t *testing.T) {
+	rep := diag.NewReporter()
+	prog := sema.Check("loan_flag.ll", `
+define Res struct [n: int]
+bind Res.drop = fn(&self): println("drop")
+define Box struct [res: Res]
+bind Box.get = fn(self) scoped Res: self.res
+bind lend = fn(b: Box) int: {
+	let scoped r = b.get()
+	r.n
+}
+bind own_one = fn() int: {
+	let r = Res[n: 1]
+	r.n
+}
+bind main = fn(): println(lend(Box[res: Res[n: 1]]) + own_one())
+`, "", rep)
+	if rep.HasErrors() {
+		t.Fatalf("unexpected sema errors:\n%s", rep.Format())
+	}
+	flags := map[string]bool{}
+	for _, f := range Lower(prog, false, false).Funcs {
+		for _, l := range f.Locals {
+			for _, name := range []string{"lend", "own_one"} {
+				if strings.HasSuffix(f.Name, name) && l.Type.String() == "Res" && l.MovedFlag != "" {
+					flags[name] = true
+				}
+			}
+		}
+	}
+	if flags["lend"] || !flags["own_one"] {
+		t.Fatalf("functions with a moved flag for their Res: %v", flags)
+	}
+}

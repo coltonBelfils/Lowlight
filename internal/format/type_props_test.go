@@ -36,3 +36,24 @@ bind f = fn(a: scoped own cl(int) int + Sendable, b: [Shape + Shareable]) (Shape
 		t.Fatalf("not idempotent:\n%s", again)
 	}
 }
+
+// A `+` suffix belongs to the type just before it, so the formatter has to keep parentheses that say
+// otherwise, even around types that the checker goes on to refuse.
+func TestTypePropertyParenthesesStay(t *testing.T) {
+	for _, src := range []string{
+		"bind f = fn(a: (scoped cl()) + Sendable): {}\n",
+		"bind f = fn(a: (scoped(b) cl()) + Sendable, b: int): {}\n",
+		"bind f = fn(a: (own cl()) + Sendable): {}\n",
+		"bind f = fn(a: (&Shape) + Sendable): {}\n",
+		"bind f = fn(a: (Shape + Sendable) + Shareable): {}\n",
+		"bind f = fn(a: scoped own cl() + Sendable): {}\n",
+		"bind f = fn(a: &Shape + Sendable): {}\n",
+		"bind f = fn(a: ?&(Shape + Sendable)): {}\n",
+		"bind f = fn(a: ?own (Shape + Sendable)): {}\n",
+		"bind f = fn(a: ?scoped (Shape + Sendable)): {}\n",
+	} {
+		if got := mustFormat(t, src, format.DefaultOptions()); got != src {
+			t.Errorf("got:  %swant: %s", got, src)
+		}
+	}
+}

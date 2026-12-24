@@ -57,7 +57,7 @@ define _PollFd struct [
 // Values that live until exit
 // -----------------------------------------------------------------------------
 
-extern ll_rt_note_kept as _note_kept: fn()
+extern ll_rt_note_kept as _note_kept: fn(by: int)
 
 // The kept values. Each closure owns one, and destroying the closure destroys the value.
 define _KeptList struct [
@@ -105,7 +105,7 @@ bind keep[T: Sendable + Shareable] = fn(value: own T) Kept[T]: {
 	let cell = raw.Cell[T].new(own value)
 	let at = cell.get()
 	_hold(cl(): _touch(cell))
-	unsafe _note_kept()
+	unsafe _note_kept(1)
 	Kept[T][_at: at]
 }
 

@@ -80,3 +80,31 @@ func TestUserArena(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { runRejected(t, tc) })
 	}
 }
+
+// A destructor that runs with the arena may put another value in it. That one is destroyed as well.
+func TestArenaValuesMadeWhileDropping(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "arena_late_drops", `import "std/raw"
+define Late struct [at: raw.Ptr[Arena], n: int, tag: string]
+bind Late.drop = fn(&self): {
+	println("drop ${self.tag}${self.n}")
+	if(self.n == 0): func <-
+	unsafe { let _ = (*self.at).alloc(Late[at: self.at, n: self.n - 1, tag: "late " + self.tag]) }
+}
+bind main = fn(): unsafe {
+	let a = Arena.new()
+	{ let _ = a.alloc(Late[at: raw.addr_of(a), n: 1, tag: "a".copy()]) }
+	{ let _ = a.alloc(Late[at: raw.addr_of(a), n: 2, tag: "b".copy()]) }
+	a.reset()
+	println("used ${a.bytes_used()}")
+	{ let _ = a.alloc(Late[at: raw.addr_of(a), n: 1, tag: "c".copy()]) }
+}
+`, `drop b2
+drop late b1
+drop late late b0
+drop a1
+drop late a0
+used 0
+drop c1
+drop late c0`)
+}

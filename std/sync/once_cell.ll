@@ -1,6 +1,6 @@
 import "std/raw"
 
-extern ll_rt_note_kept as _note_kept: fn()
+extern ll_rt_note_kept as _note_kept: fn(by: int)
 
 // What [`OnceCell.set`] returns.
 @must_use
@@ -25,10 +25,21 @@ define OnceCell[T] struct [
 	_once: Once,
 	// Holds the value once `_once` is done. It never has more than one.
 	_value: raw.Cell[[T]],
+	_noted: _Noted,
 ]
 
+// Whether the leak check of tests counts the value as one that may live until exit. It does until the
+// cell is destroyed or emptied.
+define _Noted struct [_on: Atomic[bool]]
+
+bind _Noted.drop = fn(&self): if(self._on.load_with(Ordering.relaxed)): unsafe _note_kept(-1)
+
 // Creates an empty cell.
-bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][_once: Once.new(), _value: raw.Cell[[T]].new([])]
+bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][
+	_once: Once.new(),
+	_value: raw.Cell[[T]].new([]),
+	_noted: _Noted[_on: Atomic[bool].new(false)],
+]
 
 // Returns the value, or `none` if there is none yet. Never waits.
 bind OnceCell[T].get = fn(self) scoped ?T: {
@@ -65,7 +76,8 @@ bind OnceCell[T].into_inner = fn(own self) ?T: {
 
 bind OnceCell[T]._store = fn(self, value: own T): unsafe {
 	(*self._value.get()).push(own value)
-	_note_kept()
+	_note_kept(1)
+	self._noted._on.store_with(true, Ordering.relaxed)
 }
 
 bind OnceCell[T]._first = fn(self) raw.Ptr[T]: unsafe raw.addr_of((*self._value.get())[0])

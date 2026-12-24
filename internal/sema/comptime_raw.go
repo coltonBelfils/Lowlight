@@ -65,6 +65,9 @@ func (s *ctState) evalPtrMethod(call *ast.CallExpr, inf *ExprInfo, pv *ctVal) (*
 			return nil, sig
 		}
 		off := ov.asInt64()
+		if isPtr && pv.ptrVal.frameAlive != nil && !*pv.ptrVal.frameAlive {
+			return nil, abortSig(call.Span, "`ptr.add` use-after-return on stack pointer at compile time")
+		}
 		if off == 0 && (isNull || pv.ptrVal.alloc == nil) {
 			return pv, okSig()
 		}
@@ -72,9 +75,6 @@ func (s *ctState) evalPtrMethod(call *ast.CallExpr, inf *ExprInfo, pv *ctVal) (*
 			return nil, abortSig(call.Span, "null pointer arithmetic in `ptr.add` at compile time")
 		}
 		p := pv.ptrVal
-		if p.frameAlive != nil && !*p.frameAlive {
-			return nil, abortSig(call.Span, "`ptr.add` use-after-return on stack pointer at compile time")
-		}
 		if p.alloc == nil {
 			return nil, abortSig(call.Span, "pointer arithmetic on non-heap address in `ptr.add` at compile time")
 		}

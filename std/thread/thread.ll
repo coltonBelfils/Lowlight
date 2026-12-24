@@ -11,7 +11,7 @@ extern ll_rt_thread_detach as _thread_detach: fn(t: raw.Ptr[u8])
 // Starts a thread that runs `run` and then destroys it.
 @track_caller
 bind _start = fn(run: own cl(), name: string) raw.Ptr[u8]: unsafe {
-	let arg = raw.alloc[cl()](1)
+	let arg = raw.alloc_uninit[cl()](1)
 	arg.write(own run)
 	let name_z = name._nul_terminated()
 	let handle = _thread_start(_entry, arg.cast[u8](), raw.c_str(name_z))
@@ -75,12 +75,12 @@ bind spawn[T: Sendable] = fn(f: own cl() T + Sendable) Thread[T]: spawn_named(""
 // Like [`spawn`], with a name that panic messages show.
 @track_caller
 bind spawn_named[T: Sendable] = fn(name: string, f: own cl() T + Sendable) Thread[T]: unsafe {
-	let slot = raw.alloc[_Slot[T]](1)
+	let slot = raw.alloc_uninit[_Slot[T]](1)
 	slot.write(_Slot[T][refs: sync.Atomic[int].new(2), value: raw.null[T]()])
 	let handle = _start(cl(): unsafe {
 		comptime if(comp.type_name[T]() == "void"): f()
 		else: {
-			let p = raw.alloc[T](1)
+			let p = raw.alloc_uninit[T](1)
 			p.write(f())
 			(*slot).value = p
 		}
@@ -170,7 +170,7 @@ bind _ScopeState.spawn = fn(&self, task: own cl(sync.CancelToken)): unsafe {
 		self.join(true)
 		self.sweep_at = max(16, self.tasks.len() * 2)
 	}
-	let t = raw.alloc[_Task](1)
+	let t = raw.alloc_uninit[_Task](1)
 	t.write(_Task[run: own task, token: self.source.token(), done: sync.Atomic[bool].new(false), handle: raw.null[u8]()])
 	(*t).handle = _start(cl(): unsafe {
 		(*t).run((*t).token)
@@ -189,17 +189,17 @@ bind Scope.token = fn(self) sync.CancelToken: unsafe (*self._state.get()).source
 bind Scope.wait = fn(self): unsafe (*self._state.get()).join(false)
 
 bind _ScopeState.join = fn(&self, only_done: bool): unsafe {
-	let left: [raw.Ptr[_Task]] = []
-	for(t in self.tasks): {
+	let tasks = self.tasks.copy()
+	self.tasks.clear()
+	for(t in tasks): {
 		if(only_done and not (*t).done.load()): {
-			left.push(t)
+			self.tasks.push(t)
 			next <-
 		}
 		_thread_join((*t).handle)
 		{ let _ = t.read() }
 		raw.free(t)
 	}
-	self.tasks = own left
 }
 
 bind Scope.drop = fn(&self): self.wait()
@@ -236,11 +236,13 @@ bind _new_try_scope = fn(scope: own Scope) TryScope:
 bind TryScope.spawn = fn(self, task: scoped own cl(sync.CancelToken) Status + Sendable): unsafe {
 	let failure = self._failure.get()
 	let state = self._scope._state.get()
+	// The task gets a pointer to the source alone, because this thread changes the rest of the state.
+	let source = raw.addr_of((*state).source)
 	let run: cl(sync.CancelToken) Status = own task
 	(*state).spawn(cl(tok: sync.CancelToken): unsafe {
 		run(tok): default err(own e): {
 			lock(&f in *failure): { if(f.is_empty()): f.push(own e) }
-			(*state).source.cancel()
+			(*source).cancel()
 		}
 	})
 }

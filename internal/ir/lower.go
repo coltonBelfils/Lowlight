@@ -917,7 +917,7 @@ func (fl *funcLowerer) lowerVarStmt(s *ast.VarStmt) {
 		CName: sym.CName,
 		Type:  sym.Type,
 	}
-	if NeedsMovedFlag(sym.Type) {
+	if !s.Scoped && NeedsMovedFlag(sym.Type) {
 		loc.MovedFlag = sym.CName + "_moved"
 		loc.MovedLocal = &Local{CName: loc.MovedFlag, Type: types.TypeBool}
 	}

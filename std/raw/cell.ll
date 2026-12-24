@@ -21,7 +21,7 @@ define Cell[T] struct [_p: Ptr[T]]
 
 // Moves `value` into a new cell.
 bind Cell[T].new = fn(value: own T) Cell[T]: unsafe {
-	let p = alloc[T](1)
+	let p = alloc_uninit[T](1)
 	p.write(own value)
 	Cell[T][_p: p]
 }

@@ -349,6 +349,75 @@ bind test_leaky = fn(): {
 	}
 }
 
+// A test that stores a value which may live until exit isn't checked for leaks, since the value isn't one.
+// Once the value is destroyed, or when the test ends without storing any, the check applies again.
+func TestLeakCheckWithKeptValues(t *testing.T) {
+	t.Parallel()
+	src := `
+import "std/process"
+import "std/raw"
+import "std/sync"
+
+bind leak = fn(): { unsafe { let _ = raw.alloc[u8](64) } }
+bind GLOBAL = sync.Lazy[[int]].new(cl(): [1, 2])
+bind LOCAL = raw.ThreadLocal[[int]].new(cl(): [1, 2])
+
+@test("local cells")
+bind test_cells = fn(): {
+	let c = sync.OnceCell[string].new()
+	assert(c.get_or_init(cl(): "a".copy()) == "a")
+	let l = sync.Lazy[[int]].new(cl(): [1])
+	assert(l.get().len() == 1)
+	assert(sync.OnceCell[string].new().into_inner() == none)
+	let d = sync.OnceCell[string].new()
+	d.set("b".copy()): default panic
+	assert(d.into_inner() == "b")
+	leak()
+}
+
+@test("local thread local")
+bind test_local = fn(): {
+	let l = raw.ThreadLocal[string].new(cl(): "a".copy())
+	unsafe { assert(*l.get() == "a") }
+	leak()
+}
+
+@test("clean cell")
+bind test_clean = fn(): {
+	let c = sync.OnceCell[string].new()
+	assert(c.get_or_init(cl(): "a".copy()) == "a")
+}
+
+@test("global lazy")
+bind test_global = fn(): assert(GLOBAL.get().len() == 2)
+
+@test("global thread local")
+bind test_thread_local = fn(): { unsafe { assert((*LOCAL.get()).len() == 2) } }
+
+@test("kept")
+bind test_kept = fn(): { assert(process.keep([1]).get().len() == 1) }
+`
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		entry := filepath.Join(t.TempDir(), "kept.ll")
+		if err := os.WriteFile(entry, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if _, err := driver.Test(driver.Options{EntryPath: entry, ProjectRoot: projectRoot(t), TestMode: true, Backend: backend}, &stdout, &stderr); err != nil {
+			t.Fatalf("%s: %v\n%s", backend, err, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"--- FAIL: local cells (leaked 1 heap", "--- FAIL: local thread local (leaked 1 heap",
+			"--- PASS: clean cell", "--- PASS: global lazy", "--- PASS: global thread local", "--- PASS: kept",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s: no %q in:\n%s", backend, want, out)
+			}
+		}
+	}
+}
+
 // 9. Tests run and pass in release mode with optimizations
 func TestTestsRunInReleaseMode(t *testing.T) {
 	t.Parallel()

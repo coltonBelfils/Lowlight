@@ -2,9 +2,8 @@ import "std/raw"
 
 extern ll_rt_thread_id as _thread_id: fn() int
 
-// Locks `m` once `ready` is true for its value and returns a pointer to the value. Returns null,
-// with `m` unlocked, if `tok` is cancelled first.
-bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool) raw.Ptr[T]: unsafe {
+// Waits until `ready` is true for the value of `m`. Returns false if `tok` is cancelled first.
+bind _wait_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool) bool: unsafe {
 	let parker = raw.Parker.new()
 	tok.add_waiter(parker)
 	let p = m.acquire()
@@ -17,9 +16,9 @@ bind _acquire_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) b
 		ok = ready(*p)
 	}
 	(*m._waiters.get()).remove(parker)
-	if(not ok): m._unlock()
+	m._unlock()
 	tok.remove_waiter(parker)
-	if(ok): p else: raw.null[T]()
+	ok
 }
 
 define _BarrierState struct [arrived: int, round: int]
@@ -78,14 +77,13 @@ bind Barrier.wait_until = fn(self, tok: CancelToken) ?BarrierWait: {
 		if(not self._arrive(&s)): round = s.round
 	}
 	if(round < 0): func <- BarrierWait[is_leader: true]
-	if(unsafe _acquire_until(self._state, tok, cl(s: _BarrierState): s.round != round).is_null()): {
+	if(not _wait_until(self._state, tok, cl(s: _BarrierState): s.round != round)): {
 		// The round may have ended just after the wait did.
 		let left = lock(&s in self._state): {
 			if(s.round == round): { s.arrived -= 1; true } else: false
 		}
 		func <- if(left): none else: BarrierWait[is_leader: false]
 	}
-	self._state.release()
 	BarrierWait[is_leader: false]
 }
 
@@ -115,11 +113,7 @@ bind Latch.count_down = fn(self): lock(&n in self._left): { if(n > 0): n -= 1 }
 bind Latch.wait = fn(self): lock(n in self._left) when(n == 0): {}
 
 // Like [`Latch.wait`], but returns false if `tok` is cancelled first.
-bind Latch.wait_until = fn(self, tok: CancelToken) bool: {
-	if(unsafe _acquire_until(self._left, tok, cl(n: int): n == 0).is_null()): func <- false
-	self._left.release()
-	true
-}
+bind Latch.wait_until = fn(self, tok: CancelToken) bool: _wait_until(self._left, tok, cl(n: int): n == 0)
 
 @derive(Equatable)
 define _OnceState enum [idle, running, done]

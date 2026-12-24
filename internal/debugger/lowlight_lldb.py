@@ -469,7 +469,7 @@ class MovableChildren(ForwardChildren):
 STD_TYPES = [
     ("atomic", r"^Atomic\[", ["_cell"]),
     ("lock", r"^(Mutex|RwLock)\[", ["_lock", "_owner", "_waiters", "_cell"]),
-    ("once_cell", r"^OnceCell\[", ["_once", "_value"]),
+    ("once_cell", r"^OnceCell\[", ["_once", "_value", "_noted"]),
     ("lazy", r"^Lazy\[", ["_cell", "_init"]),
     ("sender", r"^Sender\[", ["_chan"]),
     ("receiver", r"^Receiver\[", ["_chan"]),

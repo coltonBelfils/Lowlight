@@ -149,9 +149,9 @@ entry:
     ret ptr @ll_rt_locals
 }
 
-define internal void @ll_rt_note_kept() {
+define internal void @ll_rt_note_kept(i64 %by) {
 entry:
-    atomicrmw add ptr @ll_rt_kept, i64 1 monotonic, align 8
+    atomicrmw add ptr @ll_rt_kept, i64 %by monotonic, align 8
     ret void
 }
 `))
