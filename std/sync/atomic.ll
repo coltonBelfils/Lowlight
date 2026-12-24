@@ -23,7 +23,7 @@ define ExchangeResult[T] result [
 // let _ = hits.add(1)
 // assert(hits.load() == 1)
 // ```
-@unsafe_guarantee(Sendable, Shareable)
+@unsafe_guarantee(Sendable when T: Plain, Shareable when T: Plain)
 define Atomic[T] struct [_cell: raw.Cell[T]]
 
 // Creates an atomic holding `value`. [`T`] must be an integer type, `bool`, or a `raw.Ptr[U]`.

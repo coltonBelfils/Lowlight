@@ -111,3 +111,30 @@ bind main = fn(): unsafe {
 }
 `, "80000 80000")
 }
+
+// Threads can share an atomic pointer, also through a top-level value (§21.3).
+func TestAtomicPointerShared(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "atomic_pointer", `
+import "std/raw"
+import "std/sync"
+import "std/thread"
+
+bind LATEST = sync.Atomic[raw.Ptr[int]].new(unsafe raw.null[int]())
+
+bind main = fn(): {
+	let n = 41
+	LATEST.store(unsafe raw.addr_of(n))
+	let copy = sync.Atomic[raw.Ptr[int]].new(unsafe raw.null[int]())
+	{
+		let s = thread.Scope.new()
+		s.spawn(cl(_: sync.CancelToken): {
+			let at = LATEST.load()
+			unsafe at.write(at.read() + 1)
+			copy.store(at)
+		})
+	}
+	println("${n} ${unsafe copy.load().read()}")
+}
+`, "42 42")
+}

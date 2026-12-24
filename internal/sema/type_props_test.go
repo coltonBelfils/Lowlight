@@ -68,6 +68,11 @@ func TestConcurrencyTypeProperties(t *testing.T) {
 		{"mutable borrow is invariant", "define N struct [n: int]\nbind N.area = fn(&self) int: 1", "let s: Shape + Sendable = N[n: 1]\n\tswap(&s)", "mutable borrows are invariant"},
 		{"list is invariant", "bind f = fn(x: [cl()]): {}", "let xs: [cl() + Sendable] = []\n\tf(xs)", "type mismatch"},
 
+		// An atomic pointer can be shared: following what it holds needs `unsafe` anyway.
+		{"atomic pointer", "import \"std/sync\"", "let p = sync.Atomic[raw.Ptr[int]].new(nil())\n\tshare(p)\n\tsend(own p)", ""},
+		{"atomic bool", "import \"std/sync\"", "let p = sync.Atomic[bool].new(true)\n\tshare(p)\n\tsend(own p)", ""},
+		{"atomic of a resource", "import \"std/sync\"\ndefine A struct [a: sync.Atomic[[Raw]]]\nbind f = fn(x: A): share(x)", "", "is not Shareable"},
+
 		// Top-level constants.
 		{"top ptr", "bind P: raw.Ptr[int] = unsafe raw.null[int]()", "", "top-level `bind` \"P\" must be Shareable"},
 		{"top closure", "bind H: cl() = noop", "", "write the type as `cl() + Shareable`"},
