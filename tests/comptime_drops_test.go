@@ -34,6 +34,8 @@ const logged = fn(f: fn(log: Ref[[int]])) string: {
 		{`logged(fn(l: Ref[[int]]): { let ds = [mk(l, 1)]; run(cl(): (own ds).push(mk(l, 2))) })`, "[2, 1]"},
 		{`logged(fn(l: Ref[[int]]): { let ds = [mk(l, 1)]; let f = cl() int: ds.len(); f(); f() })`, "[1]"},
 		{`logged(fn(l: Ref[[int]]): { let a = mk(l, 1); let b = mk(l, 2); let f = cl() int: b.n + a.n; f() })`, "[1, 2]"},
+		{`logged(fn(l: Ref[[int]]): { let ds: [D] = List[D].with_capacity(4); { let _ = ds.len() } })`, "[]"},
+		{`logged(fn(l: Ref[[int]]): { let ds = [mk(l, 1), mk(l, 2), mk(l, 3)]; let _ = ds.remove(0); let more = [own ds, [mk(l, 4)]]; more[1].clear() })`, "[4, 3, 2, 1]"},
 		{`{ let ms = [#["c": 1]]; ms[0]["x"] = 2; "$ms" }`, "[#[c: 1, x: 2]]"},
 	})
 }
@@ -297,4 +299,23 @@ func comptimeAgrees(t *testing.T, name, decls string, cases []comptimeCase) {
 			t.Errorf("%s\nat compile time: %s\nat run time:     %s\nwant:            %s", c.expr, got[2*i], got[2*i+1], c.want)
 		}
 	}
+}
+
+// The memory of a list that ended can be used again, also that of the strings and lists in it.
+func TestComptimeListsFreeTheirMemory(t *testing.T) {
+	t.Parallel()
+	comptimeAgrees(t, "comptime_lists_free", `@comptime_limit(memory: 200000)
+const churn = fn() int: {
+	let sum = 0
+	for(i in 0..100): {
+		let xs = [[i, i + 1], List[int].with_capacity(500)]
+		let long = ""
+		for(_ in 0..50): long += "0123456789"
+		let words = [own long, "b"]
+		let bytes = List[u8].filled(1000, 1)
+		sum += xs.len() + words.len() + bytes.len()
+	}
+	sum
+}
+`, []comptimeCase{{`"${churn()}"`, "100400"}})
 }

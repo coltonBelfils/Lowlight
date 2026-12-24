@@ -6,6 +6,7 @@ import (
 	"math"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -2707,6 +2708,42 @@ func (s *ctState) makeMapStruct(mapTy types.Type, entries []ctMapEntry, span dia
 	return mv, okSig()
 }
 
+// dropList does what `List.drop` does, without interpreting it: checking any program ends hundreds of lists that
+// describe types. It leaves a list that isn't as `List` keeps it to that method, which reports what is wrong.
+func (s *ctState) dropList(t *types.Struct, val *ctVal, span diag.Span) (done bool, sig ctSignal) {
+	if t.Lang != "list" || len(t.TypeArgs) != 1 || val.kind != ctStruct || val.st == nil {
+		return false, okSig()
+	}
+	f := val.st.fields
+	data, n := f["data"], f["cap"]
+	if data == nil || data.ptrVal == nil || n == nil {
+		return false, okSig()
+	}
+	p := data.ptrVal
+	if n.asInt64() > 0 {
+		if p.alloc == nil || p.alloc.freed || p.alloc.readOnly || p.byteOff != 0 {
+			return false, okSig()
+		}
+		if elem := t.TypeArgs[0]; !elem.IsPlain() {
+			elems, ok := listStructElems(val)
+			if !ok || slices.Contains(elems, nil) {
+				return false, okSig()
+			}
+			for i := len(elems) - 1; i >= 0; i-- {
+				if sig := s.dropValue(elem, elems[i], span); sig.kind != sigNone {
+					return true, sig
+				}
+			}
+		}
+		p.alloc.freed = true
+		s.freeMem(p.alloc.chargedBytes)
+		p.alloc.chargedBytes = 0
+	}
+	f["data"] = &ctVal{kind: ctPointer, ty: data.ty, ptrVal: &ctPtr{elemTy: p.elemTy, elemSize: p.elemSize}}
+	f["len"], f["cap"] = newCtSignedInt(0, types.TypeInt), newCtSignedInt(0, types.TypeInt)
+	return true, okSig()
+}
+
 func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal {
 	if ty == nil || val == nil || ty.IsPlain() {
 		return okSig()
@@ -2752,6 +2789,9 @@ func (s *ctState) dropValue(ty types.Type, val *ctVal, span diag.Span) ctSignal 
 		}
 		return okSig()
 	case *types.Struct:
+		if done, sig := s.dropList(t, val, span); done {
+			return sig
+		}
 		if dropFn := s.a.LookupMethod(t, "drop", nil, span); dropFn != nil {
 			if !s.isCallable(dropFn) {
 				return abortSig(span, "custom `drop` method %q is not marked `const`", dropFn.Name)
