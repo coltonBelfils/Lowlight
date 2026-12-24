@@ -47,3 +47,34 @@ bind Dir.first = fn(self) scoped User: self.us[0]
 		})
 	}
 }
+
+// The hint for a result that is borrowed without saying so shows the result type to write.
+func TestEscapeHints(t *testing.T) {
+	const decls = `
+define N struct [n: int]
+define Box struct [a: Arena, n: N]
+bind Box.new = fn() Box: Box[a: Arena.new(), n: N[n: 1]]
+bind main = fn(): {}
+`
+	const general = "take what it is borrowed from as a parameter"
+	for _, c := range []struct{ name, src, want string }{
+		{"method", "bind Box.add = fn(self, n: int) Ref[int]: self.a.alloc(n)", "it is borrowed from `self`: make the result type `scoped Ref[int]`"},
+		{"&self method", "bind Box.at = fn(&self) Ref[N]: &self.n", "make the result type `scoped Ref[N]`"},
+		{"optional", "bind Box.at = fn(&self) ?Ref[N]: { let r = &self.n; r }", "make the result type `scoped ?Ref[N]`"},
+		{"early exit", "bind Box.add = fn(self, n: int) Ref[int]: { func <- self.a.alloc(n) }", "make the result type `scoped Ref[int]`"},
+		{"generic method", "bind Box.put[T] = fn(self, v: own T) Ref[T]: self.a.alloc(own v)\nbind g = fn(b: Box): { let _ = b.put(1) }", "it is borrowed from `self`: write `scoped` before the result type"},
+		{"function", "bind f = fn(a: Arena) Ref[N]: a.alloc(N[n: 1])", "it is borrowed from `a`: make the result type `scoped(a) Ref[N]`"},
+		{"other parameter of a method", "bind Box.add = fn(self, b: Arena) Ref[int]: b.alloc(1)", "make the result type `scoped(b) Ref[int]`"},
+		{"second source", "bind f = fn(a: Arena, b: Arena, x: bool) scoped(a) Ref[N]: if(x): a.alloc(N[n: 1]) else: b.alloc(N[n: 1])", "make the result type `scoped(a, b) Ref[N]`"},
+		{"second source of a method", "bind Box.add = fn(self, b: Arena) scoped Ref[int]: b.alloc(1)", "make the result type `scoped(self, b) Ref[int]`"},
+		{"local", "bind f = fn() Ref[N]: { let a = Arena.new(); a.alloc(N[n: 1]) }", general},
+		{"owned parameter", "bind f = fn(u: own N) Ref[N]: { &u }", general},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := checkSrc(decls + c.src + "\n").Format()
+			if !strings.Contains(out, "so it cannot escape") || !strings.Contains(out, c.want) {
+				t.Fatalf("want %q in:\n%s", c.want, out)
+			}
+		})
+	}
+}

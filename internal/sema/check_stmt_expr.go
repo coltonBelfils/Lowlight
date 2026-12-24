@@ -3924,7 +3924,7 @@ func (fc *funcChecker) checkUnwindStmt(u *ast.UnwindStmt) types.Type {
 		ad := fc.arenaDepthOfExpr(u.Value)
 		if tgt.kind == cfFunc {
 			if ad > tgt.outerScopeDepth {
-				fc.reportEscapeWithHint(u.Span, u.Value, "", "escape the function via `func <-`", scopedResultHint)
+				fc.reportResultEscape(u.Span, u.Value, "escape the function via `func <-`")
 			}
 		} else if !isCont || tgt.isCollecting {
 			if ad > tgt.outerScopeDepth {
@@ -11139,9 +11139,6 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		fmt.Sprintf("cannot %s %q: it is %s by the `scoped` result of `%s` until the end of the block", action, sym.Name, kind, l.method),
 		fmt.Sprintf("use the result of `%s` in an inner `{ ... }` block so the borrow ends before this", l.method))
 }
-
-// scopedResultHint is the hint for a value that can't leave the function that borrowed it.
-const scopedResultHint = "take what it is borrowed from as a parameter, and name that in the result type: `fn(arena: Arena, ...) scoped(arena) Ref[T]`"
 
 // checkReassignLent rejects assigning a new value to a variable that is lent, which would destroy the old
 // one.

@@ -3,6 +3,7 @@ package sema
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
@@ -24,19 +25,52 @@ func (fc *funcChecker) reportEscape(span diag.Span, value ast.Expr, cannot strin
 
 // reportEscapeWithHint also says how long value is borrowed if that isn't as long as its source lasts.
 func (fc *funcChecker) reportEscapeWithHint(span diag.Span, value ast.Expr, until, cannot, hint string) {
-	if fc.escapeReported(value) {
-		return
+	if !fc.escapeReported(value) {
+		why, _ := fc.whyBorrowed(value, until)
+		fc.a.Rep.ErrorWithHint(span, why+", so it cannot "+cannot, hint)
 	}
-	why := "this value is borrowed"
+}
+
+// whyBorrowed says that value is borrowed, and returns the variable that it is borrowed from if that is known.
+func (fc *funcChecker) whyBorrowed(value ast.Expr, until string) (string, *Symbol) {
 	depth := fc.ownDepth(value)
-	if from := fc.scopedTo(value, depth, map[*Symbol]bool{}); from != nil {
-		if from.ScopeDepth == depth || until == "" && from.BindKind == BindOwned {
-			why = fmt.Sprintf("this value is scoped to %q", from.Name)
-		} else {
-			why = fmt.Sprintf("this value is borrowed from %q", from.Name) + until
-		}
+	from := fc.scopedTo(value, depth, map[*Symbol]bool{})
+	switch {
+	case from == nil:
+		return "this value is borrowed", nil
+	case from.ScopeDepth == depth || until == "" && from.BindKind == BindOwned:
+		return fmt.Sprintf("this value is scoped to %q", from.Name), from
 	}
-	fc.a.Rep.ErrorWithHint(span, why+", so it cannot "+cannot, hint)
+	return fmt.Sprintf("this value is borrowed from %q", from.Name) + until, from
+}
+
+// reportResultEscape reports that value can't be the result of a function.
+func (fc *funcChecker) reportResultEscape(span diag.Span, value ast.Expr, cannot string) {
+	if !fc.escapeReported(value) {
+		why, from := fc.whyBorrowed(value, "")
+		fc.a.Rep.ErrorWithHint(span, why+", so it cannot "+cannot, fc.scopedResultHint(from))
+	}
+}
+
+// scopedResultHint is the hint for a value that can't leave the function that borrowed it from the variable
+// from. It shows the result type to write if from is a parameter that the caller keeps.
+func (fc *funcChecker) scopedResultHint(from *Symbol) string {
+	const general = "take what it is borrowed from as a parameter, and name that in the result type: `fn(arena: Arena, ...) scoped(arena) Ref[T]`"
+	if from == nil || from.BindKind == BindOwned || fc.funcDepth > 0 || fc.curFn == nil {
+		return general
+	}
+	ret := fc.curFn.Sig.Ret
+	if ret == nil || ret == types.TypeInvalid || !slices.Contains(fc.curFn.ParamSyms, from) {
+		return general
+	}
+	scoped := "scoped"
+	if names := append(fc.sourceNames(), from.Name); len(names) > 1 || names[0] != "self" {
+		scoped = fmt.Sprintf("scoped(%s)", strings.Join(names, ", "))
+	}
+	if len(fc.curFn.TypeSubst) > 0 {
+		return fmt.Sprintf("it is borrowed from `%s`: write `%s` before the result type", from.Name, scoped) // ret isn't as written
+	}
+	return fmt.Sprintf("it is borrowed from `%s`: make the result type `%s %s`", from.Name, scoped, ret)
 }
 
 // reportFuncEscape reports that the function `name` returns value.
@@ -45,7 +79,7 @@ func (fc *funcChecker) reportFuncEscape(span diag.Span, value ast.Expr, name str
 	if name != lambdaName {
 		cannot = fmt.Sprintf("escape function %q", name)
 	}
-	fc.reportEscapeWithHint(span, value, "", cannot, scopedResultHint)
+	fc.reportResultEscape(span, value, cannot)
 }
 
 // checkBlockEscape checks that the value of b, of tether depth ad, doesn't depend on a variable of b.
