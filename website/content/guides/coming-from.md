@@ -47,7 +47,8 @@ group: Writing Lowlight
 
 **What's different.**
 
-- **No lifetimes.** Borrows can't be stored or returned; they last for a call, a loop, or a branch. Data that must be shared uses [arenas or pools](/guides/memory.html). You give up some expressiveness and get code with no lifetime parameters at all.
+- **No lifetime parameters.** Most borrows last for a call, a loop, or a branch. A function that returns something borrowed names the parameters it comes from, `fn(a: User, b: User) scoped(a, b) User`, and [`let scoped`](/guides/ownership.html) names the result. Data that must be shared uses [arenas or pools](/guides/memory.html).
+- **References may alias.** Two `Ref[T]` can lead to the same value, and both can change it. Instead of requiring exclusive access, the compiler rejects changing a field while that field is being read through a reference.
 - **Moves and mutable borrows are marked at the call site**: `f(own x)`, `f(&x)`. Reading code shows every ownership change.
 - **No `?` operator.** Propagation is a one-line result chain, `default err(own e): func <- !.err(e.wrap("context"))`, which makes the context you add explicit.
 - **Result types name their failures**: `define Lookup result [value: T, missing: string, forbidden]`, and a chain handles each by name.

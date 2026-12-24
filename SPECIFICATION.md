@@ -1360,7 +1360,7 @@ On numbers, `+` and `+=` are the built-in operations above. On any other type, `
 - distinct types whose base supports equality;
 - any type with an `eq: fn(self, other: Self) bool` method (`Equatable`), or with a `cmp` method (`a == b` exactly when `a.cmp(b) == 0`).
 
-Structs, enums, and results have `==` only through such a method, written by hand or by `@derive(Equatable)` ([§12.2](#122-deriving-methods)). Lists, sets, and maps have no `==`.
+Structs, enums, and results have `==` only through such a method, written by hand or by `@derive(Equatable)` ([§12.2](#122-deriving-methods)). The standard library writes one for `Set[T]` and for `Map[K, V]` when its values are equatable; lists have none.
 
 `<`, `<=`, `>`, `>=` require a type that supports ordering: numbers, `char`, `string` (byte-wise lexicographic), and types with a `cmp: fn(self, other: Self) int` method (`Comparable`), which returns a negative number, zero, or a positive number. `bool` and enums are not ordered.
 
@@ -1915,11 +1915,11 @@ While a mutable borrow of a place is active, nothing else may use that place. A 
 1. **No two mutable borrows** of the same place in one call: `swap(&a, &a)` is an error.
 2. **No reading while mutably borrowed** in one call: `update(&state, state)` is an error when `state` is a resource. (A plain argument is copied before the call starts and is allowed.)
 3. **No mutation or moves during iteration.** Inside `for(x in xs)`, `xs` cannot be pushed to, cleared, reassigned, or moved. The same applies to an optional narrowed by `if(x?)` or `if(&x?)`, which is borrowed for the duration of the branch. In `if(x? as v)`, a plain `v` is a copy, so `x?` may change.
-4. **Borrows do not escape.** A borrowed parameter cannot be returned, stored in a longer-lived value, or captured by a closure. Since every borrow lasts at most one call or one branch, no lifetime annotations are needed.
+4. **Borrows do not escape.** A borrowed parameter cannot be returned, stored in a longer-lived value, or captured by a closure that outlives the call, so a borrow lasts at most one call, one loop or one branch. The exceptions say so with the word `scoped`: a function can return something borrowed from its arguments, and `let scoped` names it ([§7.6](#76-references-and-scoped-results)). Neither needs lifetime annotations.
 
 **Through a reference.** Two references ([§7.6](#76-references-and-scoped-results)) can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field, on any value of the type, through a reference.** This is the *by-field rule*.
 
-A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts ([§7.6](#76-references-and-scoped-results)): until the end of the block, wherever the result is stored, unless it clearly isn't kept. A `&` binding (`for(&x in a.items)`, `if(&a.one? as &v)`) and a reference to a place (`&a.items[0]`) only need the value to stay where it is: they forbid adding to, removing from and replacing the field, but not changing what is in its elements. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
+A field is being read during a `for` loop over it, an `if ... as` or `match` that binds a part of it, a call that gets it as an argument, and as long as a `scoped` result borrowed from it lasts ([§7.6](#76-references-and-scoped-results)): until the end of the block, wherever the result is stored, unless it clearly isn't kept. A `&` binding (`for(&x in a.items)`, `if(&a.one? as v)`) and a reference to a place (`&a.items[0]`) only need the value to stay where it is: they forbid adding to, removing from and replacing the field, but not changing what is in its elements. `a.kids.len()` is finished at once and holds nothing. While looping over `a.kids`, where `a` and `b` are `Ref[Node]`:
 
 | | |
 |---|---|
@@ -2091,7 +2091,7 @@ bind main = fn(): {
 2. The place is borrowed exclusively until the end of the block, as for a `scoped` result of a `&self` method (below). It can't even be read there: use the reference. Other fields stay free.
 3. The reference is scoped to the variable. It can't leave the block, be returned, or be stored in anything that lives longer. A `&self` method can return one if its result is `scoped`, like `place` above. It can also be to what a `&` binding stands for: `for(&x in self.items): { if(x.id == id): func <- &x }`.
 4. All elements of a list count as one place, so `&xs[0]` and `&xs[1]` can't be held together. `xs.split_at_mut(i)` gives two parts that can.
-5. A place that may be `none` has to be checked first: `if(&node.left? as &l): { let r = &l ... }`.
+5. A place that may be `none` has to be checked first: `if(&node.left? as l): { let r = &l ... }`.
 6. `f(&p)` for a parameter of type `Ref[T]` borrows `p` for the call only, if `f` has nowhere to keep the reference: its result can't hold one, and neither can anything else it gets. If only the result can, then `p` is borrowed for as long as the result is (see the table below). Otherwise it is borrowed until the end of the block.
 
 A place can also be reached through another reference. If only fields lead there, as in `&n.name` where `n` is a `Ref[Node]`, then the new reference is just as good as `n`: it borrows nothing, lasts as long, and can be stored and returned like `n` itself. If the way leads through a list, an optional or an enum, as in `&n.items[0]`, the reference can't leave the block, and until then no `Node` can have its `items` added to, removed from or replaced through a reference ([§7.4](#74-borrowing-rules)). The items themselves can still be changed.
@@ -2142,9 +2142,9 @@ Only the compiler and the type's own package may call `target`. If the pointer t
 
 **Scoped results.** The source of a result declared `scoped T` is the receiver. `scoped(a, b) T` lists the sources, which may include `self`. A function without `self` must list them. Function types and interface methods may have a list too, with names for the parameters it uses: `fn(a: User, b: User) scoped(a, b) User`. The list is part of the type.
 
-A source is lent for as long as the result may be used, in the mode of its parameter:
+A source is borrowed for as long as the result may be used, in the mode of its parameter:
 
-- as `self` or `x: T`, it can still be read and lent, but not changed (by assignment, by a `&self` method, or as a `&` argument), moved or reassigned;
+- as `self` or `x: T`, it can still be read and borrowed again, but not changed (by assignment, by a `&self` method, or as a `&` argument), moved or reassigned;
 - as `&self` or `x: &T`, it can't be used at all, not even read.
 
 ```lowlight fragment
@@ -2153,10 +2153,10 @@ bind Shelf.view_mut = fn(&self) scoped View: ...
 
 let n = arena.alloc(Node[value: 1])
 let m = arena.alloc(Node[value: 2])      // ok: `alloc` only reads the arena
-arena.reset()                            // error: `arena` is lent to `n` and `m`
+arena.reset()                            // error: `arena` is borrowed by `n` and `m`
 
 let v = shelf.view_mut()
-shelf.size()                             // error: `shelf` is lent to `v`, which may change it
+shelf.size()                             // error: `shelf` is borrowed by `v`, which may change it
 ```
 
 ```lowlight
@@ -2175,7 +2175,7 @@ bind main = fn(): {
 
 How long that is depends on the result:
 
-| Result | Its source is lent until |
+| Result | Its source is borrowed until |
 |---|---|
 | a lent value without a name, `greet(dir.get_owner())` | the end of the statement |
 | a lent value named by `if ... as`, `match` or `for` | the end of that construct |
@@ -2191,11 +2191,11 @@ if(pool.ref(h) as n): n.name = "b"
 pool.free(h)                             // ok: the reference is gone
 
 if(pool.ref(h) as n): names.push(n)
-pool.free(h)                             // error: `pool` is lent to what `names` holds
+pool.free(h)                             // error: `pool` is borrowed by what `names` holds
 ```
 
-- Lending applies to the **place** that was passed or called on, not to the whole variable. After `h.arena.alloc(...)`, only `h.arena` is lent, so `h.errors.push(e)` and `h.count += 1` are still allowed. Moving or reassigning `h` itself is not, because that would move the arena too. An element step (`xs[i]`) counts as any element of `xs`.
-- A temporary value (the result of a call or literal, not stored in a variable) can't be lent past its statement: `let v = Shelf.new().view()` is an error, because the shelf is destroyed at the end of the statement. Bind it to a variable first.
+- What is borrowed is the **place** that was passed or called on, not the whole variable. After `h.arena.alloc(...)`, only `h.arena` is borrowed, so `h.errors.push(e)` and `h.count += 1` are still allowed. Moving or reassigning `h` itself is not, because that would move the arena too. An element step (`xs[i]`) counts as any element of `xs`.
+- A temporary value (the result of a call or literal, not stored in a variable) can't be borrowed past its statement: `let v = Shelf.new().view()` is an error, because the shelf is destroyed at the end of the statement. Bind it to a variable first.
 
 **Scoped types.** A struct, enum or result whose values point into something they don't own is declared with `scoped` after its name (and type parameters):
 
@@ -2208,7 +2208,7 @@ define Pick[T] scoped result [...]
 
 A type can hold a borrow if it is declared `scoped` (as `Ref[T]` is), or is a struct, enum, tuple, collection, optional or distinct type that contains one. Closures and interface values count too, since they may hold one. Only a value of such a type is scoped to anything: reading a plain field out of a borrowed value (`v.first`, `v.len()`) gives an ordinary value.
 
-A call or constructor whose result can hold a borrow, but isn't declared `scoped`, is scoped to whatever its arguments are: if `v` is scoped to `shelf`, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. No new source is lent.
+A call or constructor whose result can hold a borrow, but isn't declared `scoped`, is scoped to whatever its arguments are: if `v` is scoped to `shelf`, so are `id(v)`, `Wrap.held(v)` and `Pair[v: v, n: 1]`, while `v.first` is not. No new source is borrowed.
 
 **Where a borrowed value can go.** A value can't leave the block that its source was declared in. It can't be yielded out of that block, returned, stored in a variable, collection or field declared outside it, or captured by a closure that escapes it:
 
@@ -2219,7 +2219,7 @@ let t = {
 }
 ```
 
-A `Ref[T]` may leave an inner block if its source is declared outside it. The source is then lent until what the reference was stored in ends:
+A `Ref[T]` may leave an inner block if its source is declared outside it. The source is then borrowed until what the reference was stored in ends:
 
 ```lowlight fragment
 let arena = Arena.new()
@@ -2228,7 +2228,7 @@ let found?: ?Ref[Node] = none
 arena.reset()                      // error: `found?` may still refer to something in it
 ```
 
-A value of any other scoped type stays in the block where its source was lent, unless the source is a parameter and the function returns the value.
+A value of any other scoped type stays in the block where its source was borrowed, unless the source is a parameter and the function returns the value.
 
 **Lent values.** If the type of a `scoped` result can't hold a borrow, the value itself is lent: the caller gets to use a `User` that stays where it is, without copying or moving it.
 
@@ -2428,7 +2428,7 @@ let names = ["a"]
 names.push("b")                                // fine
 ```
 
-If the closure takes a borrowed value with it, for example a `SliceRef` from `chunks_mut` captured with `own`, the source of that value stays lent until the same block ends, and must also be declared before the keeper. A closure that borrows nothing has no such limits.
+If the closure takes a borrowed value with it, for example a `SliceRef` from `chunks_mut` captured with `own`, the source of that value stays borrowed until the same block ends, and must also be declared before the keeper. A closure that borrows nothing has no such limits.
 
 **Keeping a scoped closure.** Safe code may call a `scoped` parameter but not store it, even in `self`, because a stored `cl()` could be copied back out as an ordinary closure that outlives the variables it borrows. Safe code can only pass it on to something that keeps it, and says so in its own signature. Only `unsafe` code may store it ([§10](#10-unsafe-code-and-foreign-functions)), and that code must not let it, or a copy of it, outlive the keeper. The method should take `self`, with what it changes in a `raw.Cell` ([§21.5](#215-interior-mutability-rawcell-and-lock-blocks)), because of rule 3: a `&self` method couldn't be called a second time. The standard library's `Scope` keeps its tasks this way and runs or joins them all when it is destroyed:
 
@@ -3353,7 +3353,12 @@ For each function, the checker tracks a **move state** for every local resource 
 - A loop body that moves an outer variable must reassign it on every path before the next iteration.
 - A field can be moved out only of an `own self` receiver. Doing so consumes the receiver: `self` counts as moved, so no other field can be read afterwards, and the remaining fields are destroyed individually.
 
-Borrow checking is local because borrows never outlive a call or a branch ([§7.4](#74-borrowing-rules)). For each call, the checker compares the places passed as `&`, `own`, and read-only arguments and reports overlaps. For each `for` loop and each narrowed optional, it records the borrowed place and rejects mutation or moves of it inside the body. What is lent to a `scoped` result or a kept closure ([§7.6](#76-references-and-scoped-results), [§7.7](#77-closures-and-captures)) is tracked per block.
+Borrow checking needs no lifetime annotations, because the signature of a function says what its result is borrowed from ([§7.6](#76-references-and-scoped-results)). A body is checked against the signatures of what it calls. For each call, the checker compares the places passed as `&`, `own`, and read-only arguments and reports overlaps. For each `for` loop and each narrowed optional, it records the borrowed place and rejects mutation or moves of it inside the body. What a `scoped` result or a kept closure borrows ([§7.6](#76-references-and-scoped-results), [§7.7](#77-closures-and-captures)) is tracked until the result has been used, or until the end of a block.
+
+Two checks look at the whole program once every body is checked, because references can lead several variables to the same value:
+
+- **The by-field rule** ([§7.4](#74-borrowing-rules)). The compiler works out which fields each function may change through a reference, including in what it calls, and compares every such change with the fields that are being read at that moment.
+- **What references lead to.** A store through a reference puts the value wherever the reference points. The compiler works out which values each reference may lead to, and rejects a store that puts a borrowed value where it would outlive its source.
 
 ### 17.3 Patterns and exhaustiveness
 

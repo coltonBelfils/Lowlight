@@ -105,7 +105,25 @@ Because a function might change what you pass with `&`, Lowlight checks that not
 - You can't modify a list while a `for` loop is iterating over it.
 - A borrowed parameter can't be returned or stored somewhere that outlives the call.
 
-That's the whole borrow system. Borrows never last longer than one call or one loop, which is why Lowlight needs no lifetime annotations.
+A function that wants to lend something out says so with `scoped`, and `let scoped` names what it lends:
+
+```lowlight
+define Team struct [lead: string, size: int]
+
+bind Team.get_lead = fn(self) scoped string: self.lead
+
+bind main = fn(): {
+	let team = Team[lead: "Ada" + "", size: 3]
+	let scoped lead = team.get_lead()     // no copy: the string stays in `team`
+	println("$lead leads ${team.size} people")
+}
+```
+
+```output
+Ada leads 3 people
+```
+
+Until the end of the block, `team` can't be changed or moved, because `lead` borrows from it. The signature tells the compiler everything it needs, which is why Lowlight has no lifetime annotations. The [ownership guide](/guides/ownership.html) has the details.
 
 ## Returning values
 

@@ -56,17 +56,71 @@ Moves that need no `own` are the ones where the source has no name or is going a
 
 Choose the weakest mode that works. A read-only parameter is the most flexible for callers: they can pass anything, including a `bind` constant, and keep it afterwards.
 
-Methods use the same modes on `self`: `(self)`, `(&self)`, `(own self)`. For an `&self` method, the receiver is lent automatically: you write `list.push(x)`, not `(&list).push(x)`. The receiver must still be a mutable place, such as a `let` variable.
+Methods use the same modes on `self`: `(self)`, `(&self)`, `(own self)`. For an `&self` method, the receiver is borrowed automatically: you write `list.push(x)`, not `(&list).push(x)`. The receiver must still be a mutable place, such as a `let` variable.
 
-## Why borrows are so simple
+## How long a borrow lasts
 
-In Lowlight, a borrow lasts **at most one call** (a parameter), **one loop** (iterating a collection), or **one branch** (`if(x?)`). Borrows can't be stored in structs or returned. Because no borrow outlives the statement that created it, the compiler never needs lifetime annotations, and the rules fit in a few lines:
+Most borrows last for **one call** (a parameter), **one loop** (iterating a collection), or **one branch** (`if(x?)`), and the rules for them fit in a few lines:
 
-1. While a value is lent with `&`, nothing else in the same call may use it.
+1. While a value is borrowed with `&`, nothing else in the same call may use it.
 2. While a collection is being iterated, it can't be modified or moved.
-3. A borrowed parameter can't escape: it can't be returned, stored, or captured.
+3. A borrowed parameter can't escape: it can't be returned, stored, or captured by a closure that outlives the call.
 
-When you need a value to outlive the call that received it, take it with `own`, or make a `.copy()`.
+When you need a value to outlive the call that received it, take it with `own`, or make a `.copy()`. When you only want to let the caller look at something, lend it.
+
+## Lending a value
+
+A function normally gives its result away. With `scoped` before the result type, it only **lends** it: the caller can use the value where it is, without copying or moving it.
+
+```lowlight
+@derive(Copyable)
+define User struct [
+	name: string,
+	tags: [string],
+]
+
+define Team struct [
+	lead: User,
+	members: [User],
+]
+
+bind Team.get_lead = fn(self) scoped User: self.lead
+
+bind Team.find = fn(self, name: string) scoped ?User: {
+	for(m in self.members): if(m.name == name): func <- m
+	none
+}
+
+bind main = fn(): {
+	let team = Team[
+		lead: User[name: "Ada", tags: ["admin", "dev"]],
+		members: [User[name: "Cy", tags: ["dev"]]],
+	]
+	println(team.get_lead().name)                  // lent for this statement
+	if(team.find("Cy") as m): println(m.tags[0])   // lent for the `if`
+	{
+		let scoped lead = team.get_lead()          // lent until the block ends
+		println("${lead.name} has ${lead.tags.len()} tags")
+	}
+	let copy = team.get_lead().copy()              // a User of your own
+	team.members.push(own copy)
+	println(team.members.len())
+}
+```
+
+```output
+Ada
+dev
+Ada has 2 tags
+2
+```
+
+- `let scoped` names a lent value. Plain `let lead = team.get_lead()` is an error, so you always see that `lead` isn't yours: you can read it, pass it on, and copy it, but not change, move, or store it.
+- While `lead` is in use, `team` is borrowed by it. You can still read `team`, but not change or move it.
+- A lent value can't leave the block that its source was declared in.
+- A function without `self` names the parameters that its result is borrowed from: `fn(a: User, b: User) scoped(a, b) User`.
+
+Because a signature says what the result is borrowed from, the compiler checks each function on its own, and you never write lifetime annotations. References work the same way; see [Arenas and pools](/guides/memory.html).
 
 ## Destruction
 
@@ -163,4 +217,6 @@ Copy first (`let p = prefix.copy()`) if you need the original afterwards.
 | requires `own` at the call site | the parameter takes ownership | write `own x`, or pass `x.copy()` |
 | requires `&` at the call site | the parameter may change the argument | write `&x` (and make `x` a `let`) |
 | cannot move borrowed variable | a loop variable or parameter only borrows | `.copy()` the value you want to keep |
+| is lent, not given | the function only lends its result | `let scoped x = ...` to look at it, or `.copy()` it |
+| it is borrowed by `x` until the end of the block | something in `x` may still refer to it | put what uses `x` in an inner `{ ... }` block |
 | moved inside a loop body without being reassigned | the next iteration would see an empty variable | reassign on every path, or move a copy |

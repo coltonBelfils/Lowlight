@@ -53,7 +53,7 @@ When the arena is destroyed (or `reset()`), every value in it is destroyed, in r
 
 A `Ref[T]` must never outlive its arena. The word `scoped` in a signature is all the compiler needs for that. `alloc` is declared `fn(self, value: own T) scoped Ref[T]`: the result is borrowed from the arena, so it is **scoped to** it.
 
-1. While a reference may be in use, its arena is lent to it. You can keep allocating, which only reads the arena, but you can't reset, reassign, or move it.
+1. While a reference may be in use, its arena is borrowed by it. You can keep allocating, which only reads the arena, but you can't reset, reassign, or move it.
 2. A reference can't leave the block its arena was declared in: it can't be returned or stored in something that lives longer.
 3. A function can take references, store them in its result, and return them without any extra word: `fn(up: Ref[Node]) Node`. A function that allocates in an arena it was given names the arena in its result, because the caller owns it:
 
@@ -104,6 +104,20 @@ bind main = fn(): {
 ```
 
 Nothing here is special to `Arena`, which is ordinary Lowlight code. Any method of your own with a `scoped` result follows the same rules.
+
+### Two references to one value
+
+Two references can lead to the same value, and the compiler can't always tell. So there is one more rule: **while a field is being read through a reference, nothing may change that field through a reference**, on any value of the type.
+
+```lowlight fragment
+bind adopt = fn(a: Ref[Node], b: Ref[Node]): {
+	for(n in a.edges): b.edges.push(n)     // error: `a` and `b` may be the same node
+	for(n in a.edges): b.name = "x"        // fine: another field
+	for(n in a.edges): println(b.edges.len())   // fine: only reading
+}
+```
+
+The rule also counts what the functions you call do. To get around it, loop over a copy of the list, which only copies the references: `for(n in a.edges.copy()): b.edges.push(n)`. Or loop by index, `for(i in 0..a.edges.len())`.
 
 ### An arena inside a struct
 

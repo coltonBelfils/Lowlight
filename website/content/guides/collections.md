@@ -130,8 +130,8 @@ The prelude's `Iterator[T]` and `Iterable[T]` interfaces describe this protocol,
 
 ## Equality, hashing, and printing
 
-- `==` works on lists, maps, and sets only if you define `eq`; compare lengths and elements explicitly, or use `std/test`'s assertions in tests.
-- Elements of sets and keys of maps must be `Hashable`. Numbers, `bool`, `char`, strings, tag enums, and tuples of those are; give your own types a `hash` method (and `eq`) to use them as keys.
+- `==` works on sets, and on maps whose values have `==`, but not on lists: compare lengths and elements explicitly, or use `std/test`'s assertions in tests.
+- Elements of sets and keys of maps must be `Hashable`. Numbers, `bool`, `char`, strings, tag enums, tuples of those, and `Ref[T]` are (two references are equal if they refer to the same value); give your own types a `hash` method (and `eq`) to use them as keys.
 - Every collection of printable elements is printable: `println([1, 2])` prints `[1, 2]`.
 
 ## More operations
