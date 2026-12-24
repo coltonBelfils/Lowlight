@@ -52,7 +52,7 @@ func (s *Server) computeHover(filePath string, src string, pos Position) *Hover 
 		return nil
 	}
 	rng := ExactSpanToLSP(src, tok.Span)
-	if tok.Kind == contextualKeyword {
+	if tok.Kind == lexer.ContextualKeyword {
 		md := contextualKeywordHover(src, tok)
 		if md == "" {
 			md = keywordHover(tok.Text)
@@ -1760,7 +1760,7 @@ func (s *Server) computeDefinition(filePath string, src string, pos Position) *L
 		return nil
 	}
 
-	if tok.Kind == contextualKeyword {
+	if tok.Kind == lexer.ContextualKeyword {
 		return nil
 	}
 	if p := signatureParamAt(mod.File, offset, tok); p != nil {

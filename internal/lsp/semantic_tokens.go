@@ -111,7 +111,7 @@ func (s *Server) computeSemanticTokens(filePath, src string) *SemanticTokens {
 	rep := diag.NewReporter()
 	allToks, comments := lexer.LexWithComments(filePath, src, rep)
 	var cleanToks []token.Token
-	for _, tk := range markContextualKeywords(allToks) {
+	for _, tk := range lexer.MarkContextualKeywords(allToks) {
 		if tk.Kind == token.EOF || tk.AutoSemi {
 			continue
 		}
@@ -132,7 +132,7 @@ func (s *Server) computeSemanticTokens(filePath, src string) *SemanticTokens {
 	// Collect doc comment & parameter symbol metadata once per program.
 	if mod != nil && mod.File != nil {
 		for _, tk := range cleanToks {
-			if tk.Kind == contextualKeyword {
+			if tk.Kind == lexer.ContextualKeyword {
 				c.emitToken(tk, semTokKeyword, 0)
 			}
 		}

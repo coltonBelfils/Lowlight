@@ -154,7 +154,7 @@ func (s *Server) renameSymbol(filePath string, src string, pos Position, newName
 		return &WorkspaceEdit{Changes: map[string][]TextEdit{}}, nil
 	}
 	silentRep := diag.NewReporter()
-	toks := markContextualKeywords(lexer.Lex(filePath, src, silentRep))
+	toks := lexer.MarkContextualKeywords(lexer.Lex(filePath, src, silentRep))
 	var edits []TextEdit
 	seenOffsets := make(map[int]bool)
 	for _, tk := range toks {

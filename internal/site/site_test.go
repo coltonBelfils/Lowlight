@@ -232,3 +232,40 @@ bind make_it = fn() int: 1
 		t.Fatalf("user project HTML must not emit broken std_core_*.html prelude link:\n%s", string(pageBytes))
 	}
 }
+
+// Words that are keywords only where they stand are highlighted there, and only there.
+func TestHighlightContextualKeywords(t *testing.T) {
+	word := func(code, cls, word string) bool {
+		return strings.Contains(HighlightLowlight(code), `<span class="`+cls+`">`+word+`</span>`)
+	}
+	for code, keyword := range map[string]string{
+		"bind f = fn(): { let scoped u = users.at(0) }":                   "scoped",
+		"bind B.user = fn(self) scoped User: self.owner":                  "scoped",
+		"bind pick = fn(a: Ref[int], b?: ?int) scoped(a, b?) Ref[int]: a": "scoped",
+		"define Node struct [next?: scoped(arena) ?Ref[Node]]":            "scoped",
+		"define View scoped struct [r: Ref[int]]":                         "scoped",
+		"define Load result [value: int, missing]":                        "result",
+		"define packed Header struct [n: u32]":                            "packed",
+		"bind f = fn(): for(x in xs): next <-":                            "next",
+		"bind f = fn(): lock(&n in count): n += 1":                        "lock",
+		"bind n = match(x):\n\twhen 1: 2\n\tdefault: 3":                   "default",
+		"define AcceptResult result":                                      "result",
+		"match(t):\n\twhen a: ...\n\tdefault b: ...":                      "default",
+		"load(): default err(e): println(e)":                              "default",
+	} {
+		if !word(code, "k", keyword) {
+			t.Errorf("%q is no keyword in %q:\n%s", keyword, code, HighlightLowlight(code))
+		}
+	}
+	for code, name := range map[string]string{
+		"bind x = scoped(1)":           "scoped",
+		"bind x = lock(1)":             "lock",
+		"bind x = result(1)":           "result",
+		"bind x = it.next()":           "next",
+		"bind x = settings.default(1)": "default",
+	} {
+		if !word(code, "f", name) {
+			t.Errorf("%q is no function in %q:\n%s", name, code, HighlightLowlight(code))
+		}
+	}
+}

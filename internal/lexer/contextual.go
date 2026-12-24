@@ -1,15 +1,15 @@
-package lsp
+package lexer
 
 import "lowlight/internal/token"
 
-// contextualKeyword is the kind of a word that is a keyword only where it stands, such as `scoped` before a
-// type or `next` before `<-`. The lexer calls those identifiers. With a kind of their own, nothing here
+// ContextualKeyword is the kind of a word that is a keyword only where it stands, such as `scoped` before a
+// type or `next` before `<-`. The lexer calls those identifiers. With a kind of their own, no tool
 // takes one for a name, or a name for one.
-const contextualKeyword token.Kind = 1 << 16
+const ContextualKeyword token.Kind = 1 << 16
 
-// markContextualKeywords gives those words in toks, all the tokens of a file, that kind. It follows the
+// MarkContextualKeywords gives those words in toks, all the tokens of a file, that kind. It follows the
 // parser, which decides by the tokens around the word.
-func markContextualKeywords(toks []token.Token) []token.Token {
+func MarkContextualKeywords(toks []token.Token) []token.Token {
 	// Whether a `match` or a result chain has begun in each open bracket, so that `default` can end it.
 	arms := []bool{false}
 	for i := range toks {
@@ -24,7 +24,7 @@ func markContextualKeywords(toks []token.Token) []token.Token {
 			arms[len(arms)-1] = true
 		case token.Ident:
 			if isContextualKeyword(toks, i, arms[len(arms)-1]) {
-				tk.Kind = contextualKeyword
+				tk.Kind = ContextualKeyword
 			}
 		}
 	}
@@ -39,7 +39,7 @@ func isContextualKeyword(toks []token.Token, i int, inArms bool) bool {
 		return toks[i]
 	}
 	prev, next := at(i-1), at(i+1)
-	if prev.Kind == token.Dot {
+	if prev.Kind == token.Dot && prev.Span.End.Line == toks[i].Span.Start.Line {
 		return false // a member
 	}
 	switch toks[i].Text {
@@ -62,7 +62,8 @@ func isContextualKeyword(toks []token.Token, i int, inArms bool) bool {
 	case "packed":
 		return prev.Kind == token.KwDefine && next.Kind == token.Ident
 	case "result":
-		if next.Kind != token.LBracket || prev.Kind == token.KwDefine {
+		// Documentation shows a declaration without its members.
+		if next.Kind != token.LBracket && !next.AutoSemi || prev.Kind == token.KwDefine {
 			return false
 		}
 		for j := i - 1; j >= 0 && toks[j].Span.Start.Line == toks[i].Span.Start.Line; j-- {

@@ -338,7 +338,7 @@ func canonicalSpanKey(sp diag.Span) string {
 }
 
 func lexCleanTokens(filePath, src string) []token.Token {
-	raw := markContextualKeywords(lexer.Lex(filePath, src, diag.NewReporter()))
+	raw := lexer.MarkContextualKeywords(lexer.Lex(filePath, src, diag.NewReporter()))
 	var out []token.Token
 	for _, tk := range raw {
 		if tk.Kind != token.EOF && !tk.AutoSemi {
@@ -419,7 +419,7 @@ func resolveRefTargetAt(prog *sema.CheckedProgram, mod *sema.Module, filePath, s
 	if word == "" {
 		return nil
 	}
-	if tok.Kind == contextualKeyword {
+	if tok.Kind == lexer.ContextualKeyword {
 		return &refTarget{kind: refNone, isBuiltin: true}
 	}
 	if p := signatureParamAt(mod.File, offset, tok); p != nil {

@@ -54,7 +54,7 @@ func HighlightLowlight(code string) string {
 	}
 	var spans []span
 	var real []token.Token
-	for _, tk := range toks {
+	for _, tk := range lexer.MarkContextualKeywords(toks) {
 		if tk.AutoSemi || tk.Kind == token.EOF || tk.Span.End.Offset <= tk.Span.Start.Offset || tk.Span.End.Offset > len(code) {
 			continue
 		}
@@ -71,7 +71,8 @@ func HighlightLowlight(code string) string {
 		switch {
 		case tk.Kind == token.KwTrue || tk.Kind == token.KwFalse || tk.Kind == token.KwNone:
 			cls = "c"
-		case tk.Kind >= token.KwLet && tk.Kind <= token.KwImport, tk.Kind == token.KwSelf, tk.Kind == token.KwSelfType:
+		case tk.Kind >= token.KwLet && tk.Kind <= token.KwImport, tk.Kind == token.KwSelf, tk.Kind == token.KwSelfType,
+			tk.Kind == lexer.ContextualKeyword:
 			cls = "k"
 		case tk.Kind == token.IntLit || tk.Kind == token.FloatLit:
 			cls = "n"
@@ -86,14 +87,8 @@ func HighlightLowlight(code string) string {
 		case tk.Kind == token.Ident || tk.Kind == token.OptIdent:
 			txt := tk.Text
 			switch {
-			case (txt == "default" || txt == "next") && (next(1).Kind == token.Colon || next(1).Kind == token.Ident || next(1).Text == "<-"):
-				cls = "k"
-			case txt == "panic" && i > 0 && real[i-1].Text == "default":
-				cls = "k"
-			case txt == "result" || txt == "packed":
-				if i > 0 && (real[i-1].Kind == token.Ident || real[i-1].Kind == token.RBracket || real[i-1].Kind == token.KwDefine) {
-					cls = "k"
-				}
+			case txt == "panic" && i > 0 && real[i-1].Kind == lexer.ContextualKeyword:
+				cls = "k" // `default panic`
 			case len(txt) > 0 && txt[0] >= 'A' && txt[0] <= 'Z':
 				cls = "t"
 			case primitiveNames[txt]:

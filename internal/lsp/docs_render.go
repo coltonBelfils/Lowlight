@@ -356,7 +356,7 @@ func findDeclIdentRange(filePath, src string, declSpan diag.Span, name string) (
 	if maxEnd := sOff + 512; eOff > maxEnd {
 		eOff = maxEnd
 	}
-	toks := markContextualKeywords(lexer.Lex(filePath, src[sOff:eOff], diag.NewReporter()))
+	toks := lexer.MarkContextualKeywords(lexer.Lex(filePath, src[sOff:eOff], diag.NewReporter()))
 	for _, tk := range toks {
 		if tk.Kind == token.EOF || tk.AutoSemi {
 			continue
