@@ -15,6 +15,35 @@ Every soundness hole found is localized and straightforward to fix; none indicat
 
 ---
 
+## Status after the fixes
+
+Everything in sections 1 to 3 is fixed on this branch, with a test for every change in behaviour (tasks under `LOW-805`, which also has the bugs found on the way). One of those is still open: destructors that run at exit can use a top-level value that is already gone, on `main` too (`LOW-854`, waiting for `LOW-855`). The checklist in section 7 names the commits. From section 4, `P1` and `P3` are fixed. `P2` waits for a decision by the author (`LOW-857`).
+
+Some findings turned out differently than described:
+
+- **B9:** the missing NUL byte was a bug. Memory that is still allocated when a panic ends the process isn't, since a panic never runs destructors.
+- **B13:** signature help for a method of the value behind a `Ref` (`r.grow(`) worked. It was missing for the pointer type's own methods (`r.eq(`) and behind an optional reference (`o?.grow(`).
+- **B19:** the debugger already refused to change a `SliceRef` or a `raw.Ptr`. It couldn't change a `bool` at all.
+- **Section 3, `arena.ll`:** doubling a chunk's size can't overflow in practice, because allocating 2^62 bytes fails first. Values that a destructor puts in the arena were leaked, though.
+- **P2:** `raw.Cell` is `Sendable` now, so the example needs a type with a `raw.Ptr` instead. The problem is the same.
+
+Checked at `20b473b`, with the same parts as `make ci`:
+
+| Check | Result |
+|---|---|
+| `go vet ./...` | pass |
+| `go test ./internal/... ./cmd/...` | pass |
+| `go test -race ./internal/lsp` | pass |
+| `go test ./tests` (both backends, sanitizers, leak checks) | pass, except `json` and one timeout, see below |
+| std suites on LLVM and C11 | pass, except `json` |
+| examples, strict website build | pass |
+
+`std/json` is known to fail and belongs to the author. `TestDebugCommandPanics/stack_overflow` ran into its limit of 2 minutes, because the parts ran side by side on a busy machine. Alone it passes in 5 seconds. It behaves the same on `main`: 5 seconds idle, 20 under load.
+
+The rest of this document describes the branch as it was at `9570a9b`.
+
+---
+
 ## Verification Summary
 
 All commands below were run on `.worktrees/references` at `9570a9b`:
@@ -555,26 +584,26 @@ These already exist on `main` (`5d8736f`) and are **not** regressions introduced
 
 ### Required before merging into `main` (soundness / safety)
 
-- [ ] **S1:** Fix `ownLenders` for `*r` on safe `Pointer` types (`internal/sema/loans.go:314-318`) + regression tests.
-- [ ] **S2:** Reject unwrapping lent `result` values with `??` (`internal/sema/loans.go:592-605`, `check_stmt_expr.go:10675`, `ir/lower_ops.go:3072-3100`) + regression tests.
-- [ ] **S3:** Fix `let scoped p: Interface` (`loans.go:473`) and the three boxed-`?T`/interface leak paths (`ir/lower_expr.go:69,354-377`, `ir/loans.go:47`, `ir/lower_calls.go:318-329`) + dual-backend leak-checked tests.
-- [ ] **S4:** Emit `drop` effects in the by-field rule for literal temporaries, callee `own` params, and closures owning `Drop` values (`field_rule.go:193-204,570-590`, `field_places.go:269-313`) + regression tests.
-- [ ] **S5:** Hold `match` scrutinees across later scrutinees and pattern expressions (`field_rule.go:849-875`) + regression tests.
-- [ ] **S6:** Hold `IndexExpr.Base` in `placeParts` regardless of `upToUnstable()` and verify index-before-`data` lowering (`field_rule.go:473-478`) + regression tests.
-- [ ] **S7:** Close scoped-closure captured `&Param` vs aliased `Param` bypass (`field_rule.go:1538-1542,1572-1579,1598`) + regression tests.
-- [ ] **S8:** Include `a.Prog.Distincts` in `hasPointerTypes()` (`internal/sema/pointer.go:48-60`) + regression test.
-- [ ] **S9:** Block `Pointer[T].target()` through interface dispatch (`internal/sema/check_calls.go:1535`) + regression tests.
-- [ ] **S10:** Gate `raw.drop_thread_locals`, `raw.Lock.lock`/`unlock`, and `raw.Condvar.wait`/`wait_timeout` behind `unsafe` (`internal/sema/check_raw.go:45-49`) + regression tests.
+- [x] (`647f61e`) **S1:** Fix `ownLenders` for `*r` on safe `Pointer` types (`internal/sema/loans.go:314-318`) + regression tests.
+- [x] (`3fb66ba`) **S2:** Reject unwrapping lent `result` values with `??` (`internal/sema/loans.go:592-605`, `check_stmt_expr.go:10675`, `ir/lower_ops.go:3072-3100`) + regression tests.
+- [x] (`437b130`) **S3:** Fix `let scoped p: Interface` (`loans.go:473`) and the three boxed-`?T`/interface leak paths (`ir/lower_expr.go:69,354-377`, `ir/loans.go:47`, `ir/lower_calls.go:318-329`) + dual-backend leak-checked tests.
+- [x] (`560df4b`) **S4:** Emit `drop` effects in the by-field rule for literal temporaries, callee `own` params, and closures owning `Drop` values (`field_rule.go:193-204,570-590`, `field_places.go:269-313`) + regression tests.
+- [x] (`ffa1fc9`) **S5:** Hold `match` scrutinees across later scrutinees and pattern expressions (`field_rule.go:849-875`) + regression tests.
+- [x] (`ffa1fc9`) **S6:** Hold `IndexExpr.Base` in `placeParts` regardless of `upToUnstable()` and verify index-before-`data` lowering (`field_rule.go:473-478`) + regression tests.
+- [x] (`1a02a81`) **S7:** Close scoped-closure captured `&Param` vs aliased `Param` bypass (`field_rule.go:1538-1542,1572-1579,1598`) + regression tests.
+- [x] (`c29e14e`) **S8:** Include `a.Prog.Distincts` in `hasPointerTypes()` (`internal/sema/pointer.go:48-60`) + regression test.
+- [x] (`c29e14e`) **S9:** Block `Pointer[T].target()` through interface dispatch (`internal/sema/check_calls.go:1535`) + regression tests.
+- [x] (`c29e14e`) **S10:** Gate `raw.drop_thread_locals`, `raw.Lock.lock`/`unlock`, and `raw.Condvar.wait`/`wait_timeout` behind `unsafe` (`internal/sema/check_raw.go:45-49`) + regression tests.
 
 ### Recommended in the same cleanup pass
 
-- [ ] **B1–B3:** Fix generic `r.copy()`, comptime `WrapOptional` + `Pointer` and `?Ref[T]` optional chaining, and comptime `let scoped` drop registration / `isCtLvalueExpr`.
-- [ ] **B4–B8:** Fix non-plain compound-assign eval order, `[lo..]` double-eval on lending/`Places` bases, `Func.Mangled()` omitting `Loan`, `lower.go:74` `ABIRet()` visit, `@track_caller` / `(unsafe opt_ref)?.` panics, and `let scoped _`.
-- [ ] **B9–B12:** Fix `thread.spawn_named` NUL termination, `slice_ref.ll` `null.add(0)`, `ThreadLocal.get` re-entrancy, and `process.Kept` exit teardown order.
-- [ ] **B13–B17:** Fix LSP signature help (`sProg.Behind`), `let`->`bind` code action, `scoped` in `BuiltinKeywords` + stale `comp.TypeKind`, LSP `scoped` display/semantic tokens, and `internal/site/highlight.go`.
-- [ ] **B18–B19:** Update contradicting website pages and document `let scoped` / loans / by-field rule; fix editor regexes (`?` and `(`); finish `"is lent to"` -> `"is borrowed by"` wording and broaden `tests/reference_words_test.go`.
+- [x] (`f8da69e`) **B1–B3:** Fix generic `r.copy()`, comptime `WrapOptional` + `Pointer` and `?Ref[T]` optional chaining, and comptime `let scoped` drop registration / `isCtLvalueExpr`.
+- [x] (`f8da69e`) **B4–B8:** Fix non-plain compound-assign eval order, `[lo..]` double-eval on lending/`Places` bases, `Func.Mangled()` omitting `Loan`, `lower.go:74` `ABIRet()` visit, `@track_caller` / `(unsafe opt_ref)?.` panics, and `let scoped _`.
+- [x] (`d43e3c5`) **B9–B12:** Fix `thread.spawn_named` NUL termination, `slice_ref.ll` `null.add(0)`, `ThreadLocal.get` re-entrancy, and `process.Kept` exit teardown order.
+- [x] (`92f3c8d`, `76e0201`) **B13–B17:** Fix LSP signature help (`sProg.Behind`), `let`->`bind` code action, `scoped` in `BuiltinKeywords` + stale `comp.TypeKind`, LSP `scoped` display/semantic tokens, and `internal/site/highlight.go`.
+- [x] (`cf0cf6a`, `317c527`) **B18–B19:** Update contradicting website pages and document `let scoped` / loans / by-field rule; fix editor regexes (`?` and `(`); finish `"is lent to"` -> `"is borrowed by"` wording and broaden `tests/reference_words_test.go`.
 
 ### Author sign-off (`LOW-799`)
 
 - [ ] Review [references.md §15](references.md#15-choices-to-check) (10 choices, especially #1–#5), [§17](references.md#17-as-built), and [§18](references.md#18-measured) (`lowlight check` +13% to +26% instructions).
-- [ ] Confirm whether `P1`–`P3` (pre-existing on `main`) stay tracked as separate follow-up tasks, alongside `LOW-774` and `LOW-790`.
+- [ ] Decide how an `Arena` should treat values that must be destroyed on their own thread (`P2`, `LOW-857`). `P1` and `P3` are fixed.

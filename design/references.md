@@ -489,41 +489,57 @@ The implementation follows the sections above, except for what is listed here. S
 - **Between arenas.** A reference to something in a shorter-lived arena can't be stored behind a reference into a longer-lived one, in whatever way the place is reached (LOW-772). `b.reset()` is refused if something in `a` referred to `b`, even after `a.reset()`.
 - **7.1, point 4.** A function value that can't be traced counts as every function and closure of its type. Methods that the compiler calls by itself, such as `to_string` for `"${x}"`, `eq` for `==` and `hash` for a map key, count like written calls (LOW-794, LOW-796).
 - **`drop` methods.** A `drop` that follows a reference must run before what it refers to is destroyed. That is checked for variables, fields, and arenas that move or are shared (LOW-773, LOW-784, LOW-785).
+- **7.1, what a `drop` changes** counts wherever a value is destroyed: also for literals and other temporaries, `own` parameters, replaced values, and what closures own. A temporary in the header of an `if`, `match` or `for` counts as destroyed before the body, although it may live longer (LOW-809).
+- **7.1, closures.** A closure that changes a captured `&` parameter can't be called with something that overlaps it. A function records what it calls its closure parameters with, and the caller, who knows both, checks it (LOW-812).
+- A `match` borrows its subjects until an arm is found, so a later subject or a pattern can't change them (LOW-810).
+- `a ?? b` where `a` is a lent `result` is an error, since the failure belongs to someone else (LOW-807).
+- An assignment runs its right side before its target. A target that uses what the right side moves or borrows is an error (LOW-838, LOW-839).
+- `let scoped _ = ...` is an error (LOW-822).
+- `target` of a pointer type, the hooks of a lock, and the unsafe methods of `std/raw` can't be reached through an interface (LOW-814).
 
 **Different**
 
 - `Ref[T]`'s equality method is `eq`, as on every other type, not `equals`.
 - `SliceRef[T]` is an ordinary std struct, but indexing and slicing it is built into the compiler (`@lang("slice_ref")`), as for `List[T]`.
-- **9.** A type has `Places` by having its methods. One that also has `insert`, such as a map, keeps copying for `x[k]`.
-- **10.** Every function of `std/raw` that takes a pointer needs `unsafe`. New there: `raw.from_addr`, `raw.fn_addr`, `raw.push_bytes`, `raw.drop_thread_locals` and `Parker.handle`.
+- **9.** A type has `Places` by having its methods. One that also has `insert`, such as a map, keeps copying for `x[k]`. If its `must_get` lends, `x[k]` is an error that suggests `must_at` and `must_ref`.
+- **Methods the compiler calls by itself**, such as `to_string`, `copy`, `eq`, `cmp`, `hash` and `must_get`, are used only if they have the signature of the interface in std. Any other method with such a name is an ordinary one (LOW-836).
+- **Copies in generic code.** Where a type parameter stands for a `Ref[X]`, `v.copy()` copies the reference. Written on a `Ref[X]` itself, `r.copy()` copies the `X`. `[Ref[Node]].get` needs the first.
+- **The fields of lists, arrays, sets and maps** are private to std: `xs.len()`, not `xs.len`. Safe code could change `len` and read past the end (LOW-832).
+- **10.** Every function of `std/raw` that takes a pointer needs `unsafe`. New there: `raw.from_addr`, `raw.fn_addr`, `raw.push_bytes`, `raw.drop_thread_locals` and `Parker.handle`. `raw.Lock.lock` and `unlock`, and `raw.Condvar.wait` and `wait_timeout`, need `unsafe` too.
+- **12.** The hand-written files of `std/collections` and `std/json/json.ll` are untouched, as planned. `deque.ll` and `btree_map.ll` in the same directory, which the author didn't write, changed: the first uses `raw.Ptr[T]`, and the second has `at`, `must_at`, `ref` and `must_ref`.
 - `x[i] op= f()` now runs `f()` before it takes the address of `x[i]` (LOW-782). It wrote to freed memory if `f` changed `x`.
+- `sync.Atomic[raw.Ptr[T]]` can be shared between threads, like every other atomic (LOW-834).
 - A pointer type that isn't `scoped`, such as a reference-counted `Rc[T]`, owns what it points at. What is made from it is scoped to it.
+
+**Open**
+
+- An `Arena` can carry a value to another thread that must be destroyed on its own, because `alloc` accepts any type. `main` has this too. The author decides how to stop it (LOW-857).
 
 ## 18. Measured
 
-Branch `references` against `main`, on an Apple M1 Pro, 2026-12-23. Best of 3 to 12 runs, `--release`.
+Branch `references` against `main`, on an Apple M1 Pro, 2026-12-23. Best of 3 to 20 runs, `--release`. Measured again after the fixes of the audit ([references-audit.md](references-audit.md)), except for the three rows marked with *.
 
 | Program | LLVM | C11 |
 |---|---|---|
-| `benchmarks/lowlight/fib.ll` | 0.0% | +0.1% |
-| `benchmarks/lowlight/mandelbrot.ll` | +0.1% | 0.0% |
-| `benchmarks/lowlight/matmul.ll` | -0.2% | 0.0% |
-| `benchmarks/lowlight/sieve.ll` | +0.3% | -0.1% |
-| `benchmarks/lowlight/arena.ll` | +1.4% | +1.7% |
-| `Arena.alloc` in a loop, own arena (CPU cycles) | +0.1% | -4.2% |
-| `Arena.alloc` in a loop, arena as a parameter (CPU cycles) | +0.5% | +0.4% |
-| 100 trees in one arena (CPU cycles) | -2.0% | -1.2% |
+| `benchmarks/lowlight/fib.ll` | 0.0% | 0.0% |
+| `benchmarks/lowlight/mandelbrot.ll` | 0.0% | 0.0% |
+| `benchmarks/lowlight/matmul.ll` | +0.4% | +0.1% |
+| `benchmarks/lowlight/sieve.ll` | +0.1% | -0.2% |
+| `benchmarks/lowlight/arena.ll` | -1.0% | +0.8% |
+| `Arena.alloc` in a loop, own arena (CPU cycles)* | +0.1% | -4.2% |
+| `Arena.alloc` in a loop, arena as a parameter (CPU cycles)* | +0.5% | +0.4% |
+| 100 trees in one arena (CPU cycles)* | -2.0% | -1.2% |
 
-Everything is within the 5% of section 13; differences below about 2% are noise.
+Everything is within the 5% of section 13; differences below about 3% are noise.
 
 `lowlight check` takes longer, which section 13 doesn't mention:
 
 | Program | Instructions | CPU cycles |
 |---|---|---|
-| `examples/hello.ll` | +16.5% | +17.1% |
-| `examples/arena_graph.ll` | +25.6% | +22.9% |
-| `examples/generics_and_pool.ll` | +15.5% | +12.7% |
-| `std/collections/btree_map.ll` | +18.5% | +18.0% |
-| `std/http/http.ll` | +13.4% | +13.2% |
+| `examples/hello.ll` | +14.6% | +13.0% |
+| `examples/arena_graph.ll` | +23.4% | +26.3% |
+| `examples/generics_and_pool.ll` | +17.3% | +15.3% |
+| `std/collections/btree_map.ll` | +21.8% | +20.2% |
+| `std/http/http.ll` | +11.6% | +12.3% |
 
-About 15% is there even for an empty program, because `std/core` and `std/raw`, which every program loads, are 864 lines longer together. The rest is the by-field rule and the links between arenas, which only programs with references pay for.
+About 15% is there even for an empty program, because `std/core` and `std/raw`, which every program loads, are about 880 lines longer together. The rest is the by-field rule and the links between arenas, which only programs with references pay for.
