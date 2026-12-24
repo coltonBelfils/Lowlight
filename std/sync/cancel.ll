@@ -116,7 +116,7 @@ bind CancelToken._wait = fn(self, nanos: int) bool: unsafe {
 }
 
 // Adds `p` to the parkers woken by cancelling. Check [`CancelToken.is_cancelled`] after adding and
-// before parking. For library code, under the rules of [`WaitList`].
+// before parking. For library code, under the rules of [`raw.WaitList`].
 bind CancelToken.add_waiter = fn(self, p: raw.Parker): unsafe {
 	(*self._state).lock.lock()
 	(*self._state).waiters.add(p)

@@ -50,7 +50,8 @@ bind main = fn(): {
 	let root = arena.alloc(Node[name: "root", parent?: none])
 	let leaf = arena.alloc(Node[name: "leaf", parent?: root])
 	let count = arena.alloc(3)
-	println("${n} ${small} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label} ${leaf.name} ${*count}") //stop
+	let twice = arena.alloc(count)
+	println("${n} ${small} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label} ${leaf.name} ${*count} ${**twice}") //stop
 }
 `
 
@@ -107,6 +108,9 @@ func TestDebuggerEvaluate(t *testing.T) {
 		{"leaf.parent? == root", "true"},
 		{"leaf == root", "false"},
 		{"*count + 1", "4"},
+		{"**twice + 1", "4"},
+		{"*twice == count", "true"},
+		{"***twice", "error: `*` needs a reference, not i64"},
 		{"*n", "error: `*` needs a reference, not i64"},
 		{"leaf.name.len()", "4"},
 		{"color", "green"},

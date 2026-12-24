@@ -18,7 +18,22 @@ var highlightCases = []struct{ line, at, want string }{
 	{"bind each = fn(f: scoped cl(int)): f(1)", "scoped", "keyword"},
 	{"define View scoped struct [at: int]", "scoped", "keyword"},
 	{"	head?: scoped(arena) ?Ref[Node],", "scoped", "keyword"},
+	{"bind pick = fn(a: Ref[int], b?: ?Ref[int]) scoped(a, b?) Ref[int]: a", "scoped", "keyword"},
+	{"bind Dir.find = fn(self, id: int) scoped(self) ?User: none", "scoped", "keyword"},
+	{"bind Dir.shape = fn(self) scoped (Shape + Sendable): self.shape", "scoped", "keyword"},
 	{"let n = scoped + 1", "scoped", "other"},
+	{"let n = scoped(a, b?)", "scoped", "other"},
+	{"lock(&n in count): n += 1", "lock", "keyword"},
+	{"let n = lock(n in m) when(n > 0) timeout(soon): n", "timeout", "keyword"},
+	{"l.lock()", "lock", "other"},
+	{"set.timeout(5)", "timeout", "other"},
+	{"for(x in xs): next <-", "next", "keyword"},
+	{"for(x in xs): next outer <-", "next", "keyword"},
+	{"let x? = it.next()", "next", "other"},
+	{"let n = Node[value: 1, next: none]", "next", "other"},
+	{"define packed Header struct [n: u32]", "packed", "keyword"},
+	{"let packed = 1", "packed", "other"},
+	{"let test = 1", "test", "other"},
 	{"let r: Ref[Node] = &node", "Ref", "type"},
 	{"let part: SliceRef[int] = &xs[1..3]", "SliceRef", "type"},
 	{"let p: raw.Ptr[u8] = q", "Ptr", "type"},
@@ -143,7 +158,7 @@ console.log(lines.map((l, i) => scopeAt(l, l.search(new RegExp('\\b' + words[i] 
 	}
 	checkHighlights(t, strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"), func(scope string) string {
 		switch {
-		case strings.HasPrefix(scope, "storage.modifier.ownership"):
+		case strings.HasPrefix(scope, "storage.modifier"), strings.HasPrefix(scope, "keyword.control"), strings.HasPrefix(scope, "keyword.declaration"):
 			return "keyword"
 		case strings.HasPrefix(scope, "storage.type.primitive"), strings.HasPrefix(scope, "entity.name.type"):
 			return "type"

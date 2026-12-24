@@ -196,6 +196,37 @@ class LowlightPluginTest : BasePlatformTestCase() {
         assertTrue(tokens.any { it.first == LowlightTokenTypes.IDENTIFIER && it.second == "a" })
     }
 
+    // Words that are keywords only where they stand: each case names the word and says whether it is one.
+    fun testLexerRecognizesContextualKeywords() {
+        val cases = listOf(
+            Triple("bind pick = fn(a: Ref[int], b?: ?Ref[int]) scoped(a, b?) Ref[int]: a", "scoped", true),
+            Triple("bind Dir.shape = fn(self) scoped (Shape + Sendable): self.shape", "scoped", true),
+            Triple("let n = scoped(a, b)", "scoped", false),
+            Triple("lock(&n in count): n += 1", "lock", true),
+            Triple("l.lock()", "lock", false),
+            Triple("let n = lock(n in m) when(n > 0) timeout(soon): n", "timeout", true),
+            Triple("set.timeout(5)", "timeout", false),
+            Triple("for(x in xs): next <-", "next", true),
+            Triple("for(x in xs): next outer <-", "next", true),
+            Triple("let x? = it.next()", "next", false),
+            Triple("define packed Header struct [n: u32]", "packed", true),
+            Triple("let packed = 1", "packed", false),
+        )
+        for ((src, word, keyword) in cases) {
+            val lexer = LowlightLexer()
+            lexer.start(src)
+            var found = false
+            while (lexer.tokenType != null) {
+                if (src.substring(lexer.tokenStart, lexer.tokenEnd) == word) {
+                    found = true
+                    assertEquals("$word in $src", keyword, lexer.tokenType == LowlightTokenTypes.KEYWORD)
+                }
+                lexer.advance()
+            }
+            assertTrue("no $word in $src", found)
+        }
+    }
+
     fun testConsoleFilterMatchesFileLineAndCol() {
         val line = "    at std/json/json.ll:316:64 — error and sub/app.ll:12:3"
         val matches = dev.lowlight.intellij.testing.LowlightConsoleFilter.findMatches(line)

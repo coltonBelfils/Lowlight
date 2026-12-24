@@ -64,7 +64,7 @@ func TestHolds(t *testing.T) {
 
 // Inside a function, its own parameters count too.
 func TestHoldsInFunctions(t *testing.T) {
-	const lent = "it is lent"
+	const lent = "it is borrowed"
 	for _, c := range []struct{ name, decl, want string }{
 		{"parameter", `bind g = fn(a: &Arena, out: &[Ref[N]]): { fill(a, &out); a.reset() }`, `"a" here: "out" may still refer to something in it`},
 		{"node parameter", `bind g = fn(a: &Arena, p: Ref[N]): { link(p, a.alloc(nn("x"))); a.reset() }`, "`reset`"},

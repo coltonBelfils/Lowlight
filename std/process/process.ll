@@ -478,7 +478,7 @@ bind Command.spawn = fn(self) Result[Child]: {
 			os.error_from_errno(2, "failed to run `${self._program}`: not found on PATH")
 		)
 
-		// Copies are NUL-terminated owned buffers, so their c_str() pointers are C strings.
+		// Copies are NUL-terminated owned buffers, so `raw.c_str` of them gives C strings.
 		let path_c = resolved.copy()
 		let cwd_c = cwd.copy()
 		let argv_c: [string] = []

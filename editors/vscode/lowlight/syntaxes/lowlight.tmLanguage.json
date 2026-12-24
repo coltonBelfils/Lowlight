@@ -338,7 +338,12 @@
       "patterns": [
         {
           "name": "keyword.control.lowlight",
-          "match": "\\b(if|else|for|while|in|match|when|next|func|as)(?!\\?)\\b"
+          "match": "\\b(if|else|for|while|in|match|when|func|as)(?!\\?)\\b"
+        },
+        {
+          "comment": "`next <-`, `next outer <-`, `lock(&v in m):` and its `timeout(d)`; elsewhere names",
+          "name": "keyword.control.lowlight",
+          "match": "\\bnext(?=\\s*(?:[A-Za-z_]\\w*\\s*)?<-)|(?<!\\.)\\block(?=\\(&?[A-Za-z_]\\w*[?!]?\\s+in\\b)|(?<=\\)\\s)timeout(?=\\()"
         },
         {
           "match": "\\b(default)\\s+(panic)\\b(?!\\s*\\()",
@@ -370,7 +375,7 @@
         {
           "comment": "`let scoped x`, `fn(...) scoped T`, `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`; elsewhere a name",
           "name": "storage.modifier.ownership.lowlight",
-          "match": "\\bscoped\\b(?=(?:\\([\\w\\s,]*\\))?\\s+(?!(?:and|or|as|in)\\b)(?:[A-Za-z_?\\[#&]|\\+\\[))"
+          "match": "\\bscoped\\b(?=(?:\\([\\w\\s,?]*\\))?\\s+(?!(?:and|or|as|in)\\b)(?:[A-Za-z_?\\[#&(]|\\+\\[))"
         },
         {
           "comment": "`fn` (a function that captures nothing) and `cl` (a closure) start function literals and types",

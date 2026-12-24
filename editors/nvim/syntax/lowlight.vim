@@ -16,18 +16,23 @@ syn match   lowlightDocLink          contained "\[`[^`]\+`\]"
 
 " Keywords
 syn keyword lowlightKeyword          bind const comptime define distinct struct enum interface as import extern
-syn keyword lowlightKeyword          let if else match when for while in next own unpack
-syn keyword lowlightKeyword          unsafe packed test func
+syn keyword lowlightKeyword          let if else match when for while in own unpack
+syn keyword lowlightKeyword          unsafe func
 " `fn` (a function that captures nothing) and `cl` (a closure) start function literals and types
 syn keyword lowlightFuncKeyword      fn cl
 syn keyword lowlightSelf             self
-" Contextual keywords: `define Name result [...]`, a match / result chain's `default` arm,
+" Contextual keywords: `define packed Name`, `define Name result [...]`, a match / result chain's `default` arm,
 " and its `default panic` terminal arm.
+syn match   lowlightKeyword          "\(\<define\s\+\)\@<=packed\>\ze\s\+\h"
 syn match   lowlightKeyword          "\(\<define\s\+\h\w*\(\[[^]]*\]\)\?\s\+\)\@<=result\>"
 syn match   lowlightKeyword          "^\s*\zsdefault\>\ze\s*\(:\|\h\)"
 syn match   lowlightKeyword          "\<default\s\+\zspanic\>\ze\s*\((\)\@!"
+" `next <-`, `next outer <-`, `lock(&v in m):` and its `timeout(d)`
+syn match   lowlightKeyword          "\<next\>\ze\s*\(\h\w*\s*\)\?<-"
+syn match   lowlightKeyword          "\.\@<!\<lock\>\ze(&\?\h\w*[?!]\?\s\+in\>"
+syn match   lowlightKeyword          "\()\s\)\@<=timeout\>\ze("
 " `let scoped x`, `fn(...) scoped T`, `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`
-syn match   lowlightKeyword          "\<scoped\>\ze\(([A-Za-z0-9_, ]*)\)\?\s\+\(\(and\|or\|as\|in\)\>\)\@!\([A-Za-z_?[#&]\|+\[\)"
+syn match   lowlightKeyword          "\<scoped\>\ze\(([A-Za-z0-9_, ?]*)\)\?\s\+\(\(and\|or\|as\|in\)\>\)\@!\([A-Za-z_?[#&(]\|+\[\)"
 
 " Result identifiers (`cfg!`) and optional identifiers (`user?`)
 syn match   lowlightResultIdent      "\<\h\w*!\(=\)\@!"

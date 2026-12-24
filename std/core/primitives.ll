@@ -969,7 +969,7 @@ const string.is_empty = fn(self) bool: self.len() == 0
 //
 // A `string` is a `{ data, len, cap }` buffer, laid out like [`List`]. `cap == 0` marks a
 // borrowed view (a literal or slice) that owns nothing; `cap > 0` owns `cap` bytes, which always
-// include a NUL after the last byte so `c_str()` can hand the buffer to C. The methods below
+// include a NUL after the last byte so `raw.c_str` can hand the buffer to C. The methods below
 // work on that layout directly, the same way `List` does.
 
 // The in-memory layout of a `string`.
@@ -1180,7 +1180,7 @@ const string._slice = fn(self, lo: int, hi: int) string: unsafe {
 	addr_of(out).cast[string]().read()
 }
 
-// Returns the string with a NUL byte right after its last byte, so `c_str()` of the result can
+// Returns the string with a NUL byte right after its last byte, so `raw.c_str` of the result can
 // go to C as a path or name: a borrowed view of the same bytes when a NUL is already there (owned
 // strings and literals always have one), else an owned copy. A borrowed slice `s[lo..hi]` usually
 // needs the copy, since the byte after it is the rest of `s`. Keep the result alive while C uses

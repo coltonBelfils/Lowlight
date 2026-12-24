@@ -63,6 +63,7 @@ type varKey struct {
 // varInfo is what the last variables response said about a variable.
 type varInfo struct {
 	typ      string
+	value    string
 	children bool
 }
 
@@ -452,17 +453,32 @@ func (s *proxy) fromEditor(m message) error {
 		return nil
 	case "setVariable":
 		info, known := s.varTypes[varKey{args.num("variablesReference"), args.str("name")}]
+		refuse := func() error { return s.sendEditor(response(m, false, nil, cantChange(info.typ))) }
 		if known && !settable(info) {
-			return s.sendEditor(response(m, false, nil, fmt.Sprintf(
-				"can't change a %s while debugging: only numbers, bool, char and plain enums can be changed", info.typ)))
+			return refuse()
 		}
 		value := lldbValue(args.str("value"))
+		if isBool := info.value == "true" || info.value == "false"; isBool || !known {
+			// lldb takes a bool as a number.
+			switch {
+			case value == "true":
+				value = "1"
+			case value == "false":
+				value = "0"
+			case isBool:
+				return s.sendEditor(response(m, false, nil, fmt.Sprintf("a %s is true or false, not %s", info.typ, value)))
+			}
+		}
 		args["value"] = value
-		if known && regexp.MustCompile(`^[A-Za-z_]\w*$`).MatchString(value) && value != "true" && value != "false" {
+		if known && regexp.MustCompile(`^[A-Za-z_]\w*$`).MatchString(value) {
 			// A variant of a plain enum; lldb takes only its number.
 			command := fmt.Sprintf("script %s.enum_value(%s, %s)", moduleName, pyString(info.typ), pyString(value))
 			return s.lldbCommand(command, func(out string, ok bool) {
 				number := markerText(out)
+				if number == "none" {
+					_ = refuse()
+					return
+				}
 				if number == "" {
 					_ = s.sendEditor(response(m, false, nil, fmt.Sprintf("%s has no variant %s", info.typ, value)))
 					return
@@ -548,14 +564,19 @@ func pyString(v any) string {
 	return string(data)
 }
 
+func cantChange(typ string) string {
+	return fmt.Sprintf("can't change a %s while debugging: only numbers, bool, char and plain enums can be changed", typ)
+}
+
 // settable reports values that can be overwritten: they own no memory, so nothing leaks or is
-// freed twice.
+// freed twice. It can't tell an enum whose variants have payloads from a plain one; lldb refuses
+// to change the former.
 func settable(v varInfo) bool {
 	if v.children || v.typ == "" {
 		return false
 	}
 	switch v.typ {
-	case "string", "Error", "ErrorFrame":
+	case "string", "Error", "ErrorFrame", "Arena":
 		return false
 	}
 	return !strings.ContainsAny(v.typ[:1], "?[#+(") && !strings.HasPrefix(v.typ, "Ref[") &&
@@ -702,8 +723,18 @@ func (s *proxy) tidy(m message, req message) {
 		for _, v := range vars {
 			if variable, ok := v.(map[string]any); ok {
 				m := message(variable)
-				s.varTypes[varKey{ref, m.str("name")}] = varInfo{m.str("type"), m.num("variablesReference") != 0}
+				s.varTypes[varKey{ref, m.str("name")}] = varInfo{m.str("type"), m.str("value"), m.num("variablesReference") != 0}
 			}
+		}
+	case "setVariable":
+		// lldb-dap puts its reason where editors don't look for it.
+		if reason := body.str("message"); reason != "" {
+			args := req.obj("arguments")
+			if info, ok := s.varTypes[varKey{args.num("variablesReference"), args.str("name")}]; ok && reason == "Invalid encoding." {
+				reason = cantChange(info.typ)
+			}
+			failed := response(req, false, nil, reason)
+			m["message"], m["body"] = failed["message"], failed["body"]
 		}
 	case "scopes":
 		if s.showRegisters {

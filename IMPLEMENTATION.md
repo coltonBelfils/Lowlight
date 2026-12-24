@@ -488,7 +488,7 @@ For multi-package builds on both the LLVM IR and ISO C11 backends, the driver pa
 3. **Backend Selection (`--backend <llvm|c11>`):** LLVM IR is the default backend; ISO C11 can be selected for portable C compilation.
 4. Checks `LOWLIGHT_CC`, then `CC`, then probes `PATH` for `clang` / `cc`.
 5. Invokes the compiler in Debug (`-g -O0`) or Release (`-O2`) mode while preserving deterministic safety traps in both modes.
-6. Compiles generated C with `-fno-strict-aliasing`: `ptr_cast` lets Lowlight code view memory as another type (`List` and `string` rely on it), which C's type-based aliasing rules would otherwise let the optimizer assume never happens. The LLVM backend emits no type-based alias metadata, so it needs no flag.
+6. Compiles generated C with `-fno-strict-aliasing`: `p.cast[T]()` on a `raw.Ptr` lets Lowlight code view memory as another type (`List` and `string` rely on it), which C's type-based aliasing rules would otherwise let the optimizer assume never happens. The LLVM backend emits no type-based alias metadata, so it needs no flag.
 
 ---
 

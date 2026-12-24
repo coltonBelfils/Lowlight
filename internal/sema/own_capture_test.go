@@ -45,7 +45,7 @@ bind refill = fn(v: &SliceRef[int]): { for(&x in v): x = 0 }
 		{"during loop", list + `call(cl(): { for(x in own xs): (own xs).push(x) })`, "borrowed"},
 		{"twice in a call", list + `call(cl(): two(&own xs, &own xs))`, "more than once"},
 		{"changed and read in a call", list + `call(cl(): both(&own xs, xs))`, "xs"},
-		{"lent view", list + `call(cl(): { let l, r = unpack (own xs).split_at_mut(1); (own xs)[0] = 1; l[0] = r[0] })`, "exclusively lent"},
+		{"lent view", list + `call(cl(): { let l, r = unpack (own xs).split_at_mut(1); (own xs)[0] = 1; l[0] = r[0] })`, "exclusively borrowed"},
 		{"called by several threads", list + `call_all(cl(): (own xs).push(1))`, `can't be Shareable: it changes captured variable "xs"`},
 		{"plain, several threads", `let a = [2: 1, 2]; call_all(cl(): { (own a)[0] = 1 })`, `can't be Shareable: it changes captured variable "a"`},
 		{"reads, several threads", list + `call_all(cl(): println((own xs).len()))`, ""},

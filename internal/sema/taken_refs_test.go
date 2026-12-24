@@ -107,7 +107,7 @@ func TestTakenRefsThroughReferences(t *testing.T) {
 		{"loop, list grows", ``, `for(&i in n.items): { let r = &i; m.items.push(item(5)); r.name = "x" }`, "changes `Node.items` while this loop borrows"},
 
 		{"method", `bind Node.first = fn(&self) scoped Ref[Item]: &self.items[0]`, `let k = node(); let r = k.first(); r.name = "x"`, ""},
-		{"method, source used", `bind Node.first = fn(&self) scoped Ref[Item]: &self.items[0]`, `let k = node(); let r = k.first(); k.items.clear(); println(r.name)`, "exclusively lent"},
+		{"method, source used", `bind Node.first = fn(&self) scoped Ref[Item]: &self.items[0]`, `let k = node(); let r = k.first(); k.items.clear(); println(r.name)`, "exclusively borrowed"},
 		{"method, stored for longer", `bind Node.whole = fn(&self) scoped Ref[Node]: &self`, `let k = node(); let j = node(); { let r = &j; r.up? = k.whole() }; println(k.name)`, "only borrowed here"},
 		{"method without scoped", `bind Node.first = fn(&self) Ref[Item]: &self.items[0]`, `println(1)`, "cannot escape"},
 		{"function", `bind pick = fn(p: &Pos, q: &Pos, b: bool) scoped(p, q) Ref[Pos]: if(b): &p else: &q`, `let p = pos(1); let q = pos(2); let r = pick(&p, &q, true); r.x = 3`, ""},

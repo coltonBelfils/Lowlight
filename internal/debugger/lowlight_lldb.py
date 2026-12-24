@@ -901,9 +901,12 @@ class Evaluator:
             return arithmetic("-", Val("int", 0, value.bits, value.signed), value)
         if self.accept("*"):
             value = self.prefix()
-            if value.kind != "none" and followed(value) is value:
+            target = referred_to(value)
+            if target is None:
+                if value.kind == "none":
+                    return value
                 raise EvalError("`*` needs a reference, not %s" % kind_name(value))
-            return followed(value)
+            return target
         if self.accept("not"):
             value = self.prefix()
             if value.kind != "bool":
@@ -1140,13 +1143,16 @@ def is_table(value):
     return re.match(r"^(#|Map|Set)\[", value.type_name) is not None
 
 
+def referred_to(value):
+    """What a reference refers to, which may be another reference, or None if value isn't one."""
+    target = ref_target(value.data) if value.kind == "value" else None
+    return None if target is None else from_lldb(target, value.type_name, value.path)
+
+
 def followed(value):
-    """The value that a reference refers to; any other value as it is."""
-    while value.kind == "value":
-        target = ref_target(value.data)
-        if target is None:
-            break
-        value = from_lldb(target, value.type_name, value.path)
+    """The value at the end of a chain of references; any other value as it is."""
+    while (target := referred_to(value)) is not None:
+        value = target
     return value
 
 
@@ -1338,8 +1344,12 @@ def set_breakpoint_options(options):
 
 
 def enum_value(type_name, variant):
-    """Prints the number of a variant of a plain enum after the marker, or nothing."""
+    """Prints the number of a variant of a plain enum after the marker, nothing if there is no such
+    variant, or "none" if the type is an enum with payloads."""
     sbtype = lldb.debugger.GetSelectedTarget().FindFirstType(type_name).GetCanonicalType()
+    if sbtype.GetTypeClass() == lldb.eTypeClassStruct:
+        print("lowlight-stop:none")
+        return
     members = sbtype.GetEnumMembers()
     for i in range(members.GetSize()):
         member = members.GetTypeEnumMemberAtIndex(i)

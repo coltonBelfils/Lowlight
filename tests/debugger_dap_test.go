@@ -650,3 +650,70 @@ bind main = fn(): {
 		return m["event"] == "output" && strings.Contains(fmt.Sprint(obj(m, "body")["output"]), "n=42 c=z green abc")
 	})
 }
+
+// Only numbers, bool, char and plain enums can be changed: other values own memory, or lead to some.
+func TestDAPSetVariableRefusesOtherTypes(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSource(t, dir, "app.ll", `import "std/raw"
+define Id int
+define Color enum [red, green]
+define Shape enum [dot, circle: int]
+define Unit struct []
+bind main = fn(): {
+	let id = Id(1)
+	let f = 1.5
+	let ok = true
+	let color = Color.red
+	let shape = Shape.dot
+	let unit = Unit[]
+	let arena = Arena.new()
+	let node = arena.alloc(7)
+	let xs: [int] = []
+	let m: #[string: int] = #[]
+	let part = &xs[..]
+	let at = unsafe raw.addr_of(f)
+	let nothing = unsafe raw.null[int]()
+	let maybe?: ?int = none
+	println("${int(id)} ${f} ${ok} ${part.len()}")
+}
+`)
+	c := startDAP(t, dir)
+	c.begin(dir, "launch", map[string]any{"program": "app.ll", "cwd": dir}, []int{21}, []string{})
+	_, frame := c.stop()
+	var locals int
+	for _, scope := range list(c.request("scopes", map[string]any{"frameId": frame["id"]}), "scopes") {
+		if scope["name"] == "Locals" {
+			locals = int(scope["variablesReference"].(float64))
+		}
+	}
+	vars := list(c.request("variables", map[string]any{"variablesReference": locals}), "variables")
+	values := map[string]string{"id": "2", "f": "2.5", "ok": "false", "color": "Color.green"}
+	seen := 0
+	for _, v := range vars {
+		name := fmt.Sprint(v["name"])
+		value, settable := values[name]
+		if settable {
+			seen++
+		} else {
+			value = "0"
+		}
+		r := c.response(c.send("setVariable", map[string]any{"variablesReference": locals, "name": name, "value": value}))
+		if r["success"] != settable || !settable && !strings.Contains(fmt.Sprint(r["message"]), "can't change a") {
+			t.Errorf("setting %s to %s: %v", name, value, r)
+		}
+	}
+	for name, value := range map[string]string{"shape": "Shape.circle", "ok": "2", "color": "Color.blue", "id": "x y"} {
+		r := c.response(c.send("setVariable", map[string]any{"variablesReference": locals, "name": name, "value": value}))
+		if r["success"] != false || fmt.Sprint(r["message"]) == "" || r["message"] == nil {
+			t.Errorf("setting %s to %s: %v", name, value, r)
+		}
+	}
+	if seen != len(values) || len(vars) != 14 {
+		t.Errorf("got %d variables, %d of them settable", len(vars), seen)
+	}
+	c.request("disconnect", map[string]any{"terminateDebuggee": true})
+}

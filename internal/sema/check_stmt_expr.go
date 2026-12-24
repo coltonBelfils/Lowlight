@@ -11068,9 +11068,9 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		this.index--
 	}
 	fc.lastLent = this
-	kind := "lent"
+	kind := "borrowed"
 	if l.exclusive {
-		kind = "exclusively lent"
+		kind = "exclusively borrowed"
 	}
 	if len(l.path) > 0 {
 		// Name the lent place when it is only part of the variable.
@@ -11125,8 +11125,8 @@ func (fc *funcChecker) reportLent(sym *Symbol, l lendState, span diag.Span, acti
 		return
 	}
 	fc.a.Rep.ErrorWithHint(span,
-		fmt.Sprintf("cannot %s %q: it is %s to the `scoped` result of `%s` until the end of the block", action, sym.Name, kind, l.method),
-		fmt.Sprintf("use the result of `%s` in an inner `{ ... }` block so the lend ends before this", l.method))
+		fmt.Sprintf("cannot %s %q: it is %s by the `scoped` result of `%s` until the end of the block", action, sym.Name, kind, l.method),
+		fmt.Sprintf("use the result of `%s` in an inner `{ ... }` block so the borrow ends before this", l.method))
 }
 
 // scopedResultHint is the hint for a value that can't leave the function that borrowed it.

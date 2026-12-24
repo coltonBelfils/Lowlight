@@ -415,7 +415,7 @@ let n = sa.alloc(Node[value: 1, next?: r])
 let a = Arena.new()
 let r = a.alloc(Node[value: 1, next?: none])
 let s = Stack[arena: own a, head?: r, n: 0]
-`, `it is lent to the`},
+`, `it is borrowed by the`},
 		{"literal2", "", `
 let a = Arena.new()
 let r = a.alloc(Node[value: 1, next?: none])
@@ -462,7 +462,7 @@ s.push(1)
 let h? = s.head?
 let t = own s
 if(h? as h): println(h.value)
-`, `it is lent ("s.arena")`},
+`, `it is borrowed ("s.arena")`},
 		{"use after clear", `
 bind Stack.clear = fn(&self): { self = Stack.new() }
 `, `
@@ -472,14 +472,14 @@ if(s.head? as h): {
 	s.clear()
 	println(h.value)
 }
-`, `it is lent ("s.arena")`},
+`, `it is borrowed ("s.arena")`},
 		{"use after replace", "", `
 let s = Stack.new()
 s.push(1)
 let h? = s.head?
 s = Stack.new()
 if(h? as h): println(h.value)
-`, `it is lent ("s.arena")`},
+`, `it is borrowed ("s.arena")`},
 		{"escapes block", "", `
 let out? : ?Ref[Node] = none
 {
@@ -664,13 +664,13 @@ let m = Many.new()
 let a = m.add("a", 1)
 let b = m.add("b", 1)
 println(a.value)
-`, `exclusively lent`},
+`, `exclusively borrowed`},
 		{"return then move", "", `
 let m = Many.new()
 let a = m.add("a", 1)
 let t = own m
 println(a.value)
-`, `exclusively lent`},
+`, `exclusively borrowed`},
 		{"slice to slot", "", `
 let a = Arena.new()
 let r = a.alloc(Node[value: 1, next?: none])
@@ -724,7 +724,7 @@ s.push(3)
 let h? = s.field("head?")
 s = Stack.new()
 if(h? as h): println(h.value)
-`, `it is lent ("s.arena")`},
+`, `it is borrowed ("s.arena")`},
 		{"derived copy", `
 @unsafe_guarantee(Stable)
 define Slab struct [ _xs: [Arena] ]

@@ -198,28 +198,28 @@ bind main = fn(): {
 	let t = desk.issue()
 	desk.clear()
 	println(t.id)
-}`, "cannot call `&self` method `clear` on \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot call `&self` method `clear` on \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"move_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	consume(own desk)
 	println(t.id)
-}`, "cannot move \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot move \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"reassign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk = Desk.new()
 	println(t.id)
-}`, "cannot reassign \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot reassign \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"lent_to_mut_param", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	touch(&desk)
 	println(t.id)
-}`, "cannot mutably borrow \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot mutably borrow \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"scoped_value_escapes_block", `
 bind main = fn(): {
 	let t = {
@@ -249,21 +249,21 @@ bind main = fn(): {
 	let t = desk.issue()
 	desk.next = 0
 	println(t.id)
-}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot mutate \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"compound_assign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.next += 1
 	println(t.id)
-}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot mutate \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"element_assign_while_lent", `
 bind main = fn(): {
 	let desk = Desk.new()
 	let t = desk.issue()
 	desk.log[0] = 5
 	println(t.id)
-}`, "cannot mutate \"desk\": it is lent to the `scoped` result of `.issue()` until the end of the block"},
+}`, "cannot mutate \"desk\": it is borrowed by the `scoped` result of `.issue()` until the end of the block"},
 		{"field_assign_into_param", `
 bind wipe = fn(d: Desk): { d.next = 0 }
 bind main = fn(): {}`, "cannot mutate read-only borrowed variable \"d\""},
@@ -345,28 +345,28 @@ bind main = fn(): {
 	let v = s.view_mut()
 	println(s.size())
 	println(v.first)
-}`, "cannot use \"s\": it is exclusively lent to the `scoped` result of `.view_mut()`"},
+}`, "cannot use \"s\": it is exclusively borrowed by the `scoped` result of `.view_mut()`"},
 		{"second_exclusive_lend", `
 bind main = fn(): {
 	let s = Shelf.new()
 	let v = s.view_mut()
 	let w = s.view_mut()
 	println(v.first + w.first)
-}`, "exclusively lent"},
+}`, "exclusively borrowed"},
 		{"mutate_while_shared_lent", `
 bind main = fn(): {
 	let s = Shelf.new()
 	let v = s.view()
 	s.add(1)
 	println(v.first)
-}`, "it is lent to the `scoped` result of `.view()`"},
+}`, "it is borrowed by the `scoped` result of `.view()`"},
 		{"field_assign_while_shared_lent", `
 bind main = fn(): {
 	let s = Shelf.new()
 	let v = s.view()
 	s.items = []
 	println(v.first)
-}`, "it is lent"},
+}`, "it is borrowed"},
 		{"reassign_while_shared_lent", `
 bind main = fn(): {
 	let s = Shelf.new()
@@ -456,35 +456,35 @@ bind main = fn(): {
 	let v = c.shelf.view_mut()
 	println(c.shelf.size())
 	println(v.first)
-}`, "cannot use \"c\": it is exclusively lent (\"c.shelf\")"},
+}`, "cannot use \"c\": it is exclusively borrowed (\"c.shelf\")"},
 		{"read_inside_lent_field", `
 bind main = fn(): {
 	let c = Cabinet.new()
 	let v = c.shelf.view_mut()
 	println(c.shelf.items.len())
 	println(v.first)
-}`, "exclusively lent (\"c.shelf\")"},
+}`, "exclusively borrowed (\"c.shelf\")"},
 		{"read_whole_while_field_lent", `
 bind main = fn(): {
 	let c = Cabinet.new()
 	let v = c.shelf.view_mut()
 	println(c.total())
 	println(v.first)
-}`, "exclusively lent (\"c.shelf\")"},
+}`, "exclusively borrowed (\"c.shelf\")"},
 		{"mutate_shared_lent_field", `
 bind main = fn(): {
 	let c = Cabinet.new()
 	let v = c.shelf.view()
 	c.shelf.add(1)
 	println(v.first)
-}`, "lent (\"c.shelf\")"},
+}`, "borrowed (\"c.shelf\")"},
 		{"assign_inside_shared_lent_field", `
 bind main = fn(): {
 	let c = Cabinet.new()
 	let v = c.shelf.view()
 	c.shelf.items = []
 	println(v.first)
-}`, "lent (\"c.shelf\")"},
+}`, "borrowed (\"c.shelf\")"},
 		{"move_whole_while_field_lent", `
 bind main = fn(): {
 	let c = Cabinet.new()
@@ -505,7 +505,7 @@ bind main = fn(): {
 	let v = c.shelf.view_mut()
 	let w = c.shelf.view_mut()
 	println(v.first + w.first)
-}`, "exclusively lent"},
+}`, "exclusively borrowed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -567,35 +567,35 @@ bind main = fn(): {
 	let n = h.arena.alloc(Node[value: 1])
 	h.arena.reset()
 	println(n.value)
-}`, "cannot call `&self` method `reset` on \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+}`, "cannot call `&self` method `reset` on \"h\": it is borrowed (\"h.arena\") by the `scoped` result of `.alloc()` until the end of the block"},
 		{"assign_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	h.arena = Arena.new()
 	println(n.value)
-}`, "cannot mutate \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+}`, "cannot mutate \"h\": it is borrowed (\"h.arena\") by the `scoped` result of `.alloc()` until the end of the block"},
 		{"pass_lent_field_as_mut_borrow", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	wipe(&h.arena)
 	println(n.value)
-}`, "cannot mutably borrow \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+}`, "cannot mutably borrow \"h\": it is borrowed (\"h.arena\") by the `scoped` result of `.alloc()` until the end of the block"},
 		{"reassign_root_of_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	h = Holder.new()
 	println(n.value)
-}`, "cannot reassign \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+}`, "cannot reassign \"h\": it is borrowed (\"h.arena\") by the `scoped` result of `.alloc()` until the end of the block"},
 		{"move_root_of_lent_field", `
 bind main = fn(): {
 	let h = Holder.new()
 	let n = h.arena.alloc(Node[value: 1])
 	consume_holder(own h)
 	println(n.value)
-}`, "cannot move \"h\": it is lent (\"h.arena\") to the `scoped` result of `.alloc()` until the end of the block"},
+}`, "cannot move \"h\": it is borrowed (\"h.arena\") by the `scoped` result of `.alloc()` until the end of the block"},
 		{"pass_whole_root_into_field_method", `
 bind main = fn(): {
 	let h = Holder.new()
@@ -1060,7 +1060,7 @@ bind main = fn(): {
 			crew.spawn(cl(): println((own p).i))
 	}
 	data.items.push(3)
-}`, "cannot call `&self` method `push` on \"data\": it is exclusively lent"},
+}`, "cannot call `&self` method `push` on \"data\": it is exclusively borrowed"},
 		{"moved_view_of_later_collection", `
 bind main = fn(): {
 	let crew = Crew.new()
@@ -1090,8 +1090,8 @@ bind Box.clear = fn(&self): self.l.clear()
 bind yes = fn() bool: true
 bind main = fn(): {}
 `
-	const lent = "it is lent to the `scoped` result of `.view()`"
-	const loop = "an earlier iteration may have left it lent"
+	const lent = "it is borrowed by the `scoped` result of `.view()`"
+	const loop = "an earlier iteration may have left it borrowed"
 	for _, c := range []struct{ name, body, want string }{
 		{"block", `let v = { b.view() }; b.clear(); v`, lent},
 		{"assignment", `let v?: ?View = none; { v? = b.view() }; b.clear(); v? ?? b.view()`, lent},

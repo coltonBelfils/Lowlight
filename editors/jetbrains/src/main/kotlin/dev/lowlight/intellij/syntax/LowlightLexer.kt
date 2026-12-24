@@ -18,7 +18,7 @@ class LowlightLexer : LexerBase() {
     companion object {
         private val KEYWORDS = setOf(
             "let", "bind", "const", "comptime", "define", "distinct", "struct", "enum", "interface",
-            "if", "else", "for", "while", "in", "next", "match", "when", "func",
+            "if", "else", "for", "while", "in", "match", "when", "func",
             "none", "true", "false", "self", "Self", "own",
             "and", "or", "not", "as", "unsafe", "extern", "unpack", "import",
             "fn", "cl"
@@ -54,7 +54,10 @@ class LowlightLexer : LexerBase() {
             "size_of", "align_of", "is_plain"
         )
 
-        private val SCOPED_REST = Regex("""^(?:\([\w\s,]*\))?\s+(?!(?:and|or|as|in)\b)(?:[A-Za-z_?\[#&]|\+\[)""")
+        private val SCOPED_REST = Regex("""^(?:\([\w\s,?]*\))?\s+(?!(?:and|or|as|in)\b)(?:[A-Za-z_?\[#&(]|\+\[)""")
+        private val NEXT_REST = Regex("""^\s*(?:[A-Za-z_]\w*\s*)?<-""")
+        private val LOCK_REST = Regex("""^\(&?[A-Za-z_]\w*[?!]?\s+in\b""")
+        private val AFTER_DEFINE = Regex("""^\s*define\s+$""")
     }
 
     override fun start(buffer: CharSequence, startOffset: Int, endOffset: Int, initialState: Int) {
@@ -190,7 +193,11 @@ class LowlightLexer : LexerBase() {
                 word == "result" && precededByDefineName(pos) -> LowlightTokenTypes.KEYWORD
                 word == "default" && isDefaultArm(p) -> LowlightTokenTypes.KEYWORD
                 word == "panic" && isDefaultPanic(pos, p) -> LowlightTokenTypes.KEYWORD
-                word == "scoped" && isScopedWord(p) -> LowlightTokenTypes.KEYWORD
+                word == "scoped" && isFollowedBy(SCOPED_REST, p) -> LowlightTokenTypes.KEYWORD
+                word == "next" && isFollowedBy(NEXT_REST, p) -> LowlightTokenTypes.KEYWORD
+                word == "lock" && !isMember(pos) && isFollowedBy(LOCK_REST, p) -> LowlightTokenTypes.KEYWORD
+                word == "timeout" && isLockTimeout(pos, p) -> LowlightTokenTypes.KEYWORD
+                word == "packed" && AFTER_DEFINE.matches(buffer.subSequence(lastLineStart(pos), pos)) -> LowlightTokenTypes.KEYWORD
                 (word == "comp" || word == "type") && followedByDot -> LowlightTokenTypes.PRIMITIVE_TYPE
                 precededByCompDot && word in COMP_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
                 precededByTypeDot && word in TYPE_MEMBERS -> LowlightTokenTypes.BUILTIN_FUNC
@@ -314,12 +321,19 @@ class LowlightLexer : LexerBase() {
         return p < endOffset && (buffer[p] == ':' || isIdentStart(buffer[p]))
     }
 
-    // `scoped` before a type or a variable's name: `let scoped x`, `fn(...) scoped T`,
-    // `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`. Elsewhere it is a name.
-    private fun isScopedWord(end: Int): Boolean {
-        val rest = buffer.subSequence(end, minOf(endOffset, end + 200))
-        return SCOPED_REST.containsMatchIn(rest)
-    }
+    // Words that are keywords only before certain text, and names elsewhere:
+    // - `scoped` before a type or a variable's name: `let scoped x`, `fn(...) scoped T`,
+    //   `scoped(a, b) T`, `f: scoped cl()`, `define V scoped struct`
+    // - `next` in `next <-` and `next outer <-`
+    // - `lock` in `lock(&v in m):`
+    private fun isFollowedBy(rest: Regex, end: Int): Boolean =
+        rest.containsMatchIn(buffer.subSequence(end, minOf(endOffset, end + 200)))
+
+    private fun isMember(pos: Int): Boolean = pos > 0 && buffer[pos - 1] == '.'
+
+    // `timeout` in `lock(v in m) when(...) timeout(d):`.
+    private fun isLockTimeout(pos: Int, end: Int): Boolean =
+        pos >= 2 && buffer[pos - 1] == ' ' && buffer[pos - 2] == ')' && end < endOffset && buffer[end] == '('
 
     // `panic` in a result chain's `default panic` arm (not a `panic(...)` call).
     private fun isDefaultPanic(pos: Int, end: Int): Boolean {

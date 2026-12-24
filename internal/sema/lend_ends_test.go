@@ -20,7 +20,7 @@ bind mk = fn() B: B[xs: [P[n: 1, name: "a", kids: [1], ok: true]], nums: [1, 2]]
 
 // How long the source of a `scoped` result stays borrowed when the result isn't kept in a variable.
 func TestUnnamedResultEndsEarly(t *testing.T) {
-	const lent = "it is exclusively lent to the `scoped` result"
+	const lent = "it is exclusively borrowed by the `scoped` result"
 	for _, c := range []struct{ name, body, want string }{
 		{"change", `b.first().n = 5; b.zap()`, ""},
 		{"change from the owner", `b.first().n = b.xs[0].n + 1; b.first().n += b.xs[0].n; b.zap()`, ""},

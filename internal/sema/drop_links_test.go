@@ -559,7 +559,7 @@ let x = mine.alloc(D[n: 1, s: big(1), r?: none])
 let other = own mine
 println(x.s)
 println(other.share().n_dummy)
-`, `it is lent to the`},
+`, `it is borrowed by the`},
 		{"fields in the wrong order", `
 define H struct [ g: D, arena: Rc[Arena] ]
 `, `
