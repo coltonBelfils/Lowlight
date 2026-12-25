@@ -319,7 +319,7 @@ bind exec = fn(cmd: string) Result[ExecResult]: {
 		!.value(_exec_result(own out_str, status))
 	} else: {
 		let _ = cmd.len()
-		err(Error.new("process execution is unsupported on this target"))
+		!.err(Error.new("process execution is unsupported on this target"))
 	}
 }
 
@@ -340,7 +340,7 @@ bind system_run = fn(cmd: string) Result[int]: {
 		!.value(if(status >= 256): -1 else: status)
 	} else: {
 		let _ = cmd.len()
-		err(Error.new("process execution is unsupported on this target"))
+		!.err(Error.new("process execution is unsupported on this target"))
 	}
 }
 
@@ -361,7 +361,7 @@ bind system_run_status = fn(cmd: string) Result[ExecResult]: {
 		!.value(_exec_result("", status))
 	} else: {
 		let _ = cmd.len()
-		err(Error.new("process execution is unsupported on this target"))
+		!.err(Error.new("process execution is unsupported on this target"))
 	}
 }
 
@@ -409,7 +409,7 @@ bind mkdir = fn(path: string) MkdirResult: {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_mkdirat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 34 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 258 else: comp.compile_error("std/os: unsupported Linux architecture for mkdirat")
 			let rc = unsafe raw.syscall(sys_mkdirat, -100, int(raw.c_str(path_z).addr()), 493, 0, 0, 0)
-			if(rc == 0): func <- value
+			if(rc == 0): func <- !.value
 			let c = -rc
 			set_last_errno(c)
 			c
@@ -419,7 +419,7 @@ bind mkdir = fn(path: string) MkdirResult: {
 		}
 		let e = error_from_errno(code, "failed to create directory \"$path\"")
 		if(errno_name(code) == "EEXIST"): !.exists(e) else: !.err(e)
-	} else: err(Error.new("mkdir is unsupported on this target"))
+	} else: !.err(Error.new("mkdir is unsupported on this target"))
 }
 
 bind _is_dir = fn(path: string) bool: {
@@ -505,17 +505,17 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: raw.Ptr[u8], display_path: st
 			while(urc == -4): {
 				urc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 0, 0, 0, 0)
 			}
-			if(urc == 0 or urc == -2): func <- value
+			if(urc == 0 or urc == -2): func <- !.value
 			let uerr = -urc
 			let dfd = raw.syscall(sys_openat, parent_fd, int(name_ptr.addr()), open_dir_flags, 0, 0, 0)
 			while(dfd == -4): {
 				dfd = raw.syscall(sys_openat, parent_fd, int(name_ptr.addr()), open_dir_flags, 0, 0, 0)
 			}
-			if(dfd == -2): func <- value
+			if(dfd == -2): func <- !.value
 			if(dfd < 0): {
 				let code = if(dfd == -40): 40 else: uerr
 				set_last_errno(code)
-				func <- err(error_from_errno(code, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(code, "failed to remove \"$display_path\""))
 			}
 			let buf = raw.alloc[u8](4096)
 			let read_err = 0
@@ -543,7 +543,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: raw.Ptr[u8], display_path: st
 			if(read_err != 0): {
 				let _ = raw.syscall(sys_close, dfd, 0, 0, 0, 0, 0)
 				set_last_errno(read_err)
-				func <- err(error_from_errno(read_err, "failed to remove \"$display_path\""))
+				func <- !.err(error_from_errno(read_err, "failed to remove \"$display_path\""))
 			}
 			let first_code = 0
 			let first_msg = ""
@@ -562,17 +562,17 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: raw.Ptr[u8], display_path: st
 				set_last_errno(first_code)
 				let name = errno_name(first_code)
 				let out_err = Error.coded(own name, own first_msg)
-				func <- err(own out_err)
+				func <- !.err(own out_err)
 			}
 			let rrc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 512, 0, 0, 0)
 			while(rrc == -4): {
 				rrc = raw.syscall(sys_unlinkat, parent_fd, int(name_ptr.addr()), 512, 0, 0, 0)
 			}
-			if(rrc == 0 or rrc == -2): value
+			if(rrc == 0 or rrc == -2): !.value
 			else: {
 				let c = -rrc
 				set_last_errno(c)
-				err(error_from_errno(c, "failed to remove \"$display_path\""))
+				!.err(error_from_errno(c, "failed to remove \"$display_path\""))
 			}
 		}
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
@@ -668,7 +668,7 @@ bind _remove_all_at = fn(parent_fd: int, name_ptr: raw.Ptr[u8], display_path: st
 		let _ = parent_fd
 		let _ = name_ptr
 		let _ = display_path.len()
-		err(Error.new("remove_all is unsupported on this target"))
+		!.err(Error.new("remove_all is unsupported on this target"))
 	}
 }
 

@@ -126,7 +126,7 @@ bind current_dir = fn() Result[string]: {
 		}
 		!.err(Error.new("failed to get current working directory"))
 	} else: {
-		err(Error.new("current_dir is unsupported on this target"))
+		!.err(Error.new("current_dir is unsupported on this target"))
 	}
 }
 
@@ -179,18 +179,18 @@ bind executable_path = fn() Result[string]: {
 			if(n < 0): {
 				let code = os.last_errno()
 				unsafe raw.free(buf)
-				func <- err(os.error_from_errno(code, "failed to read /proc/self/exe"))
+				func <- !.err(os.error_from_errno(code, "failed to read /proc/self/exe"))
 			}
 			if(n < cap or cap >= 65536): {
 				let out = string.with_capacity(n)
 				for(i in 0..n): out.push_byte(unsafe buf.add(i).read())
 				unsafe raw.free(buf)
-				func <- value(own out)
+				func <- !.value(own out)
 			}
 			unsafe raw.free(buf)
 			cap *= 2
 		}
-		err(Error.new("failed to read /proc/self/exe"))
+		!.err(Error.new("failed to read /proc/self/exe"))
 	} else comptime if(comp.TARGET.os == comp.TargetOs.windows): {
 		let cap = 1024
 		for(true): {
@@ -198,7 +198,7 @@ bind executable_path = fn() Result[string]: {
 			let n = int(unsafe _env_get_module_file_name_w(unsafe raw.null[u8](), wbuf, u32(cap)))
 			if(n <= 0): {
 				unsafe raw.free(wbuf)
-				func <- err(Error.new("failed to determine executable path"))
+				func <- !.err(Error.new("failed to determine executable path"))
 			}
 			if(n < cap or cap >= 32768): {
 				let out = string.with_capacity(n * 3)
@@ -231,14 +231,14 @@ bind executable_path = fn() Result[string]: {
 					i += 1
 				}
 				unsafe raw.free(wbuf)
-				func <- value(own out)
+				func <- !.value(own out)
 			}
 			unsafe raw.free(wbuf)
 			cap *= 2
 		}
-		err(Error.new("failed to determine executable path"))
+		!.err(Error.new("failed to determine executable path"))
 	} else: {
-		err(Error.new("executable_path is unsupported on this target"))
+		!.err(Error.new("executable_path is unsupported on this target"))
 	}
 }
 

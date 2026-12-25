@@ -1221,7 +1221,7 @@ bind socketpair = fn() Result[SocketPair]: {
 			]
 		}
 		!.value(own pair)
-	} else: err(Error.new("socketpair is unsupported on this target"))
+	} else: !.err(Error.new("socketpair is unsupported on this target"))
 }
 
 // Connects to `host:port` using a default `10_000 ms` timeout (shorthand for [`TcpStream.connect`]).
@@ -1276,7 +1276,7 @@ bind lookup_host = fn(host: string) Result[[string]]: {
 			_net_freeaddrinfo(res0)
 		}
 		!.value(own out)
-	} else: err(Error.new("lookup_host is unsupported on this target"))
+	} else: !.err(Error.new("lookup_host is unsupported on this target"))
 }
 
 // -----------------------------------------------------------------------------

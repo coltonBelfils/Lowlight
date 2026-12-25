@@ -194,7 +194,7 @@ bind _fd_read = fn(fd: i32, buf: &[u8], max: int, what: string) Result[int]: {
 		}
 	else: {
 		let _ = fd
-		err(Error.new("reading $what is unsupported on this target"))
+		!.err(Error.new("reading $what is unsupported on this target"))
 	}
 }
 
@@ -222,7 +222,7 @@ bind _fd_write = fn(fd: i32, data: raw.Ptr[u8], count: int, what: string) Result
 	} else: {
 		let _ = fd
 		let _ = data
-		err(Error.new("writing $what is unsupported on this target"))
+		!.err(Error.new("writing $what is unsupported on this target"))
 	}
 }
 
@@ -232,7 +232,7 @@ bind _stdio_flush = fn(what: string) Status:
 		if(unsafe _io_fflush(raw.null[u8]()) != i32(0)):
 			!.err(os.error_from_errno(os.last_errno(), "failed to flush $what"))
 		else: !.value
-	else: value
+	else: !.value
 
 // Reads at most `max` bytes of standard input, appending them to `buf`, and returns how many were
 // read: `0` at end of input or when `max` isn't positive. On a terminal a read returns once a line

@@ -284,7 +284,7 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 						0,
 					)
 				}
-				if(fd >= 0): func <- value(
+				if(fd >= 0): func <- !.value(
 					File[
 						_handle: unsafe raw.null[u8](),
 						_fd: fd,
@@ -324,7 +324,7 @@ bind File.open = fn(path: string, mode: string) FileResult[File]: {
 	} else: {
 		let _ = path.len()
 		let _ = mode.len()
-		err(Error.new("file I/O is unsupported on this target"))
+		!.err(Error.new("file I/O is unsupported on this target"))
 	}
 }
 
@@ -391,14 +391,14 @@ bind File.close = fn(&self) Status: {
 bind File.flush = fn(&self) Status: {
 	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		if(not self._flush_write_buf()): err(os.error_from_errno(os.last_errno(), "failed to flush file"))
-		else: value
+		if(not self._flush_write_buf()): !.err(os.error_from_errno(os.last_errno(), "failed to flush file"))
+		else: !.value
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		if(unsafe _fs_fflush(self._handle) != i32(0)): !.err(
 			os.error_from_errno(os.last_errno(), "failed to flush file")
 		)
 		else: !.value
-	} else: err(Error.new("file I/O is unsupported on this target"))
+	} else: !.err(Error.new("file I/O is unsupported on this target"))
 }
 
 // Moves the file cursor to `offset` relative to `whence` ([`SEEK_SET`], [`SEEK_CUR`], or
@@ -410,7 +410,7 @@ bind File.flush = fn(&self) Status: {
 bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		if(not self._flush_write_buf()): func <- err(
+		if(not self._flush_write_buf()): func <- !.err(
 			os.error_from_errno(os.last_errno(), "failed to flush before seek")
 		)
 		let sys_lseek = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 62 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 8 else: comp.compile_error("std/fs: unsupported Linux architecture for lseek")
@@ -418,9 +418,9 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 		if(pos < 0): {
 			let c = -pos
 			os.set_last_errno(c)
-			func <- err(os.error_from_errno(c, "failed to seek"))
+			func <- !.err(os.error_from_errno(c, "failed to seek"))
 		}
-		value(pos)
+		!.value(pos)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		if(unsafe _fs_fseek(self._handle, offset, whence) != i32(0)):
 			func <- !.err(os.error_from_errno(os.last_errno(), "failed to seek"))
@@ -428,7 +428,7 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 	} else: {
 		let _ = offset
 		let _ = whence
-		err(Error.new("file I/O is unsupported on this target"))
+		!.err(Error.new("file I/O is unsupported on this target"))
 	}
 }
 
@@ -439,7 +439,7 @@ bind File.seek = fn(&self, offset: int, whence: i32) Result[int]: {
 bind File.tell = fn(&self) Result[int]: {
 	if(not self.is_valid()): func <- !.err(Error.new("file is not open"))
 	comptime if(comp.TARGET.os == comp.TargetOs.linux): {
-		if(not self._flush_write_buf()): func <- err(
+		if(not self._flush_write_buf()): func <- !.err(
 			os.error_from_errno(os.last_errno(), "failed to flush before tell")
 		)
 		let sys_lseek = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 62 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 8 else: comp.compile_error("std/fs: unsupported Linux architecture for lseek")
@@ -447,14 +447,14 @@ bind File.tell = fn(&self) Result[int]: {
 		if(pos < 0): {
 			let c = -pos
 			os.set_last_errno(c)
-			func <- err(os.error_from_errno(c, "failed to read the file position"))
+			func <- !.err(os.error_from_errno(c, "failed to read the file position"))
 		}
-		value(pos)
+		!.value(pos)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		let pos = unsafe _fs_ftell(self._handle)
 		if(pos < 0): !.err(os.error_from_errno(os.last_errno(), "failed to read the file position"))
 		else: !.value(pos)
-	} else: err(Error.new("file I/O is unsupported on this target"))
+	} else: !.err(Error.new("file I/O is unsupported on this target"))
 }
 
 // Queries the total byte size of the file while preserving the current cursor position.
@@ -823,10 +823,10 @@ bind remove_file = fn(path: string) RemoveResult: {
 		let code = comptime if(comp.TARGET.os == comp.TargetOs.linux): {
 			let sys_unlinkat = comptime if(comp.TARGET.arch == comp.TargetArch.arm64): 35 else comptime if(comp.TARGET.arch == comp.TargetArch.amd64): 263 else: comp.compile_error("std/fs: unsupported Linux architecture for unlinkat")
 			let rc = unsafe raw.syscall(sys_unlinkat, -100, int(raw.c_str(path_z).addr()), 0, 0, 0, 0)
-			if(rc == 0): func <- value
+			if(rc == 0): func <- !.value
 			if(rc == -21): {
 				rc = unsafe raw.syscall(sys_unlinkat, -100, int(raw.c_str(path_z).addr()), 512, 0, 0, 0)
-				if(rc == 0): func <- value
+				if(rc == 0): func <- !.value
 			}
 			let c = -rc
 			os.set_last_errno(c)
@@ -839,7 +839,7 @@ bind remove_file = fn(path: string) RemoveResult: {
 		if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 	} else: {
 		let _ = path.len()
-		err(Error.new("remove_file is unsupported on this target"))
+		!.err(Error.new("remove_file is unsupported on this target"))
 	}
 }
 
@@ -867,7 +867,7 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 				0,
 				0,
 			)
-			if(rc == 0): func <- value
+			if(rc == 0): func <- !.value
 			let c = -rc
 			os.set_last_errno(c)
 			c
@@ -882,7 +882,7 @@ bind rename_file = fn(old_path: string, new_path: string) RenameResult: {
 	} else: {
 		let _ = old_path.len()
 		let _ = new_path.len()
-		err(Error.new("rename_file is unsupported on this target"))
+		!.err(Error.new("rename_file is unsupported on this target"))
 	}
 }
 
@@ -1312,7 +1312,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 			}
 			let fd = unsafe raw.syscall(sys_openat, -100, int(raw.c_str(path).addr()), flags, 384, 0, 0)
 			while(fd == -4): fd = unsafe raw.syscall(sys_openat, -100, int(raw.c_str(path).addr()), flags, 384, 0, 0)
-			if(fd >= 0): func <- value(
+			if(fd >= 0): func <- !.value(
 				TempFile[
 					file: File[
 						_handle: unsafe raw.null[u8](),
@@ -1332,7 +1332,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 		}
 		os.set_last_errno(code)
 		let e = os.error_from_errno(code, what)
-		if(os.errno_name(code) == "ENOENT"): not_found(e) else: err(e)
+		if(os.errno_name(code) == "ENOENT"): !.not_found(e) else: !.err(e)
 	} else comptime if(comp.TARGET.os == comp.TargetOs.darwin): {
 		// mkstemp creates the file with O_EXCL and mode 0600.
 		let template = "$base/${prefix}XXXXXXXXXX"
@@ -1377,7 +1377,7 @@ bind create_temp_file = fn(dir: string, prefix: string) FileResult[TempFile]: {
 		}
 	} else: {
 		let _ = what.len()
-		err(Error.new("create_temp_file is unsupported on this target"))
+		!.err(Error.new("create_temp_file is unsupported on this target"))
 	}
 }
 
@@ -1823,7 +1823,7 @@ bind symlink = fn(target: string, link_path: string) Status: {
 				0,
 				0,
 			)
-			if(rc == 0): func <- value
+			if(rc == 0): func <- !.value
 			let c = -rc
 			os.set_last_errno(c)
 			c
@@ -1834,7 +1834,7 @@ bind symlink = fn(target: string, link_path: string) Status: {
 		!.err(os.error_from_errno(code, "failed to create symlink \"$link_path\" -> \"$target\""))
 	} else: {
 		let _ = target.len() + link_path.len()
-		err(Error.new("symlink is unsupported on this target"))
+		!.err(Error.new("symlink is unsupported on this target"))
 	}
 }
 
@@ -1887,7 +1887,7 @@ bind read_link = fn(path: string) Result[string]: {
 		!.err(Error.new("failed to read symlink \"$path\""))
 	} else: {
 		let _ = path.len()
-		err(Error.new("read_link is unsupported on this target"))
+		!.err(Error.new("read_link is unsupported on this target"))
 	}
 }
 
