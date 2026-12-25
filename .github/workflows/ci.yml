@@ -34,6 +34,10 @@ jobs:
       - name: Install clang, lldb and OpenSSL (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang lldb libssl-dev
+      # Without this the kernel lets a debugger attach only to programs it started.
+      - name: Allow attaching a debugger (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.yama.ptrace_scope=0
       - name: Install OpenSSL (macOS)
         if: runner.os == 'macOS'
         run: brew list openssl@3 || brew install openssl@3

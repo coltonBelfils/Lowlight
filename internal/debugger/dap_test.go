@@ -49,6 +49,12 @@ func fakeDAP() {
 		args := req.obj("arguments")
 		switch req.str("command") {
 		case "initialize":
+			if args.str("pathFormat") != "path" {
+				// lldb-dap 21 refuses a request without this optional field.
+				send(message{"type": "response", "request_seq": req.num("seq"), "command": "initialize", "success": false,
+					"body": map[string]any{"error": map[string]any{"id": 3, "format": "missing value at arguments.pathFormat", "showUser": true}}})
+				continue
+			}
 			reply(req, map[string]any{"exceptionBreakpointFilters": []any{map[string]any{"filter": "cpp_throw"}}})
 		case "launch":
 			// Echo the arguments so the test sees what the proxy made of them.
@@ -62,6 +68,8 @@ func fakeDAP() {
 				reply(req, map[string]any{"result": "error: no variable named breakpoint"})
 			case strings.HasPrefix(expr, "`breakpoint"):
 				reply(req, map[string]any{"result": "1 breakpoints changed"})
+			case strings.Contains(expr, "frame_sources(7, [3, 4])"):
+				reply(req, map[string]any{"result": `lowlight-stop:[{"path": "/a/app.ll", "line": 4, "column": 2}, null]` + "\n"})
 			case strings.Contains(expr, "GetThreadByID(7)"):
 				send(message{"type": "event", "event": "output", "body": map[string]any{"category": "stdout", "output": "lowlight-stop:boom\n"}})
 				reply(req, map[string]any{"result": "(lldb) script ...\nlowlight-stop:boom\n"})
@@ -81,7 +89,20 @@ func fakeDAP() {
 				map[string]any{"name": "ll_debug_panic", "line": 0},
 				map[string]any{"name": "std.sort", "line": 3, "source": map[string]any{"path": "/s/sort.ll"}},
 				map[string]any{"name": "main", "line": 3, "source": map[string]any{"path": "/a/app.ll"}},
+				// lldb-dap 21 shows the disassembly of a frame if the code after its call has no line.
+				map[string]any{"name": "pick", "line": 28, "column": 1, "source": map[string]any{"name": "ll_fn_pick", "path": "/bin/app`ll_fn_pick", "sourceReference": 5}},
+				map[string]any{"name": "start", "line": 9, "column": 1, "source": map[string]any{"name": "start", "path": "/bin/dyld`start", "sourceReference": 6}},
 			}})
+		case "variables":
+			reply(req, map[string]any{"variables": []any{map[string]any{"name": "shape", "type": "Shape", "value": "dot"}, map[string]any{"name": "id", "type": "Id", "value": "1"}}})
+		case "setVariable":
+			// lldb-dap 21 gives its reason in body.error only.
+			reason := "Invalid encoding."
+			if args.str("name") == "id" {
+				reason = "'x y' is not a valid integer string value"
+			}
+			send(message{"type": "response", "request_seq": req.num("seq"), "command": "setVariable", "success": false,
+				"body": map[string]any{"error": map[string]any{"id": 3, "format": reason, "showUser": true}}})
 		case "disconnect":
 			reply(req, nil)
 			return
@@ -156,7 +177,7 @@ func TestProxy(t *testing.T) {
 	init := e.request("initialize", map[string]any{})
 	r := next()
 	filters, _ := r.obj("body")["exceptionBreakpointFilters"].([]any)
-	if r.num("request_seq") != init || len(filters) != 1 || filters[0].(map[string]any)["filter"] != PanicFilter {
+	if r.num("request_seq") != init || r["success"] != true || len(filters) != 1 || filters[0].(map[string]any)["filter"] != PanicFilter {
 		t.Fatalf("initialize: %v", r)
 	}
 
@@ -213,11 +234,27 @@ func TestProxy(t *testing.T) {
 	}
 	e.request("stackTrace", map[string]any{"threadId": 7})
 	var hints []string
-	for _, f := range next().obj("body")["stackFrames"].([]any) {
+	frames := next().obj("body")["stackFrames"].([]any)
+	for _, f := range frames {
 		hints = append(hints, fmt.Sprint(f.(map[string]any)["presentationHint"]))
 	}
-	if strings.Join(hints, " ") != "subtle subtle <nil>" {
+	if strings.Join(hints, " ") != "subtle subtle <nil> <nil> subtle" {
 		t.Errorf("hints: %v", hints)
+	}
+	if f := message(frames[3].(map[string]any)); f.num("line") != 4 || f.num("column") != 2 || fmt.Sprint(f["source"]) != "map[name:app.ll path:/a/app.ll]" {
+		t.Errorf("a frame shown as disassembly: %v", f)
+	}
+	if f := message(frames[4].(map[string]any)); f.num("line") != 9 || f.obj("source").num("sourceReference") != 6 {
+		t.Errorf("a frame without source: %v", f)
+	}
+
+	e.request("variables", map[string]any{"variablesReference": 1})
+	next()
+	for name, want := range map[string]string{"shape": "can't change a Shape", "id": "'x y' is not a valid integer"} {
+		e.request("setVariable", map[string]any{"variablesReference": 1, "name": name, "value": "0"})
+		if m := next(); m["success"] != false || !strings.HasPrefix(m.str("message"), want) || !strings.HasPrefix(m.obj("body").obj("error").str("format"), want) {
+			t.Errorf("setVariable %s: %v", name, m)
+		}
 	}
 
 	e.request("disconnect", nil)

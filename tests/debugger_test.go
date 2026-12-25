@@ -361,9 +361,12 @@ bind main = fn(): {
 	bin, _ := buildDebugRelease(t, src, true)
 	out := runLLDB(t, bin, loadFormatters(t), "breakpoint set -n ll_debug_panic", "run", "bt",
 		"script print([(f.GetDisplayFunctionName(), f.IsInlined()) for f in lldb.thread])")
+	// Before lldb 21, its own frame format would say only `main` here, so the lldb module adds the
+	// name; lldb 21 says `helper` itself.
+	if !regexp.MustCompile("main \\[inlined\\] helper\\(x=|`helper at app\\.ll:.*\\[inlined\\]").MatchString(out) {
+		t.Errorf("no inlined helper in:\n%s", out)
+	}
 	for _, want := range []string{
-		// lldb's own frame format would say only `main` here.
-		"main [inlined] helper(x=",
 		"at app.ll:" + strconv.Itoa(lineOf(t, src, "panic(")),
 		"at app.ll:" + strconv.Itoa(lineOf(t, src, "total += helper")),
 		"('helper', True), ('main', False)",

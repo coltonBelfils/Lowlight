@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -488,9 +489,15 @@ bind main = fn(): {
 	attach := c.send("attach", map[string]any{"pid": prog.Process.Pid})
 	c.event("initialized")
 	c.request("setBreakpoints", map[string]any{"source": map[string]any{"path": filepath.Join(dir, "loop.ll")}, "breakpoints": []any{map[string]any{"line": 6}}})
-	c.request("configurationDone", map[string]any{})
+	done := c.send("configurationDone", map[string]any{})
 	if r := c.response(attach); r["success"] != true {
-		t.Skipf("attach refused: %v", r["message"])
+		if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); runtime.GOOS == "linux" && (err != nil || strings.TrimSpace(string(scope)) == "0") {
+			t.Fatalf("attach failed: %v", r["message"])
+		}
+		t.Skipf("the system refuses to attach: %v", r["message"])
+	}
+	if r := c.response(done); r["success"] != true {
+		t.Fatalf("configurationDone failed: %v", r["message"])
 	}
 	_, frame := c.stop()
 	if frame["line"] != 6.0 {

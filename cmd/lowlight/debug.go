@@ -86,9 +86,17 @@ func startLLDB(lldb string, target []string, entry string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	if target[0] == "-p" && runtime.GOOS == "darwin" {
-		if out, _ := exec.Command("DevToolsSecurity", "-status").CombinedOutput(); strings.Contains(string(out), "disabled") {
-			fmt.Fprintln(os.Stderr, "note: if macOS refuses to attach, run `sudo DevToolsSecurity -enable`")
+	if target[0] == "-p" {
+		switch runtime.GOOS {
+		case "darwin":
+			if out, _ := exec.Command("DevToolsSecurity", "-status").CombinedOutput(); strings.Contains(string(out), "disabled") {
+				fmt.Fprintln(os.Stderr, "note: if macOS refuses to attach, run `sudo DevToolsSecurity -enable`")
+			}
+		case "linux":
+			// Ubuntu's default lets a debugger attach only to programs it started.
+			if scope, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope"); err == nil && strings.TrimSpace(string(scope)) != "0" && os.Geteuid() != 0 {
+				fmt.Fprintln(os.Stderr, "note: if Linux refuses to attach, run `sudo sysctl kernel.yama.ptrace_scope=0`")
+			}
 		}
 	}
 	args := []string{"-o", fmt.Sprintf("command script import %q", formatters), "-o", stdSourceMap(entry)}

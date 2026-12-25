@@ -1374,6 +1374,22 @@ def dap_evaluate(thread_id, frame_index, text):
     print("lowlight-stop:" + json.dumps(answer))
 
 
+def frame_sources(thread_id, indexes):
+    """Prints where the given frames of a thread are in the source, as a JSON list after the stop
+    marker, with null for a frame without a line."""
+    import json
+
+    thread = lldb.debugger.GetSelectedTarget().GetProcess().GetThreadByID(thread_id)
+    sources = []
+    for i in indexes:
+        line = thread.GetFrameAtIndex(i).GetLineEntry()
+        if line.IsValid() and line.GetLine() != 0:
+            sources.append({"path": line.GetFileSpec().fullpath, "line": line.GetLine(), "column": line.GetColumn()})
+        else:
+            sources.append(None)
+    print("lowlight-stop:" + json.dumps(sources))
+
+
 # Stops.
 
 
@@ -1437,6 +1453,20 @@ class StopHook:
                 thread.SetSelectedFrame(frame.GetFrameID())
                 break
         return True
+
+
+class WrapperRecognizer:
+    """Hides the frames of the functions the compiler generates to pass a call on, as for a method of
+    an interface. lldb steps out of a function to the next frame that isn't hidden. lldb 21 would
+    otherwise not stop: it steps through the wrapper, which has no lines, and then runs on. Older
+    versions stop and don't ask should_hide."""
+
+    def get_recognized_arguments(self, _frame):
+        return []
+
+    def should_hide(self, frame):
+        # A function of the program's own can have the same name, but its calls have lines.
+        return frame.GetLineEntry().GetLine() == 0
 
 
 def inlined_name(frame, _dict, with_args=True):
@@ -1505,5 +1535,6 @@ def __lldb_init_module(debugger, _dict):
         run("breakpoint set --name ll_debug_panic --breakpoint-name lowlight_panic")
     run("breakpoint set -D --name ll_debug_panic --breakpoint-name lowlight_panic")
     run("target stop-hook add -P %s.StopHook" % NAME)
+    run("frame recognizer add -f false -l %s.WrapperRecognizer -x -s . -n ^wrapper$" % NAME)
     run("settings set target.process.thread.step-avoid-regexp ^std[.:]")
     name_inlined_frames(debugger)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -384,6 +385,15 @@ func (s *proxy) fromEditor(m message) error {
 	}
 	args := m.obj("arguments")
 	switch m.str("command") {
+	case "initialize":
+		// Optional in the protocol, but lldb-dap 21 refuses a request without it.
+		if args == nil {
+			args = message{}
+			m["arguments"] = map[string]any(args)
+		}
+		if args.str("pathFormat") == "" {
+			args["pathFormat"] = "path"
+		}
 	case "launch", "attach":
 		if args == nil {
 			args = message{}
@@ -622,6 +632,12 @@ func (s *proxy) fromAdapter(m message) error {
 		if ok {
 			m["request_seq"] = o.seq
 		}
+		if m.str("command") == "stackTrace" {
+			return s.findSources(m, o.req, func() error {
+				s.tidy(m, o.req)
+				return s.sendEditor(m)
+			})
+		}
 		s.tidy(m, o.req)
 	case "request":
 		m["adapterSeq"] = m["seq"]
@@ -691,11 +707,50 @@ func (s *proxy) stopped(m message) error {
 
 const moduleName = "lowlight_lldb"
 
+// findSources gives the frames of a stackTrace response their place in the source where lldb-dap
+// shows disassembly instead, then calls next. lldb-dap 21 does that if the code a frame returns to
+// has no line, although the call itself has one: often so after a call that ends in a panic.
+func (s *proxy) findSources(m, req message, next func() error) error {
+	args := req.obj("arguments")
+	list, _ := m.obj("body")["stackFrames"].([]any)
+	var frames []message
+	var indexes []string
+	for i, f := range list {
+		frame, _ := f.(map[string]any)
+		if message(frame).obj("source").num("sourceReference") != 0 && !strings.HasPrefix(message(frame).str("name"), "ll_") {
+			frames = append(frames, frame)
+			indexes = append(indexes, strconv.Itoa(args.num("startFrame")+i))
+		}
+	}
+	if len(frames) == 0 {
+		return next()
+	}
+	command := fmt.Sprintf("script %s.frame_sources(%d, [%s])", moduleName, args.num("threadId"), strings.Join(indexes, ", "))
+	return s.lldbCommand(command, func(out string, ok bool) {
+		var sources []*struct {
+			Path         string
+			Line, Column float64 // as in any other message
+		}
+		if ok && json.Unmarshal([]byte(markerText(out)), &sources) == nil && len(sources) == len(frames) {
+			for i, src := range sources {
+				if src != nil {
+					frames[i]["source"] = map[string]any{"name": filepath.Base(src.Path), "path": src.Path}
+					frames[i]["line"], frames[i]["column"] = src.Line, src.Column
+				}
+			}
+		}
+		_ = next()
+	})
+}
+
 // tidy changes lldb-dap's answers to show Lowlight's view of the program.
 func (s *proxy) tidy(m message, req message) {
 	body := m.obj("body")
 	if body == nil {
 		return
+	}
+	if reason := body.obj("error").str("format"); m["success"] != true && m.str("message") == "" && reason != "" {
+		m["message"] = reason // lldb-dap 21 leaves it out
 	}
 	switch m.str("command") {
 	case "initialize":
@@ -727,8 +782,12 @@ func (s *proxy) tidy(m message, req message) {
 			}
 		}
 	case "setVariable":
-		// lldb-dap puts its reason where editors don't look for it.
-		if reason := body.str("message"); reason != "" {
+		// Before 21, lldb-dap puts its reason in the body, where editors don't look for it.
+		reason := body.str("message")
+		if reason == "" && m["success"] != true {
+			reason = m.str("message")
+		}
+		if reason != "" {
 			args := req.obj("arguments")
 			if info, ok := s.varTypes[varKey{args.num("variablesReference"), args.str("name")}]; ok && reason == "Invalid encoding." {
 				reason = cantChange(info.typ)
