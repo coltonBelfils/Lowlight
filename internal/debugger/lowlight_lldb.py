@@ -1118,9 +1118,11 @@ def from_lldb(value, name, path):
     if canonical.GetTypeClass() == lldb.eTypeClassEnumeration:
         return Val("enum", value.GetValue() or "", type_name=type_name, path=path)
     if canonical.GetTypeClass() == lldb.eTypeClassBuiltin and canonical.GetTypeFlags() & lldb.eTypeIsInteger:
-        signed = bool(canonical.GetTypeFlags() & lldb.eTypeIsSigned)
-        number = value.GetValueAsSigned(0) if signed else value.GetValueAsUnsigned(0)
-        return Val("int", number, sbtype.GetByteSize() * 8, signed, type_name, path)
+        # lldb gives i8 C's char, which is unsigned on ARM Linux; u8 is always unsigned char.
+        signed = bool(canonical.GetTypeFlags() & lldb.eTypeIsSigned) or canonical.GetName() == "char"
+        bits = sbtype.GetByteSize() * 8
+        number = wrap(value.GetValueAsSigned(0), bits, True) if signed else value.GetValueAsUnsigned(0)
+        return Val("int", number, bits, signed, type_name, path)
     if type_name.startswith("?"):
         payload = optional_payload(value)
         if payload is None:

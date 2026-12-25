@@ -31,6 +31,7 @@ bind label = "top ${args().len()}"
 bind main = fn(): {
 	let n = 7
 	let small: i8 = 120
+	let below: i8 = -5
 	let big = 9223372036854775807
 	let f = 2.5
 	let ok = true
@@ -51,7 +52,7 @@ bind main = fn(): {
 	let leaf = arena.alloc(Node[name: "leaf", parent?: root])
 	let count = arena.alloc(3)
 	let twice = arena.alloc(count)
-	println("${n} ${small} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label} ${leaf.name} ${*count} ${**twice}") //stop
+	println("${n} ${small} ${below} ${big} ${f} ${ok} ${c} ${s} ${xs.len()} ${empty.len()} ${m.len()} ${p.x} ${t.0} ${maybe? ?? 0} ${nothing? ?? 0} ${used} ${limits[0]} ${label} ${leaf.name} ${*count} ${**twice}") //stop
 }
 `
 
@@ -69,6 +70,9 @@ func TestDebuggerEvaluate(t *testing.T) {
 		{"(n + 1) * 2", "16"},
 		{"big + 1", "-9223372036854775808"},
 		{"small + 10", "-126"},
+		{"below", "-5"},
+		{"below - 1", "-6"},
+		{"below < small", "true"},
 		{"small + n", "error: mismatched types i8 and i64"},
 		{"n / 0", "error: division by zero"},
 		{"f * 2.0", "5.0"},
