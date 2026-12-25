@@ -87,3 +87,60 @@ bind main = fn(): {
 }
 `, "1200 719400\n1200 719400\n1200 719400\n1200 719400\n2 -2")
 }
+
+// A rendezvous needs both sides at once, so an operation whose timeout has run out by the time it has
+// set itself up must still offer its value, or show that it is receiving, before it gives up.
+func TestStdChannelShortTimeouts(t *testing.T) {
+	t.Parallel()
+	runThreaded(t, "short_timeouts", `import "std/channel"
+import "std/select"
+import "std/sync"
+import "std/thread"
+import "std/time"
+
+bind SHORT = time.Duration.from_nanos(1)
+
+// Sends 1 to 20, trying each until it gets through. Gives up after some seconds.
+bind produce = fn(tx: channel.Sender[int]): {
+	let start = time.now_nanos()
+	for(i in 1..=20): {
+		while(true): {
+			let sent = true
+			tx.send_timeout(i, SHORT): default: sent = false
+			if(sent): while <-
+			if(time.now_nanos() - start > 20000000000): { println("gave up at $i"); func <- }
+		}
+	}
+}
+
+bind sum_of = fn(receive: cl(channel.Receiver[int]) channel.RecvResult[int] + Shareable) int: {
+	let sum = sync.Atomic[int].new(0)
+	{
+		let scope = thread.Scope.new()
+		let tx, rx = unpack channel.bounded[int](0)
+		scope.spawn(cl(_: sync.CancelToken): produce(own tx))
+		scope.spawn(cl(_: sync.CancelToken): {
+			while(true): {
+				let v = receive(own rx):
+					when empty: next <-
+					default closed: while <-
+				let _ = sum.add(v)
+			}
+		})
+	}
+	sum.load()
+}
+
+bind main = fn(): {
+	println(sum_of(cl(rx: channel.Receiver[int]): rx.recv_timeout(SHORT)))
+	println(sum_of(cl(rx: channel.Receiver[int]): {
+		let never_tx, never = unpack channel.unbounded[int]()
+		{ let _ = own never_tx }
+		match(select.recv2(rx, never)):
+			when first(v): !.value(v)
+			when second(_): !.empty
+			default closed: !.closed
+	}))
+}
+`, "210\n210")
+}

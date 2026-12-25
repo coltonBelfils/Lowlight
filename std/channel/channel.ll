@@ -255,6 +255,9 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: raw.Ptr[sync.Canc
 	} else: held.push(own value)
 	let sent = false
 	let gone = false
+	// Until this thread has let go of the lock once, no receiver could see what it offers, so its
+	// time can't be up yet.
+	let waited = false
 	while(true): {
 		gone = (*s).receivers == 0
 		if(cap == 0): sent = not (*s).has(id)
@@ -265,12 +268,13 @@ bind Sender[T]._send = fn(self, value: own T, nanos: int, tok: raw.Ptr[sync.Canc
 				(*s).recv_waiters.wake_one()
 			}
 		}
-		if(sent or gone or _expired(nanos, deadline, tok)): while <-
+		if(sent or gone or _expired(if(waited): nanos else: -1, deadline, tok)): while <-
 		(*s).send_waiters.remove(parker)
 		(*s).send_waiters.add(parker)
 		(*c).lock.unlock()
 		_park(parker, nanos, deadline)
 		(*c).lock.lock()
+		waited = true
 	}
 	(*s).send_waiters.remove(parker)
 	if(not sent and cap == 0): {
@@ -366,12 +370,15 @@ bind Receiver[T]._recv = fn(self, nanos: int, tok: raw.Ptr[sync.CancelToken]) Re
 			(*c).lock.lock()
 		}
 		(*s).receiving += 1
-		while((*s).len() == 0 and (*s).senders > 0 and not _expired(nanos, deadline, tok)): {
+		// As in `_send`: a sender has to be able to see `receiving` before time can be up.
+		let waited = false
+		while((*s).len() == 0 and (*s).senders > 0 and not _expired(if(waited): nanos else: -1, deadline, tok)): {
 			(*s).recv_waiters.remove(parker)
 			(*s).recv_waiters.add(parker)
 			(*c).lock.unlock()
 			_park(parker, nanos, deadline)
 			(*c).lock.lock()
+			waited = true
 		}
 		(*s).receiving -= 1
 		(*s).recv_waiters.remove(parker)
