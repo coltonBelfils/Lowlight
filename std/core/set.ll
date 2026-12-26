@@ -417,17 +417,17 @@ const Set[T].to_string = fn(self) string: {
 define SetIterator[T: Hashable] struct [
 	// Owned snapshot of the live elements, taken when the iterator was created, so the iterator
 	// stays valid when the set changes or is dropped.
-	items: List[T],
+	_items: List[T],
 	// Next index to yield.
-	idx: int,
+	_idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next live element, or `none` when finished.
 const SetIterator[T].next = fn(&self) ?T: {
-	if(self.idx >= self.items.len): func <- none
-	let i = self.idx
-	self.idx += 1
-	unsafe self.items.data[i].copy()
+	if(self._idx >= self._items.len): func <- none
+	let i = self._idx
+	self._idx += 1
+	unsafe self._items.data[i].copy()
 }
 
 // Returns a forward [`Iterator`] yielding copies of all live elements in the set, over a snapshot
@@ -441,7 +441,7 @@ const Set[T].iter = fn(self) Iterator[T]: {
 		}
 		i += 1
 	}
-	SetIterator[T][items: own items, idx: 0]
+	SetIterator[T][_items: own items, _idx: 0]
 }
 
 // Drops all remaining live elements and frees the entry and bucket tables.

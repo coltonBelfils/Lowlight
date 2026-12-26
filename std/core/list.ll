@@ -532,24 +532,24 @@ const List[T].to_string = fn(self) string: {
 // `remove`, `swap_remove`, `resize`, `clear`, reallocation, or `drop`) on the source list.
 define ListIterator[T] struct [
 	// Owned snapshot of elements captured when the iterator was created.
-	items: List[T],
+	_items: List[T],
 	// Next index to yield.
-	idx: int,
+	_idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next element, or `none` when finished.
 const ListIterator[T].next = fn(&self) ?T: {
-	if(self.idx >= self.items.len): func <- none
-	let i = self.idx
-	self.idx += 1
-	unsafe self.items.data[i].copy()
+	if(self._idx >= self._items.len): func <- none
+	let i = self._idx
+	self._idx += 1
+	unsafe self._items.data[i].copy()
 }
 
 // Returns a forward [`Iterator`] over an owned snapshot of the list's elements.
 const List[T].iter = fn(self) Iterator[T]:
 	ListIterator[T][
-		items: self.copy(),
-		idx: 0,
+		_items: self.copy(),
+		_idx: 0,
 	]
 
 // Drops all remaining elements in reverse order and frees the backing heap allocation.

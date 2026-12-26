@@ -75,24 +75,24 @@ const Array[T].to_string = fn(self) string: {
 define ArrayIterator[T] struct [
 	// Owned snapshot of the elements, taken when the iterator was created, so the iterator stays
 	// valid after a stack array goes out of scope.
-	items: List[T],
+	_items: List[T],
 	// Next index to yield.
-	idx: int,
+	_idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next element, or `none` when exhausted.
 const ArrayIterator[T].next = fn(&self) ?T: {
-	if(self.idx >= self.items.len): func <- none
-	let i = self.idx
-	self.idx += 1
-	unsafe self.items.data[i].copy()
+	if(self._idx >= self._items.len): func <- none
+	let i = self._idx
+	self._idx += 1
+	unsafe self._items.data[i].copy()
 }
 
 // Returns a forward [`Iterator`] over copies of the array's elements, taken now.
 const Array[T].iter = fn(self) Iterator[T]: {
 	let items: List[T] = List[T].with_capacity(self.len)
 	for(i in 0..self.len): items.push(unsafe self.data[i].copy())
-	ArrayIterator[T][items: own items, idx: 0]
+	ArrayIterator[T][_items: own items, _idx: 0]
 }
 
 // -----------------------------------------------------------------------------

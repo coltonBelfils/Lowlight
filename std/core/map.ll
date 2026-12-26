@@ -520,19 +520,19 @@ const Map[K, V].to_string = fn(self) string: {
 define MapIterator[K: Hashable, V] struct [
 	// Owned snapshot of the live entries, taken when the iterator was created, so the iterator
 	// stays valid when the map changes or is dropped.
-	items: List[MapEntry[K, V]],
+	_items: List[MapEntry[K, V]],
 	// Next index to yield.
-	idx: int,
+	_idx: int,
 ]
 
 // Advances the iterator and returns a copy of the next live [`MapEntry`], or `none` when finished.
 const MapIterator[K, V].next = fn(&self) ?MapEntry[K, V]: {
-	if(self.idx >= self.items.len): func <- none
-	let i = self.idx
-	self.idx += 1
+	if(self._idx >= self._items.len): func <- none
+	let i = self._idx
+	self._idx += 1
 	unsafe MapEntry[K, V][
-		key: self.items.data[i].key.copy(),
-		value: self.items.data[i].value.copy(),
+		key: self._items.data[i].key.copy(),
+		value: self._items.data[i].value.copy(),
 	]
 }
 
@@ -552,7 +552,7 @@ const Map[K, V].iter = fn(self) Iterator[MapEntry[K, V]]: {
 		}
 		i += 1
 	}
-	MapIterator[K, V][items: own items, idx: 0]
+	MapIterator[K, V][_items: own items, _idx: 0]
 }
 
 // Drops all remaining keys/values and frees the entry and bucket tables.
