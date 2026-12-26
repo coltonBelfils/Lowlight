@@ -134,6 +134,43 @@ define Box struct [ n: int, a: Arena = filled(), ]
 let b = Box[n: 1]
 thread.spawn(cl(): println(b.a.bytes_used())).join()
 `, bound},
+		{"made by a closure in the default of a field", `
+define Box struct [ n: int, f: cl() Arena + Sendable = cl() Arena: filled(), ]
+`, `
+let b = Box[n: 1]
+let a = thread.spawn(own b.f).join()
+println(a.bytes_used())
+`, bound},
+		{"a closure in the default of a field that keeps it there", `
+define Box struct [ n: int, f: cl() int + Sendable = cl() int: filled().bytes_used(), ]
+`, `
+let b = Box[n: 1]
+println(thread.spawn(own b.f).join())
+`, ""},
+		{"from a function with unsafe", `
+bind risky = fn() Arena: { let a = Arena.new(); let _ = unsafe raw.null[int](); fill(a); a }
+`, `
+let a = risky()
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, bound},
+		{"a function with unsafe puts it in", `
+bind risky = fn(a: Arena): { let _ = unsafe raw.null[int](); fill(a) }
+`, `
+let a = Arena.new()
+risky(a)
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, bound},
+		{"a closure from a function with unsafe", `
+bind risky = fn() (cl() int + Sendable): { let _ = unsafe raw.null[int](); let a = filled(); cl() int: a.bytes_used() }
+`, `
+println(thread.spawn(risky()).join())
+`, bound},
+		{"a function with unsafe that keeps it here", `
+bind risky = fn() int: { let _ = unsafe raw.null[int](); filled().bytes_used() }
+`, `
+let n = risky()
+thread.spawn(cl(): println(n)).join()
+`, ""},
 		{"a closure in the arena", "", `
 let a = Arena.new()
 let h = Handle.new()
@@ -210,24 +247,47 @@ import "std/raw"
 import "std/thread"
 define Handle struct [ _p: raw.Ptr[int], ]
 bind Handle.drop = fn(&self): println("handle destroyed")
-@unsafe_guarantee(Sendable)
-define Box struct [ p: raw.Ptr[u8], d: fn(raw.Ptr[u8]), ]
-bind Box.drop = fn(&self): unsafe { let d = self.d; d(self.p) }
+`
+	const box = `
 bind box[T] = fn(v: own T) Box: unsafe {
 	let p = raw.alloc_uninit[T](1)
 	p.write(own v)
-	Box[p: p.cast[u8](), d: fn(q: raw.Ptr[u8]): unsafe { { let _ = q.cast[T]().read() }; raw.free(q) }]
+	let d = fn(q: raw.Ptr[u8]): unsafe { { let _ = q.cast[T]().read() }; raw.free(q) }
+	made(p.cast[u8](), d)
 }
-bind look = fn(b: Box): println(unsafe b.p.is_null())
 `
-	runLinkCase(t, "string", decls, `
+	for _, c := range []struct{ name, decls string }{
+		{"struct", `
+@unsafe_guarantee(Sendable)
+define Box struct [ p: raw.Ptr[u8], d: fn(raw.Ptr[u8]), ]
+bind Box.drop = fn(&self): { let d = self.d; d(self.p) }
+bind made = fn(p: raw.Ptr[u8], d: fn(raw.Ptr[u8])) Box: Box[p: p, d: d]
+bind look = fn(b: Box): println(unsafe b.p.is_null())
+`},
+		{"enum", `
+@unsafe_guarantee(Sendable)
+define Box enum [ Held: +[raw.Ptr[u8], fn(raw.Ptr[u8])], Empty, ]
+bind Box.drop = fn(&self): match(self): when Box.Held(h): h.1(h.0) default: {}
+bind made = fn(p: raw.Ptr[u8], d: fn(raw.Ptr[u8])) Box: Box.Held(+[p, d])
+bind look = fn(b: Box): match(b): when Box.Held(_): println("held") default: {}
+`},
+		{"distinct", `
+@unsafe_guarantee(Sendable)
+define Box +[raw.Ptr[u8], fn(raw.Ptr[u8])]
+bind Box.drop = fn(&self): self.1(self.0)
+bind made = fn(p: raw.Ptr[u8], d: fn(raw.Ptr[u8])) Box: Box(+[p, d])
+bind look = fn(b: Box): println(unsafe b.0.is_null())
+`},
+	} {
+		runLinkCase(t, c.name+", string", decls+c.decls+box, `
 let b = box("a".copy())
 thread.spawn(cl(): look(b)).join()
 `, "")
-	runLinkCase(t, "handle", decls, `
+		runLinkCase(t, c.name+", handle", decls+c.decls+box, `
 let b = box(Handle[_p: unsafe raw.null[int]()])
 thread.spawn(cl(): look(b)).join()
 `, "it can hold a value of type Handle")
+	}
 }
 
 // The closure takes the arena along, and with it what follows its references when it is destroyed.

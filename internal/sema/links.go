@@ -321,7 +321,7 @@ func (l *linker) walk(st *linkState) {
 	prev := l.a.curBM
 	l.a.curBM = st.fn.bm
 	defer func() { l.a.curBM = prev }()
-	w := &linkWalk{linker: l, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
+	w := l.walkOf(st)
 	for i, s := range st.fn.syms {
 		if s == nil || i >= len(st.fn.sig) {
 			continue
@@ -2110,7 +2110,14 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 		if f != nil && code.follows {
 			w.addChanges(code, f)
 		}
-		return w.callUnknown(fi.Name, args, ret, code, span)
+		out := w.callUnknown(fi.Name, args, ret, code, span)
+		if w.binds && fi.hasBody() && code.named {
+			// `unsafe` takes over what references may do, but not which thread destroys what the function makes.
+			st := w.stateOf(fi)
+			in := w.walkOf(st)
+			out = join(out, w.substituteAll(st, boundOnly(in.handed(in.fit(st.fn.out, ret))), args, nil))
+		}
+		return out
 	}
 	return w.apply(w.stateOf(fi), args, ret, span)
 }

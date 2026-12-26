@@ -41,9 +41,16 @@ func (a *Analyzer) unsendable(t types.Type) *types.Missing {
 // mayHideDrops reports whether a type of the program's own can hold values of any type, with functions that
 // destroy them. Those of std need references.
 func (a *Analyzer) mayHideDrops() bool {
-	return slices.ContainsFunc(a.Prog.Structs, func(st *types.Struct) bool {
-		mod := a.Prog.StructMods[st]
-		return mod != nil && mod.Pkg != nil && !mod.Pkg.IsStd && slices.ContainsFunc(st.Fields, func(f types.StructField) bool { return destroysAny(f.Type) })
+	return hidesDrops(a.Prog.Structs, a.Prog.StructMods) || hidesDrops(a.Prog.Enums, a.Prog.EnumMods) || hidesDrops(a.Prog.Distincts, a.Prog.DistinctMods)
+}
+
+func hidesDrops[T interface {
+	*types.Struct | *types.Enum | *types.Distinct
+	types.Type
+}](ts []T, mods map[T]*Module) bool {
+	return slices.ContainsFunc(ts, func(t T) bool {
+		mod := mods[t]
+		return mod != nil && mod.Pkg != nil && !mod.Pkg.IsStd && destroysAny(t)
 	})
 }
 
@@ -110,7 +117,7 @@ func (w *linkWalk) boundDefaults(v *ast.StructLit, st *types.Struct) links {
 	var out links
 	for _, fi := range w.bound.defaults[st] {
 		if !slices.ContainsFunc(v.Fields, func(f ast.StructFieldInit) bool { return st.Name+"."+f.Name == fi.Name }) {
-			out = join(out, w.putHere(boundOnly(w.stateOf(fi).fn.out)))
+			out = join(out, w.apply(w.stateOf(fi), nil, fi.Sig.Ret, v.Span))
 		}
 	}
 	return out
@@ -231,12 +238,17 @@ func boundOnly(vals links) links {
 	return out
 }
 
+// walkOf returns a walk to ask what the function of st knows.
+func (l *linker) walkOf(st *linkState) *linkWalk {
+	return &linkWalk{linker: l, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
+}
+
 // bring notes what the closure code, which the function of st made, holds, as the caller sees it.
 func (w *linkWalk) bring(st *linkState, code link, args []linkArg, results map[linkHome]links) {
 	if code.code == nil || code.code.lit == nil || st == w.st {
 		return
 	}
-	in := &linkWalk{linker: w.linker, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
+	in := w.walkOf(st)
 	set := w.st.values[code]
 	for v := range join(in.handed(links{code: true}), in.droppedWith(code)) {
 		w.addTo(&set, w.substitute(st, v, args, results))
