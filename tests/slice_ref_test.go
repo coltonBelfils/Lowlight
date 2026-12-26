@@ -274,6 +274,9 @@ func TestTakenSlicePanics(t *testing.T) {
 		{"let p = &xs[1..4]; p[0] = u8(1)", "slice 1..4 is out of range for length 3"},
 		{"let p = &xs[..=3]; p[0] = u8(1)", "slice 0..=3 is out of range for length 3"},
 		{"let p = &xs[2..1]; p[0] = u8(1)", "slice 2..1 is out of range for length 3"},
+		{"let p = &xs[2..=0]; p[0] = u8(1)", "slice 2..=0 is out of range for length 3"},
+		{"let p = &xs[4..=3]; p[0] = u8(1)", "slice 4..=3 is out of range for length 3"},
+		{"let p = &xs[0..=9223372036854775807]; p[0] = u8(1)", "slice 0..=9223372036854775807 is out of range for length 3"},
 		{"let p = &xs[-1..]; p[0] = u8(1)", "slice -1..3 is out of range for length 3"},
 		{"let p = &xs[1..]; let q = &p[1..3]; q[0] = u8(1)", "slice 1..3 is out of range for length 2"},
 		{"(&xs[1..]).copy_from([u8(1)])", "copy_from: 1 elements don't fit in place of 2"},
@@ -289,4 +292,17 @@ func TestTakenSlicePanics(t *testing.T) {
 			}
 		})
 	}
+}
+
+// `&xs[a..=b]` takes the same ranges as `xs[a..=b]`, also empty ones.
+func TestSliceRefInclusiveRanges(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "slice_ref_inclusive", `bind lens = fn(a: int, b: int) string: {
+	let xs = [1, 2, 3]
+	let copied = xs[a..=b].len()
+	let part = &xs[a..=b]
+	"$copied ${part.len()}"
+}
+bind main = fn(): println([lens(0, 2), lens(1, 0), lens(0, -1), lens(3, 2)])
+`, "[3 3, 0 0, 0 0, 0 0]")
 }

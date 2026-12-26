@@ -111,6 +111,18 @@ bind BTreeMap[K, V].get = fn(self, key: K) ?V: {
 	if(at.0 < 0): none else: self._nodes[at.0].vals[at.1].copy()
 }
 
+// Returns a copy of the value mapped to `key`, like [`BTreeMap.get`], for a key known to be present. `m[key]`
+// calls it.
+//
+// # Panics
+// If `key` is absent (attributed to the caller).
+@track_caller
+bind BTreeMap[K, V].must_get = fn(self, key: K) V: {
+	let at = self._locate(key)
+	if(at.0 < 0): panic("BTreeMap.must_get: key not found")
+	self._nodes[at.0].vals[at.1].copy()
+}
+
 // Lends the value mapped to `key`, without copying it, or `none` if `key` is absent.
 bind BTreeMap[K, V].at = fn(self, key: K) scoped ?V: {
 	let at = self._locate(key)
@@ -608,6 +620,16 @@ bind test_btree_map_conventions = fn(): {
 	assert(a != b, "different lengths")
 	b.insert(40, "other")
 	assert(a != b, "different values")
+}
+
+@test("BTreeMap m[k] reads what m[k] = v wrote")
+bind test_btree_index = fn(): {
+	let m = BTreeMap[string, [int]].new()
+	m["a"] = [1]
+	m["b"] = [2, 3]
+	let b = m["b"]
+	b.push(4)
+	assert("${m["a"]} ${m["b"]}" == "[1] [2, 3]", "m[k] copies the value")
 }
 
 @test("BTreeMap at, must_at, ref and must_ref reach values in place")

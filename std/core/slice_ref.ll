@@ -177,7 +177,7 @@ bind SliceRef[T]._slice_ref = fn(&self, lo: int, hi?: ?int, incl: bool) scoped S
 @track_caller
 bind _slice[T] = fn(data: Ptr[T], len: int, lo: int, hi?: ?int, incl: bool) SliceRef[T]: {
 	let end = hi? ?? len
-	if(lo < 0 or end > len or lo > end or incl and end == len):
+	if(lo < 0 or end > len or incl and end == len or lo > (if(incl): end + 1 else: end)):
 		panic("slice $lo${if(incl): "..=" else: ".."}$end is out of range for length $len")
 	SliceRef[T][_data: _at(data, lo), _len: (if(incl): end + 1 else: end) - lo]
 }

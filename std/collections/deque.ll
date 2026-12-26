@@ -100,6 +100,18 @@ bind Deque[T].pop_back = fn(&self) ?T: {
 bind Deque[T].get = fn(self, i: int) ?T:
 	if(i < 0 or i >= self._len): none else: unsafe self._data[self._slot(i)].copy()
 
+// Returns a copy of the element at position `i` (the front is `0`), like [`Deque.get`], for a position known
+// to be valid. `d[i]` calls it.
+//
+// # Panics
+// If `i` is out of range (attributed to the caller).
+@track_caller
+bind Deque[T].must_get = fn(self, i: int) T: {
+	if(i < 0 or i >= self._len):
+		panic("Deque.must_get: index $i out of bounds for length ${self._len}")
+	unsafe self._data[self._slot(i)].copy()
+}
+
 // Replaces the element at position `i` (the front is `0`). Fails if `i` is out of range.
 bind Deque[T].set = fn(&self, i: int, val: own T) Status: {
 	if(i < 0 or i >= self._len):
@@ -310,6 +322,15 @@ bind test_deque_conventions = fn(): {
 	assert(d.cap() == 50, "reserve never shrinks")
 	let _ = same.pop_back()
 	assert(d != same, "different lengths")
+}
+
+@test("Deque d[i] reads what d[i] = v wrote")
+bind test_deque_index = fn(): {
+	let d = Deque[string].new()
+	d.push_back("b")
+	d.push_front("a")
+	d[1] = "c"
+	assert(d[0] == "a" and d[1] == "c", "positions start at the front")
 }
 
 @test("Queue with_capacity and eq")
