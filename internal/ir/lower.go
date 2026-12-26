@@ -1360,10 +1360,14 @@ func (fl *funcLowerer) unwrapASTWrappers(e ast.Expr) ast.Expr {
 	return e
 }
 
+// involvesPackedStruct reports whether the place e is in a `@packed` struct, so that it may not be aligned.
 func (fl *funcLowerer) involvesPackedStruct(e ast.Expr) bool {
 	cur := fl.unwrapASTWrappers(e)
 	for cur != nil {
 		cur = fl.unwrapASTWrappers(cur)
+		if fl.follows(cur) {
+			return false // what a pointer leads to is in memory of its own
+		}
 		switch v := cur.(type) {
 		case *ast.UnaryExpr:
 			if v.Op != token.KwOwn {

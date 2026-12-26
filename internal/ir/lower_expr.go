@@ -68,7 +68,11 @@ func (fl *funcLowerer) lowerExprOwned(e ast.Expr, targetTy types.Type) Expr {
 	}
 	inf := fl.info(e)
 	if inf.Lent && !hasResults(fl.unwrapASTWrappers(e)) {
-		return fl.lowerExprRead(e)
+		val := fl.lowerExprRead(e)
+		if opt, ok := targetTy.(*types.Optional); ok && !inf.WrapOptional && inf.BoxInterface == nil && inf.Type.Equals(opt.Elem) {
+			return fl.wrapLent(val, opt) // `if <- x` out of an `if` without `else`
+		}
+		return val
 	}
 	if targetTy == nil {
 		targetTy = inf.Type
