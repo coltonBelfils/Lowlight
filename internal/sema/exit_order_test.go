@@ -47,9 +47,18 @@ bind run = fn() int: { let n = 0; lock(h in HOOKS): { for(f in h): n += f() }; n
 bind ADDED = add()
 bind A = run()
 bind B = [2]`, "HOOKS ADDED B A"},
+		{"test for an optional", "bind f = fn() int: if(B?): 1 else: 0\nbind mk = fn() ?[int]: [2]\nbind A = f()\nbind B?: ?[int] = mk()", "B? A"},
+		{"match without subjects", "bind f = fn() int: match: when B.len() == 1: 1 default: 0\nbind A = f()\nbind B = [2]", "B A"},
+		{"target of a pointer", "import \"std/raw\"\n@unsafe_guarantee(Pointer)\ndefine P struct [at: raw.Ptr[int]]\nbind P.target = fn(self) raw.Ptr[int]: { println(B.len()); self.at }\nbind f = fn() int: { let p = P[at: unsafe raw.alloc[int](1)]; p + 1 }\nbind A = f()\nbind B = [2]", "B A"},
+		{"target of an optional pointer", "import \"std/raw\"\n@unsafe_guarantee(Pointer)\ndefine P struct [at: raw.Ptr[[int]]]\nbind P.target = fn(self) raw.Ptr[[int]]: { println(B.len()); self.at }\nbind f = fn(p?: ?P) int: p?.len() ?? 0\nbind A = f(none)\nbind B = [2]", "B A"},
+		{"destructor in a field default", orderDecls + "define T struct [k: int = { let c = Conn[id: 1]; c.id }]\nbind A = T[]" + log, "LOG A"},
+		{"destructor of an ignored failure", orderDecls + "define Res result [value: int, err: Conn]\nbind f = fn() Res: Res.err(Conn[id: 1])\nbind A = f() ?? 0" + log, "LOG A"},
+		{"destructor of a failure that ends a function", orderDecls + "define Res result [value: int, err: Conn]\nbind f = fn() Res: Res.err(Conn[id: 1])\nbind g = fn() int: { let n = f() ?? func <- 0; n }\nbind A = g()" + log, "LOG A"},
+		{"destructor of a failure in an assignment", orderDecls + "define Res result [value: int, err: Conn]\nbind f = fn() Res: Res.err(Conn[id: 1])\nbind g = fn() int: { let n = 1; n = f() ?? func <- 0; n }\nbind A = g()" + log, "LOG A"},
 
 		// What a destructor uses (LOW-854).
 		{"destructor", orderDecls + "bind A = Conn[id: 1]" + log, "LOG A"},
+		{"destructor of an owning pointer", "import \"std/raw\"\n" + orderDecls + "@unsafe_guarantee(Pointer, Sendable, Shareable)\ndefine P[T] struct [at: raw.Ptr[T]]\nbind P[T].target = fn(self) raw.Ptr[T]: self.at\nbind P[T].drop = fn(&self): unsafe { let _ = self.at.read() }\nbind mk[T] = fn(v: own T) P[T]: unsafe { let p = raw.alloc[T](1); p.write(own v); P[T][at: p] }\nbind A = mk(Conn[id: 1])" + log, "LOG A"},
 		{"destructor of a part", orderDecls + "define Pool struct [free: #[string: [?Conn]], n: int]\nbind A = Pool[free: #[], n: 1]" + log, "LOG A"},
 		{"destructor behind an interface", orderDecls + "bind A = sync.Mutex[[Named + Sendable]].new([])" + log + "bind fill = fn(): lock(&a in A): a.push(Conn[id: 1])", "LOG A"},
 		{"destructor of a capture", orderDecls + "bind A = sync.Mutex[[cl() + Sendable]].new([])" + log + "bind fill = fn(): { let c = Conn[id: 1]; lock(&a in A): a.push(cl(): println(c.id)) }", "LOG A"},

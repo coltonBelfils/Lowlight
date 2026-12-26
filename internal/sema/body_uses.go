@@ -69,6 +69,23 @@ func (a *Analyzer) scanUses(name string, bm *BodyMaps, body ast.Expr, syms []*Sy
 		}
 	}
 	s.give(body)
+	return s.finish()
+}
+
+// scanDefaults scans the default values of the fields of decl.
+func (a *Analyzer) scanDefaults(name string, bm *BodyMaps, decl *ast.StructDecl) *codeUses {
+	prev := a.curBM
+	a.curBM = bm
+	defer func() { a.curBM = prev }()
+	s := a.newUseScan(name, bm)
+	for _, f := range decl.Fields {
+		s.give(f.Default)
+	}
+	return s.finish()
+}
+
+// finish notes that the variables that still have a value are destroyed.
+func (s *useScan) finish() *codeUses {
 	for _, sym := range s.order {
 		if _, ok := s.owned[sym]; ok {
 			s.destroys(sym.Type)
@@ -88,6 +105,17 @@ func (s *useScan) info(e ast.Expr) *ExprInfo {
 func (s *useScan) destroys(t types.Type) {
 	if !isPlain(t) {
 		s.ends = append(s.ends, t)
+	}
+}
+
+// ignores notes that `??` after e destroys the failure if e is a result that failed.
+func (s *useScan) ignores(e ast.Expr) {
+	if en := types.AsResult(s.info(e).OwnType()); en != nil {
+		for _, f := range en.ResultFailures() {
+			if f.Payload != nil {
+				s.destroys(f.Payload)
+			}
+		}
 	}
 }
 
@@ -175,6 +203,11 @@ func (s *useScan) scan(e ast.Expr, given bool) {
 	if inf.TargetID != 0 {
 		s.targets[inf.TargetID] = given
 	}
+	if inf.Pointer != nil {
+		for _, p := range inf.Pointer.Steps {
+			s.calling(p.Target)
+		}
+	}
 	made := func() {
 		if !given {
 			s.destroys(inf.OwnType())
@@ -220,6 +253,7 @@ func (s *useScan) scan(e ast.Expr, given bool) {
 		switch v.Op {
 		case token.QuestQuest:
 			s.scan(v.Left, given)
+			s.ignores(v.Left)
 			s.maybe(v.Right, given)
 		case token.KwAnd, token.KwOr:
 			s.expr(v.Left)
@@ -298,6 +332,7 @@ func (s *useScan) scan(e ast.Expr, given bool) {
 			return
 		}
 		s.expr(v.Cond)
+		s.name(s.bm.IfOriginSyms[v], v.Span) // of `if(x?)`, which has no Cond
 		s.maybe(v.Then, given)
 		s.maybe(v.Else, given)
 	case *ast.MatchExpr:
@@ -365,6 +400,7 @@ func (s *useScan) stmt(st ast.Stmt) {
 			s.give(v.Value)
 		}
 		if v.FallbackUnwind != nil {
+			s.ignores(v.Value)
 			s.inBranch(func() { s.stmt(v.FallbackUnwind) })
 		}
 		if v.Scoped || v.Value == nil || s.info(v.Value).Lent {
@@ -401,6 +437,7 @@ func (s *useScan) stmt(st ast.Stmt) {
 		}
 		s.implicit(s.a.implicitInsert(s.bm, v))
 		if v.FallbackUnwind != nil {
+			s.ignores(v.Value)
 			s.inBranch(func() { s.stmt(v.FallbackUnwind) })
 		}
 	}
@@ -421,9 +458,11 @@ func (s *useScan) match(v *ast.MatchExpr, given bool) {
 		}
 		for _, c := range arm.Cases {
 			for j, pat := range c.Patterns {
+				var subject ast.Expr // `match:` has none
 				if j < len(v.Scrutinees) {
-					s.pattern(pat, v.Scrutinees[j])
+					subject = v.Scrutinees[j]
 				}
+				s.pattern(pat, subject)
 			}
 		}
 		s.maybe(arm.Body, given)

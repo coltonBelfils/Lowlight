@@ -296,14 +296,7 @@ func (x *exitOrder) defaults(st *types.Struct) *codeUses {
 	}
 	bm, decl := x.a.Prog.StructBodyMaps[st], x.a.Prog.StructDecls[st]
 	if bm != nil && decl != nil {
-		s := x.a.newUseScan("the defaults of "+st.Name, bm)
-		prev := x.a.curBM
-		x.a.curBM = bm
-		for _, f := range decl.Fields {
-			s.give(f.Default)
-		}
-		x.a.curBM = prev
-		u = s.codeUses
+		u = x.a.scanDefaults("the defaults of "+st.Name, bm, decl)
 	}
 	x.uses[st] = u
 	return u
@@ -323,10 +316,7 @@ func (x *exitOrder) end(t types.Type) *ending {
 			if isPlain(t) || seen[typeKey(t)] {
 				continue
 			}
-			if _, ok := x.a.pointee(t); ok {
-				continue
-			}
-			seen[typeKey(t)] = true
+			seen[typeKey(t)] = true // what a pointer refers to is only destroyed if its drop says so
 			if fi := x.drops[typeKey(t)]; fi != nil {
 				e.drops = append(e.drops, fi)
 			}
