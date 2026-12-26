@@ -2,6 +2,7 @@ package sema
 
 import (
 	"fmt"
+	"slices"
 
 	"lowlight/internal/ast"
 	"lowlight/internal/types"
@@ -34,43 +35,15 @@ func anyPartIn(t types.Type, seen map[types.Type]bool, fields func(*types.Struct
 	if f(t) {
 		return true
 	}
+	in := func(t types.Type) bool { return anyPartIn(t, seen, fields, f) }
 	switch v := types.CollView(t).(type) {
-	case *types.Ptr:
-		return anyPartIn(v.Elem, seen, fields, f)
-	case *types.Optional:
-		return anyPartIn(v.Elem, seen, fields, f)
-	case *types.Vector:
-		return anyPartIn(v.Elem, seen, fields, f)
-	case *types.StackArray:
-		return anyPartIn(v.Elem, seen, fields, f)
-	case *types.Set:
-		return anyPartIn(v.Elem, seen, fields, f)
-	case *types.Map:
-		return anyPartIn(v.Key, seen, fields, f) || anyPartIn(v.Value, seen, fields, f)
-	case *types.Distinct:
-		return anyPartIn(v.Base, seen, fields, f)
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if anyPartIn(el, seen, fields, f) {
-				return true
-			}
-		}
 	case *types.Enum:
 		seen[t] = true
-		for _, vr := range v.Variants {
-			if anyPartIn(vr.Payload, seen, fields, f) {
-				return true
-			}
-		}
 	case *types.Struct:
 		seen[t] = true
-		for _, fd := range fields(v) {
-			if anyPartIn(fd.Type, seen, fields, f) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(fields(v), func(fd types.StructField) bool { return in(fd.Type) })
 	}
-	return false
+	return eachPart(t, in)
 }
 
 // isSentClosure reports whether t is a closure or interface type that another thread may use.

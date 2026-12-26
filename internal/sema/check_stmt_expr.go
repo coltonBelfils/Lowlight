@@ -1231,31 +1231,15 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 	if t == nil || t == types.TypeInvalid || t == types.TypeVoid || t == types.TypeNever {
 		return false
 	}
+	in := func(t types.Type) bool { return typeMayHoldArenaRefVisited(t, seen) }
 	switch v := types.CollView(t).(type) {
 	case *types.Func:
 		// An `fn` captures nothing; a closure may capture a `Ref[T]`.
 		return v.Closure
 	case *types.Interface:
 		return true
-	case *types.Optional:
-		return typeMayHoldArenaRefVisited(v.Elem, seen)
-	case *types.Vector:
-		return typeMayHoldArenaRefVisited(v.Elem, seen)
-	case *types.StackArray:
-		return typeMayHoldArenaRefVisited(v.Elem, seen)
-	case *types.Tuple:
-		for _, el := range v.Elems {
-			if typeMayHoldArenaRefVisited(el, seen) {
-				return true
-			}
-		}
+	case *types.Ptr:
 		return false
-	case *types.Set:
-		return typeMayHoldArenaRefVisited(v.Elem, seen)
-	case *types.Map:
-		return typeMayHoldArenaRefVisited(v.Key, seen) || typeMayHoldArenaRefVisited(v.Value, seen)
-	case *types.Distinct:
-		return typeMayHoldArenaRefVisited(v.Base, seen)
 	case *types.Enum:
 		if v.Borrowing {
 			return true
@@ -1264,12 +1248,6 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 			return false
 		}
 		seen[v] = true
-		for _, vr := range v.Variants {
-			if vr.Kind == types.VariantTuple && vr.Payload != nil && typeMayHoldArenaRefVisited(vr.Payload, seen) {
-				return true
-			}
-		}
-		return false
 	case *types.Struct:
 		if v.Borrowing {
 			return true
@@ -1278,23 +1256,19 @@ func typeMayHoldArenaRefVisited(t types.Type, seen map[types.Type]bool) bool {
 			return false
 		}
 		seen[v] = true
-		for _, f := range v.Fields {
+		return slices.ContainsFunc(v.Fields, func(f types.StructField) bool {
 			if f.ScopedTo != "" {
-				continue // it holds only what the struct owns
+				return false // it holds only what the struct owns
 			}
 			// A struct may own what its raw pointers point to, as `raw.Cell[T]` does.
 			ft := f.Type
 			for p, ok := ft.(*types.Ptr); ok; p, ok = ft.(*types.Ptr) {
 				ft = p.Elem
 			}
-			if typeMayHoldArenaRefVisited(ft, seen) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
+			return in(ft)
+		})
 	}
+	return eachPart(t, in)
 }
 
 func (fc *funcChecker) curDepth() int {

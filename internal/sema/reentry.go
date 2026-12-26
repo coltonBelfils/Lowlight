@@ -51,52 +51,19 @@ func mayHoldChangingClosureVisited(t types.Type, seen map[types.Type]bool) bool 
 	if t == nil || seen[t] {
 		return false
 	}
-	any := func(ts ...types.Type) bool {
-		for _, el := range ts {
-			if mayHoldChangingClosureVisited(el, seen) {
-				return true
-			}
-		}
-		return false
-	}
+	in := func(t types.Type) bool { return mayHoldChangingClosureVisited(t, seen) }
 	switch v := types.CollView(t).(type) {
 	case *types.Func:
 		return v.Closure && v.Props&types.PropShareable == 0
 	case *types.Interface:
 		return v.Props&types.PropShareable == 0
-	case *types.Optional:
-		return any(v.Elem)
-	case *types.Vector:
-		return any(v.Elem)
-	case *types.StackArray:
-		return any(v.Elem)
-	case *types.Ptr:
-		return any(v.Elem)
-	case *types.Tuple:
-		return any(v.Elems...)
-	case *types.Set:
-		return any(v.Elem)
-	case *types.Map:
-		return any(v.Key, v.Value)
-	case *types.Distinct:
-		return any(v.Base)
 	case *types.Enum:
 		seen[v] = true
-		for _, vr := range v.Variants {
-			if any(vr.Payload) {
-				return true
-			}
-		}
 	case *types.Struct:
 		seen[v] = true
-		for _, f := range v.Fields {
-			if any(f.Type) {
-				return true
-			}
-		}
-		return any(v.TypeArgs...)
+		return eachPart(t, in) || slices.ContainsFunc(v.TypeArgs, in)
 	}
-	return false
+	return eachPart(t, in)
 }
 
 // changesInPlace reports whether changing a t can never free or reinterpret memory a borrow points

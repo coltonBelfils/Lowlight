@@ -29,7 +29,6 @@ import (
 // exitOrder finds the order.
 type exitOrder struct {
 	a       *Analyzer
-	uses    map[any]*codeUses          // by *FuncInstance, *LambdaInfo, *TopVarInit and *types.Struct
 	drops   map[string]*FuncInstance   // by the typeKey of the receiver
 	endings map[string]*ending         // see end
 	inits   map[*TopVarInit]*codeReach // what initializing each value runs
@@ -109,7 +108,7 @@ func (x *exitOrder) reach(pool *valuePool) *codeReach {
 
 // orderTopVars puts the top-level values into their order.
 func (a *Analyzer) orderTopVars() {
-	x := &exitOrder{a: a, uses: map[any]*codeUses{}, drops: map[string]*FuncInstance{}, endings: map[string]*ending{}, inits: map[*TopVarInit]*codeReach{}}
+	x := &exitOrder{a: a, drops: map[string]*FuncInstance{}, endings: map[string]*ending{}, inits: map[*TopVarInit]*codeReach{}}
 	for _, fi := range a.Prog.Funcs {
 		if fi.IsDrop && fi.RecvType != nil && fi.hasBody() {
 			x.drops[typeKey(fi.RecvType)] = fi
@@ -178,7 +177,7 @@ func (a *Analyzer) orderTopVars() {
 // followInits finds what initializing each of vals runs.
 func (x *exitOrder) followInits(vals []*TopVarInit) {
 	for _, tv := range vals {
-		x.inits[tv] = x.reach(&valuePool{}).start(x.initOf(tv))
+		x.inits[tv] = x.reach(&valuePool{}).start(x.a.usesOfTop(tv))
 	}
 	for grew := true; grew; {
 		grew = false
@@ -193,7 +192,7 @@ func (x *exitOrder) followInits(vals []*TopVarInit) {
 					pool.add(c)
 				}
 			}
-			r := x.reach(pool).start(x.initOf(tv))
+			r := x.reach(pool).start(x.a.usesOfTop(tv))
 			if len(r.list) > len(x.inits[tv].list) || len(r.tops) > len(x.inits[tv].tops) {
 				x.inits[tv], grew = r, true
 			}
@@ -241,11 +240,11 @@ func (x *exitOrder) exit(tv *TopVarInit) *codeReach {
 		p.any = true
 		for _, fi := range x.a.bodies() {
 			if fi.TopVar == nil && fi.DefaultOf == nil && x.a.alwaysChecked(fi) {
-				p.visit(x.fn(fi), nil)
+				p.visit(x.a.usesOf(fi), nil)
 			}
 		}
 		for _, tv := range x.a.Prog.TopVars {
-			p.visit(x.initOf(tv), nil)
+			p.visit(x.a.usesOfTop(tv), nil)
 		}
 		p.settle()
 		for _, u := range p.list {
@@ -256,50 +255,6 @@ func (x *exitOrder) exit(tv *TopVarInit) *codeReach {
 	r.end(tv.Sym.Type, nil)
 	r.settle()
 	return r
-}
-
-func (x *exitOrder) initOf(tv *TopVarInit) *codeUses {
-	u := x.uses[tv]
-	if u == nil {
-		u = x.a.scanUses("", x.a.Prog.TopBodyMaps, tv.Decl.Value, nil, nil)
-		x.uses[tv] = u
-	}
-	return u
-}
-
-// fn returns what fi uses, or nil if it has no body.
-func (x *exitOrder) fn(fi *FuncInstance) *codeUses {
-	u, ok := x.uses[fi]
-	if !ok {
-		if fi.hasBody() {
-			u = x.a.scanUses(fi.Name, fi.BodyMaps, fi.Body, fi.ParamSyms, fi.Sig.Params)
-		}
-		x.uses[fi] = u
-	}
-	return u
-}
-
-func (x *exitOrder) lit(li *LambdaInfo) *codeUses {
-	u, ok := x.uses[li]
-	if !ok {
-		u = x.a.scanUses("a closure", li.BodyMaps, li.Lit.Body, li.ParamSyms, li.Sig.Params)
-		x.uses[li] = u
-	}
-	return u
-}
-
-// defaults returns what the field defaults of st use.
-func (x *exitOrder) defaults(st *types.Struct) *codeUses {
-	u, ok := x.uses[st]
-	if ok {
-		return u
-	}
-	bm, decl := x.a.Prog.StructBodyMaps[st], x.a.Prog.StructDecls[st]
-	if bm != nil && decl != nil {
-		u = x.a.scanDefaults("the defaults of "+st.Name, bm, decl)
-	}
-	x.uses[st] = u
-	return u
 }
 
 // end returns what destroying a value of type t runs.
@@ -316,35 +271,16 @@ func (x *exitOrder) end(t types.Type) *ending {
 			if isPlain(t) || seen[typeKey(t)] {
 				continue
 			}
-			seen[typeKey(t)] = true // what a pointer refers to is only destroyed if its drop says so
+			seen[typeKey(t)] = true
 			if fi := x.drops[typeKey(t)]; fi != nil {
 				e.drops = append(e.drops, fi)
 			}
-			switch v := types.CollView(t).(type) {
-			case *types.Optional:
-				add(v.Elem)
-			case *types.Vector:
-				add(v.Elem)
-			case *types.StackArray:
-				add(v.Elem)
-			case *types.Set:
-				add(v.Elem)
-			case *types.Map:
-				add(v.Key, v.Value)
-			case *types.Tuple:
-				add(v.Elems...)
-			case *types.Distinct:
-				add(v.Base)
-			case *types.Enum:
-				for _, vr := range v.Variants {
-					add(vr.Payload)
-				}
-			case *types.Struct:
-				for _, f := range v.Fields {
-					add(f.Type)
-				}
+			switch t.(type) {
+			case *types.Ptr: // only destroyed if a drop says so
 			case *types.Interface, *types.Func:
-				e.open = append(e.open, v)
+				e.open = append(e.open, t)
+			default:
+				eachPart(t, func(t types.Type) bool { add(t); return false })
 			}
 		}
 	}
@@ -418,7 +354,7 @@ func (r *codeReach) end(t types.Type, by *codeUses) {
 	}
 	e := r.x.end(t)
 	for _, fi := range e.drops {
-		r.visit(r.x.fn(fi), by)
+		r.visit(r.x.a.usesOf(fi), by)
 	}
 	for _, o := range e.open {
 		if r.first("open " + typeKey(o)) {
@@ -436,16 +372,16 @@ func (r *codeReach) settle() {
 		}
 		for _, m := range r.meths {
 			for _, fi := range methodsOf(r.behind(m.v.ifc), m.v.name) {
-				r.visit(x.fn(fi), m.by)
+				r.visit(x.a.usesOf(fi), m.by)
 			}
 		}
 		if !r.any {
 			for _, s := range r.sigs {
 				for _, li := range r.pool.lits[s.v] {
-					r.visit(x.lit(li), s.by)
+					r.visit(x.a.usesOfClosure(li), s.by)
 				}
 				for _, fi := range r.pool.fns[s.v] {
-					r.visit(x.fn(fi), s.by)
+					r.visit(x.a.usesOf(fi), s.by)
 				}
 			}
 			for i := 0; i < len(r.open); i++ {
@@ -486,16 +422,16 @@ func (r *codeReach) follow(u *codeUses) {
 	x := r.x
 	for _, s := range u.tops {
 		if s.v.IsConst { // made at compile time, but there may be functions in it
-			r.visit(x.initOf(x.a.topVarMap[s.v]), u)
+			r.visit(x.a.usesOfTop(x.a.topVarMap[s.v]), u)
 		} else if !slices.ContainsFunc(r.tops, func(t topUse) bool { return t.tv.Sym == s.v }) {
 			r.tops = append(r.tops, topUse{x.a.topVarMap[s.v], u, s.span})
 		}
 	}
 	for _, fi := range u.calls {
-		r.visit(x.fn(fi), u)
+		r.visit(x.a.usesOf(fi), u)
 	}
 	for _, st := range u.made {
-		r.visit(x.defaults(st), u)
+		r.visit(x.a.usesOfDefaults(st), u)
 	}
 	for _, t := range u.ends {
 		r.end(t, u)
@@ -507,10 +443,10 @@ func (r *codeReach) follow(u *codeUses) {
 	}
 	if r.any {
 		for _, li := range u.lits {
-			r.visit(x.lit(li), u)
+			r.visit(x.a.usesOfClosure(li), u)
 		}
 		for _, fi := range u.fns {
-			r.visit(x.fn(fi), u)
+			r.visit(x.a.usesOf(fi), u)
 		}
 		return
 	}

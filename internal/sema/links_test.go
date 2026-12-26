@@ -140,6 +140,17 @@ bind Plain.drop = fn(&self): println(self.name)
 bind Hold.drop = fn(&self): { self.at.n -= 1 }
 bind d = fn(a: Arena, next?: ?Ref[D]) scoped(a) Ref[D]: a.alloc(D[name: "d", next?: next?])
 bind p = fn(a: Arena) scoped(a) Ref[P]: a.alloc(P[name: "p", n: 0])
+define Named struct [ r: Ref[P], ]
+bind Named.to_string = fn(self) string: self.r.name.copy()
+define Shows struct [ w: Named, ]
+bind Shows.drop = fn(&self): println("${self.w}")
+define Makes struct [ r: Ref[P], ]
+bind Makes.drop = fn(&self): { let _ = Hold[at: self.r] }
+define Keeps struct [ r: Ref[P], ]
+bind Keeps.drop = fn(&self): { let hs = [Hold[at: self.r]]; println(hs.len()) }
+define Defaults struct [ n: int, h: Defer = Defer[f: cl(): println("")], ]
+define Fills struct [ r: Ref[P], ]
+bind Fills.drop = fn(&self): { let _ = Defaults[n: 1] }
 `
 	const drop = "follows its references when it is destroyed"
 	for _, c := range []struct{ name, body, want string }{
@@ -156,6 +167,11 @@ bind p = fn(a: Arena) scoped(a) Ref[P]: a.alloc(P[name: "p", n: 0])
 		{"list declared before", `let gs: [Hold] = []; let a = Arena.new(); let x = p(a); gs.push(Hold[at: x])`, drop},
 		{"optional declared before", `let g?: ?Hold = none; let a = Arena.new(); let x = p(a); g? = Hold[at: x]`, drop},
 		{"closure declared before", `let g = Defer[f: cl(): println("")]; let a = Arena.new(); let x = p(a); g.f = cl(): println(x.name)`, drop},
+		{"interpolation", `let g?: ?Shows = none; let a = Arena.new(); g? = Shows[w: Named[r: p(a)]]`, drop},
+		{"interpolation after", `let a = Arena.new(); let g = Shows[w: Named[r: p(a)]]`, ""},
+		{"value that the drop destroys", `let g?: ?Makes = none; let a = Arena.new(); g? = Makes[r: p(a)]`, drop},
+		{"variable that the drop destroys", `let g?: ?Keeps = none; let a = Arena.new(); g? = Keeps[r: p(a)]`, drop},
+		{"default that the drop destroys", `let g?: ?Fills = none; let a = Arena.new(); g? = Fills[r: p(a)]`, drop},
 		{"closure", `let a = Arena.new(); let x = p(a); let g = Defer[f: cl(): println(x.name)]`, ""},
 		{"arena in a loop", `let a = Arena.new(); let x = p(a); let gs = [Hold[at: x]]; for(i in 0..2): { let b = Arena.new(); let h = Hold[at: p(b)]; println(h.at.name) }`, ""},
 		{"list of references", `let a = Arena.new(); let x = p(a); let gs = a.alloc([x, x])`, ""},

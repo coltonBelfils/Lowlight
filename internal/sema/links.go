@@ -414,11 +414,7 @@ func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
 		l.typs[k] = el
 		return
 	}
-	each := func(ts ...types.Type) {
-		for _, t := range ts {
-			l.directParts(t, p, seen)
-		}
-	}
+	each := func(t types.Type) bool { l.directParts(t, p, seen); return false }
 	switch v := types.CollView(t).(type) {
 	case *types.Interface, *types.TypeParamVar:
 		p.any = true
@@ -430,28 +426,10 @@ func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
 			p.types[linkFn] = true
 			p.drops = p.drops || destroysAny(v)
 		}
-	case *types.Ptr:
-		each(v.Elem)
-	case *types.Optional:
-		each(v.Elem)
-	case *types.Vector:
-		each(v.Elem)
-	case *types.StackArray:
-		each(v.Elem)
-	case *types.Set:
-		each(v.Elem)
-	case *types.Map:
-		each(v.Key, v.Value)
-	case *types.Distinct:
-		each(v.Base)
-	case *types.Tuple:
-		each(v.Elems...)
 	case *types.Enum:
 		if k := typeKey(t); !seen[k] {
 			seen[k] = true
-			for _, vr := range v.Variants {
-				each(vr.Payload)
-			}
+			eachPart(t, each)
 		}
 	case *types.Struct:
 		if k := typeKey(t); !seen[k] {
@@ -475,6 +453,8 @@ func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
 				}
 			}
 		}
+	default:
+		eachPart(t, each)
 	}
 }
 
@@ -1154,74 +1134,33 @@ func (l *linker) dropsThrough(t types.Type, v link) bool {
 	return false
 }
 
-// followsRefs reports whether fi, or something it calls, uses what a reference points at.
+// followsRefs reports whether fi, or something it runs, uses what a reference points at.
 func (l *linker) followsRefs(fi *FuncInstance) bool {
 	if r, ok := l.follows[fi]; ok {
 		return r
 	}
-	seen := map[*FuncInstance]bool{fi: true}
-	todo := []*FuncInstance{fi}
-	for len(todo) > 0 {
-		f := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
-		if f.BodyMaps == nil {
-			continue
+	seen := map[*codeUses]bool{}
+	var follows func(u *codeUses) bool
+	fn := func(fi *FuncInstance) bool { return follows(l.a.usesOf(fi)) }
+	follows = func(u *codeUses) bool {
+		if u == nil || seen[u] {
+			return false
 		}
-		var uses bool
-		uses, todo = l.usesRefs(f.BodyMaps, seen, todo)
-		if uses {
-			l.follows[fi] = true
-			return true
-		}
+		seen[u] = true
+		return u.refs || len(u.meths) > 0 || slices.ContainsFunc(u.sigs, l.mayFollowRefs) || slices.ContainsFunc(u.calls, fn) ||
+			slices.ContainsFunc(u.lits, func(li *LambdaInfo) bool { return follows(l.a.usesOfClosure(li)) }) ||
+			slices.ContainsFunc(u.made, func(st *types.Struct) bool { return follows(l.a.usesOfDefaults(st)) }) ||
+			slices.ContainsFunc(u.ends, func(t types.Type) bool { return slices.ContainsFunc(l.a.dropsOf(t), fn) })
 	}
-	for f := range seen {
-		l.follows[f] = false
-	}
-	return false
+	r := fn(fi)
+	l.follows[fi] = r
+	return r
 }
 
-func (l *linker) usesRefs(bm *BodyMaps, seen map[*FuncInstance]bool, todo []*FuncInstance) (bool, []*FuncInstance) {
-	visit := func(fi *FuncInstance) {
-		if fi != nil && !seen[fi] {
-			seen[fi] = true
-			todo = append(todo, fi)
-		}
-	}
-	for e, inf := range bm.ExprInfos {
-		if inf.Pointer != nil {
-			return true, todo
-		}
-		switch v := e.(type) {
-		case *ast.CallExpr:
-			switch inf.CallKind {
-			case CallClosureValue:
-				sig, ok := types.Rep(typeIn(bm, l.a.resolvedCallee(v))).(*types.Func)
-				if !ok || sig.Closure || slices.ContainsFunc(sig.Params, func(p types.FuncParam) bool { return l.leads(p.Type) }) {
-					return true, todo
-				}
-			case CallInterfaceMethod:
-				return true, todo
-			default:
-				visit(inf.TargetFunc)
-			}
-		case *ast.FuncLit:
-			if inf.Lambda != nil && inf.Lambda.BodyMaps != nil && inf.Lambda.BodyMaps != bm {
-				var uses bool
-				if uses, todo = l.usesRefs(inf.Lambda.BodyMaps, seen, todo); uses {
-					return true, todo
-				}
-			}
-		}
-		visit(inf.OpMethod)
-	}
-	return false, todo
-}
-
-func typeIn(bm *BodyMaps, e ast.Expr) types.Type {
-	if inf := bm.ExprInfos[e]; inf != nil && inf.Type != nil {
-		return inf.Type
-	}
-	return types.TypeInvalid
+// mayFollowRefs reports whether a function value of type f may use what a reference points at: one that it
+// has captured, or one that it is given.
+func (l *linker) mayFollowRefs(f *types.Func) bool {
+	return f.Closure || slices.ContainsFunc(f.Params, func(p types.FuncParam) bool { return l.leads(p.Type) })
 }
 
 // checkDrops checks the variables whose destruction follows references: what those refer to has to be

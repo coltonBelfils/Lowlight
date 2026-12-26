@@ -94,57 +94,11 @@ func (l *linker) boundIn(t types.Type) links {
 				}
 				out[link{kind: linkBound, home: linkHome{kind: homeNowhere}, typ: k, dropped: true}] = true
 			}
-			add(l.a.ownParts(t)...)
+			l.a.eachOwnPart(t, func(t types.Type) bool { add(t); return false })
 		}
 	}
 	add(t)
 	l.bound.in[key] = out
-	return out
-}
-
-// ownParts returns the types of the values that a t holds itself.
-func (a *Analyzer) ownParts(t types.Type) []types.Type {
-	switch v := types.CollView(t).(type) {
-	case *types.Optional:
-		return []types.Type{v.Elem}
-	case *types.Vector:
-		return []types.Type{v.Elem}
-	case *types.StackArray:
-		return []types.Type{v.Elem}
-	case *types.Ptr:
-		return []types.Type{v.Elem}
-	case *types.Set:
-		return []types.Type{v.Elem}
-	case *types.Map:
-		return []types.Type{v.Key, v.Value}
-	case *types.Tuple:
-		return v.Elems
-	case *types.Distinct:
-		return []types.Type{v.Base}
-	}
-	var out []types.Type
-	switch v := types.CollView(t).(type) {
-	case *types.Enum:
-		for _, vr := range v.Variants {
-			out = append(out, vr.Payload)
-		}
-	case *types.Struct:
-		for _, f := range v.Fields {
-			out = append(out, f.Type)
-		}
-	case *types.Interface:
-		for _, vt := range a.behind(v) {
-			out = append(out, vt.Concrete)
-		}
-	case *types.Func:
-		for _, li := range a.lambdasLike(v) {
-			for _, c := range li.Captures {
-				if !c.Borrowed {
-					out = append(out, c.Type)
-				}
-			}
-		}
-	}
 	return out
 }
 
@@ -385,9 +339,7 @@ func (l *linker) threadHandles(t types.Type) []types.Type {
 			switch types.CollView(t).(type) {
 			case *types.Interface, *types.Func:
 			default:
-				for _, p := range l.a.ownParts(t) {
-					add(p, claims)
-				}
+				l.a.eachOwnPart(t, func(t types.Type) bool { add(t, claims); return false })
 			}
 			return
 		}

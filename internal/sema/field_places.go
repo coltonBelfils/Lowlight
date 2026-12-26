@@ -266,14 +266,6 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 	}
 	seen := map[string]bool{}
 	var has func(t types.Type) bool
-	any := func(ts ...types.Type) bool {
-		for _, t := range ts {
-			if t != nil && (sameType(t, u) || has(t)) {
-				return true
-			}
-		}
-		return false
-	}
 	has = func(t types.Type) bool {
 		if t == nil || seen[typeKey(t)] {
 			return false
@@ -282,51 +274,7 @@ func (a *Analyzer) holdsByValue(t, u types.Type) bool {
 			return false
 		}
 		seen[typeKey(t)] = true
-		switch v := types.CollView(t).(type) {
-		case *types.Optional:
-			return any(v.Elem)
-		case *types.Vector:
-			return any(v.Elem)
-		case *types.StackArray:
-			return any(v.Elem)
-		case *types.Ptr:
-			return any(v.Elem)
-		case *types.Set:
-			return any(v.Elem)
-		case *types.Map:
-			return any(v.Key, v.Value)
-		case *types.Tuple:
-			return any(v.Elems...)
-		case *types.Distinct:
-			return any(v.Base)
-		case *types.Enum:
-			for _, vr := range v.Variants {
-				if any(vr.Payload) {
-					return true
-				}
-			}
-		case *types.Struct:
-			for _, f := range v.Fields {
-				if any(f.Type) {
-					return true
-				}
-			}
-		case *types.Interface:
-			for _, vt := range a.behind(v) {
-				if any(vt.Concrete) {
-					return true
-				}
-			}
-		case *types.Func:
-			for _, li := range a.lambdasLike(v) {
-				for _, c := range li.Captures {
-					if !c.Borrowed && any(c.Type) {
-						return true
-					}
-				}
-			}
-		}
-		return false
+		return a.eachOwnPart(t, func(t types.Type) bool { return sameType(t, u) || has(t) })
 	}
 	r := has(t)
 	if a.byValue == nil {

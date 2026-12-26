@@ -7,8 +7,8 @@ import (
 	"lowlight/internal/types"
 )
 
-// codeUses is what the code of one function, closure, top-level initializer or field default uses, for the
-// order of top-level values (exit_order.go). It leaves out the closures in it, which are in lits.
+// codeUses is what the code of one function, closure, top-level initializer or field default uses. It leaves
+// out what the closures in it use; they are in lits.
 type codeUses struct {
 	name  string
 	tops  []topMention    // top-level values
@@ -20,6 +20,7 @@ type codeUses struct {
 	meths []ifaceMethod   // called on interface values
 	ends  []types.Type    // the types of values that may be destroyed
 	types map[string]bool // the typeKeys of all expressions
+	refs  bool            // it uses what a pointer type points at
 }
 
 type topMention struct {
@@ -92,6 +93,52 @@ func (s *useScan) finish() *codeUses {
 		}
 	}
 	return s.codeUses
+}
+
+// What each piece of code uses is found once, when it is first asked for.
+
+// usesOf returns what fi uses, or nil if it has no body.
+func (a *Analyzer) usesOf(fi *FuncInstance) *codeUses {
+	return a.usesOnce(fi, func() *codeUses {
+		if !fi.hasBody() {
+			return nil
+		}
+		return a.scanUses(fi.Name, fi.BodyMaps, fi.Body, fi.ParamSyms, fi.Sig.Params)
+	})
+}
+
+func (a *Analyzer) usesOfClosure(li *LambdaInfo) *codeUses {
+	return a.usesOnce(li, func() *codeUses {
+		return a.scanUses("a closure", li.BodyMaps, li.Lit.Body, li.ParamSyms, li.Sig.Params)
+	})
+}
+
+// usesOfTop returns what initializing tv uses.
+func (a *Analyzer) usesOfTop(tv *TopVarInit) *codeUses {
+	return a.usesOnce(tv, func() *codeUses { return a.scanUses("", a.Prog.TopBodyMaps, tv.Decl.Value, nil, nil) })
+}
+
+// usesOfDefaults returns what the field defaults of st use.
+func (a *Analyzer) usesOfDefaults(st *types.Struct) *codeUses {
+	return a.usesOnce(st, func() *codeUses {
+		bm, decl := a.Prog.StructBodyMaps[st], a.Prog.StructDecls[st]
+		if bm == nil || decl == nil {
+			return nil
+		}
+		return a.scanDefaults("the defaults of "+st.Name, bm, decl)
+	})
+}
+
+func (a *Analyzer) usesOnce(of any, scan func() *codeUses) *codeUses {
+	u, ok := a.uses[of]
+	if !ok {
+		u = scan()
+		if a.uses == nil {
+			a.uses = map[any]*codeUses{}
+		}
+		a.uses[of] = u
+	}
+	return u
 }
 
 func (s *useScan) info(e ast.Expr) *ExprInfo {
@@ -204,6 +251,7 @@ func (s *useScan) scan(e ast.Expr, given bool) {
 		s.targets[inf.TargetID] = given
 	}
 	if inf.Pointer != nil {
+		s.refs = true
 		for _, p := range inf.Pointer.Steps {
 			s.calling(p.Target)
 		}

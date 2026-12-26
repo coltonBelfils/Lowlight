@@ -844,6 +844,7 @@ type Analyzer struct {
 	ctClosures     []*LambdaInfo          // made at compile time
 	reassigned     map[*Symbol]bool       // see isReassigned
 	allBodies      []*FuncInstance        // see bodies
+	uses           map[any]*codeUses      // by *FuncInstance, *LambdaInfo, *TopVarInit and *types.Struct (body_uses.go)
 	byValue        map[[2]string]bool
 	behindRefs     map[[2]string][]fieldPlace // see placesBehind
 	boxed         []*VTableImpl
