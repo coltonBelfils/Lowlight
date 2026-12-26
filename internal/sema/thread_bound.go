@@ -238,7 +238,7 @@ func (w *linkWalk) bring(st *linkState, code link, args []linkArg, results map[l
 	}
 	in := &linkWalk{linker: w.linker, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
 	set := w.st.values[code]
-	for v := range in.handed(links{code: true}) {
+	for v := range join(in.handed(links{code: true}), in.droppedWith(code)) {
 		w.addTo(&set, w.substitute(st, v, args, results))
 	}
 	w.st.values[code] = set

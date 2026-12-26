@@ -217,7 +217,7 @@ let out?: ?cl() int = none
 	{ let _ = a.alloc(D[n: 1, r?: n]) }
 	out? = own cl() int: { let _ = a.alloc(1); 3 }
 }
-`, `something in this Arena follows its references when it is destroyed`},
+`, `something in this ?cl() int follows its references when it is destroyed`},
 		{"moved into an arena", "", `
 let out = Arena.new()
 {
@@ -607,5 +607,40 @@ println(f())
 `, `cannot escape`},
 	} {
 		runLinkCase(t, c.name, decls+c.decls, c.body, c.want)
+	}
+}
+
+// Destroying a closure destroys what it has taken, which may follow references.
+func TestDropFollowsCaptures(t *testing.T) {
+	const helpers = `
+bind wrap = fn(d: own D) cl() int: own cl() int: d.n
+bind wrap_n = fn(d: own N) cl() int: own cl() int: d.n
+bind again = fn(f: own cl() int) cl() int: own cl() int: f()
+bind twice = fn(d: own D) cl() int: again(wrap(own d))
+bind put = fn(to?: &?cl() int, d: own D): { to? = own cl() int: d.n }
+define Holder struct [ f: cl() int ]
+bind in_struct = fn(d: own D) Holder: Holder[f: own cl() int: d.n]
+`
+	const before = "let out?: ?cl() int = none; "
+	const c = "let c = Arena.new(); let n = c.alloc(D[n: 5, r?: none]); "
+	const cn = "let c = Arena.new(); let n = c.alloc(N[n: 5, r?: none]); "
+	const bad = "follows its references when it is destroyed"
+	for _, k := range []struct{ name, body, want string }{
+		{"written here", before + c + "let d = D[n: 1, r?: n]; out? = own cl() int: d.n", bad},
+		{"from a helper", before + c + "out? = wrap(D[n: 1, r?: n])", bad},
+		{"from a helper of a helper", before + c + "out? = twice(D[n: 1, r?: n])", bad},
+		{"closure in a closure", before + c + "let d = D[n: 1, r?: n]; let f = own cl() int: d.n; out? = own cl() int: f()", bad},
+		{"closure that a helper wraps", before + c + "let d = D[n: 1, r?: n]; out? = again(own cl() int: d.n)", bad},
+		{"closure of a helper in a closure", before + c + "let f = wrap(D[n: 1, r?: n]); out? = own cl() int: f()", bad},
+		{"stored by a helper", before + c + "put(&out?, D[n: 1, r?: n])", "cannot be passed along"},
+		{"in a struct", "let out?: ?Holder = none; " + c + "out? = in_struct(D[n: 1, r?: n])", bad},
+		{"in an arena", "let a = Arena.new(); " + c + "let _ = a.alloc(in_struct(D[n: 1, r?: n]))", bad},
+		{"holder declared later", c + "let out = wrap(D[n: 1, r?: n]); println(out())", ""},
+		{"nested, declared later", c + "let out = again(wrap(D[n: 1, r?: n])); println(out())", ""},
+		{"nothing follows", before + cn + "out? = wrap_n(N[n: 1, r?: n])", ""},
+		{"nothing follows in a closure", before + cn + "let d = N[n: 1, r?: n]; let f = own cl() int: d.n; out? = again(own cl() int: f())", ""},
+		{"another closure follows", before + c + "let g = wrap(D[n: 1, r?: n]); out? = again(own cl() int: 1); println(g())", ""},
+	} {
+		runLinkCase(t, k.name, dropDecls+helpers, k.body, k.want)
 	}
 }

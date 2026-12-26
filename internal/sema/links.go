@@ -1173,7 +1173,11 @@ func (l *linker) checkDrops(st *linkState) {
 		}
 		for v := range w.load(linkPlace{vars: map[*Symbol]bool{s: true}}) {
 			if v.kind == linkCode {
-				w.checkCaptureDrops(s, v)
+				for h := range w.droppedWith(v) {
+					if h.home.kind == homeVar && !w.outlivesStrictly(h.home.sym, s) {
+						w.failDrop(s.Span, s.Type, h, h.home.sym)
+					}
+				}
 			}
 			if !l.dropsThrough(s.Type, v) {
 				continue
@@ -1221,21 +1225,39 @@ func (w *linkWalk) failDropOrder(s *Symbol, to link) {
 		Hint:    "the last field of a struct is destroyed first, so put what others refer to before them"})
 }
 
-// checkCaptureDrops checks what is destroyed with the closure code when the variable s is.
-func (w *linkWalk) checkCaptureDrops(s *Symbol, code link) {
-	if code.code.lit == nil || code.code.state != w.st {
-		return
-	}
-	for _, c := range code.code.lit.Captures {
-		if !c.Moved || c.OuterSym == nil {
-			continue
+// droppedWith returns what destroying the closure code follows, as links that only that does (link.dropped).
+func (w *linkWalk) droppedWith(code link) links {
+	out, seen := links{}, links{}
+	var add func(code link)
+	add = func(code link) {
+		if seen[code] || code.code.lit == nil {
+			return
 		}
-		for v := range w.load(linkPlace{vars: map[*Symbol]bool{c.OuterSym: true}}) {
-			if v.kind != linkCode && v.home.kind == homeVar && w.dropsThrough(c.OuterSym.Type, v) && !w.outlivesStrictly(v.home.sym, s) {
-				w.failDrop(s.Span, c.OuterSym.Type, v, v.home.sym)
+		seen[code] = true
+		if code.code.state != w.st { // see bring
+			for v := range w.st.values[code] {
+				if v.dropped {
+					out[v] = true
+				}
+			}
+			return
+		}
+		for _, c := range code.code.lit.Captures {
+			if !c.Moved || c.OuterSym == nil {
+				continue
+			}
+			for v := range w.load(varPlace(c.OuterSym)) {
+				if v.kind == linkCode {
+					add(v)
+				} else if w.dropsThrough(c.OuterSym.Type, v) {
+					v.dropped = true
+					out[v] = true
+				}
 			}
 		}
 	}
+	add(code)
+	return out
 }
 
 // ----------------------------------------------------------------------------
@@ -2173,6 +2195,10 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 		l.dropped = false
 		out := links{}
 		for v := range w.substitute(st, l, args, results) {
+			if v.kind == linkCode {
+				maps.Copy(out, w.droppedWith(v))
+				continue
+			}
 			v.dropped = true
 			out[v] = true
 		}
