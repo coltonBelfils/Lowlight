@@ -39,10 +39,19 @@ type fieldPlace struct {
 	// those stays good while they change, but not while elements are added or it gets a new value.
 	shell bool
 	cut   bool // it was shortened, see after
+	// ref is the reference that it starts from, for messages. In a place from another function it means nothing.
+	ref ast.Expr
 }
 
 func newPlace(base placeBase, t types.Type) fieldPlace {
 	return fieldPlace{base: base, typs: []types.Type{t}}
+}
+
+// placeAt returns the place of type t that the reference ref points at.
+func placeAt(ref ast.Expr, t types.Type) fieldPlace {
+	p := newPlace(baseRef, t)
+	p.ref = ref
+	return p
 }
 
 func (p fieldPlace) root() types.Type { return p.typs[0] }
@@ -357,7 +366,7 @@ func (a *Analyzer) lambdasLike(f *types.Func) []*LambdaInfo {
 func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 	inf := w.info(e)
 	if inf.through() {
-		return newPlace(baseRef, inf.Pointer.Elem()), true
+		return placeAt(e, inf.Pointer.Elem()), true
 	}
 	switch v := e.(type) {
 	case *ast.IdentExpr:
@@ -375,7 +384,7 @@ func (w *fieldWalker) place(e ast.Expr) (p fieldPlace, ok bool) {
 			return w.place(v.Operand)
 		case token.Star:
 			if t, ok := w.a.pointee(w.info(unwrapExprWrappers(v.Operand)).OwnType()); ok {
-				return newPlace(baseRef, t), true
+				return placeAt(v.Operand, t), true
 			}
 			return newPlace(baseOwned, inf.Type), true // through a raw pointer: up to the unsafe code
 		}
@@ -434,7 +443,7 @@ func (w *fieldWalker) basePlace(e ast.Expr) (fieldPlace, bool) {
 		}
 	}
 	if el, isRef := w.a.pointee(t); isRef {
-		return newPlace(baseRef, el), true
+		return placeAt(e, el), true
 	}
 	return p, ok
 }
