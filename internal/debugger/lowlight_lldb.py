@@ -468,8 +468,8 @@ class MovableChildren(ForwardChildren):
 
 STD_TYPES = [
     ("atomic", r"^Atomic\[", ["_cell"]),
-    ("lock", r"^(Mutex|RwLock)\[", ["_lock", "_owner", "_waiters", "_cell"]),
-    ("once_cell", r"^OnceCell\[", ["_once", "_value", "_noted"]),
+    ("lock", r"^(Mutex|RwLock)\[", ["_lock", "_state"]),
+    ("once_cell", r"^OnceCell\[", ["_once", "_slot"]),
     ("lazy", r"^Lazy\[", ["_cell", "_init"]),
     ("sender", r"^Sender\[", ["_chan"]),
     ("receiver", r"^Receiver\[", ["_chan"]),
@@ -535,12 +535,18 @@ def c_text(value, address, limit=64):
     return text if error.Success() else None
 
 
+def cell_member(cell, name):
+    """A field of the struct a raw.Cell points to, or None."""
+    inner = cell_value(cell)
+    return None if inner is None else inner.GetChildMemberWithName(name)
+
+
 def lock_state(value):
     """'locked by NAME', 'unlocked', or None when the build doesn't record owners."""
     frame = value.GetFrame()
     if frame.IsValid() and frame.GetFunction().GetIsOptimized():
         return None  # release builds always store 0
-    owner = cell_value(member(value, "_owner").GetChildMemberWithName("_cell"))
+    owner = cell_member(member(value, "_state"), "owner")
     if owner is None:
         return None
     address = owner.GetValueAsUnsigned(0)
@@ -555,10 +561,8 @@ def lock_state(value):
 
 def once_value(cell):
     """The value of a OnceCell, or None when it has none."""
-    values = cell_value(member(cell, "_value"))
-    if values is None or not length_of(values):
-        return None
-    return item(values, 0)
+    slot = cell_member(member(cell, "_slot"), "value?")
+    return None if slot is None else optional_payload(slot)
 
 
 def channel_state(value):
@@ -641,7 +645,7 @@ def std_summary(value):
         inner = cell_value(member(value, "_cell"))
         return describe(inner) if inner is not None else "<invalid atomic>"
     if kind == "lock":
-        inner, state = cell_value(member(value, "_cell")), lock_state(value)
+        inner, state = cell_member(member(value, "_state"), "value"), lock_state(value)
         text = describe(inner) if inner is not None else "<invalid lock>"
         return text if state is None else "%s: %s" % (state, text)
     if kind in ("once_cell", "lazy"):
@@ -695,7 +699,7 @@ class StdChildren(Children):
         kind = std_kind(self.value.GetType())
         self.items = []
         if kind == "lock":
-            inner = cell_value(member(self.value, "_cell"))
+            inner = cell_member(member(self.value, "_state"), "value")
             self.items = self.forward(inner)
         elif kind in ("once_cell", "lazy"):
             cell = self.value if kind == "once_cell" else member(self.value, "_cell")

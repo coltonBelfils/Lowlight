@@ -7,7 +7,7 @@ bind _wait_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool
 	let parker = raw.Parker.new()
 	tok.add_waiter(parker)
 	let p = m.acquire()
-	(*m._waiters.get()).add(parker)
+	(*m._state.get()).waiters.add(parker)
 	let ok = ready(*p)
 	while(not ok and not tok.is_cancelled()): {
 		m._unlock()
@@ -15,7 +15,7 @@ bind _wait_until[T] = fn(m: Mutex[T], tok: CancelToken, ready: scoped cl(T) bool
 		let _ = m.acquire()
 		ok = ready(*p)
 	}
-	(*m._waiters.get()).remove(parker)
+	(*m._state.get()).waiters.remove(parker)
 	m._unlock()
 	tok.remove_waiter(parker)
 	ok
@@ -115,8 +115,12 @@ bind Latch.wait = fn(self): lock(n in self._left) when(n == 0): {}
 // Like [`Latch.wait`], but returns false if `tok` is cancelled first.
 bind Latch.wait_until = fn(self, tok: CancelToken) bool: _wait_until(self._left, tok, cl(n: int): n == 0)
 
-@derive(Equatable)
-define _OnceState enum [idle, running, done]
+// Changed only under the lock, but also looked at without it, so both fields are written atomically.
+define _OnceState struct [
+	done: bool,
+	// The thread running the closure, or 0.
+	runner: int,
+]
 
 // Runs something once, however many threads ask for it.
 //
@@ -127,22 +131,16 @@ define _OnceState enum [idle, running, done]
 // for(_ in 0..3): once.call(cl(): { &n += 1 })
 // assert(n == 1)
 // ```
-define Once struct [
-	_done: Atomic[bool],
-	// The thread running the closure, or 0.
-	_runner: Atomic[int],
-	_state: Mutex[_OnceState],
-]
+define Once struct [_state: Mutex[_OnceState]]
 
 // Creates one that has not run yet.
-bind Once.new = fn() Once: Once[
-	_done: Atomic[bool].new(false),
-	_runner: Atomic[int].new(0),
-	_state: Mutex[_OnceState].new(_OnceState.idle),
-]
+bind Once.new = fn() Once: Once[_state: Mutex[_OnceState].new(_OnceState[done: false, runner: 0])]
 
 // Reports whether the closure has finished.
-bind Once.is_done = fn(self) bool: self._done.load_with(Ordering.acquire)
+bind Once.is_done = fn(self) bool: unsafe raw.atomic_load(raw.addr_of((*self._peek()).done), Ordering.acquire)
+
+// Where the state is, for a look at it without the lock.
+bind Once._peek = fn(self) raw.Ptr[_OnceState]: unsafe raw.addr_of((*self._state._state.get()).value)
 
 // Runs `f` if no call has run its closure yet. Otherwise waits until that closure has finished.
 // Panics if the closure calls this on the same [`Once`], which could never finish.
@@ -150,18 +148,17 @@ bind Once.is_done = fn(self) bool: self._done.load_with(Ordering.acquire)
 bind Once.call = fn(self, f: scoped cl()): {
 	if(self.is_done()): func <-
 	let me = unsafe _thread_id()
-	if(self._runner.load_with(Ordering.relaxed) == me): panic("a Once called itself")
-	let mine = lock(&s in self._state) when(s != _OnceState.running): {
-		let idle = s == _OnceState.idle
-		if(idle): s = _OnceState.running
-		idle
+	if(unsafe raw.atomic_load(raw.addr_of((*self._peek()).runner), Ordering.relaxed) == me): panic("a Once called itself")
+	let mine = lock(&s in self._state) when(s.done or s.runner == 0): {
+		if(not s.done): unsafe raw.atomic_store(raw.addr_of(s.runner), me, Ordering.relaxed)
+		not s.done
 	}
 	if(not mine): func <-
-	self._runner.store_with(me, Ordering.relaxed)
 	f()
-	self._runner.store_with(0, Ordering.relaxed)
-	self._done.store_with(true, Ordering.release)
-	lock(&s in self._state): s = _OnceState.done
+	lock(&s in self._state): unsafe {
+		raw.atomic_store(raw.addr_of(s.runner), 0, Ordering.relaxed)
+		raw.atomic_store(raw.addr_of(s.done), true, Ordering.release)
+	}
 }
 
 @test("Barrier, Latch and Once on one thread")

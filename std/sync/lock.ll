@@ -10,6 +10,27 @@ extern ll_rt_rwlock_read_unlock as _rwlock_read_unlock: fn(l: raw.Ptr[u8])
 extern ll_rt_rwlock_write as _rwlock_write: fn(l: raw.Ptr[u8])
 extern ll_rt_rwlock_write_unlock as _rwlock_write_unlock: fn(l: raw.Ptr[u8])
 
+// What a lock guards, in one piece of memory.
+define _Locked[T] struct [
+	// The thread holding the lock exclusively, or 0. Always 0 in release builds. Threads look at it
+	// without holding the lock, so it is only used atomically.
+	owner: int,
+	waiters: raw.WaitList,
+	value: T,
+]
+
+bind _Locked[T].cell = fn(value: own T) raw.Cell[_Locked[T]]:
+	raw.Cell[_Locked[T]].new(_Locked[T][owner: 0, waiters: raw.WaitList.new(), value: own value])
+
+// These take a pointer because a read-only `self` may be a copy.
+@track_caller
+bind _check_not_owner[T] = fn(s: raw.Ptr[_Locked[T]]): unsafe {
+	let me = _lock_owner()
+	if(me != 0 and raw.atomic_load(raw.addr_of((*s).owner), Ordering.relaxed) == me): panic("this thread already holds this lock")
+}
+
+bind _set_owner[T] = fn(s: raw.Ptr[_Locked[T]], owner: int): unsafe raw.atomic_store(raw.addr_of((*s).owner), owner, Ordering.relaxed)
+
 // A value that one thread at a time can use, inside a `lock` block.
 //
 // Locking it again on the thread that already holds it panics in debug builds. Release builds don't
@@ -30,55 +51,48 @@ extern ll_rt_rwlock_write_unlock as _rwlock_write_unlock: fn(l: raw.Ptr[u8])
 @unsafe_guarantee(Lockable, Sendable when T: Sendable, Shareable when T: Sendable)
 define Mutex[T] struct [
 	_lock: raw.Lock,
-	// The thread holding the lock, or 0. Always 0 in release builds.
-	_owner: Atomic[int],
-	_waiters: raw.Cell[raw.WaitList],
-	_cell: raw.Cell[T],
+	_state: raw.Cell[_Locked[T]],
 ]
 
 // Creates an unlocked mutex holding `value`.
 bind Mutex[T].new = fn(value: own T) Mutex[T]: Mutex[T][
 	_lock: raw.Lock.new(),
-	_owner: Atomic[int].new(0),
-	_waiters: raw.Cell[raw.WaitList].new(raw.WaitList.new()),
-	_cell: raw.Cell[T].new(own value),
+	_state: _Locked[T].cell(own value),
 ]
 
 // Destroys the mutex and returns its value.
-bind Mutex[T].into_inner = fn(own self) T: self._cell.into_inner()
+bind Mutex[T].into_inner = fn(own self) T: {
+	let state = self._state.into_inner()
+	own state.value
+}
 
 @track_caller
-bind Mutex[T].acquire = fn(self) raw.Ptr[T]: {
-	_check_not_owner(self._owner)
-	unsafe self._lock.lock()
-	self._owner.store_with(unsafe _lock_owner(), Ordering.relaxed)
-	self._cell.get()
+bind Mutex[T].acquire = fn(self) raw.Ptr[T]: unsafe {
+	let s = self._state.get()
+	_check_not_owner(s)
+	self._lock.lock()
+	_set_owner(s, _lock_owner())
+	raw.addr_of((*s).value)
 }
 
 bind Mutex[T].release = fn(self): {
-	unsafe { (*self._waiters.get()).wake_all() }
+	unsafe { (*self._state.get()).waiters.wake_all() }
 	self._unlock()
 }
 
 bind Mutex[T]._unlock = fn(self): {
-	self._owner.store_with(0, Ordering.relaxed)
+	_set_owner(self._state.get(), 0)
 	unsafe self._lock.unlock()
 }
 
 bind Mutex[T].wait = fn(self, timeout_ns: int) bool: unsafe {
 	let parker = raw.Parker.new()
-	(*self._waiters.get()).add(parker)
+	(*self._state.get()).waiters.add(parker)
 	self._unlock()
 	let woken = parker.park_timeout(timeout_ns)
 	let _ = self.acquire()
-	(*self._waiters.get()).remove(parker)
+	(*self._state.get()).waiters.remove(parker)
 	woken
-}
-
-@track_caller
-bind _check_not_owner = fn(owner: Atomic[int]): {
-	let me = unsafe _lock_owner()
-	if(me != 0 and owner.load_with(Ordering.relaxed) == me): panic("this thread already holds this lock")
 }
 
 @unsafe_guarantee(Sendable, Shareable)
@@ -102,57 +116,57 @@ bind _RawRwLock.drop = fn(&self): unsafe _rwlock_free(self._l)
 @unsafe_guarantee(Lockable, Sendable when T: Sendable, Shareable when T: Sendable + Shareable)
 define RwLock[T] struct [
 	_lock: _RawRwLock,
-	// The thread holding the lock exclusively, or 0. Always 0 in release builds.
-	_owner: Atomic[int],
-	_waiters: raw.Cell[raw.WaitList],
-	_cell: raw.Cell[T],
+	_state: raw.Cell[_Locked[T]],
 ]
 
 // Creates an unlocked lock holding `value`.
 bind RwLock[T].new = fn(value: own T) RwLock[T]: RwLock[T][
 	_lock: _RawRwLock[_l: unsafe _rwlock_new()],
-	_owner: Atomic[int].new(0),
-	_waiters: raw.Cell[raw.WaitList].new(raw.WaitList.new()),
-	_cell: raw.Cell[T].new(own value),
+	_state: _Locked[T].cell(own value),
 ]
 
 // Destroys the lock and returns its value.
-bind RwLock[T].into_inner = fn(own self) T: self._cell.into_inner()
+bind RwLock[T].into_inner = fn(own self) T: {
+	let state = self._state.into_inner()
+	own state.value
+}
 
 @track_caller
-bind RwLock[T].acquire = fn(self) raw.Ptr[T]: {
-	_check_not_owner(self._owner)
-	unsafe _rwlock_write(self._lock._l)
-	self._owner.store_with(unsafe _lock_owner(), Ordering.relaxed)
-	self._cell.get()
+bind RwLock[T].acquire = fn(self) raw.Ptr[T]: unsafe {
+	let s = self._state.get()
+	_check_not_owner(s)
+	_rwlock_write(self._lock._l)
+	_set_owner(s, _lock_owner())
+	raw.addr_of((*s).value)
 }
 
 bind RwLock[T].release = fn(self): {
-	unsafe { (*self._waiters.get()).wake_all() }
+	unsafe { (*self._state.get()).waiters.wake_all() }
 	self._unlock()
 }
 
 bind RwLock[T]._unlock = fn(self): {
-	self._owner.store_with(0, Ordering.relaxed)
+	_set_owner(self._state.get(), 0)
 	unsafe _rwlock_write_unlock(self._lock._l)
 }
 
 @track_caller
-bind RwLock[T].acquire_shared = fn(self) raw.Ptr[T]: {
-	_check_not_owner(self._owner)
-	unsafe _rwlock_read(self._lock._l)
-	self._cell.get()
+bind RwLock[T].acquire_shared = fn(self) raw.Ptr[T]: unsafe {
+	let s = self._state.get()
+	_check_not_owner(s)
+	_rwlock_read(self._lock._l)
+	raw.addr_of((*s).value)
 }
 
 bind RwLock[T].release_shared = fn(self): unsafe _rwlock_read_unlock(self._lock._l)
 
 bind RwLock[T].wait = fn(self, timeout_ns: int) bool: unsafe {
 	let parker = raw.Parker.new()
-	(*self._waiters.get()).add(parker)
+	(*self._state.get()).waiters.add(parker)
 	self._unlock()
 	let woken = parker.park_timeout(timeout_ns)
 	let _ = self.acquire()
-	(*self._waiters.get()).remove(parker)
+	(*self._state.get()).waiters.remove(parker)
 	woken
 }
 

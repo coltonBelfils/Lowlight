@@ -23,28 +23,28 @@ define SetResult[T] result [
 @unsafe_guarantee(Sendable when T: Sendable, Shareable when T: Sendable + Shareable)
 define OnceCell[T] struct [
 	_once: Once,
-	// Holds the value once `_once` is done. It never has more than one.
-	_value: raw.Cell[[T]],
-	_noted: _Noted,
+	// Written while `_once` runs, and only read after that.
+	_slot: raw.Cell[_Slot[T]],
 ]
+
+define _Slot[T] struct [value?: ?T, noted: _Noted]
 
 // Whether the leak check of tests counts the value as one that may live until exit. It does until the
 // cell is destroyed or emptied.
-define _Noted struct [_on: Atomic[bool]]
+define _Noted struct [on: bool]
 
-bind _Noted.drop = fn(&self): if(self._on.load_with(Ordering.relaxed)): unsafe _note_kept(-1)
+bind _Noted.drop = fn(&self): if(self.on): unsafe _note_kept(-1)
 
 // Creates an empty cell.
 bind OnceCell[T].new = fn() OnceCell[T]: OnceCell[T][
 	_once: Once.new(),
-	_value: raw.Cell[[T]].new([]),
-	_noted: _Noted[_on: Atomic[bool].new(false)],
+	_slot: raw.Cell[_Slot[T]].new(_Slot[T][value?: none, noted: _Noted[on: false]]),
 ]
 
 // Returns the value, or `none` if there is none yet. Never waits.
 bind OnceCell[T].get = fn(self) scoped ?T: {
 	if(not self._once.is_done()): func <- none
-	unsafe *self._first()
+	unsafe (*self._slot.get()).value?
 }
 
 // Returns the value, first storing what `init` returns if the cell is empty. If other threads call
@@ -53,7 +53,7 @@ bind OnceCell[T].get = fn(self) scoped ?T: {
 @track_caller
 bind OnceCell[T].get_or_init = fn(self, init: scoped cl() T) scoped T: {
 	self._once.call(cl(): unsafe self._store(init()))
-	unsafe *self._first()
+	unsafe (*self._slot.get()).value? ?? panic("a OnceCell lost its value")
 }
 
 // Stores `value` if the cell is empty. Waits if another thread is storing one.
@@ -70,17 +70,16 @@ bind OnceCell[T].set = fn(self, value: own T) SetResult[T]: {
 
 // Destroys the cell and returns its value.
 bind OnceCell[T].into_inner = fn(own self) ?T: {
-	let all = self._value.into_inner()
-	all.pop()
+	let slot = self._slot.into_inner()
+	own slot.value?
 }
 
 bind OnceCell[T]._store = fn(self, value: own T): unsafe {
-	(*self._value.get()).push(own value)
+	let slot = self._slot.get()
+	(*slot).value? = own value
 	_note_kept(1)
-	self._noted._on.store_with(true, Ordering.relaxed)
+	(*slot).noted.on = true
 }
-
-bind OnceCell[T]._first = fn(self) raw.Ptr[T]: unsafe raw.addr_of((*self._value.get())[0])
 
 // A value computed the first time it is used, by any number of threads.
 //
