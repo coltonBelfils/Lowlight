@@ -2232,7 +2232,7 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 			w.madeBy(made, l.home.idx, p)
 			out = join(out, made)
 		}
-		return out
+		return join(out, w.madeInSlots(st, l, args, results))
 	}
 	vals := arg.vals
 	if l.home.kind == homeDeep {
@@ -2252,7 +2252,7 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 	if l.sib != "" {
 		return w.seenFrom(l, linkPlace{in: vals}, "", false)
 	}
-	return w.made(linkPlace{in: vals}, l.typ, "", l.stays, false)
+	return join(w.made(linkPlace{in: vals}, l.typ, "", l.stays, false), w.madeInSlots(st, l, args, results))
 }
 
 func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, results map[linkHome]links) linkPlace {

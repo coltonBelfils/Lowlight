@@ -770,3 +770,42 @@ t.b.head? = t.a.head?
 		runLinkCase(t, c.name, siblingDecls+c.decls, c.body, c.want)
 	}
 }
+
+// A function can pass on a reference to the inside of a field scoped to a sibling. What gets it can't put a
+// reference to something else there.
+func TestSiblingSlotPassedOn(t *testing.T) {
+	const decls = `
+define Node struct [ value: int, ]
+define Pair struct [ a: Ref[Node], b: Ref[Node], ]
+define One struct [ arena: Arena, cur: scoped(arena) [Ref[Node]], ps: scoped(arena) [Pair], other?: ?int, ]
+bind One.add = fn(&self): {
+	let n = self.arena.alloc(Node[value: 1])
+	self.cur.push(n)
+	self.ps.push(Pair[a: n, b: n])
+}
+bind One.with_ref = fn(&self, bad: Ref[Node], f: scoped cl(Ref[Ref[Node]], Ref[Node])): f(&self.cur[0], bad)
+bind One.with_place = fn(&self, bad: Ref[Node], f: scoped cl(&Ref[Node], Ref[Node])): f(&self.cur[0], bad)
+bind One.with_part = fn(&self, bad: Ref[Node], f: scoped cl(Ref[Ref[Node]], Ref[Node])): { let p = &self.ps[0]; f(&p.a, bad) }
+bind One.with_own = fn(&self, f: scoped cl(Ref[Ref[Node]], Ref[Node])): f(&self.cur[0], self.arena.alloc(Node[value: 2]))
+bind One.further = fn(&self, bad: Ref[Node], f: scoped cl(Ref[Ref[Node]], Ref[Node])): self.with_ref(bad, f)
+`
+	const setup = `
+let temp = Arena.new()
+let bad = temp.alloc(Node[value: 3])
+let one = One[arena: Arena.new(), cur: [], ps: []]
+one.add()
+`
+	const want = "in a field that is scoped to it"
+	for _, c := range []struct{ name, decls, body, want string }{
+		{"reference", "", `one.with_ref(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): { *p = q })`, want},
+		{"borrow", "", `one.with_place(bad, cl(p: &Ref[Node], q: Ref[Node]): { p = q })`, want},
+		{"part of an element", "", `one.with_part(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): { *p = q })`, want},
+		{"two functions", "", `one.further(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): { *p = q })`, want},
+		{"captured", "", `one.with_ref(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): { *p = bad })`, `cannot escape into "p"`},
+		{"part returned", `bind One.part = fn(&self) scoped Ref[Ref[Node]]: { let p = &self.ps[0]; &p.a }`, ``, "this refers to the inside of a field scoped to"},
+		{"only read", "", `one.with_ref(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): println(p.value + q.value))`, ""},
+		{"changed elsewhere", "", `let last = bad; one.with_ref(bad, cl(p: Ref[Ref[Node]], q: Ref[Node]): { &last = q })`, ""},
+	} {
+		runLinkCase(t, c.name, decls+c.decls, setup+c.body, c.want)
+	}
+}

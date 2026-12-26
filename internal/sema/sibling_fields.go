@@ -487,6 +487,35 @@ func (a *Analyzer) changesBorrow(p fieldPlace) bool {
 	return typeMayHoldArenaRef(p.typ())
 }
 
+// slotsAround returns the fields scoped to a sibling that the values of l may be inside of.
+func (st *linkState) slotsAround(l link) links {
+	out, seen := links{}, links{l: true}
+	for todo := []link{l}; len(todo) > 0; {
+		v := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		for in := range st.inside[v].in {
+			switch {
+			case in.kind == linkSlot:
+				out[in] = true
+			case !seen[in]:
+				seen[in] = true
+				todo = append(todo, in)
+			}
+		}
+	}
+	return out
+}
+
+// madeInSlots returns the links here for references l that a called function made to the inside of fields scoped
+// to a sibling, so that nothing else is stored there through them.
+func (w *linkWalk) madeInSlots(st *linkState, l link, args []linkArg, results map[linkHome]links) links {
+	in := w.substituteAll(st, st.slotsAround(l), args, results)
+	if len(in) == 0 {
+		return nil
+	}
+	return w.made(linkPlace{in: in}, l.typ, "", l.stays, false)
+}
+
 // checkSlotLeaves reports a result that refers to a reference in a field scoped to a sibling: the caller
 // could put another one there.
 func (w *linkWalk) checkSlotLeaves(vals links, span diag.Span) {
@@ -497,12 +526,10 @@ func (w *linkWalk) checkSlotLeaves(vals links, span diag.Span) {
 		if len(w.pointees(w.typs[v.typ]).types) == 0 {
 			continue
 		}
-		for l := range w.st.inside[v].in {
-			if l.kind == linkSlot {
-				w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
-					Message: fmt.Sprintf("this refers to the inside of a field scoped to %q, where the caller could store a reference to something else", l.sib),
-					Hint:    "return the reference that is in the field instead"})
-			}
+		for l := range w.st.slotsAround(v) {
+			w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+				Message: fmt.Sprintf("this refers to the inside of a field scoped to %q, where the caller could store a reference to something else", l.sib),
+				Hint:    "return the reference that is in the field instead"})
 		}
 	}
 }
