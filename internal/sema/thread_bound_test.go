@@ -290,6 +290,57 @@ thread.spawn(cl(): look(b)).join()
 	}
 }
 
+// The function that destroys the value can get its pointer inside something else.
+func TestThreadBoundInErasedBoxWrapped(t *testing.T) {
+	const decls = `
+import "std/raw"
+import "std/sync"
+import "std/thread"
+define Handle struct [ _p: raw.Ptr[int], ]
+bind Handle.drop = fn(&self): println("handle destroyed")
+define At struct [ p: raw.Ptr[u8], tag: string, ]
+define Deep struct [ n: int, at: At, ]
+define Slot enum [ Full: raw.Ptr[u8], Empty, ]
+define Where +[int, raw.Ptr[u8]]
+`
+	const send = "thread.spawn(cl(): look(b)).join()\n"
+	for _, c := range []struct{ name, arg, wrap, ptr string }{
+		{"struct", "At", `At[p: p, tag: "a"]`, "q.p"},
+		{"two structs", "Deep", `Deep[n: 1, at: At[p: p, tag: "a"]]`, "q.at.p"},
+		{"tuple", "+[int, raw.Ptr[u8]]", "+[1, p]", "q.1"},
+		{"list", "[raw.Ptr[u8]]", "[p]", "q[0]"},
+		{"enum", "Slot", "Slot.Full(p)", "(match(q): when Slot.Full(f): f default: raw.null[u8]())"},
+		{"distinct", "Where", "Where(+[1, p])", "q.1"},
+	} {
+		box := `
+@unsafe_guarantee(Sendable)
+define Box struct [ p: raw.Ptr[u8], d: fn(` + c.arg + `), ]
+bind Box.drop = fn(&self): { let d = self.d; let p = self.p; d(` + c.wrap + `) }
+bind look = fn(b: Box): println(unsafe b.p.is_null())
+bind box[T] = fn(v: own T) Box: unsafe {
+	let p = raw.alloc_uninit[T](1)
+	p.write(own v)
+	Box[p: p.cast[u8](), d: fn(q: ` + c.arg + `): unsafe { let at = ` + c.ptr + `; { let _ = at.cast[T]().read() }; raw.free(at) }]
+}
+`
+		runLinkCase(t, c.name+", string", decls+box, "let b = box(\"a\".copy())\n"+send, "")
+		runLinkCase(t, c.name+", handle", decls+box, "let b = box(Handle[_p: unsafe raw.null[int]()])\n"+send, "it can hold a value of type Handle")
+	}
+	// These know what their pointer leads to, so nothing is hidden behind such a function.
+	for _, arg := range []string{"Ref[int]", "[int]", "string", "SliceRef[int]", "Arena", "raw.Cell[int]", "sync.Mutex[int]", "#[string: int]"} {
+		runLinkCase(t, "function of "+arg, decls+`
+@unsafe_guarantee(Sendable)
+define Box struct [ p: raw.Ptr[u8], d: fn(`+arg+`), ]
+bind look = fn(b: Box): println(unsafe b.p.is_null())
+bind box[T] = fn(v: own T) Box: unsafe {
+	let p = raw.alloc_uninit[T](1)
+	p.write(own v)
+	Box[p: p.cast[u8](), d: fn(q: `+arg+`): {}]
+}
+`, "let b = box(Handle[_p: unsafe raw.null[int]()])\n"+send, "")
+	}
+}
+
 // The closure takes the arena along, and with it what follows its references when it is destroyed.
 func TestDropFollowsArenaInReturnedClosure(t *testing.T) {
 	const decls = `

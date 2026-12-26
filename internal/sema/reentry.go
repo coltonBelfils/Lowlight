@@ -35,16 +35,31 @@ func mayHoldChangingClosure(t types.Type, changeable bool) bool {
 	return mayHoldChangingClosureVisited(t, make(map[types.Type]bool)) || changeable && destroysAny(t)
 }
 
-// destroysAny reports whether t holds functions that take a raw pointer. Values of any type can be stored
-// behind those, with the function to destroy them.
+// destroysAny reports whether t holds functions that are given a raw pointer. Values of any type can be
+// stored behind those, with the function to destroy them.
 func destroysAny(t types.Type) bool {
 	return anyPart(t, map[types.Type]bool{}, func(t types.Type) bool {
 		f, ok := t.(*types.Func)
 		return ok && !f.Closure && slices.ContainsFunc(f.Params, func(p types.FuncParam) bool {
-			_, raw := p.Type.(*types.Ptr)
-			return raw
+			return carriesRaw(p.Type, map[types.Type]bool{})
 		})
 	})
+}
+
+// carriesRaw reports whether a t is a raw pointer or has one in it that could lead to a value of any type.
+// Those in a borrowing type or one with a `drop` don't: such a type knows what its pointers lead to.
+func carriesRaw(t types.Type, seen map[types.Type]bool) bool {
+	if t == nil || seen[t] {
+		return false
+	}
+	seen[t] = true
+	if _, ok := t.(*types.Ptr); ok {
+		return true
+	}
+	if st, ok := types.CollView(t).(*types.Struct); ok && (st.Borrowing || st.HasCustomDrop) {
+		return false
+	}
+	return eachPart(t, func(t types.Type) bool { return carriesRaw(t, seen) })
 }
 
 func mayHoldChangingClosureVisited(t types.Type, seen map[types.Type]bool) bool {
