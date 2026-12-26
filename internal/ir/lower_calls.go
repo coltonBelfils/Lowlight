@@ -2,6 +2,7 @@ package ir
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -48,17 +49,16 @@ func (fl *funcLowerer) lowerEnumVariantCall(call *ast.CallExpr, inf *sema.ExprIn
 	}
 }
 
-func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) []Expr {
-	out := make([]Expr, len(args))
+// lowerCallArgs lowers the arguments of a call and returns them after the ones in done, which run before them.
+func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr, done ...Expr) []Expr {
+	out := slices.Grow(done, len(args))
 	var releaseArgs []func()
 	defer func() {
 		for _, r := range releaseArgs {
 			r()
 		}
 	}()
-	for i, arg := range args {
-		p := params[i]
-		fl.tc.visit(p.Type)
+	lower := func(p types.FuncParam, arg ast.Expr, last bool) Expr {
 		switch p.Mode {
 		case types.ModeMut:
 			operand := arg
@@ -84,35 +84,39 @@ func (fl *funcLowerer) lowerCallArgs(params []types.FuncParam, args []ast.Expr) 
 					}
 				}
 			}
-			out[i] = addr
+			return addr
 		case types.ModeOwn:
-			out[i] = fl.lowerExprOwned(arg, p.Type)
-			// Owned until the call: if a later argument unwinds, free it.
-			if !p.Type.IsPlain() && i < len(args)-1 {
-				tmp := fl.allocSlot("_ll_oarg", p.Type)
-				fl.assignLocal(tmp, out[i])
-				releaseArgs = append(releaseArgs, fl.holdLocal(tmp))
-				out[i] = NewLocalExpr(tmp)
+			val := fl.lowerExprOwned(arg, p.Type)
+			if p.Type.IsPlain() || last {
+				return val
 			}
-		case types.ModeRead:
+			// Owned until the call: if a later argument unwinds, free it.
+			tmp := fl.allocSlot("_ll_oarg", p.Type)
+			fl.assignLocal(tmp, val)
+			releaseArgs = append(releaseArgs, fl.holdLocal(tmp))
+			return NewLocalExpr(tmp)
+		default:
 			argInf := fl.info(arg)
 			if arrTy, isArr := argInf.Type.(*types.StackArray); isArr {
 				if arrSt, isArrSt := p.Type.(*types.Struct); isArrSt &&
 					fl.prog != nil && fl.prog.GenStructArray != nil &&
 					fl.prog.StructMods[arrSt] == fl.prog.GenStructArray.Mod && len(arrSt.TypeArgs) == 1 {
 					arrAddr := fl.lowerStackArrayAddr(arg, arrTy)
-					out[i] = &ExprConstructStruct{
+					return &ExprConstructStruct{
 						StructType: arrSt,
 						Fields: []StructFieldInit{
 							{Name: "data", Value: &ExprField{Base: arrAddr, FieldName: "data", Typ: &types.Ptr{Elem: arrTy.Elem}, IsPtr: true}},
 							{Name: "len", Value: NewLitInt(uint64(arrTy.Size), false, types.TypeInt)},
 						},
 					}
-					continue
 				}
 			}
-			out[i] = fl.lowerExprRead(arg)
+			return fl.lowerExprRead(arg)
 		}
+	}
+	for i, arg := range args {
+		fl.tc.visit(params[i].Type)
+		out = append(out, fl.lowerNext(out, func() Expr { return lower(params[i], arg, i == len(args)-1) }))
 	}
 	return out
 }
@@ -150,11 +154,7 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 		}
 
 		emitCallWithUnwrapped := func(unwrapped Expr) {
-			cArgs := make([]Expr, 0, 1+len(call.Args))
-			cArgs = append(cArgs, unwrapped)
-			for _, a := range fl.lowerCallArgs(fi.Sig.Params[1:], call.Args) {
-				cArgs = append(cArgs, a)
-			}
+			cArgs := fl.lowerCallArgs(fi.Sig.Params[1:], call.Args, unwrapped)
 			if fi.TrackCaller {
 				if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
 					cArgs = append(cArgs,
@@ -224,14 +224,9 @@ func (fl *funcLowerer) lowerDirectFuncCall(call *ast.CallExpr, inf *sema.ExprInf
 	var cArgs []Expr
 	if inf.MethodRecv != nil {
 		recvArg := fl.lowerMethodReceiverArg(inf.MethodRecv, inf.MethodRecvMode, fi.Sig.Params[0].Type)
-		cArgs = append(cArgs, recvArg)
-		for _, a := range fl.lowerCallArgs(fi.Sig.Params[1:], call.Args) {
-			cArgs = append(cArgs, a)
-		}
+		cArgs = fl.lowerCallArgs(fi.Sig.Params[1:], call.Args, recvArg)
 	} else {
-		for _, a := range fl.lowerCallArgs(fi.Sig.Params, call.Args) {
-			cArgs = append(cArgs, a)
-		}
+		cArgs = fl.lowerCallArgs(fi.Sig.Params, call.Args)
 	}
 	if fi.TrackCaller {
 		if fl.currFunc != nil && fl.currFunc.TrackCaller && fl.callerFileLoc != nil {
@@ -280,18 +275,13 @@ func (fl *funcLowerer) buildClosureCallExpr(calleeVal Expr, calleeTy *types.Func
 	}
 	if !calleeTy.Closure {
 		// An `fn` value is the entry function itself; it gets no environment.
-		cArgs := []Expr{&ExprLitZero{Typ: &types.Ptr{Elem: types.TypeVoid}}}
-		cArgs = append(cArgs, fl.lowerCallArgs(calleeTy.Params, args)...)
+		cArgs := fl.lowerCallArgs(calleeTy.Params, args, &ExprLitZero{Typ: &types.Ptr{Elem: types.TypeVoid}})
 		return fl.callResult(&ExprCall{Callee: EnsureExpr(calleeVal, calleeTy), Args: cArgs, Typ: calleeTy.Ret}, calleeTy.Loan)
 	}
 	fnTmp := fl.allocSlot("_ll_clos", calleeTy)
 	fl.assignLocal(fnTmp, calleeVal)
 
-	cArgs := make([]Expr, 0, 1+len(args))
-	cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "env", Typ: &types.Ptr{Elem: types.TypeVoid}})
-	for _, a := range fl.lowerCallArgs(calleeTy.Params, args) {
-		cArgs = append(cArgs, a)
-	}
+	cArgs := fl.lowerCallArgs(calleeTy.Params, args, &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "env", Typ: &types.Ptr{Elem: types.TypeVoid}})
 	return fl.callResult(&ExprCall{
 		Callee: &ExprField{Base: NewLocalExpr(fnTmp), FieldName: "fn", Typ: calleeTy},
 		Args:   cArgs,
@@ -469,11 +459,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 			ifcTmp := fl.allocSlot("_ll_iv", ifc)
 			fl.assignLocal(ifcTmp, ifcVal)
 
-			cArgs := make([]Expr, 0, 1+len(call.Args))
-			cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
-			for _, a := range fl.lowerCallArgs(im.Params, call.Args) {
-				cArgs = append(cArgs, a)
-			}
+			cArgs := fl.lowerCallArgs(im.Params, call.Args, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
 			vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
 			fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret, Loan: im.Loan}}
 			callExpr := &ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}
@@ -528,11 +514,7 @@ func (fl *funcLowerer) lowerInterfaceMethodCall(call *ast.CallExpr, inf *sema.Ex
 	ifcTmp := fl.allocSlot("_ll_ifc", ifc)
 	fl.assignLocal(ifcTmp, ifcExpr)
 
-	cArgs := make([]Expr, 0, 1+len(call.Args))
-	cArgs = append(cArgs, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
-	for _, a := range fl.lowerCallArgs(im.Params, call.Args) {
-		cArgs = append(cArgs, a)
-	}
+	cArgs := fl.lowerCallArgs(im.Params, call.Args, &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeVoid}})
 	vtField := &ExprField{Base: NewLocalExpr(ifcTmp), FieldName: "vtable", Typ: &types.Ptr{Elem: types.TypeVoid}}
 	fnField := &ExprField{Base: vtField, FieldName: "m_" + im.Name, Typ: &types.Func{Params: im.Params, Ret: im.Ret, Loan: im.Loan}}
 	return fl.callResult(&ExprCall{Callee: fnField, Args: cArgs, Typ: im.Ret}, im.Loan)

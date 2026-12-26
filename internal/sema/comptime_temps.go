@@ -4,6 +4,7 @@ import (
 	"lowlight/internal/ast"
 	"lowlight/internal/diag"
 	"lowlight/internal/token"
+	"lowlight/internal/types"
 )
 
 // Temporaries in compile-time evaluation: a value that a statement makes and only reads lives until the
@@ -57,9 +58,13 @@ func (s *ctState) endTemps(mark int, val *ctVal, sig ctSignal) (*ctVal, ctSignal
 func (s *ctState) evalWhole(e ast.Expr) (*ctVal, ctSignal) { return s.evalResult(e, false) }
 
 // evalResult is evalWhole for e as the result of a block, a function or a branch. Nothing uses it if void is set.
+// A plain value is copied, so later changes to where it came from don't change it.
 func (s *ctState) evalResult(e ast.Expr, void bool) (*ctVal, ctSignal) {
 	mark := len(s.temps)
 	val, sig := s.evalUsed(e, void)
+	if sig.kind == sigNone && !s.fresh(e, false) {
+		val = plainCopy(val)
+	}
 	return s.endTemps(mark, val, sig)
 }
 
@@ -148,11 +153,17 @@ func (s *ctState) fresh(e ast.Expr, own bool) bool {
 }
 
 // inVariable reports whether e is a variable, or a part of one that is found without a call.
-func (s *ctState) inVariable(e ast.Expr) bool {
+func (s *ctState) inVariable(e ast.Expr) bool { return s.isPlace(e, false) }
+
+// isPlace is inVariable that, if refs is set, also accepts what a reference leads to, and a part of that.
+func (s *ctState) isPlace(e ast.Expr, refs bool) bool {
 	for {
 		inf := s.infoFor(e)
-		if inf == nil || inf.Pointer != nil || inf.Loan || inf.IsOptChain {
+		if inf == nil || inf.Loan || inf.IsOptChain {
 			return false
+		}
+		if inf.Pointer != nil {
+			return refs && !inf.Pointer.Opt && !inf.Pointer.Raw
 		}
 		switch v := e.(type) {
 		case *ast.ComptimeExpr:
@@ -215,6 +226,57 @@ func without(vals []*ctVal, part *ctVal) {
 	}
 }
 
+// plainCopy returns a copy of val if it is plain, so that changing the original doesn't change it.
+func plainCopy(val *ctVal) *ctVal {
+	if val == nil || val.ty == nil || !val.ty.IsPlain() {
+		return val
+	}
+	switch val.kind {
+	case ctStruct, ctTuple, ctArray, ctEnum, ctOpt:
+		return val.clone()
+	}
+	return val // never changed in place
+}
+
+// onlyReads reports whether e is so simple that evaluating it changes nothing.
+func (s *ctState) onlyReads(e ast.Expr) bool {
+	if inf := s.infoFor(e); inf != nil && inf.Pointer != nil {
+		return false // `target` may run code
+	}
+	switch v := e.(type) {
+	case *ast.IdentExpr, *ast.IntLit, *ast.FloatLit, *ast.BoolLit, *ast.CharLit, *ast.StringLit, *ast.NoneLit:
+		return true
+	case *ast.MemberExpr:
+		return s.onlyReads(s.resolvedMemberBase(v))
+	case *ast.UnaryExpr:
+		return s.onlyReads(v.Operand)
+	case *ast.BinaryExpr:
+		inf := s.infoFor(v)
+		return inf != nil && inf.OpMethod == nil && s.onlyReads(v.Left) && s.onlyReads(v.Right)
+	}
+	return false
+}
+
+// readIndexed evaluates the base of v and then its index. A base that is a place is read after that, as at run
+// time, since the index may change it.
+func (s *ctState) readIndexed(v *ast.IndexExpr) (base, index *ctVal, sig ctSignal) {
+	readBase := func() (*ctVal, ctSignal) { return base, okSig() }
+	if !s.onlyReads(v.Index) && s.isPlace(v.Base, true) {
+		pl, sig := s.evalPlace(v.Base)
+		if sig.kind != sigNone {
+			return nil, nil, sig
+		}
+		readBase = pl.get
+	} else if base, sig = s.read(v.Base); sig.kind != sigNone {
+		return nil, nil, sig
+	}
+	if index, sig = s.read(v.Index); sig.kind != sigNone {
+		return nil, nil, sig
+	}
+	base, sig = readBase()
+	return base, index, sig
+}
+
 // copyOf returns a copy of val that shares nothing with it, as the type's `copy` makes it.
 func (s *ctState) copyOf(val *ctVal, span diag.Span) (*ctVal, ctSignal) {
 	if val == nil {
@@ -230,6 +292,18 @@ func (s *ctState) copyOf(val *ctVal, span diag.Span) (*ctVal, ctSignal) {
 		}
 		return okSig()
 	}
+	if d, ok := val.ty.(*types.Distinct); ok && !d.IsPlain() {
+		if fn := s.a.LookupMethod(d, "copy", nil, span); fn != nil {
+			return s.callCopy(fn, val, span)
+		}
+		base := *val
+		base.ty = d.Base
+		c, sig := s.copyOf(&base, span)
+		if sig.kind == sigNone {
+			c.ty = d
+		}
+		return c, sig
+	}
 	switch val.kind {
 	case ctString:
 		if val.sAlloc != nil && !val.sAlloc.readOnly && val.sCap > 0 {
@@ -240,10 +314,7 @@ func (s *ctState) copyOf(val *ctVal, span diag.Span) (*ctVal, ctSignal) {
 			break
 		}
 		if fn := s.a.LookupMethod(val.ty, "copy", nil, span); fn != nil {
-			if !s.isCallable(fn) {
-				return nil, abortSig(span, "custom `copy` method %q is not marked `const`", fn.Name)
-			}
-			return s.callFuncInstance(fn, valArgs(val), span)
+			return s.callCopy(fn, val, span)
 		}
 	case ctFn:
 		c := val.clone()
@@ -287,4 +358,12 @@ func (s *ctState) copyOf(val *ctVal, span diag.Span) (*ctVal, ctSignal) {
 		return c, all(c.list.elems)
 	}
 	return val.clone(), okSig()
+}
+
+// callCopy calls fn, the `copy` method that a type declares, for val.
+func (s *ctState) callCopy(fn *FuncInstance, val *ctVal, span diag.Span) (*ctVal, ctSignal) {
+	if !s.isCallable(fn) {
+		return nil, abortSig(span, "custom `copy` method %q is not marked `const`", fn.Name)
+	}
+	return s.callFuncInstance(fn, valArgs(val), span)
 }

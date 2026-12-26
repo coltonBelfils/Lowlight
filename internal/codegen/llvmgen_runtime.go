@@ -2411,7 +2411,7 @@ func (g *llvmEmitter) emitValueDropInline(ptrReg string, t types.Type) {
 	if t == nil || t.IsPlain() {
 		return
 	}
-	if d, ok := t.(*types.Distinct); ok {
+	if d, ok := t.(*types.Distinct); ok && g.prog.Checked.LookupConcreteMethod(d, "drop") == nil {
 		g.emitValueDropInline(ptrReg, d.Base)
 		return
 	}

@@ -690,7 +690,14 @@ func (g *cEmitter) emitDistinctHelpers(d *types.Distinct) {
 		return expr
 	}
 	if !d.IsPlain() {
-		g.line("static inline void %s(%s* p) { %s((%s*)p); }", ir.DropFnName(d), cD, ir.DropFnName(d.Base), cBase)
+		g.line("static inline void %s(%s* p) {", ir.DropFnName(d), cD)
+		if dropM := g.prog.Checked.LookupConcreteMethod(d, "drop"); dropM != nil {
+			g.line("    %s(p);", dropM.CName)
+		}
+		if !d.Base.IsPlain() {
+			g.line("    %s((%s*)p);", ir.DropFnName(d.Base), cBase)
+		}
+		g.line("}")
 	}
 	if g.canCopy(d) && !d.IsPlain() {
 		if custom := g.prog.Checked.LookupConcreteMethod(d, "copy"); custom != nil {

@@ -2970,7 +2970,7 @@ func (fc *funcChecker) checkVarStmt(s *ast.VarStmt) types.Type {
 			fc.flushPendingOptChainErrs()
 			if finalTy != types.TypeInvalid && fc.a.errorCount() == beforeErrs {
 				if cv, ok := fc.a.evalComptimeExprInChecker(fc, s.Value, 0); ok && cv != nil {
-					if uw, okUW := unwrapFallbackOrUnwind(cv, s.FallbackUnwind, nil); okUW && uw != nil {
+					if uw, okUW := successOf(cv); okUW && uw != nil {
 						resV := uw.clone().wrapResult(finalTy)
 						if wasOuterRuntime {
 							if msg := fc.a.validateCrossesToRuntime(resV, finalTy); msg != "" {
@@ -3190,7 +3190,7 @@ func (fc *funcChecker) checkUnpackVarStmt(s *ast.VarStmt) types.Type {
 	if s.IsConst && fc.probing == 0 && fc.a.errorCount() == beforeErrs {
 		cv, ok := fc.a.evalComptimeExprInChecker(fc, s.Value, 0)
 		if ok && cv != nil && s.FallbackUnwind != nil {
-			if uw, okUW := unwrapFallbackOrUnwind(cv, s.FallbackUnwind, nil); okUW {
+			if uw, okUW := successOf(cv); okUW {
 				cv = uw
 			} else {
 				cv = nil

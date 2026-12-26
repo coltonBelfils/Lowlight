@@ -845,16 +845,12 @@ func (fl *funcLowerer) lowerLValueAddrMode(e ast.Expr, mutable bool) Expr {
 				Typ:   &types.Ptr{Elem: tup.Elems[fIdx]},
 			}
 		}
-		idxExpr := fl.lowerExprRead(v.Index)
 		file, line := formatSpanLoc(v)
 		if _, isPtr := baseTy.(*types.Ptr); isPtr {
-			ptr := fl.lowerExprRead(v.Base)
-			if runsCode(idxExpr) {
-				ptr = fl.settle(ptr, baseTy)
-			}
-			return &ExprBinary{Op: token.Plus, Left: EnsureExpr(ptr, baseTy), Right: EnsureExpr(fl.settle(idxExpr, types.TypeInt), types.TypeInt), Typ: baseTy}
+			ptr, idxExpr := fl.lowerIndexAfter(fl.lowerExprRead(v.Base), baseTy, v.Index)
+			return &ExprBinary{Op: token.Plus, Left: EnsureExpr(ptr, baseTy), Right: EnsureExpr(idxExpr, types.TypeInt), Typ: baseTy}
 		}
-		basePtr := fl.lowerLValueAddrMode(v.Base, mutable)
+		basePtr, idxExpr := fl.lowerIndexAfter(fl.lowerLValueAddrMode(v.Base, mutable), &types.Ptr{Elem: baseTy}, v.Index)
 		if mutable {
 			basePtr = fl.ensureVecCoWPtr(baseTy, basePtr)
 		}
@@ -1033,6 +1029,23 @@ func (fl *funcLowerer) settle(e Expr, t types.Type) Expr {
 	slot := fl.allocSlot("_ll_index", t)
 	fl.assignLocal(slot, EnsureExpr(e, t))
 	return NewLocalExpr(slot)
+}
+
+// lowerIndexAfter lowers index, which runs after base, a value of type t. Neither result runs code that can
+// change the other. A variable's address stays as it is, since nothing changes that.
+func (fl *funcLowerer) lowerIndexAfter(base Expr, t types.Type, index ast.Expr) (Expr, Expr) {
+	fl.pushInstrBuf()
+	idx := fl.settle(fl.lowerExprRead(index), types.TypeInt)
+	code := fl.popInstrBuf()
+	if slices.ContainsFunc(code, runs) && !isFixed(base) {
+		slot := fl.allocSlot("_ll_base", t)
+		fl.assignLocal(slot, EnsureExpr(base, t))
+		base = NewLocalExpr(slot)
+	}
+	for _, ins := range code {
+		fl.emit(ins)
+	}
+	return base, idx
 }
 
 // runsCode reports whether computing e can call a function that changes something.

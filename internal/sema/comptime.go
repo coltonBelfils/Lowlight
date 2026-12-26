@@ -5355,11 +5355,7 @@ func (s *ctState) evalExpr(e ast.Expr) (*ctVal, ctSignal) {
 			}
 			return wrap(val), okSig()
 		}
-		bv, sig := s.read(v.Base)
-		if sig.kind != sigNone {
-			return nil, sig
-		}
-		iv, sig := s.read(v.Index)
+		bv, iv, sig := s.readIndexed(v)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5810,7 +5806,7 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 		return newCtBool(rv.b), okSig()
 
 	case token.QuestQuest:
-		lv, sig := s.evalExpr(b.Left)
+		lv, sig := s.evalWhole(b.Left)
 		if sig.kind != sigNone {
 			return nil, sig
 		}
@@ -5829,6 +5825,9 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 			if lv.variantIdx == 0 {
 				return lv.payload.clone(), okSig()
 			}
+			if sig := s.dropFailure(lv, b.Left.GetSpan()); sig.kind != sigNone {
+				return nil, sig
+			}
 			return s.evalExpr(b.Right)
 		}
 		return nil, abortSig(b.Span, "invalid operand to `??` at compile time")
@@ -5846,6 +5845,9 @@ func (s *ctState) evalBinary(b *ast.BinaryExpr, inf *ExprInfo) (*ctVal, ctSignal
 	lv, sig := evalLeft(b.Left)
 	if sig.kind != sigNone {
 		return nil, sig
+	}
+	if !s.onlyReads(b.Right) {
+		lv = plainCopy(lv)
 	}
 	rv, sig := evalRight(b.Right)
 	if sig.kind != sigNone {
@@ -6262,21 +6264,9 @@ func (s *ctState) runStmt(st ast.Stmt, mark int) (*ctVal, ctSignal) {
 
 func (s *ctState) evalVarStmt(vs *ast.VarStmt) (*ctVal, ctSignal) {
 	fr := s.frame()
-	val, sig := s.evalExpr(vs.Value)
+	val, sig := s.evalOr(vs.Value, vs.FallbackUnwind, s.evalExpr)
 	if sig.kind != sigNone {
 		return nil, sig
-	}
-
-	if vs.FallbackUnwind != nil {
-		var ok bool
-		val, ok = unwrapFallbackOrUnwind(val, vs.FallbackUnwind, s)
-		if !ok {
-			if val != nil && val.kind == ctEnum && types.AsResult(val.ty) != nil {
-				// Result failure triggers FallbackUnwind
-			}
-			_, uwSig := s.evalStmt(vs.FallbackUnwind)
-			return nil, uwSig
-		}
 	}
 
 	// Track move out of simple identifier RHS for Resource Drop tracking.
@@ -6347,21 +6337,43 @@ func (s *ctState) evalVarStmt(vs *ast.VarStmt) (*ctVal, ctSignal) {
 	return newCtVoid(), okSig()
 }
 
-func unwrapFallbackOrUnwind(val *ctVal, _ *ast.UnwindStmt, _ *ctState) (*ctVal, bool) {
+// evalOr returns the value of `e ?? unwind`, or of e alone, which eval evaluates, if unwind is nil.
+func (s *ctState) evalOr(e ast.Expr, unwind *ast.UnwindStmt, eval func(ast.Expr) (*ctVal, ctSignal)) (*ctVal, ctSignal) {
+	if unwind == nil {
+		return eval(e)
+	}
+	val, sig := s.evalWhole(e)
+	if sig.kind != sigNone {
+		return nil, sig
+	}
+	if in, ok := successOf(val); ok {
+		return in, okSig()
+	}
+	if sig := s.dropFailure(val, e.GetSpan()); sig.kind != sigNone {
+		return nil, sig
+	}
+	_, sig = s.evalStmt(unwind)
+	return nil, sig
+}
+
+// dropFailure drops val, the left side of a `??` that has no value, before the right side runs.
+func (s *ctState) dropFailure(val *ctVal, span diag.Span) ctSignal {
+	if val == nil {
+		return okSig()
+	}
+	return s.dropValue(val.ty, val, span)
+}
+
+// successOf returns the value that `??` takes out of val, and false if there is none.
+func successOf(val *ctVal) (*ctVal, bool) {
 	if val == nil {
 		return nil, false
 	}
 	if val.kind == ctOpt {
-		if !val.hasOpt {
-			return nil, false
-		}
-		return val.optElem, true
+		return val.optElem, val.hasOpt
 	}
 	if val.kind == ctEnum && types.AsResult(val.ty) != nil {
-		if val.variantIdx == 0 {
-			return val.payload, true
-		}
-		return nil, false
+		return val.payload, val.variantIdx == 0
 	}
 	return val, true
 }
@@ -6403,17 +6415,9 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt, mark int) (*ctVal, ctSignal
 		}
 	}
 	if as.IsUnpack {
-		val, sig := s.evalExpr(as.Value)
+		val, sig := s.evalOr(as.Value, as.FallbackUnwind, s.evalExpr)
 		if sig.kind != sigNone {
 			return nil, sig
-		}
-		if as.FallbackUnwind != nil {
-			var ok bool
-			val, ok = unwrapFallbackOrUnwind(val, as.FallbackUnwind, s)
-			if !ok {
-				_, uwSig := s.evalStmt(as.FallbackUnwind)
-				return nil, uwSig
-			}
 		}
 		if val.kind != ctTuple || val.tup == nil {
 			return nil, abortSig(as.Span, "cannot unpack non-tuple value at compile time")
@@ -6459,17 +6463,9 @@ func (s *ctState) evalAssignStmt(as *ast.AssignStmt, mark int) (*ctVal, ctSignal
 			evalValue = s.read
 		}
 	}
-	val, sig := evalValue(as.Value)
+	val, sig := s.evalOr(as.Value, as.FallbackUnwind, evalValue)
 	if sig.kind != sigNone {
 		return nil, sig
-	}
-	if as.FallbackUnwind != nil {
-		var ok bool
-		val, ok = unwrapFallbackOrUnwind(val, as.FallbackUnwind, s)
-		if !ok {
-			_, uwSig := s.evalStmt(as.FallbackUnwind)
-			return nil, uwSig
-		}
 	}
 	if as.Op == token.Assign {
 		if sig := s.dropTemps(mark); sig.kind != sigNone {
@@ -8106,20 +8102,9 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 				args = append(args, ctArg{val: rv})
 			}
 		}
-		argStart := 0
-		if inf.MethodRecv != nil {
-			argStart = 1
-		}
-		for i, aExpr := range call.Args {
-			mode := types.ModeRead
-			if argStart+i < len(fi.Sig.Params) {
-				mode = fi.Sig.Params[argStart+i].Mode
-			}
-			av, sig := s.evalCallArg(aExpr, mode)
-			if sig.kind != sigNone {
-				return nil, sig
-			}
-			args = append(args, av)
+		args, sig := s.evalCallArgs(fi.Sig, call.Args, args)
+		if sig.kind != sigNone {
+			return nil, sig
 		}
 		res, sig := s.callFuncInstance(fi, args, call.Span)
 		if sig.kind != sigNone {
@@ -8144,31 +8129,15 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 			if !s.isCallable(fv.fn) {
 				return nil, abortSig(call.Span, "cannot call runtime-only function %q through pointer at compile time", fv.fn.Name)
 			}
-			args := make([]ctArg, len(call.Args))
-			for i, aExpr := range call.Args {
-				mode := types.ModeRead
-				if i < len(fv.fn.Sig.Params) {
-					mode = fv.fn.Sig.Params[i].Mode
-				}
-				av, asig := s.evalCallArg(aExpr, mode)
-				if asig.kind != sigNone {
-					return nil, asig
-				}
-				args[i] = av
+			args, asig := s.evalCallArgs(fv.fn.Sig, call.Args, nil)
+			if asig.kind != sigNone {
+				return nil, asig
 			}
 			res, sig = s.callFuncInstance(fv.fn, args, call.Span)
 		} else if fv.lambda != nil {
-			args := make([]ctArg, len(call.Args))
-			for i, aExpr := range call.Args {
-				mode := types.ModeRead
-				if fv.lambda.Sig != nil && i < len(fv.lambda.Sig.Params) {
-					mode = fv.lambda.Sig.Params[i].Mode
-				}
-				av, asig := s.evalCallArg(aExpr, mode)
-				if asig.kind != sigNone {
-					return nil, asig
-				}
-				args[i] = av
+			args, asig := s.evalCallArgs(fv.lambda.Sig, call.Args, nil)
+			if asig.kind != sigNone {
+				return nil, asig
 			}
 			res, sig = s.callLambda(fv.lambda, fv.captures, args, call.Span)
 		} else {
@@ -8181,6 +8150,29 @@ func (s *ctState) evalCall(call *ast.CallExpr, inf *ExprInfo) (*ctVal, ctSignal)
 	}
 
 	return nil, abortSig(call.Span, "unsupported call kind %v at compile time", inf.CallKind)
+}
+
+// evalCallArgs evaluates the arguments of a call to a function of type sig and returns them after the ones in
+// done, which run before them. A later argument doesn't change the plain value of an earlier one.
+func (s *ctState) evalCallArgs(sig *types.Func, args []ast.Expr, done []ctArg) ([]ctArg, ctSignal) {
+	kept := 0
+	for _, e := range args {
+		if !s.onlyReads(e) {
+			for ; kept < len(done); kept++ {
+				done[kept].val = plainCopy(done[kept].val)
+			}
+		}
+		mode := types.ModeRead
+		if sig != nil && len(done) < len(sig.Params) {
+			mode = sig.Params[len(done)].Mode
+		}
+		arg, asig := s.evalCallArg(e, mode)
+		if asig.kind != sigNone {
+			return nil, asig
+		}
+		done = append(done, arg)
+	}
+	return done, okSig()
 }
 
 func (s *ctState) evalCallArg(aExpr ast.Expr, mode types.ParamMode) (ctArg, ctSignal) {

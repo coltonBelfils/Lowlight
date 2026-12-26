@@ -1817,8 +1817,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 			}
 			return &ExprUnary{Op: token.KwNot, Operand: hasV, Typ: types.TypeBool}
 		}
-		lhs := fl.lowerExprRead(b.Left)
-		rhs := fl.lowerExprRead(b.Right)
+		lhs, rhs := fl.lowerPair(b)
 		cmpTy := fl.info(b.Left).Type
 		if fl.info(b.Left).WrapOptional {
 			cmpTy = fl.info(b.Right).Type
@@ -1828,8 +1827,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 
 	// 4. Ordering `<`, `<=`, `>`, `>=`
 	if b.Op == token.Lt || b.Op == token.Lte || b.Op == token.Gt || b.Op == token.Gte {
-		lhs := fl.lowerExprRead(b.Left)
-		rhs := fl.lowerExprRead(b.Right)
+		lhs, rhs := fl.lowerPair(b)
 		lty := fl.info(b.Left).Type
 		return fl.buildOrderingExpr(b.Op, lty, lhs, rhs)
 	}
@@ -1837,8 +1835,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 	// 5. Shifts `<<` / `>>`
 	file, line := formatSpanLoc(b)
 	if b.Op == token.Shl || b.Op == token.Shr {
-		lhs := fl.lowerExprRead(b.Left)
-		rhs := fl.lowerExprRead(b.Right)
+		lhs, rhs := fl.lowerPair(b)
 		return &ExprBinary{
 			Op:    b.Op,
 			Left:  EnsureExpr(lhs, inf.Type),
@@ -1852,8 +1849,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 	// 6. `+` on a type that implements `Addable` (strings included): `a.add(b)`
 	if b.Op == token.Plus && inf.OpMethod != nil {
 		fi := inf.OpMethod
-		lhs := fl.lowerExprRead(b.Left)
-		rhs := fl.lowerExprRead(b.Right)
+		lhs, rhs := fl.lowerPair(b)
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: fi.CName, TargetFunc: fi, FuncType: fi.Sig},
 			Args:   []Expr{EnsureExpr(lhs, inf.Type), EnsureExpr(rhs, inf.Type)},
@@ -1862,8 +1858,7 @@ func (fl *funcLowerer) lowerBinaryExpr(b *ast.BinaryExpr, inf *sema.ExprInfo, fo
 	}
 
 	// 7. Numeric Arithmetic & Bitwise (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`)
-	lhs := fl.lowerExprRead(b.Left)
-	rhs := fl.lowerExprRead(b.Right)
+	lhs, rhs := fl.lowerPair(b)
 	return &ExprBinary{
 		Op:    b.Op,
 		Left:  EnsureExpr(lhs, inf.Type),
@@ -2361,7 +2356,8 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 	baseTy := fl.info(idx.Base).Type
 
 	file, line := formatSpanLoc(idx)
-	idxVal := fl.lowerExprRead(idx.Index)
+	// The base runs first. If it has an address, what is there is read after the index ran.
+	inPlace := fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base)
 
 	switch v := types.CollView(baseTy).(type) {
 	case *types.Tuple:
@@ -2371,10 +2367,11 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		return &ExprField{Base: EnsureExpr(baseExpr, baseTy), FieldName: fName, FieldIdx: fIdx, Typ: v.Elems[fIdx], IsPtr: false}
 
 	case *types.Vector:
-		if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
+		if inPlace {
 			bPtr := fl.lowerLValueAddr(idx.Base)
 			pTmp := fl.allocSlot("_ll_vp", &types.Ptr{Elem: v})
 			fl.assignLocal(pTmp, bPtr)
+			idxVal := fl.lowerExprRead(idx.Index)
 			iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
 			lenExpr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 			fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
@@ -2384,6 +2381,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		bVal := fl.lowerExprRead(idx.Base)
 		bTmp := fl.allocSlot("_ll_vv", v)
 		fl.assignLocal(bTmp, bVal)
+		idxVal := fl.lowerExprRead(idx.Index)
 		iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
 		lenExpr := &ExprField{Base: NewLocalExpr(bTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}
 		fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
@@ -2391,44 +2389,40 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
 
 	case *types.StackArray:
+		var base Expr
+		baseTy := types.Type(v)
+		if inPlace {
+			base, baseTy = fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: v}
+		} else {
+			base = fl.lowerExprRead(idx.Base)
+		}
+		base, idxVal := fl.lowerIndexAfter(base, baseTy, idx.Index)
 		iTmp := fl.allocSlot("_ll_ai", types.TypeInt)
 		lenExpr := NewLitInt(uint64(v.Size), false, types.TypeInt)
 		fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
-		if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
-			bPtr := fl.lowerLValueAddr(idx.Base)
-			dataPtr := &ExprField{Base: EnsureExpr(bPtr, &types.Ptr{Elem: v}), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: true}
-			return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
-		}
-		bVal := fl.lowerExprRead(idx.Base)
-		dataPtr := &ExprField{Base: EnsureExpr(bVal, v), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: false}
+		dataPtr := &ExprField{Base: EnsureExpr(base, baseTy), FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: inPlace}
 		return &ExprIndex{Base: dataPtr, Index: NewLocalExpr(iTmp), Typ: v.Elem}
 
 	case *types.Primitive: // `string` O(1) byte index `s[i] -> u8`
-		if runsCode(idxVal) && fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
-			at := fl.settle(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: baseTy})
-			idxVal = fl.settle(idxVal, types.TypeInt)
-			return fl.byteOf(&ExprDeref{Ptr: at, Typ: baseTy}, idxVal, file, line)
-		}
-		return fl.byteOf(fl.lowerExprRead(idx.Base), idxVal, file, line)
+		str, idxVal := fl.lowerIndexedValue(idx, baseTy, inPlace)
+		return fl.byteOf(str, idxVal, file, line)
 
 	case *types.Ptr:
-		ptr := fl.lowerExprRead(idx.Base)
-		if runsCode(idxVal) {
-			ptr = fl.settle(ptr, v)
-		}
-		return &ExprIndex{Base: EnsureExpr(ptr, v), Index: EnsureExpr(fl.settle(idxVal, types.TypeInt), types.TypeInt), Typ: v.Elem}
+		ptr, idxVal := fl.lowerIndexAfter(fl.lowerExprRead(idx.Base), v, idx.Index)
+		return &ExprIndex{Base: EnsureExpr(ptr, v), Index: EnsureExpr(idxVal, types.TypeInt), Typ: v.Elem}
 
 	case *types.Struct:
 		if elemTy, ok := types.SliceRefElem(v); ok {
-			bPtr := fl.lowerLValueAddr(idx.Base)
+			bPtr, idxVal := fl.lowerIndexAfter(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: baseTy}, idx.Index)
 			return &ExprDeref{Ptr: fl.indexElementPtr(v, bPtr, idxVal, file, line), Typ: elemTy}
 		}
 		if v.Lang == "list" && len(v.TypeArgs) == 1 {
 			elemTy := v.TypeArgs[0]
-			if fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
+			if inPlace {
 				bPtr := fl.lowerLValueAddr(idx.Base)
 				pTmp := fl.allocSlot("_ll_vp", &types.Ptr{Elem: v})
 				fl.assignLocal(pTmp, bPtr)
+				idxVal := fl.lowerExprRead(idx.Index)
 				iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
 				lenExpr := &ExprField{Base: NewLocalExpr(pTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: true}
 				fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
@@ -2438,6 +2432,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 			bVal := fl.lowerExprRead(idx.Base)
 			bTmp := fl.allocSlot("_ll_vv", v)
 			fl.assignLocal(bTmp, bVal)
+			idxVal := fl.lowerExprRead(idx.Index)
 			iTmp := fl.allocSlot("_ll_vi", types.TypeInt)
 			lenExpr := &ExprField{Base: NewLocalExpr(bTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}
 			fl.assignLocal(iTmp, fl.checkedIndexExpr(idxVal, lenExpr, file, line))
@@ -2446,14 +2441,7 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		}
 		if v.Lang == "array" && len(v.TypeArgs) >= 1 {
 			elemTy := v.TypeArgs[len(v.TypeArgs)-1]
-			var bVal Expr
-			if runsCode(idxVal) && fl.isAddressable(idx.Base) && !fl.involvesPackedStruct(idx.Base) {
-				at := fl.settle(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: v})
-				idxVal = fl.settle(idxVal, types.TypeInt)
-				bVal = &ExprDeref{Ptr: at, Typ: v}
-			} else {
-				bVal = fl.lowerExprRead(idx.Base)
-			}
+			bVal, idxVal := fl.lowerIndexedValue(idx, v, inPlace)
 			bTmp := fl.allocSlot("_ll_av", v)
 			fl.assignLocal(bTmp, bVal)
 			iTmp := fl.allocSlot("_ll_ai", types.TypeInt)
@@ -2464,6 +2452,16 @@ func (fl *funcLowerer) lowerIndexExpr(idx *ast.IndexExpr, inf *sema.ExprInfo, _ 
 		}
 	}
 	return nil
+}
+
+// lowerIndexedValue lowers the base of idx, of type t, and then the index. A base that has an address is read
+// after the index ran.
+func (fl *funcLowerer) lowerIndexedValue(idx *ast.IndexExpr, t types.Type, inPlace bool) (base, index Expr) {
+	if !inPlace {
+		return fl.lowerIndexAfter(fl.lowerExprRead(idx.Base), t, idx.Index)
+	}
+	at, index := fl.lowerIndexAfter(fl.lowerLValueAddr(idx.Base), &types.Ptr{Elem: t}, idx.Index)
+	return &ExprDeref{Ptr: at, Typ: t}, index
 }
 
 func (fl *funcLowerer) inclusiveSliceHi(hiExpr Expr) Expr {
