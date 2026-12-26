@@ -77,3 +77,16 @@ bind main = fn(): {
 		}
 	})
 }
+
+// An initializer that calls a method of an interface value behind an optional reference to a reference.
+func TestTopLevelInitThroughInterfaceBehindReferences(t *testing.T) {
+	t.Parallel()
+	runAtomicProgram(t, "init_order_refs", `define N interface [n: fn(self) int]
+define T struct [k: int]
+bind T.n = fn(self) int: B.len() + self.k
+bind ask = fn() int: { let a = Arena.new(); let r = a.alloc(N(T[k: 1])); let o?: ?Ref[Ref[N]] = a.alloc(r); o?.n() ?? -1 }
+bind A = ask()
+bind B = ["x".copy(), "y".copy()]
+bind main = fn(): println(A)
+`, "3")
+}

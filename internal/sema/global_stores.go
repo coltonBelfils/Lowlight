@@ -77,14 +77,9 @@ func (a *Analyzer) keptAt(slot closureSlot) bool {
 	if slot.fn != nil {
 		return a.kept[slot]
 	}
-	for _, vt := range a.behind(slot.ifc) {
-		for _, m := range vt.Methods {
-			if m != nil && m.IsMethod && baseName(m.Name) == slot.method && a.kept[closureSlot{fn: m, param: slot.param}] {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(a.methodsBehind(slot.ifc, slot.method), func(m *FuncInstance) bool {
+		return a.kept[closureSlot{fn: m, param: slot.param}]
+	})
 }
 
 // checkGlobalKeep checks giving arg to the parameter p that slot names. source says that the result is

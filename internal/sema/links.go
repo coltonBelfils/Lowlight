@@ -2101,21 +2101,13 @@ func (w *linkWalk) callWith(v *ast.CallExpr, inf *ExprInfo, callee ast.Expr, arg
 		return w.callValue(fns, args, inf.OwnType(), v.Span)
 	case CallInterfaceMethod:
 		if m := inf.InterfaceMeth; m != nil {
-			t := w.a.followed(w.info(inf.MethodRecv).Type)
-			if o, ok := t.(*types.Optional); ok {
-				t = w.a.followed(o.Elem)
-			}
-			ifc, _ := t.(*types.Interface)
+			ifc := w.a.calledInterface(w.bm, inf)
 			if ifc == nil {
 				break
 			}
 			var out links
-			for _, vt := range w.a.behind(ifc) {
-				for _, fi := range vt.Methods {
-					if fi != nil && fi.IsMethod && baseName(fi.Name) == m.Name {
-						out = join(out, w.callFunc(fi, args, inf.OwnType(), v.Span))
-					}
-				}
+			for _, fi := range w.a.methodsBehind(ifc, m.Name) {
+				out = join(out, w.callFunc(fi, args, inf.OwnType(), v.Span))
 			}
 			return out
 		}

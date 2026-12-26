@@ -457,14 +457,7 @@ func (s *useScan) call(v *ast.CallExpr, inf *ExprInfo) {
 	case CallInterfaceMethod:
 		if m := inf.InterfaceMeth; m != nil {
 			params = append([]types.FuncParam{{Mode: m.RecvMode}}, m.Params...)
-			t := s.info(inf.MethodRecv).Type
-			if o, ok := t.(*types.Optional); ok {
-				t = o.Elem
-			}
-			if el, ok := s.a.pointee(t); ok {
-				t = el
-			}
-			if ifc, ok := t.(*types.Interface); ok {
+			if ifc := s.a.calledInterface(s.bm, inf); ifc != nil {
 				s.meths = append(s.meths, ifaceMethod{ifc, m.Name})
 			}
 		}

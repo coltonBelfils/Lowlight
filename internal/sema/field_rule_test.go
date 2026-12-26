@@ -19,6 +19,7 @@ define Box[T] struct [ items: [T], ]
 define Hooks struct [ on: [cl()], ]
 define Cleaner struct [ n: Ref[Node], ]
 define Visitor interface [ visit: fn(&self), ]
+define Sweeper interface [ sweep: fn(self), ]
 define Wiper struct [ n: Ref[Node], ]
 define Counter struct [ n: int, ]
 @unsafe_guarantee(Pointer)
@@ -31,6 +32,7 @@ bind node = fn(a: Arena) scoped(a) Ref[Node]: a.alloc(Node[
 ])
 bind Cleaner.drop = fn(&self): self.n.items.clear()
 bind Wiper.visit = fn(&self): self.n.items.clear()
+bind Wiper.sweep = fn(self): self.n.items.clear()
 bind Counter.visit = fn(&self): { self.n += 1 }
 
 bind put = fn(n: Ref[Node], from: Ref[Node]): { *n = Node[name: from.name.copy(), depth: 0, pos: Pos[x: 1, label: ""], e: E.i(1), kids: [], items: [], things: [], ns: [], note?: none, parent?: none] }
@@ -109,6 +111,9 @@ bind twice = fn(f: cl()): { f(); f() }
 		{"passed on", `for(x in l.items): { twice(cl(): { let q = m; q.items.clear() }); println(x) }`, same},
 		{"stored closures", `let h = a.alloc(Hooks[on: []]); let g = h; h.on.push(cl(): { let q = g; q.on.clear() }); for(f in h.on): f()`, same},
 		{"interface", `let v = Wiper[n: m]; visit_items(&v, l)`, same},
+		{"boxed as an interface", `let v = a.alloc(Sweeper(Wiper[n: m])); let r?: ?Ref[Ref[Sweeper]] = a.alloc(v); r?.sweep(); println(l.items.len())`, ""},
+		{"interface behind an optional reference", `let v?: ?Ref[Sweeper] = a.alloc(Sweeper(Wiper[n: m])); for(x in l.items): { v?.sweep(); println(x) }`, same},
+		{"interface behind two references", `let v = a.alloc(Sweeper(Wiper[n: m])); let r?: ?Ref[Ref[Sweeper]] = a.alloc(v); for(x in l.items): { r?.sweep(); println(x) }`, same},
 		{"destructor", `for(x in l.items): { { let g = Cleaner[n: m] }; println(x) }`, same},
 
 		{"whole value as an argument", `l.merge(m)`, "while it reads this argument, `Node`"},

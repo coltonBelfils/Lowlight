@@ -634,15 +634,9 @@ func (a *Analyzer) slotIn(set map[closureSlot]bool, slot closureSlot) bool {
 		// `?cl(...)` and the like are not followed, so they count as stored.
 		return set[slot] || sig == nil
 	}
-	for _, vt := range a.behind(slot.ifc) {
-		for _, m := range vt.Methods {
-			if m != nil && m.IsMethod && baseName(m.Name) == slot.method &&
-				a.slotIn(set, closureSlot{fn: m, param: slot.param, arg: slot.arg}) {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(a.methodsBehind(slot.ifc, slot.method), func(m *FuncInstance) bool {
+		return a.slotIn(set, closureSlot{fn: m, param: slot.param, arg: slot.arg})
+	})
 }
 
 func baseName(method string) string {

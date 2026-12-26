@@ -1330,23 +1330,12 @@ func (w *fieldWalker) call(v *ast.CallExpr) {
 		if m := inf.InterfaceMeth; m != nil {
 			c.name = m.Name
 			params = append([]types.FuncParam{{Mode: m.RecvMode, Type: types.TypeInvalid}}, m.Params...)
-			t := w.info(inf.MethodRecv).Type
-			if o, ok := t.(*types.Optional); ok {
-				t = o.Elem
-			}
-			if el, ok := w.a.pointee(t); ok {
-				t = el
-			}
-			if ifc, ok := t.(*types.Interface); ok {
+			if ifc := w.a.calledInterface(w.bm, inf); ifc != nil {
 				params[0].Type = ifc
 				a, name := w.a, m.Name
 				c.targets = func() (out []*fieldFacts) {
-					for _, vt := range a.behind(ifc) {
-						for _, fi := range vt.Methods {
-							if fi != nil && fi.IsMethod && baseName(fi.Name) == name {
-								out = append(out, a.factsOf(fi)()...)
-							}
-						}
+					for _, fi := range a.methodsBehind(ifc, name) {
+						out = append(out, a.factsOf(fi)()...)
 					}
 					return out
 				}

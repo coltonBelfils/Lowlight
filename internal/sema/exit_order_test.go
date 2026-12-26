@@ -34,6 +34,7 @@ func TestTopLevelOrder(t *testing.T) {
 		{"function as a value", "bind get = fn() int: B.len()\nbind call = fn(f: fn() int) int: f()\nbind A = call(get)\nbind B = [2]", "B A"},
 		{"sorting with a function", "import \"std/sort\"\nbind by = fn(a: int, b: int) int: (a - b) * B.len()\nbind sorted = fn() [int]: { let xs = [2, 1]; xs.sort_by(by); xs }\nbind A = sorted()\nbind B = [2]", "B A"},
 		{"interface method", "define N interface [n: fn(self) int]\ndefine T struct [k: int]\nbind T.n = fn(self) int: B.len()\nbind ask = fn(v: N) int: v.n()\nbind A = ask(T[k: 1])\nbind B = [2]", "B A"},
+		{"interface method behind two references", "define N interface [n: fn(self) int]\ndefine T struct [k: int]\nbind T.n = fn(self) int: B.len()\nbind ask = fn() int: { let a = Arena.new(); let r = a.alloc(N(T[k: 1])); let o?: ?Ref[Ref[N]] = a.alloc(r); o?.n() ?? 0 }\nbind A = ask()\nbind B = [2]", "B A"},
 		{"string conversion", "define T struct [k: int]\nbind T.to_string = fn(self) string: \"${B.len()}\"\nbind show = fn(t: T) string: \"${t}\"\nbind A = show(T[k: 1])\nbind B = [2]", "B A"},
 		{"operator", "define T struct [k: int]\nbind T.add = fn(self, o: T) T: T[k: B.len()]\nbind sum = fn() T: T[k: 1] + T[k: 2]\nbind A = sum()\nbind B = [2]", "B A"},
 		{"field default", "define T struct [k: int = get()]\nbind get = fn() int: B.len()\nbind make = fn() T: T[]\nbind A = make()\nbind B = [2]", "B A"},

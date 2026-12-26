@@ -445,12 +445,8 @@ func (r *codeReach) settle() {
 			r.follow(r.list[done])
 		}
 		for _, m := range r.meths {
-			for _, vt := range r.behind(m.v.ifc) {
-				for _, fi := range vt.Methods {
-					if fi != nil && fi.IsMethod && baseName(fi.Name) == m.v.name {
-						r.visit(x.fn(fi), m.by)
-					}
-				}
+			for _, fi := range methodsOf(r.behind(m.v.ifc), m.v.name) {
+				r.visit(x.fn(fi), m.by)
 			}
 		}
 		if !r.any {
