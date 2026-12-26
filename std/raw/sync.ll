@@ -170,16 +170,23 @@ bind Condvar._with = fn(self, f: scoped cl(&WaitList)): unsafe {
 	self._lock.unlock()
 }
 
-// One thread's value of one [`ThreadLocal`].
+// One thread's value of one [`ThreadLocal`], and the function that destroys it, given this. No other function
+// has such a parameter, so the compiler knows which destructors that one runs.
 define _Local struct [
 	key: Ptr[int],
 	value: Ptr[u8],
-	destroy: fn(Ptr[u8]),
+	destroy: fn(Ptr[_Local]),
 	next: Ptr[_Local],
 ]
 
 // A key's address identifies a [`ThreadLocal`], and the number there counts it and its values. So a
 // value left by one that is gone can't be taken for another's.
+//
+// This type makes the promise that threads may share a [`ThreadLocal`], so that it doesn't depend on
+// `T`: each value is made, used and destroyed by one thread.
+@unsafe_guarantee(Sendable, Shareable)
+define _Key struct [at: Ptr[int]]
+
 bind _release_key = fn(key: Ptr[int]): unsafe { if(atomic_sub(key, 1, Ordering.acq_rel) == 1): free(key) }
 
 bind _locals = fn() Ptr[Ptr[_Local]]: unsafe _thread_locals().cast[Ptr[_Local]]()
@@ -189,7 +196,7 @@ bind _drop_local = fn(at: Ptr[Ptr[_Local]]): unsafe {
 	let l = *at
 	*at = (*l).next
 	let destroy = (*l).destroy
-	destroy((*l).value)
+	destroy(l)
 	_release_key((*l).key)
 	free(l)
 	_note_kept(-1)
@@ -210,12 +217,18 @@ bind _find_local = fn(key: Ptr[int]) Ptr[u8]: unsafe {
 // do it itself. Nothing may use a pointer from [`ThreadLocal.get`] afterwards.
 bind drop_thread_locals = fn(): unsafe { while(not (*_locals()).is_null()): _drop_local(_locals()) }
 
+// Destroys what is left of the main thread's values when `main` returns: those whose [`ThreadLocal`] was
+// destroyed by another thread.
+define _MainLocals struct []
+bind _MainLocals.drop = fn(&self): unsafe drop_thread_locals()
+bind _main_locals = _MainLocals[]
+
 // A value that each thread has its own copy of, for library and FFI code such as allocator caches.
 // Application code should use a local variable in the thread's closure, or pass the value along.
 //
 // A thread's value is created when the thread first asks for it, and destroyed when the thread ends.
-// Destroying the [`ThreadLocal`] destroys the value of the thread that does so. The main thread's
-// values are destroyed only that way.
+// Destroying the [`ThreadLocal`] destroys the value of the thread that does so. The main thread's other
+// values are destroyed when `main` returns.
 //
 // # Example
 // ```lowlight
@@ -225,17 +238,17 @@ bind drop_thread_locals = fn(): unsafe { while(not (*_locals()).is_null()): _dro
 //
 // bind enter = fn(): unsafe { *DEPTH.get() += 1 }
 // ```
-@unsafe_guarantee(Sendable, Shareable)
 define ThreadLocal[T] struct [
-	_key: Ptr[int],
-	_init: cl() T + Shareable,
+	_key: _Key,
+	_init: cl() T + Sendable + Shareable,
 ]
 
-// Creates one whose values are made by `init`, which may run on several threads at once.
-bind ThreadLocal[T].new = fn(init: own cl() T + Shareable) ThreadLocal[T]: unsafe {
+// Creates one whose values are made by `init`, which may run on several threads at once, and is destroyed
+// by any of them.
+bind ThreadLocal[T].new = fn(init: own cl() T + Sendable + Shareable) ThreadLocal[T]: unsafe {
 	let key = alloc_uninit[int](1)
 	key.write(1)
-	ThreadLocal[T][_key: key, _init: own init]
+	ThreadLocal[T][_key: _Key[at: key], _init: own init]
 }
 
 // Returns a pointer to the calling thread's value. Use it only on this thread, and not after the
@@ -244,25 +257,26 @@ bind ThreadLocal[T].new = fn(init: own cl() T + Shareable) ThreadLocal[T]: unsaf
 // If the function that makes the value calls this itself, the value made by that inner call stays,
 // and the other one is destroyed.
 bind ThreadLocal[T].get = fn(self) Ptr[T]: unsafe {
-	let found = _find_local(self._key)
+	let found = _find_local(self._key.at)
 	if(not found.is_null()): func <- found.cast[T]()
 	let made = self._init()
 	// The function may have asked for the value itself. Then pointers to that one may be in use.
-	let nested = _find_local(self._key)
+	let nested = _find_local(self._key.at)
 	if(not nested.is_null()): func <- nested.cast[T]()
 	let value = alloc_uninit[T](1)
 	value.write(own made)
 	let fresh = alloc_uninit[_Local](1)
 	fresh.write(_Local[
-		key: self._key,
+		key: self._key.at,
 		value: value.cast[u8](),
-		destroy: fn(p: Ptr[u8]): unsafe {
-			{ let _ = p.cast[T]().read() }
-			free(p)
+		destroy: fn(l: Ptr[_Local]): unsafe {
+			let at = (*l).value.cast[T]()
+			{ let _ = at.read() }
+			free(at)
 		},
 		next: *_locals(),
 	])
-	let _ = atomic_add(self._key, 1, Ordering.relaxed)
+	let _ = atomic_add(self._key.at, 1, Ordering.relaxed)
 	*_locals() = fresh
 	_note_kept(1)
 	value
@@ -271,13 +285,13 @@ bind ThreadLocal[T].get = fn(self) Ptr[T]: unsafe {
 bind ThreadLocal[T].drop = fn(&self): unsafe {
 	let at = _locals()
 	while(not (*at).is_null()): {
-		if((**at).key == self._key): {
+		if((**at).key == self._key.at): {
 			_drop_local(at)
 			while <-
 		}
 		at = addr_of((**at).next)
 	}
-	_release_key(self._key)
+	_release_key(self._key.at)
 }
 
 @test("Lock and Condvar")

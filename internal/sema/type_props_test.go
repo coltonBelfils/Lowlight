@@ -123,3 +123,18 @@ func runPropCase(t *testing.T, name, decls, body, want string) {
 		}
 	})
 }
+
+// Whether threads can share a ThreadLocal depends on what its function captures, not on its values: each
+// thread makes and destroys its own.
+func TestThreadLocalProps(t *testing.T) {
+	decls := `
+@unsafe_guarantee(Shareable)
+define Bound struct [_p: raw.Ptr[int], n: int]
+bind Bound.drop = fn(&self): {}
+bind shared[T: Sendable + Shareable] = fn(x: T): {}
+`
+	runPropCase(t, "the thread that destroys it destroys what is captured", decls,
+		`let b = Bound[_p: unsafe raw.null[int](), n: 7]; let _ = raw.ThreadLocal[int].new(cl() int: b.n)`,
+		`this closure can't be Sendable: it moves "b", and Bound is not Sendable`)
+	runPropCase(t, "values that can't be shared", decls, `shared(raw.ThreadLocal[Arena].new(cl(): Arena.new()))`, "")
+}

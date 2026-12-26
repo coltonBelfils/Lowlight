@@ -9,10 +9,11 @@ define _ArenaChunk struct [
 	cap: int,
 ]
 
-// A value in an arena that has a destructor: where it is, and the function that drops it.
+// A value in an arena that has a destructor: where it is, and the function that drops it, given this. No
+// other function has such a parameter, so the compiler knows which destructors that one runs.
 define _ArenaDrop struct [
 	at: Ptr[u8],
-	run: fn(Ptr[u8]),
+	run: fn(Ptr[_ArenaDrop]),
 ]
 
 // A region allocator: [`Arena.alloc`] moves a value into the arena and returns a `Ref[T]` to it,
@@ -106,8 +107,8 @@ bind Arena.alloc[T] = fn(self, value: own T) scoped Ref[T]: unsafe {
 	if(not type.is_plain[T]()):
 		(*state).drops.push(_ArenaDrop[
 			at: at,
-			run: fn(p: Ptr[u8]): unsafe {
-				let _ = p.cast[T]().read()
+			run: fn(d: Ptr[_ArenaDrop]): unsafe {
+				let _ = (*d).at.cast[T]().read()
 			},
 		])
 	Ref[T][_at: at.cast[T]()]
@@ -119,7 +120,7 @@ bind _ArenaState.run_drops = fn(&self): {
 	while(true): {
 		let d = self.drops.pop() ?? while <-
 		let run = d.run
-		run(d.at)
+		run(unsafe addr_of(d))
 	}
 }
 

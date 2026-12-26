@@ -2687,7 +2687,7 @@ Memory from `raw.alloc` is not tracked by ownership: it must be released with `r
 | `raw.Parker` | puts a thread to sleep (`park`, `park_timeout(nanos)`) until another wakes it (`unpark`); `handle()` gives another handle to the same one |
 | `raw.WaitList` | the parkers of threads waiting for one thing: `add`, `remove`, `wake_one`, `wake_all` |
 | `raw.Condvar` | a condition variable for a `raw.Lock`: `wait(lock)` and `wait_timeout(lock, nanos)`, both unsafe, `notify_one`, `notify_all` |
-| `raw.ThreadLocal[T]` | a value that each thread has its own copy of: `new(init)`, and `get()` for the address of this thread's. A thread that C code started must call `raw.drop_thread_locals()`, which is unsafe, before it ends |
+| `raw.ThreadLocal[T]` | a value that each thread has its own copy of: `new(init)`, and `get()` for the address of this thread's. `init` must be `Sendable` and `Shareable`; `T` needn't be either. A thread that C code started must call `raw.drop_thread_locals()`, which is unsafe, before it ends |
 
 **Atomic functions.** These operate on the `T` at `p: raw.Ptr[T]`, where `T` is an integer type, `bool`, or a `raw.Ptr[U]`. `p` must be aligned for `T`. All are unsafe.
 
@@ -3651,7 +3651,7 @@ A type can state its properties with `@guarantee` or `@unsafe_guarantee` ([§3.1
 - **Channels.** Channels are multi-producer, multi-consumer, and each message goes to exactly one receiver. `channel.bounded[T](n)` is the usual choice, `bounded(0)` is a rendezvous, and `channel.unbounded[T]()` can grow without limit. `handle()` duplicates either endpoint. Dropping the last sender closes the channel: receivers drain what is queued, then `recv()` returns `none`. (`for(x in rx)`, which will end there too, waits for user-defined iteration.) If every receiver is gone, `send` fails and hands the value back. A channel can't carry a value that holds a borrow, not even between tasks of one scope ([§7.6](#76-references-and-scoped-results)). `send` and `recv` also have `try_` and `_timeout` forms.
 - **`select`.** `select.recv2`, `recv3`, and `recv4` wait on that many channels and return an enum to `match` on, with `try_` and `_timeout` forms. When several channels are ready, one is picked at random. There is no `select` syntax.
 - **Barriers, latches, and one-time init.** `Barrier` is reusable, and `is_leader` is true for exactly one thread per round; `Latch` is one-shot. `Once` runs a closure once while racing callers wait. `OnceCell[T]` and `Lazy[T]` hold a value initialized once, and their `get` lends it (`scoped T`, or `scoped ?T` for `OnceCell[T]`, which may be empty). `OnceCell[T]` also has `get_or_init`, which lends the value too, and `set`, which hands the value back if the cell already has one.
-- **Thread-locals.** Safe code has no ambient thread-local globals; `raw.ThreadLocal[T]`, whose `get` returns a `raw.Ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends.
+- **Thread-locals.** Safe code has no ambient thread-local globals; `raw.ThreadLocal[T]`, whose `get` returns a `raw.Ptr[T]`, is provided for library and runtime internals. A thread's value is made on first use and destroyed when the thread ends, or when `main` returns.
 
 ### 21.8 Parallelism, cancellation, networking, and panics
 
