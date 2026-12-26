@@ -114,6 +114,10 @@ type linkPlace struct {
 	in   links
 	held bool // only for as long as a lock is held or a call lasts
 	top  bool // also in a top-level variable, which any thread can use
+	// shared has the types (by typeKey) of the values that a pointer which isn't `scoped`, such as a
+	// reference-counted one, leads through to there. Another one like it can use them for longer than anything
+	// known here.
+	shared map[string]bool
 }
 
 type linkScope struct {
@@ -178,7 +182,7 @@ type linkState struct {
 	lits   map[litKey]*linkBody
 	params map[*Symbol]int
 	stores map[[2]link]diag.Span // [into, value], both from arguments
-	kept   links                 // from arguments: what something out of sight destroys (keptForGood)
+	kept   links                 // from arguments: what is kept, or only destroyed, by something out of sight (storedBehindHandle, keptForGood)
 	sent   links                 // from arguments: what may go to another thread (handOver)
 	runs   links                 // from arguments: closures that this function calls (runsHere)
 	calls  map[link]*linkCall    // of closures from arguments
@@ -515,17 +519,30 @@ func join(sets ...links) links {
 
 func (p linkPlace) empty() bool { return len(p.vars) == 0 && len(p.in) == 0 }
 
+// nowhere reports whether nothing is known of p, not even that it is in some top-level variable or shared.
+func (p linkPlace) nowhere() bool { return p.empty() && !p.top && len(p.shared) == 0 }
+
 // sameAs reports whether p, which was made by adding to q, is no more than that.
 func (p linkPlace) sameAs(q linkPlace) bool {
-	return len(p.vars) == len(q.vars) && len(p.in) == len(q.in) && p.top == q.top
+	return len(p.vars) == len(q.vars) && len(p.in) == len(q.in) && p.top == q.top && len(p.shared) == len(q.shared)
 }
 
 func varPlace(s *Symbol) linkPlace { return linkPlace{vars: map[*Symbol]bool{s: true}} }
 
+// joinKeys returns the keys of a and b, neither of which it changes.
+func joinKeys(a, b map[string]bool) map[string]bool {
+	if len(a) == 0 {
+		return b
+	}
+	out := maps.Clone(a)
+	maps.Copy(out, b)
+	return out
+}
+
 func (p linkPlace) with(q linkPlace) linkPlace {
-	p.top = p.top || q.top
+	p.top, p.shared = p.top || q.top, joinKeys(p.shared, q.shared)
 	if p.empty() {
-		q.top = p.top
+		q.top, q.shared = p.top, p.shared
 		return q
 	}
 	if q.empty() {
@@ -538,12 +555,12 @@ func (p linkPlace) with(q linkPlace) linkPlace {
 	for s := range q.vars {
 		vars[s] = true
 	}
-	return linkPlace{vars: vars, in: join(p.in, q.in), held: p.held || q.held, top: p.top}
+	return linkPlace{vars: vars, in: join(p.in, q.in), held: p.held || q.held, top: p.top, shared: p.shared}
 }
 
 // standFor makes a borrowing variable stand for a place.
 func (w *linkWalk) standFor(s *Symbol, p linkPlace) {
-	if s == nil || p.empty() && !p.top || len(p.vars) == 1 && p.vars[s] {
+	if s == nil || p.nowhere() || len(p.vars) == 1 && p.vars[s] {
 		return
 	}
 	old := w.st.alias[s]
@@ -752,6 +769,13 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 	if p.top {
 		w.handOver(vals, span, via, howTop)
 	}
+	for t := range p.shared {
+		for v := range w.held(vals) {
+			if w.pointees(w.typs[t]).fits(v) {
+				w.storedBehindHandle(v, span, via)
+			}
+		}
+	}
 	for s := range p.vars {
 		if s == nil || seen[s] || s.IsTopLevel {
 			continue
@@ -840,6 +864,35 @@ func (w *linkWalk) keptForGood(v link, span diag.Span, via string) {
 	case v.home.kind != homeNowhere && !w.st.kept[v]:
 		w.st.kept[v] = true
 		w.grew = true
+	}
+}
+
+// storedBehindHandle checks v, which is stored where several handles can lead (linkPlace.shared). The type of
+// those doesn't show it, so nothing borrowed can be there.
+func (w *linkWalk) storedBehindHandle(v link, span diag.Span, via string) {
+	switch {
+	case v.dropped:
+		w.keptForGood(v, span, via)
+	case v.kind == linkBound || v.typ == linkFn:
+	case fromArg(v):
+		if !w.st.kept[v] {
+			w.st.kept[v] = true
+			w.grew = true
+		}
+	case v.home.kind == homeVar || v.typ != "":
+		if !w.report || w.unsafe > 0 {
+			return
+		}
+		what, to := "this", "something borrowed"
+		if via != "" {
+			what = fmt.Sprintf("%q", via)
+		}
+		if v.home.kind == homeVar {
+			to = fmt.Sprintf("something in %q", v.home.sym.Name)
+		}
+		w.add(diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+			Message: fmt.Sprintf("%s can store a reference to %s behind a pointer that others can share, and they may use it after that is gone", what, to),
+			Hint:    "store owned data, such as a copy, or put the values in an arena beside the reference and make that field `scoped` to it"})
 	}
 }
 
@@ -1816,6 +1869,9 @@ func (w *linkWalk) steps(e ast.Expr, p linkPlace, steps []*PointerType) linkPlac
 		switch {
 		case ownsPointee(s.Type):
 			// It lives in p, or is shared with others that keep it for at least as long.
+			k := typeKey(s.Elem)
+			w.typs[k] = s.Elem
+			p.shared = joinKeys(p.shared, map[string]bool{k: true})
 		case i > 0:
 			p = w.follow(w.load(p), s.Elem)
 		default:
@@ -2086,7 +2142,7 @@ func (w *linkWalk) callWith(v *ast.CallExpr, inf *ExprInfo, callee ast.Expr, arg
 // matters reports whether a call with these arguments can do anything to links.
 func (w *linkWalk) matters(args []linkArg) bool {
 	for _, a := range args {
-		if len(a.vals) > 0 || !a.at.empty() || a.at.top {
+		if len(a.vals) > 0 || !a.at.nowhere() {
 			return true
 		}
 	}
@@ -2151,7 +2207,11 @@ func (w *linkWalk) applyStores(st *linkState, args []linkArg, results map[linkHo
 	}
 	for v := range st.kept {
 		for l := range w.held(w.substitute(st, v, args, results)) {
-			w.keptForGood(l, span, name)
+			if v.dropped {
+				w.keptForGood(l, span, name)
+			} else {
+				w.storedBehindHandle(l, span, name)
+			}
 		}
 	}
 	for v := range st.runs {
@@ -2236,7 +2296,9 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 			return w.seenFrom(l, arg.at, arg.path, arg.par.Mode == types.ModeMut)
 		}
 		for _, p := range st.partsOf(l) {
-			made := w.made(arg.at, l.typ, joinPath(arg.path, p), l.stays, arg.par.Mode == types.ModeMut)
+			at := arg.at
+			at.shared = joinKeys(at.shared, st.inside[l].shared)
+			made := w.made(at, l.typ, joinPath(arg.path, p), l.stays, arg.par.Mode == types.ModeMut)
 			w.madeBy(made, l.home.idx, p)
 			out = join(out, made)
 		}
@@ -2260,12 +2322,12 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 	if l.sib != "" {
 		return w.seenFrom(l, linkPlace{in: vals}, "", false)
 	}
-	return join(w.made(linkPlace{in: vals}, l.typ, "", l.stays, false), w.madeInSlots(st, l, args, results))
+	return join(w.made(linkPlace{in: vals, shared: st.inside[l].shared}, l.typ, "", l.stays, false), w.madeInSlots(st, l, args, results))
 }
 
 func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, results map[linkHome]links) linkPlace {
 	in := links{}
-	out := linkPlace{in: in, held: p.held, top: p.top}
+	out := linkPlace{in: in, held: p.held, top: p.top, shared: p.shared}
 	for s := range p.vars {
 		if i, ok := st.params[s]; ok && i < len(args) {
 			out = out.with(args[i].at)
@@ -2327,7 +2389,7 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 
 // known replaces the borrowing variables in p by what they stand for.
 func (w *linkWalk) known(p linkPlace) linkPlace {
-	out := linkPlace{in: p.in, top: p.top}
+	out := linkPlace{in: p.in, top: p.top, shared: p.shared}
 	for s := range p.vars {
 		if _, isParam := w.st.params[s]; !isParam {
 			if al, ok := w.st.alias[s]; ok && s.BindKind != BindOwned {
@@ -2495,7 +2557,7 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 	}
 	all = join(all, results)
 	for i, a := range args {
-		if a.at.empty() && !a.at.top || a.par.Type == nil {
+		if a.at.nowhere() || a.par.Type == nil {
 			continue
 		}
 		if a.par.Mode == types.ModeMut || w.a.sharesBorrowSlot(a.par.Type) || holdsCellOfBorrowing(a.par.Type) || isRawPtr(a.par.Type) {
