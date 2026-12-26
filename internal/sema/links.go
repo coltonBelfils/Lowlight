@@ -1380,6 +1380,7 @@ func (w *linkWalk) assign(v *ast.AssignStmt) {
 	if !v.IsUnpack {
 		targets = []ast.Expr{v.Target}
 	}
+	w.assigns(v, targets)
 	for i, t := range targets {
 		w.expr(t)
 		if ie, ok := unwrapExprWrappers(t).(*ast.IndexExpr); ok {

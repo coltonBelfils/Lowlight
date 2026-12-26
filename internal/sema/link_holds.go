@@ -36,8 +36,9 @@ type linkHold struct {
 type holdState struct {
 	parts    map[link]map[string]bool // which parts of their variable references were made from
 	holds    map[linkHold]bool
-	loops    map[diag.Span]bool      // loops and closures: what in them can run again
-	branches [][]diag.Span           // of which only one runs
+	loops    map[diag.Span]bool // loops and closures: what in them can run again
+	branches [][]diag.Span      // of which only one runs
+	assigns  []assignSpans
 	ended    map[diag.Span]diag.Span // from a place that a call or assignment changes to that
 	stored   map[link]bool           // references that something in this function holds
 	makers   map[link][]linkMaker    // for references made from an argument, by the function called
@@ -50,6 +51,13 @@ type linkMaker struct {
 	call  *ast.CallExpr
 	arg   int
 	part  string
+}
+
+// assignSpans are the parts of an assignment that don't run in the order of the source: value runs before all of
+// the targets.
+type assignSpans struct {
+	targets []diag.Span
+	value   diag.Span
 }
 
 func newHoldState() holdState {
@@ -269,7 +277,7 @@ func (l *linker) checkHold(st *linkState, h linkHold, u varUse) {
 		name = fmt.Sprintf("%q", h.into.Name)
 	}
 	what := fmt.Sprintf("cannot %s %q", u.action, placeName(u.sym, u.path))
-	if end.End.Offset > h.span.End.Offset && !st.eitherOr(h.span, u.span) {
+	if st.runsAfter(end, h.span) && !st.eitherOr(h.span, u.span) {
 		hint := fmt.Sprintf("do this before line %d, or end what uses it first by putting it in an inner `{ ... }` block", h.span.Start.Line)
 		l.add(diag.Diagnostic{Severity: diag.Error, Span: u.span, Full: u.span,
 			Message: fmt.Sprintf("%s here: %s may still refer to something in it", what, name), Hint: hint})
@@ -319,6 +327,42 @@ func (l *linker) lendStored(st *linkState) bool {
 		}
 	}
 	return found
+}
+
+// assigns notes in which order the parts of v run.
+func (w *linkWalk) assigns(v *ast.AssignStmt, targets []ast.Expr) {
+	if !w.report {
+		return
+	}
+	if ie, ok := unwrapExprWrappers(v.Target).(*ast.IndexExpr); ok && !v.IsUnpack {
+		if w.info(ie).IndexAssignCall != nil {
+			return // `c.must_set(i, v)`, which runs in the order of the source
+		}
+		if w.a.implicitInsert(w.bm, v) != nil {
+			targets = []ast.Expr{ie.Base} // the key runs first, then the value, and then this
+		}
+	}
+	as := assignSpans{value: v.Value.GetSpan()}
+	for _, t := range targets {
+		as.targets = append(as.targets, t.GetSpan())
+	}
+	w.st.assigns = append(w.st.assigns, as)
+}
+
+// runsAfter reports whether what is at a ends after what is at b does, if both run once.
+func (st *linkState) runsAfter(a, b diag.Span) bool {
+	for _, as := range st.assigns {
+		inTarget := func(s diag.Span) bool {
+			return slices.ContainsFunc(as.targets, func(t diag.Span) bool { return contains(t, s) })
+		}
+		if inTarget(a) && contains(as.value, b) {
+			return true
+		}
+		if contains(as.value, a) && inTarget(b) {
+			return false
+		}
+	}
+	return a.End.Offset > b.End.Offset
 }
 
 // eitherOr reports whether a and b are in branches of which only one runs.

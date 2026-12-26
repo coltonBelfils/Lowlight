@@ -19,6 +19,9 @@ bind wipe = fn(a: &Arena): a.reset()
 bind wipe2 = fn(a: &Arena, out: &[Ref[N]]): a.reset()
 bind pick = fn(p: Ref[N], q: Ref[N]) Ref[N]: if(p.name.len() > 2): p else: q
 bind yes = fn() bool: true
+define Q struct [ v: int ]
+bind Q.must_set = fn(&self, i: int, v: own int): { self.v = i + v }
+bind wiped = fn(a: &Arena) int: { a.reset(); 0 }
 `
 
 // What a reference was made from can't be changed while something outside the block may still hold the
@@ -42,6 +45,16 @@ func TestHolds(t *testing.T) {
 		{"through a node", `let b = Arena.new(); let p = b.alloc(nn("p")); { link(p, a.alloc(nn("x"))) }; a.reset()`, reset + `"a" here: "b"` + still},
 		{"in a loop over it", `let b = Arena.new(); let p = b.alloc(nn("p")); { link(p, a.alloc(nn("x"))) }; for(k in p.kids): { a.reset(); println(k.name) }`, reset + `"a" here: "b"` + still},
 		{"earlier iteration", `let i = 0; while(yes()): { if(i > 0): { a.reset(); while <- }; out.push(a.alloc(nn("x"))); i += 1 }`, reset + `"a" here: this runs more than once, and "out" may refer to something in it from an earlier run`},
+		{"left side of an assignment", `let xs = [0]; xs[wiped(&a)] = { fill(a, &out); 1 }`, `cannot mutably borrow "a" here: "out"` + still},
+		{"left side of a compound assignment", `let xs = [0]; xs[wiped(&a)] += { fill(a, &out); 1 }`, `cannot mutably borrow "a" here: "out"` + still},
+		{"key before the value", `let m = #["x": 0]; m["${wiped(&a)}"] = { fill(a, &out); 1 }`, ``},
+		{"value after the key", `let m = #["x": 0]; m[{ fill(a, &out); "x" }] = wiped(&a)`, `cannot mutably borrow "a" here: "out"` + still},
+		{"map after the value", `let ms = [#["x": 0]]; ms[wiped(&a)]["x"] = { fill(a, &out); 1 }`, `cannot mutably borrow "a" here: "out"` + still},
+		{"index before the value", `let q = Q[v: 0]; q[wiped(&a)] = { fill(a, &out); 1 }`, ``},
+		{"value after the index", `let q = Q[v: 0]; q[{ fill(a, &out); 0 }] = wiped(&a)`, `cannot mutably borrow "a" here: "out"` + still},
+		{"left side of several", `let xs = [0, 1]; xs[0], xs[wiped(&a)] = unpack +[1, { fill(a, &out); 1 }]`, `cannot mutably borrow "a" here: "out"` + still},
+		{"right side of an assignment", `let xs = [0]; xs[{ fill(a, &out); 0 }] = wiped(&a)`, ``},
+		{"after the left side", `let xs = [0]; xs[{ fill(a, &out); 0 }] = 1; a.reset()`, reset + `"a" here: "out"` + still},
 		{"captured", `let f = cl(): println("x"); { let r = a.alloc(nn("x")); f = cl(): println(r.name) }; a.reset(); f()`, reset + `"a" here: "f"` + still},
 		{"moved list", `{ let r = a.alloc(nn("x")); if(yes()): { let q = [r]; out = own q } }; a.reset()`, reset + `"a" here: "out"` + still},
 		{"loop over a list", `{ let l = [a.alloc(nn("x"))]; for(r in l): out.push(r) }; a.reset()`, reset + `"a" here: "out"` + still},
