@@ -39,6 +39,8 @@ type fieldHold struct {
 	lent  bool         // to a value that can be stored, not only read here
 	takes bool         // what holds it may change it, so nothing else may read it
 	also  []*fieldHold // the same for the other places that the value may be in
+	// lender is the call that lent it, for messages.
+	lender *ast.CallExpr
 }
 
 // fieldLend holds the source of a `scoped` result from the call that made it until its block ends.
@@ -141,6 +143,7 @@ type fieldFacts struct {
 	name   string
 	fi     *FuncInstance
 	lit    *LambdaInfo
+	bm     *BodyMaps
 	syms   []*Symbol
 	sig    []types.FuncParam
 	unsafe bool    // it uses `unsafe`, so what it does to its parameters isn't known in detail
@@ -210,7 +213,7 @@ func (a *Analyzer) walkFunc(fi *FuncInstance) *fieldFacts {
 	prev := a.curBM
 	a.curBM = fi.BodyMaps
 	defer func() { a.curBM = prev }()
-	f := &fieldFacts{name: fi.Name, fi: fi, syms: fi.ParamSyms, sig: fi.Sig.Params}
+	f := &fieldFacts{name: fi.Name, fi: fi, bm: fi.BodyMaps, syms: fi.ParamSyms, sig: fi.Sig.Params}
 	f.init()
 	a.facts.of[fi] = f
 	a.facts.all = append(a.facts.all, f)
@@ -411,7 +414,7 @@ func (w *fieldWalker) lend(call *ast.CallExpr) {
 			}
 			param := w.lender(s.arg, refs && s.mode == types.ModeRead && q.base == baseParam)
 			w.facts.lends = append(w.facts.lends, &fieldLend{param: param, seq: *w.seq, end: w.end, loops: w.loops,
-				fieldHold: &fieldHold{place: q.step("*", t), span: call.Span, what: what, lent: true, takes: !refs && s.mode == types.ModeMut}})
+				fieldHold: &fieldHold{place: q.step("*", t), span: call.Span, what: what, lent: true, takes: !refs && s.mode == types.ModeMut, lender: call}})
 		}
 	}
 }
@@ -431,7 +434,7 @@ func (w *fieldWalker) lendRef(call *ast.CallExpr) {
 		param := w.lender(arg, false)
 		for _, c := range q.shells() {
 			w.facts.lends = append(w.facts.lends, &fieldLend{param: param, seq: *w.seq, end: w.end, loops: w.loops,
-				fieldHold: &fieldHold{place: c, span: call.Span, what: "the reference", lent: true}})
+				fieldHold: &fieldHold{place: c, span: call.Span, what: "the reference", lent: true, lender: call}})
 		}
 	}
 }
@@ -1170,6 +1173,7 @@ func (w *fieldWalker) lambda(li *LambdaInfo) *fieldFacts {
 	if li.BodyMaps != nil {
 		inner.bm = li.BodyMaps
 	}
+	f.bm = inner.bm
 	// The closure runs later, when what is held here may be free again. What its caller holds while
 	// it runs is checked at the call.
 	seq, end := 0, endless
@@ -1786,6 +1790,9 @@ type conflict struct {
 	both   bool // held and change are two `&` arguments of one call
 	taken  bool // change is only a read, of something that the reader may change
 	drop   bool // the `drop` of the value at span makes the change
+	// For messages: the call that lent held, and the one that makes the change through a reference that
+	// the called function has, if it isn't made here.
+	lender, inside *ast.CallExpr
 }
 
 // clash compares two places that must not overlap. If only f's caller can tell, it adds a demand.
@@ -1843,7 +1850,11 @@ func (a *Analyzer) conflicts(f *fieldFacts, found func(conflict)) {
 		for _, e := range effects {
 			for _, h := range holds {
 				if !reachedThrough(e.place, h) && !a.spares(e.place, h.place) && a.clash(f, h.place, e.place, ev.span) {
-					found(conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause, drop: ev.onlyDrops()})
+					c := conflict{span: ev.span, held: h.place, reader: h.what, lent: h.lent, at: h.span, change: e.place, cause: e.cause, drop: ev.onlyDrops(), lender: h.lender}
+					if e.arg < 0 && e.cause.next != nil && ev.call != nil {
+						c.inside = ev.call.expr
+					}
+					found(c)
 				}
 			}
 			if f.lit != nil && e.place.base == baseParam && !isPlain(e.place.typ()) {
@@ -1976,13 +1987,14 @@ func (a *Analyzer) checkFacts(f *fieldFacts) {
 		}
 	})
 	for _, k := range order {
-		a.reportConflict(found[k])
+		a.reportConflict(f, found[k])
 	}
 }
 
-func (a *Analyzer) reportConflict(c conflict) {
+func (a *Analyzer) reportConflict(f *fieldFacts, c conflict) {
 	d := diag.Diagnostic{Severity: diag.Error, Span: c.span, Full: c.span}
 	what, change, held := "this", a.placeName(c.change), a.placeName(c.held)
+	var taken diag.Span
 	if c.cause != nil && c.cause.next != nil {
 		what = "this call"
 	}
@@ -2011,6 +2023,11 @@ func (a *Analyzer) reportConflict(c conflict) {
 		if c.lent {
 			verb = "borrows"
 			d.Hint = "make the change after the block ends, or borrow in an inner `{ ... }` block"
+			if !c.drop {
+				if hint, at := a.lentHint(f, c); hint != "" {
+					d.Hint, taken = hint, at
+				}
+			}
 		}
 		d.Message = fmt.Sprintf("%s changes `%s` while %s %s `%s`, which may be the same value", what, change, c.reader, verb, held)
 		if c.reader == "this loop" {
@@ -2034,6 +2051,7 @@ func (a *Analyzer) reportConflict(c conflict) {
 			note(c.at, "read here")
 		}
 	}
+	note(taken, "it returns a reference to this place")
 	if c.cause != nil {
 		// How a call gets to the change, up to where it enters the standard library.
 		var spans []diag.Span

@@ -10871,9 +10871,11 @@ func (a *Analyzer) reportTruthiness(cond ast.Expr, ty types.Type, construct stri
 }
 
 // matchArms returns the arms to check for `me`: a result chain's expanded arms, or its own.
-func (fc *funcChecker) matchArms(me *ast.MatchExpr) []ast.MatchArm {
-	if fc.a.curBM != nil {
-		if arms, ok := fc.a.curBM.MatchArms[me]; ok {
+func (fc *funcChecker) matchArms(me *ast.MatchExpr) []ast.MatchArm { return fc.a.matchArms(me) }
+
+func (a *Analyzer) matchArms(me *ast.MatchExpr) []ast.MatchArm {
+	if a.curBM != nil {
+		if arms, ok := a.curBM.MatchArms[me]; ok {
 			return arms
 		}
 	}

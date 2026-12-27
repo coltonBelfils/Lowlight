@@ -172,18 +172,37 @@ func (fc *funcChecker) scopedTo(e ast.Expr, ad int, seen map[*Symbol]bool) *Symb
 				}
 			}
 		}
-		parts = append(parts, fc.a.resolvedCallee(v), inf.MethodRecv)
+		parts = fc.a.borrowParts(v)
+	default:
+		parts = fc.a.borrowParts(e)
+	}
+	for _, p := range parts {
+		if p != nil && fc.arenaDepthOfExpr(p) == ad {
+			if from := fc.scopedTo(p, ad, seen); from != nil {
+				return from
+			}
+		}
+	}
+	return nil
+}
+
+// borrowParts returns the parts of e that its value may get a borrow from. Calls, variables and closures are
+// the caller's to follow, but for the arguments of a call.
+func (a *Analyzer) borrowParts(e ast.Expr) (parts []ast.Expr) {
+	switch v := e.(type) {
+	case *ast.CallExpr:
+		parts = append(parts, a.resolvedCallee(v), a.infoFor(v).MethodRecv)
 		parts = append(parts, v.Args...)
 	case *ast.UnsafeExpr:
 		parts = []ast.Expr{v.Expr}
 	case *ast.UnaryExpr:
 		parts = []ast.Expr{v.Operand}
-		if c := fc.a.takenRef(v); c != nil {
+		if c := a.takenRef(v); c != nil {
 			parts = []ast.Expr{c}
 		}
 	case *ast.MemberExpr:
-		parts = []ast.Expr{fc.a.resolvedMemberBase(v)}
-		if c := fc.a.infoFor(v).SiblingCall; c != nil {
+		parts = []ast.Expr{a.resolvedMemberBase(v)}
+		if c := a.infoFor(v).SiblingCall; c != nil {
 			parts = []ast.Expr{c}
 		}
 	case *ast.IndexExpr:
@@ -197,7 +216,7 @@ func (fc *funcChecker) scopedTo(e ast.Expr, ad int, seen map[*Symbol]bool) *Symb
 	case *ast.BlockExpr:
 		parts = []ast.Expr{v.Tail}
 	case *ast.MatchExpr:
-		for _, arm := range fc.matchArms(v) {
+		for _, arm := range a.matchArms(v) {
 			parts = append(parts, arm.Body)
 		}
 	case *ast.StructLit:
@@ -217,14 +236,7 @@ func (fc *funcChecker) scopedTo(e ast.Expr, ad int, seen map[*Symbol]bool) *Symb
 			parts = append(parts, ent.Key, ent.Value)
 		}
 	}
-	for _, p := range parts {
-		if p != nil && fc.arenaDepthOfExpr(p) == ad {
-			if from := fc.scopedTo(p, ad, seen); from != nil {
-				return from
-			}
-		}
-	}
-	return nil
+	return parts
 }
 
 // checkScopedCarries reports a `scoped` result of a type that can't hold a borrow, such as `scoped int`:
