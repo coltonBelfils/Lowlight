@@ -4,29 +4,51 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"lowlight/internal/driver"
 )
 
-// checkThreeWays calls each function, which takes nothing, with both backends and at compile time. What the
-// function called name returns must be want[name], printed, every time.
-func checkThreeWays(t *testing.T, name, decls string, want map[string]string) {
+// runThreeWays calls each function, which takes nothing, with both backends and at compile time, and returns
+// what each gave, printed. It must be the same every time.
+func runThreeWays(t *testing.T, name, decls string, funcs []string) map[string]string {
 	t.Helper()
 	var main strings.Builder
-	for f := range want {
+	for _, f := range funcs {
 		fmt.Fprintf(&main, "\tprintln(\"run %s ${%s()}\")\n\tprintln(\"comptime %s ${comptime %s()}\")\n", f, f, f, f)
 	}
-	out := runBothBackends(t, name, decls+"\nbind main = fn(): {\n"+main.String()+"}\n")
-	got := map[string]string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if when, rest, ok := strings.Cut(line, " "); ok {
-			f, val, _ := strings.Cut(rest, " ")
-			got[when+" "+f] = val
+	src := decls + "\nbind main = fn(): {\n" + main.String() + "}\n"
+	got := map[string]string{} // by backend, "run" or "comptime", and function
+	for _, backend := range []driver.BackendKind{driver.BackendLLVM, driver.BackendC11} {
+		out := runInlineStrictBackend(t, name+"_"+string(backend), src, false, backend)
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if f := strings.SplitN(line, " ", 3); len(f) == 3 {
+				got[string(backend)+" "+f[0]+" "+f[1]] = strings.TrimSpace(f[2])
+			}
 		}
 	}
+	res := map[string]string{}
+	for _, f := range funcs {
+		llvm, ok := got["llvm run "+f]
+		c11, comptime := got["c11 run "+f], got["llvm comptime "+f]
+		if !ok || c11 != llvm || comptime != llvm {
+			t.Errorf("%s:\n  LLVM         %q\n  C11          %q\n  compile time %q", f, llvm, c11, comptime)
+		}
+		res[f] = llvm
+	}
+	return res
+}
+
+// checkThreeWays does that and compares what the function called name returned with want[name].
+func checkThreeWays(t *testing.T, name, decls string, want map[string]string) {
+	t.Helper()
+	var funcs []string
+	for f := range want {
+		funcs = append(funcs, f)
+	}
+	got := runThreeWays(t, name, decls, funcs)
 	for f, w := range want {
-		for _, when := range []string{"run", "comptime"} {
-			if g := got[when+" "+f]; g != w {
-				t.Errorf("%s %s: got %q, want %q", when, f, g, w)
-			}
+		if got[f] != w {
+			t.Errorf("%s: got %q, want %q", f, got[f], w)
 		}
 	}
 }

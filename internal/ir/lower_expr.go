@@ -1037,7 +1037,7 @@ func (fl *funcLowerer) lowerIndexAfter(base Expr, t types.Type, index ast.Expr) 
 	fl.pushInstrBuf()
 	idx := fl.settle(fl.lowerExprRead(index), types.TypeInt)
 	code := fl.popInstrBuf()
-	if slices.ContainsFunc(code, runs) && !isFixed(base) {
+	if !isFixed(base) && (slices.ContainsFunc(code, runs) || len(code) > 0 && runsCode(base)) {
 		slot := fl.allocSlot("_ll_base", t)
 		fl.assignLocal(slot, EnsureExpr(base, t))
 		base = NewLocalExpr(slot)
@@ -1154,14 +1154,13 @@ func (fl *funcLowerer) lowerRawExpr(e ast.Expr, expected types.Type, forOwned bo
 	case *ast.RangeExpr:
 		st := inf.Type.(*types.Struct)
 		fl.tc.visit(st)
-		lo := fl.lowerExprRead(v.Low)
-		hi := fl.lowerExprRead(v.High)
+		bounds := fl.lowerReads([]ast.Expr{v.Low, v.High})
 		elemTy := st.TypeArgs[0]
 		return &ExprConstructStruct{
 			StructType: st,
 			Fields: []StructFieldInit{
-				{Name: st.Fields[0].CName, Value: EnsureExpr(lo, elemTy)},
-				{Name: st.Fields[1].CName, Value: EnsureExpr(hi, elemTy)},
+				{Name: st.Fields[0].CName, Value: EnsureExpr(bounds[0], elemTy)},
+				{Name: st.Fields[1].CName, Value: EnsureExpr(bounds[1], elemTy)},
 				{Name: st.Fields[2].CName, Value: NewLitBool(v.Inclusive)},
 			},
 		}

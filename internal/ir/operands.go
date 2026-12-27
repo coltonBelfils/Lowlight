@@ -11,9 +11,9 @@ import (
 // Operands run from left to right (SPECIFICATION.md §5.1). Lowering one can return an expression that is computed
 // later, together with the ones after it, so what a later one changes must not reach it.
 
-// lowerNext lowers an operand that comes after the ones in done. If it runs code, the plain values among those
-// that it could change are stored first, and done then holds the variables they are in. The checker does not let
-// it change the others.
+// lowerNext lowers an operand that comes after the ones in done. The plain values among those that have to be
+// computed before it are stored first, and done then holds the variables they are in. That goes for what it could
+// change, and for calls that could change what it reads. The checker rules out both for the other values.
 func (fl *funcLowerer) lowerNext(done []Expr, lower func() Expr) Expr {
 	fl.pushInstrBuf()
 	e := lower()
@@ -24,6 +24,12 @@ func (fl *funcLowerer) lowerNext(done []Expr, lower func() Expr) Expr {
 				done[i] = fl.store(d)
 			}
 		}
+	} else if len(code) > 0 {
+		for i, d := range done {
+			if d != nil && runsCode(d) {
+				done[i] = fl.store(d)
+			}
+		}
 	}
 	for _, ins := range code {
 		fl.emit(ins)
@@ -31,11 +37,18 @@ func (fl *funcLowerer) lowerNext(done []Expr, lower func() Expr) Expr {
 	return e
 }
 
+// lowerReads lowers args, which are only read, and returns them after the ones in done, which run before them.
+func (fl *funcLowerer) lowerReads(args []ast.Expr, done ...Expr) []Expr {
+	for _, arg := range args {
+		done = append(done, fl.lowerNext(done, func() Expr { return fl.lowerExprRead(arg) }))
+	}
+	return done
+}
+
 // lowerPair lowers the operands of a binary operator, which only reads them.
 func (fl *funcLowerer) lowerPair(b *ast.BinaryExpr) (left, right Expr) {
-	done := []Expr{fl.lowerExprRead(b.Left)}
-	right = fl.lowerNext(done, func() Expr { return fl.lowerExprRead(b.Right) })
-	return done[0], right
+	both := fl.lowerReads([]ast.Expr{b.Left, b.Right})
+	return both[0], both[1]
 }
 
 // store computes e now, if its value is plain, and returns the variable that holds it.

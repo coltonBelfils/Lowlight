@@ -830,9 +830,8 @@ func (fl *funcLowerer) lowerLoopDriver(
 
 	case ast.ForRange:
 		loTy := sym1.Type
-		loExpr := fl.lowerExprRead(condOrIter)
-		hiExpr := fl.lowerExprRead(rangeEnd)
-		emitCountedRange(loExpr, hiExpr, loTy, inclusive)
+		bounds := fl.lowerReads([]ast.Expr{condOrIter, rangeEnd})
+		emitCountedRange(bounds[0], bounds[1], loTy, inclusive)
 
 	case ast.ForIter:
 		colTy := fl.info(condOrIter).Type
@@ -2482,23 +2481,23 @@ func (fl *funcLowerer) inclusiveSliceHi(hiExpr Expr) Expr {
 func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Expr {
 	baseTy := fl.info(sl.Base).Type
 
-	// The base runs first, and once: its length is needed as well if there is no upper bound.
-	low := func() Expr {
+	// The base runs first, and once: its length n is needed as well if there is no upper bound.
+	bounds := func(n Expr) (lo, hi Expr) {
+		done := []Expr{NewLitInt(0, false, types.TypeInt)}
 		if sl.Low != nil {
-			return fl.lowerExprRead(sl.Low)
+			done[0] = fl.lowerExprRead(sl.Low)
 		}
-		return NewLitInt(0, false, types.TypeInt)
-	}
-
-	sliceHiVal := func(lenBase Expr, elemTy types.Type, isPtr bool) Expr {
+		hi = n
 		if sl.High != nil {
-			hiVal := fl.lowerExprRead(sl.High)
-			if sl.Inclusive {
-				hiVal = fl.inclusiveSliceHi(hiVal)
-			}
-			return hiVal
+			hi = fl.lowerNext(done, func() Expr {
+				hi := fl.lowerExprRead(sl.High)
+				if sl.Inclusive {
+					hi = fl.inclusiveSliceHi(hi)
+				}
+				return hi
+			})
 		}
-		return &ExprField{Base: EnsureExpr(lenBase, elemTy), FieldName: "len", Typ: types.TypeInt, IsPtr: isPtr}
+		return EnsureExpr(done[0], types.TypeInt), EnsureExpr(hi, types.TypeInt)
 	}
 
 	method := "_slice"
@@ -2515,13 +2514,8 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 			fl.assignLocal(slot, baseRef)
 			baseRef = NewLocalExpr(slot)
 		}
-		loVal := low()
-		hiVal := sliceHiVal(baseRef, baseTy, false)
-		return fl.callMethodAt(sl, baseTy, method,
-			EnsureExpr(baseRef, baseTy),
-			EnsureExpr(loVal, types.TypeInt),
-			EnsureExpr(hiVal, types.TypeInt),
-		)
+		lo, hi := bounds(&ExprField{Base: EnsureExpr(baseRef, baseTy), FieldName: "len", Typ: types.TypeInt})
+		return fl.callMethodAt(sl, baseTy, method, EnsureExpr(baseRef, baseTy), lo, hi)
 
 	case *types.StackArray:
 		vecTy := inf.Type.(*types.Vector)
@@ -2540,23 +2534,10 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 			fl.assignLocal(tmp, fl.lowerExprRead(sl.Base))
 			arrExpr = &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: v}}
 		}
-		loVal := low()
-		var hiVal Expr
-		if sl.High != nil {
-			hiVal = fl.lowerExprRead(sl.High)
-			if sl.Inclusive {
-				hiVal = fl.inclusiveSliceHi(hiVal)
-			}
-		} else {
-			hiVal = NewLitInt(uint64(v.Size), false, types.TypeInt)
-		}
+		lo, hi := bounds(NewLitInt(uint64(v.Size), false, types.TypeInt))
 		dataField := &ExprField{Base: arrExpr, FieldName: "data", Typ: &types.Ptr{Elem: v.Elem}, IsPtr: false}
 		viewExpr := &ExprSliceView{VecType: vecTy, DataPtr: dataField, Len: NewLitInt(uint64(v.Size), false, types.TypeInt)}
-		return fl.callMethodAt(sl, vecTy, method,
-			viewExpr,
-			EnsureExpr(loVal, types.TypeInt),
-			EnsureExpr(hiVal, types.TypeInt),
-		)
+		return fl.callMethodAt(sl, vecTy, method, viewExpr, lo, hi)
 
 	case *types.Struct: // `SliceRef[T]`
 		vecTy := inf.Type.(*types.Vector)
@@ -2570,16 +2551,8 @@ func (fl *funcLowerer) lowerSliceExpr(sl *ast.SliceExpr, inf *sema.ExprInfo) Exp
 			fl.assignLocal(slot, &ExprAddrOf{Place: NewLocalExpr(tmp), Typ: &types.Ptr{Elem: v}})
 		}
 		data, n := sliceRefFields(v, NewLocalExpr(slot))
-		loVal := low()
-		hiVal := n
-		if sl.High != nil {
-			hiVal = sliceHiVal(nil, nil, false)
-		}
-		return fl.callMethodAt(sl, vecTy, method,
-			&ExprSliceView{VecType: vecTy, DataPtr: data, Len: n},
-			EnsureExpr(loVal, types.TypeInt),
-			EnsureExpr(hiVal, types.TypeInt),
-		)
+		lo, hi := bounds(n)
+		return fl.callMethodAt(sl, vecTy, method, &ExprSliceView{VecType: vecTy, DataPtr: data, Len: n}, lo, hi)
 	}
 	return nil
 }
@@ -2825,17 +2798,17 @@ func (fl *funcLowerer) lowerTupleLit(lit *ast.TupleLit, inf *sema.ExprInfo) Expr
 	slot := fl.allocSlot("_ll_tup", inf.Type)
 	// Evaluate every element before assembling the tuple, holding the owned ones so an
 	// unwind in a later element frees the earlier ones.
-	elVals := make([]Expr, len(lit.Elems))
+	var elVals []Expr
 	var releases []func()
 	for i, el := range lit.Elems {
-		elVal := fl.lowerExprOwned(el, tupTy.Elems[i])
+		elVal := fl.lowerNext(elVals, func() Expr { return fl.lowerExprOwned(el, tupTy.Elems[i]) })
 		if !tupTy.Elems[i].IsPlain() && i < len(lit.Elems)-1 {
 			tmp := fl.allocSlot("_ll_te", tupTy.Elems[i])
 			fl.assignLocal(tmp, elVal)
 			releases = append(releases, fl.holdLocal(tmp))
 			elVal = NewLocalExpr(tmp)
 		}
-		elVals[i] = elVal
+		elVals = append(elVals, elVal)
 	}
 	for _, r := range releases {
 		r()
@@ -2892,12 +2865,12 @@ func (fl *funcLowerer) lowerMapLit(m *ast.MapLit, inf *sema.ExprInfo) Expr {
 	release := fl.holdLocal(slot)
 	defer release()
 	for _, ent := range m.Entries {
-		kVal := fl.lowerExprOwned(ent.Key, keyTy)
-		vVal := fl.lowerExprOwned(ent.Value, valTy)
+		key := []Expr{fl.lowerExprOwned(ent.Key, keyTy)}
+		val := fl.lowerNext(key, func() Expr { return fl.lowerExprOwned(ent.Value, valTy) })
 		fl.emit(&InstrExpr{Expr: fl.callMethod(mapTy, "insert",
 			&ExprAddrOf{Place: NewLocalExpr(slot), Typ: &types.Ptr{Elem: mapTy}},
-			EnsureExpr(kVal, keyTy),
-			EnsureExpr(vVal, valTy),
+			EnsureExpr(key[0], keyTy),
+			EnsureExpr(val, valTy),
 		)})
 	}
 	return NewLocalExpr(slot)

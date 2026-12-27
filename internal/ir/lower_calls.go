@@ -686,12 +686,11 @@ func (fl *funcLowerer) lowerBuiltinFuncCall(call *ast.CallExpr, inf *sema.ExprIn
 		return NewLocalExpr(res)
 
 	case "min", "max":
-		a := fl.lowerExprRead(call.Args[0])
-		b := fl.lowerExprRead(call.Args[1])
+		both := fl.lowerReads(call.Args)
 		ta := fl.allocSlot("_ll_mm_a", inf.Type)
 		tb := fl.allocSlot("_ll_mm_b", inf.Type)
-		fl.assignLocal(ta, a)
-		fl.assignLocal(tb, b)
+		fl.assignLocal(ta, both[0])
+		fl.assignLocal(tb, both[1])
 		op := token.Lt
 		if inf.BuiltinName == "max" {
 			op = token.Gt
@@ -1026,10 +1025,10 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 	case "string.len":
 		return &ExprField{Base: EnsureExpr(recvVal, types.TypeString), FieldName: "len", Typ: types.TypeInt}, types.TypeInt
 	case "string.byte_at":
-		idx := fl.lowerExprRead(call.Args[0])
+		at := fl.lowerReads(call.Args, recvVal)
 		sTmp := fl.allocSlot("_ll_sba", types.TypeString)
-		fl.assignLocal(sTmp, recvVal)
-		cIdx := fl.checkedIndexExpr(idx, &ExprField{Base: NewLocalExpr(sTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}, file, line)
+		fl.assignLocal(sTmp, at[0])
+		cIdx := fl.checkedIndexExpr(at[1], &ExprField{Base: NewLocalExpr(sTmp), FieldName: "len", Typ: types.TypeInt, IsPtr: false}, file, line)
 		return &ExprIndex{
 			Base:  &ExprField{Base: NewLocalExpr(sTmp), FieldName: "data", Typ: &types.Ptr{Elem: types.TypeU8}},
 			Index: EnsureExpr(cIdx, types.TypeInt),
@@ -1038,8 +1037,8 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 
 	// `raw.Ptr[T]`
 	case "ptr.add":
-		off := fl.lowerExprRead(call.Args[0])
-		return &ExprBinary{Op: token.Plus, Left: EnsureExpr(recvVal, recvTy), Right: EnsureExpr(off, types.TypeInt), Typ: recvTy}, recvTy
+		sum := fl.lowerReads(call.Args, recvVal)
+		return &ExprBinary{Op: token.Plus, Left: EnsureExpr(sum[0], recvTy), Right: EnsureExpr(sum[1], types.TypeInt), Typ: recvTy}, recvTy
 	case "ptr.is_null":
 		return &ExprBinary{Op: token.Eq, Left: EnsureExpr(recvVal, recvTy), Right: &ExprLitZero{Typ: recvTy}, Typ: types.TypeBool}, types.TypeBool
 	case "ptr.addr":
@@ -1050,9 +1049,10 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 	case "ptr.read":
 		return &ExprDeref{Ptr: EnsureExpr(recvVal, recvTy), Typ: inf.IntrinsicType}, inf.IntrinsicType
 	case "ptr.write":
-		v := fl.lowerExprOwned(call.Args[0], inf.IntrinsicType)
+		to := []Expr{recvVal}
+		v := fl.lowerNext(to, func() Expr { return fl.lowerExprOwned(call.Args[0], inf.IntrinsicType) })
 		at := fl.allocSlot("_ll_pw", recvTy)
-		fl.assignLocal(at, recvVal)
+		fl.assignLocal(at, to[0])
 		fl.emit(&InstrAssign{Dst: &ExprDeref{Ptr: NewLocalExpr(at), Typ: inf.IntrinsicType}, Expr: EnsureExpr(v, inf.IntrinsicType)})
 		return nil, types.TypeVoid
 
@@ -1067,18 +1067,18 @@ func (fl *funcLowerer) emitReadBuiltinMethodOnVal(
 		arrTy := recvTy.(*types.StackArray)
 		optElem := types.NewOptional(arrTy.Elem)
 		fl.tc.visit(optElem)
-		idx := fl.lowerExprRead(call.Args[0])
+		args := fl.lowerReads(call.Args, recvVal)
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: "ll_arr_get__" + arrTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, arrTy), EnsureExpr(idx, types.TypeInt)},
+			Args:   []Expr{EnsureExpr(args[0], arrTy), EnsureExpr(args[1], types.TypeInt)},
 			Typ:    optElem,
 		}, optElem
 	case "arr.contains":
 		arrTy := recvTy.(*types.StackArray)
-		needle := fl.lowerExprRead(call.Args[0])
+		args := fl.lowerReads(call.Args, recvVal)
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: "ll_arr_contains__" + arrTy.Mangled()},
-			Args:   []Expr{EnsureExpr(recvVal, arrTy), EnsureExpr(needle, arrTy.Elem)},
+			Args:   []Expr{EnsureExpr(args[0], arrTy), EnsureExpr(args[1], arrTy.Elem)},
 			Typ:    types.TypeBool,
 		}, types.TypeBool
 
@@ -1179,9 +1179,8 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 		return &ExprAlloc{AllocType: inf.IntrinsicType, Count: EnsureExpr(cnt, types.TypeInt), Typ: inf.Type, Uninit: inf.BuiltinName == "raw.alloc_uninit"}
 	case "raw.realloc":
 		fl.tc.visit(inf.IntrinsicType)
-		p := fl.lowerExprRead(call.Args[0])
-		cnt := fl.lowerExprRead(call.Args[1])
-		return &ExprRealloc{Ptr: EnsureExpr(p, &types.Ptr{Elem: types.TypeVoid}), AllocType: inf.IntrinsicType, Count: EnsureExpr(cnt, types.TypeInt), Typ: inf.Type}
+		args := fl.lowerReads(call.Args)
+		return &ExprRealloc{Ptr: EnsureExpr(args[0], &types.Ptr{Elem: types.TypeVoid}), AllocType: inf.IntrinsicType, Count: EnsureExpr(args[1], types.TypeInt), Typ: inf.Type}
 	case "raw.free":
 		p := fl.lowerExprRead(call.Args[0])
 		return &ExprFree{Ptr: EnsureExpr(p, &types.Ptr{Elem: types.TypeVoid})}
@@ -1194,25 +1193,20 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 		srcTy := fl.info(call.Args[0]).Type
 		return &ExprCast{Val: EnsureExpr(src, srcTy), From: srcTy, To: inf.Type}
 	case "raw.copy_bytes":
-		dst := fl.lowerExprRead(call.Args[0])
-		src := fl.lowerExprRead(call.Args[1])
-		cnt := fl.lowerExprRead(call.Args[2])
-		return &ExprCopyBytes{Dst: EnsureExpr(dst, types.TypeVoid), Src: EnsureExpr(src, types.TypeVoid), Count: EnsureExpr(cnt, types.TypeInt)}
+		args := fl.lowerReads(call.Args)
+		return &ExprCopyBytes{Dst: EnsureExpr(args[0], types.TypeVoid), Src: EnsureExpr(args[1], types.TypeVoid), Count: EnsureExpr(args[2], types.TypeInt)}
 	case "raw.zero_bytes":
-		dst := fl.lowerExprRead(call.Args[0])
-		cnt := fl.lowerExprRead(call.Args[1])
+		args := fl.lowerReads(call.Args)
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: "ll_zero_bytes"},
-			Args:   []Expr{EnsureExpr(dst, types.TypeVoid), EnsureExpr(cnt, types.TypeInt)},
+			Args:   []Expr{EnsureExpr(args[0], types.TypeVoid), EnsureExpr(args[1], types.TypeInt)},
 			Typ:    types.TypeVoid,
 		}
 	case "raw.fill_bytes":
-		dst := fl.lowerExprRead(call.Args[0])
-		val := fl.lowerExprRead(call.Args[1])
-		cnt := fl.lowerExprRead(call.Args[2])
+		args := fl.lowerReads(call.Args)
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: "ll_fill_bytes"},
-			Args:   []Expr{EnsureExpr(dst, &types.Ptr{Elem: types.TypeU8}), EnsureExpr(val, types.TypeU8), EnsureExpr(cnt, types.TypeInt)},
+			Args:   []Expr{EnsureExpr(args[0], &types.Ptr{Elem: types.TypeU8}), EnsureExpr(args[1], types.TypeU8), EnsureExpr(args[2], types.TypeInt)},
 			Typ:    types.TypeVoid,
 		}
 	case "raw.c_str":
@@ -1232,13 +1226,12 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 
 	if inf.BuiltinName == "raw.syscall" {
 		// Always the six-argument form; unused argument registers get 0.
-		args := make([]Expr, 7)
+		args := fl.lowerReads(call.Args)
 		for i := range args {
-			if i < len(call.Args) {
-				args[i] = EnsureExpr(fl.lowerExprRead(call.Args[i]), types.TypeInt)
-			} else {
-				args[i] = NewLitInt(0, false, types.TypeInt)
-			}
+			args[i] = EnsureExpr(args[i], types.TypeInt)
+		}
+		for len(args) < 7 {
+			args = append(args, NewLitInt(0, false, types.TypeInt))
 		}
 		return &ExprCall{Callee: &ExprFuncRef{Name: "ll_syscall6"}, Args: args, Typ: types.TypeInt}
 	}
@@ -1256,10 +1249,9 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 		"sys_tls_server_handshake": "ll_tls_server_handshake",
 	}
 	if rtSym, ok := sysSymbolMap[inf.BuiltinName]; ok {
-		cArgs := make([]Expr, len(call.Args))
+		cArgs := fl.lowerReads(call.Args)
 		for i, a := range call.Args {
-			aTy := fl.info(a).Type
-			cArgs[i] = EnsureExpr(fl.lowerExprRead(a), aTy)
+			cArgs[i] = EnsureExpr(cArgs[i], fl.info(a).Type)
 		}
 		return &ExprCall{
 			Callee: &ExprFuncRef{Name: rtSym},
