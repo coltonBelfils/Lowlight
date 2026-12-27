@@ -4,7 +4,12 @@
 **Code:** `main` @ `e07d453`
 **ptm:** `LOW-914`; the audit before the merge was `LOW-803` ([references-audit.md](references-audit.md))
 
-Nothing is fixed yet. Every finding in sections 1 to 3 was run on this commit unless it is marked *not run*. "UAF" is a heap-use-after-free that AddressSanitizer reports in the C11 output. The programs are in the appendix, under the finding's number.
+**State, 2026-12-26:** everything is fixed on the branch `low-915` (`LOW-915`), except
+
+- S6, which waits for a decision (`LOW-933`, then `LOW-920`), and
+- P1 to P3, the speed of `lowlight check` (`LOW-902`).
+
+The rest of this report describes `e07d453`, before those fixes. Every finding in sections 1 to 3 was run on this commit unless it is marked *not run*. "UAF" is a heap-use-after-free that AddressSanitizer reports in the C11 output. The programs are in the appendix, under the finding's number.
 
 ## Verdict
 
