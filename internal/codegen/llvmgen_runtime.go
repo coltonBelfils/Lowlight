@@ -4198,10 +4198,10 @@ func (g *llvmEmitter) emitPointerHelpersFromDeclsLLVM() {
 		if g.funcSet[cd.fn] {
 			continue
 		}
-		if strings.HasPrefix(cd.fn, "ll_drop__ptr_") || strings.HasPrefix(cd.fn, "ll_drop__ref_") {
+		if strings.HasPrefix(cd.fn, "ll_drop__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line("define internal void @%s(ptr %%p) { ret void }", cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_copy_p__ptr_") || strings.HasPrefix(cd.fn, "ll_copy_p__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_copy_p__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal void @%s(ptr %%dst, ptr %%src) {
 entry:
@@ -4209,10 +4209,10 @@ entry:
     store ptr %%v, ptr %%dst, align 8
     ret void
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_copy__ptr_") || strings.HasPrefix(cd.fn, "ll_copy__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_copy__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line("define internal ptr @%s(ptr %%v) { ret ptr %%v }", cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_eq_p__ptr_") || strings.HasPrefix(cd.fn, "ll_eq_p__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_eq_p__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal i1 @%s(ptr %%a, ptr %%b) {
 entry:
@@ -4221,14 +4221,14 @@ entry:
     %%r = icmp eq ptr %%va, %%vb
     ret i1 %%r
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_eq__ptr_") || strings.HasPrefix(cd.fn, "ll_eq__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_eq__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal i1 @%s(ptr %%a, ptr %%b) {
 entry:
     %%r = icmp eq ptr %%a, %%b
     ret i1 %%r
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_hash_p__ptr_") || strings.HasPrefix(cd.fn, "ll_hash_p__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_hash_p__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal i64 @%s(ptr %%p) {
 entry:
@@ -4237,7 +4237,7 @@ entry:
     %%h = call i64 @ll_hash_mix64(i64 %%i)
     ret i64 %%h
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_hash__ptr_") || strings.HasPrefix(cd.fn, "ll_hash__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_hash__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal i64 @%s(ptr %%v) {
 entry:
@@ -4245,7 +4245,7 @@ entry:
     %%h = call i64 @ll_hash_mix64(i64 %%i)
     ret i64 %%h
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_tostr_p__ptr_") || strings.HasPrefix(cd.fn, "ll_tostr_p__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_tostr_p__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal void @%s(ptr %%out, ptr %%p) {
 entry:
@@ -4253,7 +4253,7 @@ entry:
     call void @ll_tostr_ptr_p(ptr %%out, ptr %%v)
     ret void
 }`, cd.fn)
-		} else if strings.HasPrefix(cd.fn, "ll_tostr__ptr_") || strings.HasPrefix(cd.fn, "ll_tostr__ref_") {
+		} else if strings.HasPrefix(cd.fn, "ll_tostr__ptr_") {
 			g.funcSet[cd.fn] = true
 			g.line(`define internal %%struct.ll_string @%s(ptr %%v) {
 entry:

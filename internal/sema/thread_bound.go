@@ -24,9 +24,9 @@ import (
 // boundDrops is what the pass knows about types.
 type boundDrops struct {
 	defaults map[*types.Struct][]*FuncInstance // the default values of fields
-	drops    map[string]bool                   // the types with a destructor
-	in       map[string]links                  // see boundIn
-	handles  map[string][]types.Type           // see threadHandles
+	drops    map[linkType]bool                 // the types with a destructor
+	in       map[linkType]links                // see boundIn
+	handles  map[linkType][]types.Type         // see threadHandles
 }
 
 // unsendable returns what in t may not go to another thread, or nil. References don't count: other checks make
@@ -56,7 +56,7 @@ func hidesDrops[T interface {
 
 // findBoundDrops reports whether the program has destructors that may only run on the thread of their value.
 func (l *linker) findBoundDrops() bool {
-	l.bound = boundDrops{drops: map[string]bool{}, in: map[string]links{}, handles: map[string][]types.Type{}}
+	l.bound = boundDrops{drops: map[linkType]bool{}, in: map[linkType]links{}, handles: map[linkType][]types.Type{}}
 	l.bound.defaults = map[*types.Struct][]*FuncInstance{}
 	any := false
 	for _, fi := range l.a.bodies() {
@@ -64,7 +64,7 @@ func (l *linker) findBoundDrops() bool {
 			l.bound.defaults[fi.DefaultOf] = append(l.bound.defaults[fi.DefaultOf], fi)
 		}
 		if fi.IsDrop && fi.RecvType != nil {
-			l.bound.drops[typeKey(fi.RecvType)] = true
+			l.bound.drops[l.typ(fi.RecvType)] = true
 			any = any || l.a.unsendable(fi.RecvType) != nil
 		}
 	}
@@ -77,32 +77,29 @@ func (l *linker) boundIn(t types.Type) links {
 	if t == nil || isPlain(t) {
 		return nil
 	}
-	key := typeKey(t)
+	key := l.typ(t)
 	if out, ok := l.bound.in[key]; ok {
 		return out
 	}
 	var out links
-	seen := map[string]bool{}
-	var add func(ts ...types.Type)
-	add = func(ts ...types.Type) {
-		for _, t := range ts {
-			if t == nil || seen[typeKey(t)] {
-				continue
-			}
-			k := typeKey(t)
-			seen[k] = true
-			if isPlain(t) || l.a.unsendable(t) == nil {
-				continue
-			}
-			if l.bound.drops[k] {
-				l.typs[k] = t
-				if out == nil {
-					out = links{}
-				}
-				out[link{kind: linkBound, home: linkHome{kind: homeNowhere}, typ: k, dropped: true}] = true
-			}
-			l.a.eachOwnPart(t, func(t types.Type) bool { add(t); return false })
+	seen := map[linkType]bool{linkUnknown: true}
+	var add func(t types.Type) bool
+	add = func(t types.Type) bool {
+		k := l.typ(t)
+		if seen[k] {
+			return false
 		}
+		seen[k] = true
+		if isPlain(t) || l.a.unsendable(t) == nil {
+			return false
+		}
+		if l.bound.drops[k] {
+			if out == nil {
+				out = links{}
+			}
+			out[link{kind: linkBound, home: linkHome{kind: homeNowhere}, typ: k, dropped: true}] = true
+		}
+		return l.a.eachOwnPart(t, add)
 	}
 	add(t)
 	l.bound.in[key] = out
@@ -116,7 +113,7 @@ func (w *linkWalk) boundDefaults(v *ast.StructLit, st *types.Struct) links {
 	}
 	var out links
 	for _, fi := range w.bound.defaults[st] {
-		if !slices.ContainsFunc(v.Fields, func(f ast.StructFieldInit) bool { return st.Name+"."+f.Name == fi.Name }) {
+		if !slices.ContainsFunc(v.Fields, func(f ast.StructFieldInit) bool { return f.Name == fi.DefaultField }) {
 			out = join(out, w.apply(w.stateOf(fi), nil, fi.Sig.Ret, v.Span))
 		}
 	}
@@ -197,7 +194,7 @@ func (w *linkWalk) handed(vals links) links {
 				}
 				continue
 			}
-			if fromArg(v) && (v.dropped || v.typ == "" || v.typ == linkFn) {
+			if fromArg(v) && (v.dropped || v.typ == linkUnknown || v.typ == linkFn) {
 				out[v] = true
 				continue // the callers look at what is in it
 			}
@@ -331,18 +328,19 @@ func (l *linker) threadHandles(t types.Type) []types.Type {
 	if t == nil {
 		return nil
 	}
-	key := typeKey(t)
+	key := l.typ(t)
 	if out, ok := l.bound.handles[key]; ok {
 		return out
 	}
 	var out []types.Type
-	seen := map[string]bool{}
+	seen := map[linkType]bool{linkUnknown: true}
 	var add func(t, claims types.Type)
 	add = func(t, claims types.Type) {
-		if t == nil || seen[typeKey(t)] {
+		k := l.typ(t)
+		if seen[k] {
 			return
 		}
-		seen[typeKey(t)] = true
+		seen[k] = true
 		if _, ok := l.a.pointee(t); ok && !ownsPointee(t) {
 			return
 		}

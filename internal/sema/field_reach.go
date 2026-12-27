@@ -96,19 +96,21 @@ func (a *Analyzer) bodies() []*FuncInstance {
 			out = append(out, fi)
 		}
 	}
-	code := func(name string, mod *Module, t types.Type, body ast.Expr, bm *BodyMaps, top *Symbol, st *types.Struct) {
+	code := func(fi *FuncInstance, t types.Type, body ast.Expr, bm *BodyMaps) {
 		if body != nil && bm != nil {
-			out = append(out, &FuncInstance{Name: name, Mod: mod, Sig: &types.Func{Ret: t}, Body: body, BodyMaps: bm, DeclSpan: body.GetSpan(), Checked: true, TopVar: top, DefaultOf: st})
+			fi.Sig, fi.Body, fi.BodyMaps, fi.DeclSpan, fi.Checked = &types.Func{Ret: t}, body, bm, body.GetSpan(), true
+			out = append(out, fi)
 		}
 	}
 	for _, tv := range a.Prog.TopVars {
-		code(tv.Sym.Name, tv.Mod, tv.Sym.Type, tv.Decl.Value, a.Prog.TopBodyMaps, tv.Sym, nil)
+		code(&FuncInstance{Name: tv.Sym.Name, Mod: tv.Mod, TopVar: tv.Sym}, tv.Sym.Type, tv.Decl.Value, a.Prog.TopBodyMaps)
 	}
 	for _, st := range a.Prog.Structs {
 		if decl := a.Prog.StructDecls[st]; decl != nil {
 			for i, f := range decl.Fields {
 				if i < len(st.Fields) {
-					code(st.Name+"."+f.Name, a.Prog.StructMods[st], st.Fields[i].Type, f.Default, a.Prog.StructBodyMaps[st], nil, st)
+					fi := &FuncInstance{Name: st.Name + "." + f.Name, Mod: a.Prog.StructMods[st], DefaultOf: st, DefaultField: f.Name}
+					code(fi, st.Fields[i].Type, f.Default, a.Prog.StructBodyMaps[st])
 				}
 			}
 		}

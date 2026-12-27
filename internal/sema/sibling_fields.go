@@ -306,11 +306,7 @@ func (w *linkWalk) inSibling(p linkPlace, path, name string, kind linkKind, t ty
 	if !w.oneStruct(p, sib) {
 		sib = sibUnsure
 	}
-	typ := ""
-	if t != nil {
-		typ = typeKey(t)
-		w.typs[typ] = t
-	}
+	typ := w.typ(t)
 	in := links{}
 	for _, m := range w.homes(p, typ, sib, false, false) {
 		m.link.kind, m.link.sib = kind, sib

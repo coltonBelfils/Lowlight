@@ -64,16 +64,28 @@ const (
 	linkBound                  // values of type typ that only the thread they are on may destroy (thread_bound.go)
 )
 
+// linkType is the type of the values that a link stands for: a number that linker.typ gives it, or one of these.
+type linkType int32
+
+const (
+	linkUnknown linkType = iota // only the running program knows it
+	linkFn                      // a function value (`fn`), which refers to nothing but can be called
+	linkDrops                   // the values in an argument that only its destruction follows (link.dropped)
+	linkKept                    // the closures that something keeps (types.FuncParam.KeptBy)
+	linkAny                     // only in link.via: a value of an unknown type
+	firstLinkType
+)
+
 type link struct {
 	kind linkKind
 	home linkHome
-	typ  string // typeKey; "" if only the running program knows, linkFn for a function value
+	typ  linkType
 	// code is the closure or function of a linkCode. For a linkBound, it is the closure that put it there, if one
 	// did.
 	code *linkBody
 	// via is the type of the value that the values are in, if that was itself reached through a
-	// reference: with a `Ref[Ctx]` in c, `c.arena.alloc(...)` makes a value in a Ctx that is in home.
-	via string
+	// reference: with a `Ref[Ctx]` in c, `c.arena.alloc(...)` makes a value in a Ctx that is in home. Otherwise 0.
+	via linkType
 	// within is set if nothing keeps what the values are in from changing once this block ends, so no
 	// reference to them may leave it.
 	within *linkScope
@@ -88,20 +100,8 @@ type link struct {
 	dropped bool
 }
 
-// linkFn is the typ of a function value (`fn`), which refers to nothing but can be called.
-const linkFn = "fn"
-
 // someCode is a function that only its type says something about, such as one from a top-level variable.
 var someCode = link{home: linkHome{kind: homeNowhere}, typ: linkFn}
-
-// linkAny is link.via for a value of an unknown type.
-const linkAny = "?"
-
-// linkDrops is the typ of the values in an argument that only its destruction follows (link.dropped).
-const linkDrops = "drops"
-
-// linkKept is the typ of the closures that something keeps (types.FuncParam.KeptBy).
-const linkKept = "kept"
 
 // noScope is a block that nothing is in.
 var noScope = &linkScope{}
@@ -114,10 +114,10 @@ type linkPlace struct {
 	in   links
 	held bool // only for as long as a lock is held or a call lasts
 	top  bool // also in a top-level variable, which any thread can use
-	// shared has the types (by typeKey) of the values that a pointer which isn't `scoped`, such as a
+	// shared has the types of the values that a pointer which isn't `scoped`, such as a
 	// reference-counted one, leads through to there. Another one like it can use them for longer than anything
 	// known here.
-	shared map[string]bool
+	shared map[linkType]bool
 }
 
 type linkScope struct {
@@ -195,8 +195,10 @@ type linker struct {
 	fns     map[*FuncInstance]*linkState
 	order   []*linkState
 	grew    bool
-	direct  map[string]*pointees
-	typs    map[string]types.Type
+	direct  map[linkType]*pointees
+	typs    []types.Type        // by linkType
+	numbers map[string]linkType // by typeKey
+	known   map[types.Type]linkType
 	follows map[*FuncInstance]bool
 	refs    map[types.Type]bool
 	loading map[link]bool // see contents
@@ -222,8 +224,9 @@ type linkWalk struct {
 
 // checkLinks checks every function that has references.
 func (a *Analyzer) checkLinks() {
-	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[string]*pointees{},
-		typs: map[string]types.Type{}, follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, loading: map[link]bool{}, seen: map[string]bool{}}
+	l := &linker{a: a, fns: map[*FuncInstance]*linkState{}, direct: map[linkType]*pointees{},
+		typs: make([]types.Type, firstLinkType), numbers: map[string]linkType{}, known: map[types.Type]linkType{},
+		follows: map[*FuncInstance]bool{}, refs: map[types.Type]bool{}, loading: map[link]bool{}, seen: map[string]bool{}}
 	l.binds = l.findBoundDrops()
 	// Like the by-field rule, this only looks at the instances of std's generic functions that something
 	// calls.
@@ -353,19 +356,39 @@ func (l *linker) walk(st *linkState) {
 // Types
 // ----------------------------------------------------------------------------
 
-// pointees says what the references in a value refer to.
-type pointees struct {
-	types  map[string]bool
-	any    bool // a closure or interface value, which hides what it holds
-	code   bool
-	hidden map[string]bool // what the fields scoped to a sibling refer to (sibling_fields.go)
-	drops  bool            // it destroys values that its type doesn't show, like an arena
+// typ returns the number of t.
+func (l *linker) typ(t types.Type) linkType {
+	if t == nil {
+		return linkUnknown
+	}
+	n, ok := l.known[t]
+	if !ok {
+		key := typeKey(t)
+		if n, ok = l.numbers[key]; !ok {
+			n = linkType(len(l.typs))
+			l.numbers[key], l.typs = n, append(l.typs, t)
+		}
+		l.known[t] = n
+	}
+	return n
 }
 
-func (p *pointees) keys() []string {
-	ks := sortedKeys(p.types)
+// pointees says what the references in a value refer to.
+type pointees struct {
+	types  map[linkType]bool
+	any    bool // a closure or interface value, which hides what it holds
+	code   bool
+	hidden map[linkType]bool // what the fields scoped to a sibling refer to (sibling_fields.go)
+	drops  bool              // it destroys values that its type doesn't show, like an arena
+}
+
+func (p *pointees) keys() []linkType {
+	ks := make([]linkType, 0, len(p.types)+1)
+	for k := range p.types {
+		ks = append(ks, k)
+	}
 	if p.any {
-		ks = append(ks, "")
+		ks = append(ks, linkUnknown)
 	} else if p.drops {
 		ks = append(ks, linkDrops)
 	}
@@ -379,20 +402,20 @@ func (p *pointees) fits(l link) bool {
 	if l.kind == linkCode {
 		return p.any || p.code
 	}
-	return p.any || l.typ == "" && len(p.types) > 0 || p.types[l.typ]
+	return p.any || l.typ == linkUnknown && len(p.types) > 0 || p.types[l.typ]
 }
 
 func (l *linker) pointees(t types.Type) *pointees {
 	if t == nil {
 		return &pointees{}
 	}
-	key := typeKey(t)
+	key := l.typ(t)
 	if p := l.direct[key]; p != nil {
 		return p
 	}
-	p := &pointees{types: map[string]bool{}}
+	p := &pointees{types: map[linkType]bool{}}
 	l.direct[key] = p
-	l.directParts(t, p, map[string]bool{})
+	l.directParts(t, p, map[linkType]bool{})
 	return p
 }
 
@@ -408,14 +431,12 @@ func (l *linker) hasCode(t types.Type) bool {
 	return p.any || p.code
 }
 
-func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
+func (l *linker) directParts(t types.Type, p *pointees, seen map[linkType]bool) {
 	if t == nil {
 		return
 	}
 	if el, ok := l.a.pointee(t); ok && !ownsPointee(t) {
-		k := typeKey(el)
-		p.types[k] = true
-		l.typs[k] = el
+		p.types[l.typ(el)] = true
 		return
 	}
 	each := func(t types.Type) bool { l.directParts(t, p, seen); return false }
@@ -431,24 +452,24 @@ func (l *linker) directParts(t types.Type, p *pointees, seen map[string]bool) {
 			p.drops = p.drops || destroysAny(v)
 		}
 	case *types.Enum:
-		if k := typeKey(t); !seen[k] {
+		if k := l.typ(t); !seen[k] {
 			seen[k] = true
 			eachPart(t, each)
 		}
 	case *types.Struct:
-		if k := typeKey(t); !seen[k] {
+		if k := l.typ(t); !seen[k] {
 			seen[k] = true
 			for _, f := range v.Fields {
 				if f.ScopedTo == "" {
 					each(f.Type)
 					continue
 				}
-				h := &pointees{types: map[string]bool{}}
-				l.directParts(f.Type, h, map[string]bool{})
+				h := &pointees{types: map[linkType]bool{}}
+				l.directParts(f.Type, h, map[linkType]bool{})
 				if p.hidden == nil {
-					p.hidden = map[string]bool{}
+					p.hidden = map[linkType]bool{}
 				}
-				for _, ks := range []map[string]bool{h.types, h.hidden} {
+				for _, ks := range []map[linkType]bool{h.types, h.hidden} {
 					for k := range ks {
 						if k != linkFn {
 							p.hidden[k] = true
@@ -530,7 +551,7 @@ func (p linkPlace) sameAs(q linkPlace) bool {
 func varPlace(s *Symbol) linkPlace { return linkPlace{vars: map[*Symbol]bool{s: true}} }
 
 // joinKeys returns the keys of a and b, neither of which it changes.
-func joinKeys(a, b map[string]bool) map[string]bool {
+func joinKeys(a, b map[linkType]bool) map[linkType]bool {
 	if len(a) == 0 {
 		return b
 	}
@@ -575,7 +596,7 @@ func (w *linkWalk) contents(l link) links {
 	switch {
 	case l.kind == linkArena || l.dropped:
 		return nil
-	case l.sib != "" && l.typ == "":
+	case l.sib != "" && l.typ == linkUnknown:
 		return links{l: true}
 	case l.sib != "":
 		return w.siblingLinks(l, w.typs[l.typ])
@@ -593,7 +614,7 @@ func (w *linkWalk) contents(l link) links {
 		w.loading[l] = true // a list node can be inside another one
 		in := w.load(p)
 		delete(w.loading, l)
-		if l.typ != "" {
+		if l.typ != linkUnknown {
 			in = w.fit(in, w.typs[l.typ])
 		}
 		out = join(out, in)
@@ -607,7 +628,7 @@ func (w *linkWalk) contents(l link) links {
 	if l.kind == linkResult {
 		home = l.home
 	}
-	if l.typ == "" {
+	if l.typ == linkUnknown {
 		from[link{kind: l.kind, home: home}] = true
 	} else {
 		for _, k := range w.pointees(w.typs[l.typ]).keys() {
@@ -632,7 +653,7 @@ func (w *linkWalk) reach(vals links) links {
 		v := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
 		next := w.contents(v)
-		if v.kind == linkValue && v.typ != "" {
+		if v.kind == linkValue && v.typ != linkUnknown {
 			next = join(next, w.hiddenLinks(linkPlace{in: links{v: true}}, w.typs[v.typ]))
 		}
 		for c := range next {
@@ -670,7 +691,7 @@ type madeLink struct {
 
 // homes returns the links for references of type typ that are made from the part `path` of the place p. For
 // stays, see link. excl is set if nothing else may use p until the block ends; the references end with it then.
-func (w *linkWalk) homes(p linkPlace, typ, path string, stays, excl bool) []madeLink {
+func (w *linkWalk) homes(p linkPlace, typ linkType, path string, stays, excl bool) []madeLink {
 	var out []madeLink
 	seen := map[*Symbol]bool{}
 	var add func(p linkPlace, held bool, path string)
@@ -714,7 +735,7 @@ func (w *linkWalk) homes(p linkPlace, typ, path string, stays, excl bool) []made
 				out = append(out, madeLink{m, l.sibPart()})
 			default:
 				m := link{home: l.home, typ: typ, via: cmp.Or(l.via, l.typ, linkAny)}
-				if stays && (l.via == "" || l.stays) {
+				if stays && (l.via == linkUnknown || l.stays) {
 					m.stays, m.within = true, l.within
 				} else {
 					// The by-field rule keeps what a reference leads to as it is until the block ends.
@@ -732,7 +753,7 @@ func (w *linkWalk) homes(p linkPlace, typ, path string, stays, excl bool) []made
 }
 
 // made is homes for references that the function being walked makes.
-func (w *linkWalk) made(p linkPlace, typ, path string, stays, excl bool) links {
+func (w *linkWalk) made(p linkPlace, typ linkType, path string, stays, excl bool) links {
 	out := links{}
 	for _, m := range w.homes(p, typ, path, stays, excl) {
 		out[m.link] = true
@@ -800,7 +821,7 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 		}
 		seen[l] = true
 		if l.sib != "" {
-			if l.typ != "" && l.typ != linkKept {
+			if l.typ != linkUnknown && l.typ != linkKept {
 				vals = w.fit(vals, w.typs[l.typ])
 			}
 			for v := range w.held(vals) {
@@ -813,7 +834,7 @@ func (w *linkWalk) storeIn(p linkPlace, vals links, span diag.Span, via string, 
 			continue
 		}
 		fit := vals
-		if l.typ != "" && l.typ != linkKept {
+		if l.typ != linkUnknown && l.typ != linkKept {
 			fit = w.fit(vals, w.typs[l.typ])
 		}
 		set := w.st.values[l]
@@ -879,7 +900,7 @@ func (w *linkWalk) storedBehindHandle(v link, span diag.Span, via string) {
 			w.st.kept[v] = true
 			w.grew = true
 		}
-	case v.home.kind == homeVar || v.typ != "":
+	case v.home.kind == homeVar || v.typ != linkUnknown:
 		if !w.report || w.unsafe > 0 {
 			return
 		}
@@ -898,7 +919,7 @@ func (w *linkWalk) storedBehindHandle(v link, span diag.Span, via string) {
 
 // followedByDrop returns the links in vals that destroying a value of type typ, which holds them, follows. What
 // that value is in destroys it, also if its type doesn't say so.
-func (w *linkWalk) followedByDrop(typ string, vals links) links {
+func (w *linkWalk) followedByDrop(typ linkType, vals links) links {
 	var out links
 	for v := range w.held(vals) {
 		if !v.dropped && w.dropFollows(typ, v) {
@@ -1065,7 +1086,7 @@ func (w *linkWalk) failWithin(span diag.Span, via string, val link, into string)
 	why, hint := "that is reached through another reference", "nothing keeps it from changing after this block; store a copy, or pass the variable that owns it"
 	if val.within == noScope {
 		why, hint = "in a temporary value, which is destroyed at the end of the statement", "bind it to a variable first, for example `let a = ...`"
-	} else if val.via == "" {
+	} else if val.via == linkUnknown {
 		why = "that is only borrowed here"
 	}
 	w.addRanked(2, diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
@@ -1167,7 +1188,7 @@ func (w *linkWalk) outlivesStrictly(a, b *Symbol) bool {
 // ----------------------------------------------------------------------------
 
 // dropFollows reports whether destroying a value of type typ runs code that can follow v.
-func (l *linker) dropFollows(typ string, v link) bool {
+func (l *linker) dropFollows(typ linkType, v link) bool {
 	t := l.typs[typ]
 	return t != nil && l.dropsThrough(t, v)
 }
@@ -1852,11 +1873,10 @@ func (w *linkWalk) closure(v *ast.FuncLit, li *LambdaInfo) links {
 
 // follow returns the values that the references in p refer to, for a reference of type t.
 func (w *linkWalk) follow(vals links, elem types.Type) linkPlace {
-	key := typeKey(elem)
-	w.typs[key] = elem
+	key := w.typ(elem)
 	in := links{}
 	for v := range vals {
-		if v.kind != linkCode && !v.dropped && (v.typ == key || v.typ == "") {
+		if v.kind != linkCode && !v.dropped && (v.typ == key || v.typ == linkUnknown) {
 			in[v] = true
 		}
 	}
@@ -1869,9 +1889,7 @@ func (w *linkWalk) steps(e ast.Expr, p linkPlace, steps []*PointerType) linkPlac
 		switch {
 		case ownsPointee(s.Type):
 			// It lives in p, or is shared with others that keep it for at least as long.
-			k := typeKey(s.Elem)
-			w.typs[k] = s.Elem
-			p.shared = joinKeys(p.shared, map[string]bool{k: true})
+			p.shared = joinKeys(p.shared, map[linkType]bool{w.typ(s.Elem): true})
 		case i > 0:
 			p = w.follow(w.load(p), s.Elem)
 		default:
@@ -1929,12 +1947,7 @@ func (w *linkWalk) base(e ast.Expr) linkPlace {
 	if inf.Pointer != nil && inf.Pointer.Opt {
 		return w.steps(e, w.ownPlace(e), inf.Pointer.Steps)
 	}
-	p := w.place(e)
-	t := inf.Type
-	if o, ok := t.(*types.Optional); ok {
-		t = o.Elem
-	}
-	return p
+	return w.place(e)
 }
 
 func (w *linkWalk) ownPlace(e ast.Expr) linkPlace {
@@ -2228,7 +2241,7 @@ func (w *linkWalk) applyStores(st *linkState, args []linkArg, results map[linkHo
 		}
 		added := links{}
 		for v := range st.vars[s] {
-			if v.kind != linkValue || v.home.kind != homeBehind || v.home.idx != i || v.via != "" {
+			if v.kind != linkValue || v.home.kind != homeBehind || v.home.idx != i || v.via != linkUnknown {
 				added[v] = true
 			}
 		}
@@ -2273,15 +2286,15 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 		return out
 	}
 	arg := args[l.home.idx]
-	pick := func(vals links, typ string) links {
+	pick := func(vals links, typ linkType) links {
 		out := links{}
 		for v := range vals {
 			switch {
-			case typ == linkDrops && (v.dropped || v.typ == ""):
+			case typ == linkDrops && (v.dropped || v.typ == linkUnknown):
 				v.dropped = true
 				out[v] = true
 			case typ == linkDrops:
-			case typ == "" || v.typ == typ || v.typ == "" && v.kind != linkCode || typ == linkFn && v.kind == linkCode:
+			case typ == linkUnknown || v.typ == typ || v.typ == linkUnknown && v.kind != linkCode || typ == linkFn && v.kind == linkCode:
 				out[v] = true
 			}
 		}
@@ -2313,7 +2326,7 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 		vals = w.reach(next)
 	}
 	switch l.via {
-	case "":
+	case linkUnknown:
 		return pick(vals, l.typ)
 	case linkAny:
 	default:
@@ -2332,7 +2345,7 @@ func (w *linkWalk) substitutePlace(st *linkState, p linkPlace, args []linkArg, r
 		if i, ok := st.params[s]; ok && i < len(args) {
 			out = out.with(args[i].at)
 		} else if !ok {
-			in[link{home: linkHome{kind: homeNowhere}, typ: typeKey(s.Type)}] = true // it ends with the function
+			in[link{home: linkHome{kind: homeNowhere}, typ: w.typ(s.Type)}] = true // it ends with the function
 		}
 	}
 	for l := range p.in {
@@ -2357,10 +2370,10 @@ func (w *linkWalk) callValue(fns links, args []linkArg, ret types.Type, span dia
 			// A closure that another function made.
 			with := append(args[:len(args):len(args)], linkArg{vals: w.contents(f)})
 			out = join(out, w.callUnknown("", with, ret, w.codeFor(with), span))
-		case (f.sib != "" || f.home.kind == homeNowhere) && (f.typ == "" || f.typ == linkFn):
+		case (f.sib != "" || f.home.kind == homeNowhere) && (f.typ == linkUnknown || f.typ == linkFn):
 			// One in the memory that a field is scoped to, which nothing keeps track of, or from out of sight.
 			out = join(out, w.callUnknown("", args, ret, w.codeFor(args), span))
-		case (f.typ == "" || f.typ == linkFn) && f.home.kind != homeVar:
+		case (f.typ == linkUnknown || f.typ == linkFn) && f.home.kind != homeVar:
 			c := w.st.calls[f]
 			if c == nil {
 				c = &linkCall{ret: ret, span: span, args: make([]linkArg, len(args))}
@@ -2491,9 +2504,9 @@ func (w *linkWalk) link(args []linkArg, changes []*changeCause, name string, spa
 	all = w.reach(all)
 	for _, ch := range changes {
 		in := links{}
-		key := typeKey(ch.place.root())
+		key := w.typ(ch.place.root())
 		for v := range all {
-			if v.kind != linkCode && (v.typ == key || v.typ == "") {
+			if v.kind != linkCode && (v.typ == key || v.typ == linkUnknown) {
 				in[v] = true
 			}
 		}
@@ -2536,7 +2549,7 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 		}
 		for v := range a.vals {
 			if v.kind != linkCode {
-				if (v.typ == "" || v.typ == linkFn) && v.home.kind != homeVar && isClosure(a.par.Type) {
+				if (v.typ == linkUnknown || v.typ == linkFn) && v.home.kind != homeVar && isClosure(a.par.Type) {
 					results = join(results, w.callValue(links{v: true}, w.anyArgs(a.par.Type, args, i, all), a.par.Type.(*types.Func).Ret, span))
 				}
 				continue
@@ -2606,7 +2619,7 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 	for _, a := range args {
 		if a.par.Mode == types.ModeOwn && a.par.Type != nil {
 			// An owned value goes into what the result refers to, as in `Arena.alloc`.
-			key, in := typeKey(a.par.Type), links{}
+			key, in := w.typ(a.par.Type), links{}
 			for n := range made {
 				if n.typ == key {
 					in[n] = true

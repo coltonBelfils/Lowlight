@@ -179,8 +179,9 @@ type FuncInstance struct {
 	IsDrop         bool
 	// For the ones that bodies makes: the top-level variable it is the initializer of, or the struct with the
 	// field that it is the default of.
-	TopVar    *Symbol
-	DefaultOf *types.Struct
+	TopVar       *Symbol
+	DefaultOf    *types.Struct
+	DefaultField string
 	Intrinsic      string // the operation of std/raw it names; see raw_names.go
 	IsMain         bool
 	IsTestMain     bool

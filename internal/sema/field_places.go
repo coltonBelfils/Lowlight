@@ -2,6 +2,7 @@ package sema
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"lowlight/internal/ast"
@@ -136,10 +137,11 @@ func (p fieldPlace) along(path string) fieldPlace {
 	return p
 }
 
+// key is the same for places that are the same, whatever they were reached through.
 func (p fieldPlace) key() string {
 	k := typeKey(p.root()) + "|" + strings.Join(p.steps, ".")
 	if p.param != nil {
-		k = p.param.Name + "|" + k
+		k = p.param.Name + "@" + strconv.Itoa(p.param.Span.Start.Offset) + "|" + k
 	}
 	if p.shell {
 		k += "|shell"
