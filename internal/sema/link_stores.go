@@ -153,7 +153,7 @@ func (w *linkWalk) storedBehindHandle(v link, span diag.Span, via string) {
 func (w *linkWalk) followedByDrop(typ linkType, vals links) links {
 	var out links
 	for v := range w.held(vals) {
-		if !v.dropped && w.dropFollows(typ, v) {
+		if !v.dropped && v.typ != linkFn && w.dropFollows(typ, v) {
 			if out == nil {
 				out = links{}
 			}

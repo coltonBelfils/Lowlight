@@ -14,12 +14,14 @@ import (
 // An arena is Sendable whatever is in it, because its type doesn't say. For most values that is fine: what
 // isn't Sendable can't be reached from the other thread, since a `Ref[T]` can't go there. But whoever destroys
 // the arena also runs the destructors of the values in it, and one that uses a raw pointer or a counter
-// without a lock has to run on the thread that made the value.
+// without a lock has to run on the thread that made the value. A destructor that follows a reference to
+// something outside what is sent could also race with the thread that still uses it.
 //
 // The links (links.go) follow such values as they follow references: a link of kind linkBound says that
-// something holds a value of type typ that only the thread that put it there may destroy. It starts where a
-// function with `unsafe` gets a value to store out of sight, as in `Arena.alloc`. handOver reports it where
-// the value could go to another thread.
+// something holds a value of type typ that only the thread that put it there may destroy, and a link with
+// dropped set tracks what a destructor follows through a reference. They start where a function with
+// `unsafe` gets a value to store out of sight, as in `Arena.alloc`. handOver reports them where the value
+// could go to another thread.
 
 // boundDrops is what the pass knows about types.
 type boundDrops struct {
@@ -29,8 +31,8 @@ type boundDrops struct {
 	handles  map[linkType][]types.Type         // see threadHandles
 }
 
-// unsendable returns what in t may not go to another thread, or nil. References don't count: other checks make
-// sure that no destructor follows one to something that is gone.
+// unsendable returns what in t may not go to another thread, or nil. References don't count here: a `drop`
+// that follows a reference leading outside what is sent is tracked via dropped links and rejected by handOver.
 func (a *Analyzer) unsendable(t types.Type) *types.Missing {
 	return types.MissingPropBut(t, types.PropSendable, func(t types.Type) bool {
 		_, ok := a.pointee(t)
@@ -65,7 +67,7 @@ func (l *linker) findBoundDrops() bool {
 		}
 		if fi.IsDrop && fi.RecvType != nil {
 			l.bound.drops[l.typ(fi.RecvType)] = true
-			any = any || l.a.unsendable(fi.RecvType) != nil
+			any = any || l.a.unsendable(fi.RecvType) != nil || l.leads(fi.RecvType) && l.followsRefs(fi)
 		}
 	}
 	return any
@@ -121,7 +123,16 @@ func (w *linkWalk) boundDefaults(v *ast.StructLit, st *types.Struct) links {
 }
 
 // withBound adds to args the links for what they give away and is stored out of sight.
-func (w *linkWalk) withBound(args []linkArg) []linkArg {
+func (w *linkWalk) withBound(args []linkArg, ret types.Type) []linkArg {
+	hides := w.pointees(ret).drops
+	if !hides {
+		for _, a := range args {
+			if a.par.Type != nil && (a.par.Mode == types.ModeMut || w.a.sharesBorrowSlot(a.par.Type) || holdsCellOfBorrowing(a.par.Type) || isRawPtr(a.par.Type)) && w.pointees(a.par.Type).drops {
+				hides = true
+				break
+			}
+		}
+	}
 	cloned := false
 	for i, a := range args {
 		var ls links
@@ -131,7 +142,11 @@ func (w *linkWalk) withBound(args []linkArg) []linkArg {
 		if f, ok := a.par.Type.(*types.Func); ok {
 			ls = join(ls, w.boundIn(f.Ret)) // it can store what the closure returns
 		}
-		if ls = w.putHere(ls); len(ls) > 0 {
+		ls = w.putHere(ls)
+		if hides && a.par.Mode == types.ModeOwn && a.par.Type != nil {
+			ls = join(ls, w.followedByDrop(w.typ(a.par.Type), a.vals))
+		}
+		if len(ls) > 0 {
 			if !cloned {
 				args, cloned = append([]linkArg(nil), args...), true
 			}
@@ -198,7 +213,13 @@ func (w *linkWalk) handed(vals links) links {
 				out[v] = true
 				continue // the callers look at what is in it
 			}
-			if seen[v] || v.dropped {
+			if v.dropped {
+				if v.typ != linkDrops && v.typ != linkFn {
+					out[v] = true
+				}
+				continue
+			}
+			if seen[v] {
 				continue
 			}
 			seen[v] = true
@@ -235,6 +256,16 @@ func boundOnly(vals links) links {
 	return out
 }
 
+func handedDrops(vals links) links {
+	out := links{}
+	for v := range vals {
+		if v.kind == linkBound || v.dropped && v.typ != linkFn && (fromArg(v) || v.typ != linkDrops) {
+			out[v] = true
+		}
+	}
+	return out
+}
+
 // walkOf returns a walk to ask what the function of st knows.
 func (l *linker) walkOf(st *linkState) *linkWalk {
 	return &linkWalk{linker: l, st: st, body: st.fn, bm: st.fn.bm, scope: st.fn.scope}
@@ -259,7 +290,7 @@ func (w *linkWalk) handOver(vals links, span diag.Span, via, how string) {
 		return
 	}
 	for v := range w.handed(vals) {
-		if v.kind != linkBound {
+		if fromArg(v) {
 			if !w.st.sent[v] {
 				w.st.sent[v] = true
 				w.grew = true
@@ -269,10 +300,21 @@ func (w *linkWalk) handOver(vals links, span diag.Span, via, how string) {
 		if !w.report || w.unsafe > 0 {
 			continue
 		}
-		what, t := "this", w.typs[v.typ]
+		what := "this"
 		if via != "" {
 			what = fmt.Sprintf("%q", via)
 		}
+		if v.kind != linkBound {
+			to := "something borrowed"
+			if v.home.kind == homeVar && v.home.sym != nil {
+				to = fmt.Sprintf("something in %q", v.home.sym.Name)
+			}
+			w.errs = append(w.errs, linkError{loose: how == howStored, rank: 1, Diagnostic: diag.Diagnostic{Severity: diag.Error, Span: span, Full: span,
+				Message: fmt.Sprintf("%s %s, but something in it follows a reference to %s when it is destroyed", what, how, to),
+				Hint:    "destroying it on another thread could race with this thread; destroy it here, or do the work before the end of the block instead of in `drop`"}})
+			continue
+		}
+		t := w.typs[v.typ]
 		why := ""
 		if m := w.a.unsendable(t); m != nil {
 			if why = whyMissing(t, types.PropSendable, m); why != "" {

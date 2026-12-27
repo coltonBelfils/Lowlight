@@ -367,3 +367,306 @@ let a = Arena.new()
 thread.spawn(make(own a)).detach()
 `, "")
 }
+
+// Sending an arena whose values' `drop` follows a reference is refused only when that reference leads
+// outside what is sent (LOW-920, LOW-933 option 2).
+func TestDropFollowsRefAcrossThreads(t *testing.T) {
+	const decls = `
+import "std/raw"
+import "std/sync"
+import "std/thread"
+
+define Box struct [ xs: [string], ]
+define Bomb struct [ b: Ref[Box], ]
+bind Bomb.drop = fn(&self): { self.b.xs.push("race") }
+
+define D struct [ n: int, r?: ?Ref[D], ]
+bind D.drop = fn(&self): { if(self.r? as r): println(r.n) }
+
+define Quiet struct [ n: int, b: Ref[Box], ]
+bind Quiet.drop = fn(&self): println(self.n)
+
+define NoDrop struct [ b: Ref[Box], ]
+
+define Node struct [ n: int, next?: ?Ref[Node], ]
+@unsafe_guarantee(Sendable)
+define Graph struct [ arena: Arena, head?: scoped(arena) ?Ref[Node], ]
+bind Graph.drop = fn(&self): { if(self.head? as h): println(h.n) }
+
+define Job interface [ run: fn(self), ]
+bind Bomb.run = fn(self): println(self.b.xs.len())
+define Work struct [ a: Arena, ]
+bind Work.run = fn(self): println(self.a.bytes_used())
+
+define FnDrop struct [ f: fn(), ]
+bind FnDrop.drop = fn(&self): {
+	let tmp = Arena.new()
+	let r = tmp.alloc(1)
+	println(*r)
+	let f = self.f
+	f()
+}
+
+@unsafe_guarantee(Sendable)
+define Erased struct [ p: raw.Ptr[u8], d: fn(raw.Ptr[u8]), ]
+bind Erased.drop = fn(&self): { let d = self.d; d(self.p) }
+bind box_erased[T] = fn(v: own T) Erased: unsafe {
+	let p = raw.alloc_uninit[T](1)
+	p.write(own v)
+	let d = fn(q: raw.Ptr[u8]): unsafe { { let _ = q.cast[T]().read() }; raw.free(q) }
+	Erased[p: p.cast[u8](), d: d]
+}
+
+bind fill_bomb = fn(a1: Arena, outer: Arena): {
+	let b = outer.alloc(Box[xs: []])
+	{ let _ = a1.alloc(Bomb[b: b]) }
+}
+bind go_scope = fn(a: own Arena): {
+	let m = sync.Mutex[Arena].new(own a)
+	let s = thread.Scope.new()
+	s.spawn(cl(_t: sync.CancelToken): lock(&x in m): x.reset())
+}
+bind risky_make = fn(b: Ref[Box]) Arena: {
+	let a1 = Arena.new()
+	let _ = unsafe raw.null[int]()
+	{ let _ = a1.alloc(Bomb[b: b]) }
+	a1
+}
+bind run_with = fn(f: scoped cl(Arena)): {
+	let outer = Arena.new()
+	f(outer)
+}
+bind top_store = sync.Mutex[Arena].new(Arena.new())
+bind top_lazy = sync.Lazy[sync.Mutex[Arena]].new(cl(): sync.Mutex[Arena].new(Arena.new()))
+bind used_decls = fn(): {
+	lock(a in top_store): println(a.bytes_used())
+	lock(a in top_lazy.get()): println(a.bytes_used())
+	let j: Job = Work[a: Arena.new()]
+	j.run()
+	let _ = box_erased(1)
+}
+`
+	const setup = `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a1 = Arena.new()
+{ let _ = a1.alloc(Bomb[b: b]) }
+`
+	const wantRef = "follows a reference to"
+	for _, c := range []struct{ name, body, want string }{
+		// Refused.
+		{"exact S6", setup + `
+let m1 = sync.Mutex[Arena].new(own a1)
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): lock(&a in m1): a.reset())
+b.xs.push("main")
+`, wantRef},
+		{"scoped task resets arena directly", setup + `
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, wantRef},
+		{"scoped task moves arena", setup + `
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): println((own a1).bytes_used()))
+`, wantRef},
+		{"scoped task via SliceRef", setup + `
+let xs = [own a1, Arena.new()]
+let l, _r = unpack xs.split_at_mut(1)
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&l[0]).reset())
+`, wantRef},
+		{"mutex filled after creation", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let m1 = sync.Mutex[Arena].new(Arena.new())
+lock(&a in m1): { let _ = a.alloc(Bomb[b: b]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): lock(&a in m1): a.reset())
+`, wantRef},
+		{"two scoped tasks fill and reset", `
+let outer = Arena.new()
+let m1 = sync.Mutex[Arena].new(Arena.new())
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): { (&outer).reset(); let b = outer.alloc(Box[xs: []]); lock(&a in m1): { let _ = a.alloc(Bomb[b: b]) } })
+s.spawn(cl(_t: sync.CancelToken): lock(&a in m1): a.reset())
+`, wantRef},
+		{"through fill helper", `
+let outer = Arena.new()
+let a1 = Arena.new()
+fill_bomb(a1, outer)
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, wantRef},
+		{"through go helper", setup + `
+go_scope(own a1)
+`, wantRef},
+		{"through unsafe helper", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a1 = risky_make(b)
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, wantRef},
+		{"through closure parameter", `
+run_with(cl(outer: Arena): {
+	let b = outer.alloc(Box[xs: []])
+	let a1 = Arena.new()
+	{ let _ = a1.alloc(Bomb[b: b]) }
+	let m1 = sync.Mutex[Arena].new(own a1)
+	let s = thread.Scope.new()
+	s.spawn(cl(_t: sync.CancelToken): lock(&a in m1): a.reset())
+})
+`, "follows a reference to something borrowed"},
+		{"nested arena", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let holder = Arena.new()
+{ let a1 = holder.alloc(Arena.new()); { let _ = a1.alloc(Bomb[b: b]) } }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&holder).reset())
+`, wantRef},
+		{"boxed in Job + Sendable", setup + `
+let j: Job + Sendable = Work[a: own a1]
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (own j).run())
+`, wantRef},
+		{"hidden behind non-Sendable interface", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a1 = Arena.new()
+let j: Job = Bomb[b: b]
+{ let _ = a1.alloc(own j) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, wantRef},
+		{"hidden behind closure in arena", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a1 = Arena.new()
+let bomb = Bomb[b: b]
+{ let _ = a1.alloc[cl()](own cl(): println(bomb.b.xs.len())) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, wantRef},
+		{"top-level mutex", setup + `
+lock(&dst in top_store): dst = own a1
+`, "stores a value in a top-level variable, which any thread can use, but something in it follows a reference to "},
+		{"custom erased box", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let e = box_erased(Bomb[b: b])
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): println(unsafe (own e).p.is_null()))
+`, wantRef},
+		{"OnceCell holding mutex arena", setup + `
+let cell = sync.OnceCell[sync.Mutex[Arena]].new()
+let _ = cell.set(sync.Mutex[Arena].new(own a1))
+if(cell.get() as m): {
+	let s = thread.Scope.new()
+	s.spawn(cl(_t: sync.CancelToken): lock(&a in m): a.reset())
+}
+`, wantRef},
+		{"Ref to local variable", `
+let x = Box[xs: []]
+let r = &x
+let a1 = Arena.new()
+{ let _ = a1.alloc(Bomb[b: r]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a1).reset())
+`, `follows a reference to something in "x"`},
+
+		// Allowed.
+		{"D with r? none, thread.spawn", `
+let a = Arena.new()
+{ let _ = a.alloc(D[n: 1, r?: none]) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"D with r? none, Scope.spawn", `
+let a = Arena.new()
+{ let _ = a.alloc(D[n: 1, r?: none]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, ""},
+		{"drop ignores ref, Scope.spawn", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a = Arena.new()
+{ let _ = a.alloc(Quiet[n: 1, b: b]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, ""},
+		{"drop ignores ref, thread.spawn", `
+let a = Arena.new()
+{ let _ = a.alloc(Quiet[n: 1, b: a.alloc(Box[xs: []])]) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"no drop, Scope.spawn", `
+let outer = Arena.new()
+let b = outer.alloc(Box[xs: []])
+let a = Arena.new()
+{ let _ = a.alloc(NoDrop[b: b]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, ""},
+		{"self-contained sibling graph, thread.spawn", `
+let g = Graph[arena: Arena.new(), head?: none]
+g.head? = g.arena.alloc(Node[n: 1, next?: none])
+let a = Arena.new()
+{ let _ = a.alloc(own g) }
+thread.spawn(cl(): println(a.bytes_used())).join()
+`, ""},
+		{"self-contained sibling graph, Scope.spawn", `
+let g = Graph[arena: Arena.new(), head?: none]
+g.head? = g.arena.alloc(Node[n: 1, next?: none])
+let a = Arena.new()
+{ let _ = a.alloc(own g) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, ""},
+		{"both arenas inside thread.spawn", `
+thread.spawn(cl(): {
+	let outer = Arena.new()
+	let b = outer.alloc(Box[xs: []])
+	let a1 = Arena.new()
+	{ let _ = a1.alloc(Bomb[b: b]) }
+	println(a1.bytes_used())
+}).join()
+`, ""},
+		{"local arena inside Scope.spawn with exclusive outer", `
+let outer = Arena.new()
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): {
+	(&outer).reset()
+	let b = outer.alloc(Box[xs: []])
+	let a1 = Arena.new()
+	{ let _ = a1.alloc(Bomb[b: b]) }
+	println(a1.bytes_used())
+})
+`, ""},
+		{"stays on same thread in mutex", setup + `
+let m1 = sync.Mutex[Arena].new(own a1)
+lock(&a in m1): a.reset()
+`, ""},
+		{"empty arena in OnceCell", `
+let cell = sync.OnceCell[sync.Mutex[Arena]].new()
+let _ = cell.set(sync.Mutex[Arena].new(Arena.new()))
+if(cell.get() as m): {
+	let s = thread.Scope.new()
+	s.spawn(cl(_t: sync.CancelToken): lock(&a in m): a.reset())
+}
+`, ""},
+		{"empty arena in top-level Lazy", `
+let scoped m = top_lazy.get()
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): lock(&a in m): a.reset())
+`, ""},
+		{"fn field with local temp ref in drop", `
+let a = Arena.new()
+{ let _ = a.alloc(FnDrop[f: fn(): println("ok")]) }
+let s = thread.Scope.new()
+s.spawn(cl(_t: sync.CancelToken): (&a).reset())
+`, ""},
+	} {
+		runLinkCase(t, c.name, decls, c.body, c.want)
+	}
+}

@@ -183,7 +183,7 @@ func (w *linkWalk) callFunc(fi *FuncInstance, args []linkArg, ret types.Type, sp
 			// `unsafe` takes over what references may do, but not which thread destroys what the function makes.
 			st := w.stateOf(fi)
 			in := w.walkOf(st)
-			out = join(out, w.substituteAll(st, boundOnly(in.handed(in.fit(st.fn.out, ret))), args, nil))
+			out = join(out, w.substituteAll(st, handedDrops(in.handed(in.fit(st.fn.out, ret))), args, nil))
 		}
 		return out
 	}
@@ -289,6 +289,8 @@ func (w *linkWalk) substitute(st *linkState, l link, args []linkArg, results map
 		out := links{}
 		for v := range vals {
 			switch {
+			case typ == linkDrops && v.kind == linkCode:
+				maps.Copy(out, w.droppedWith(v))
 			case typ == linkDrops && (v.dropped || v.typ == linkUnknown):
 				v.dropped = true
 				out[v] = true
@@ -523,7 +525,7 @@ func (w *linkWalk) callUnknown(name string, args []linkArg, ret types.Type, code
 		w.handOverArgs(args, span, name)
 	}
 	if w.binds {
-		args = w.withBound(args)
+		args = w.withBound(args, ret)
 	}
 	if !w.matters(args) && !(code.named && w.hasCode(ret)) {
 		return nil
