@@ -13,10 +13,13 @@
 //    It MUST implement a hand-written `copy` method! Without `copy`, `let b = a` would share the
 //    same `_Node` chain directly (§4 row 5), so mutating `b` would unexpectedly mutate `a`.
 //    With `copy`, `let b = a` shares cheaply in O(1), and the first write to `b` triggers `copy()`
-//    so the two lists remain independent values.
+//    so the two lists remain independent values. Because an all-zero `LinkedList` is valid and
+//    empty, it implements `Collectable` via `push`.
 // 2. [`SharedLinkedList`] + [`ListNode`]: a **`shared` reference-identity** type where `let b = a`
 //    intentionally aliases the same list and callers keep `ListNode[T]` handles for O(1) cursor
-//    splicing (`insert_before`, `insert_after`, `unlink`, `move_to_front`, `splice_back`).
+//    splicing (`insert_before`, `insert_after`, `unlink`, `move_to_front`, `splice_back`). It
+//    omits `Collectable` `push` because a `shared struct` requires heap allocation rather than
+//    all-zero `ExprLitZero` initialization (and `push_back` returns a `ListNode[T]` handle).
 
 // =============================================================================
 // 1. Value-Semantic (Copy-on-Write) Doubly Linked List
@@ -248,6 +251,8 @@ define ListNode[T] shared struct [
 //
 // Unlike [`LinkedList`], `let b = a` intentionally refers to the exact same list, and callers can
 // store [`ListNode`] handles directly in maps (such as an LRU cache) with zero lifetime plumbing.
+// Omits `Collectable` `push`: a `shared struct` cannot be zero-initialized (`ExprLitZero`), and
+// `push_front` / `push_back` return a [`ListNode`] handle.
 //
 // # Example
 // ```lowlight

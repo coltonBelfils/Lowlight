@@ -448,6 +448,8 @@ bind test_slab_list_drops_and_scale = fn(): {
 
 	let a = SlabList[int].with_capacity(8)
 	for(i in 0..5): a.push_back(i)
+	let built = for(i in 0..4) SlabList[int]: i * 3
+	assert(built.to_string() == "SlabList[0, 3, 6, 9]", "Collectable comprehension")
 	let b = a.copy()
 	assert(a == b and a.contains(4) and not a.contains(9), "copy, eq, contains")
 	a.reverse()

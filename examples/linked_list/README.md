@@ -14,17 +14,17 @@ lowlight doc --check-links --check-panics examples/linked_list/05_pool
 
 ## 1. Quick Comparison Matrix
 
-| # | Package / File | Memory Model | `unsafe`? | Non-`Copyable` `T`? | O(1) Cursor Ops | Stale-Cursor Safe? | Stack-Safe `Drop`? | `Sendable` / `Shareable`? | `comptime`? | Best `std/collections` Fit |
-| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| 1 | [arena_list.ll](./01_arena/arena_list.ll) | Owned `Arena` + `scoped(_arena)` | No | Lend/mutate yes; pop needs `Copyable` | Internal freelist only | N/A | Yes | Conditional (`Arena` rule) | No | `Trie`, `Rope`, `Graph`, AST/IR builders |
-| 2 | [ref_list.ll](./02_refs/ref_list.ll) | Intrusive `scoped struct` of `Ref[T]` | No | Yes | Yes (`unlink`, `splice_back`, `move_to_front`) | Compile-time scoped | Yes | No (`Ref` is `!Sendable`) | No | Intrusive `LruCache` / scheduler queues sharing an `Arena` |
-| 3 | [cons_list.ll](./03_recursive/cons_list.ll) | Recursive boxed `?_Node[T]` | No | Yes (`cons` / `into_head` / `into_tail`) | No (head-only O(1)) | N/A | No (`LOW-718`) | Conditional | **Yes** | Small trees, ASTs, `Rope` (balanced depth) |
-| 4 | [slab_list.ll](./04_slab/slab_list.ll) | Compact `[ _Slot[T] ]` + `swap_remove` | No | Yes | No (slots relocate) | N/A | Yes | Conditional | **Yes** | **`LinkedList`**, `DisjointSet`, `FenwickTree`, `SegmentTree`, `IntervalTree` |
-| 5 | [pool_list.ll](./05_pool/pool_list.ll) | `std/pool` + `NodeId[T]` | No | Yes | Yes (`insert_before`, `remove_node`, `move_to_front`) | **Yes** (generation check) | Yes | Conditional | No | **`LruCache`**, **`Graph`**, `SkipList`, `Trie`, `LinkedList` with cursors |
-| 6 | [rc_list.ll](./06_rc_weak/rc_list.ll) | Custom `Rc[T]` + `Weak[T]` (`Pointer` hook) | Internal only | Yes (`try_unwrap`) | Head/tail (extendable) | Yes (`Weak.upgrade`) | Yes (iterative `drop`) | No (`Ptr`) | No | Shared ownership graphs in owned Lowlight |
-| 7 | [raw_list.ll](./07_raw_ptr/raw_list.ll) | Raw `Ptr[_RawNode[T]]` | Internal only | Yes | O(1) `append` / `reverse` | N/A | Yes (iterative `drop`) | Conditional (`@unsafe_guarantee`) | No | Minimal-overhead node structures, `SkipList` |
-| 8 | [unrolled_list.ll](./08_unrolled_metal/unrolled_list.ll) | FAM raw chunks (header + 8 inline `T`) | Internal only | Yes (`copy_bytes` moves) | Chunk split & coalesce | N/A | Yes (iterative `drop`) | Conditional (`@unsafe_guarantee`) | No | High-throughput `RingBuffer` / **`LinkedList`**, `Rope` leaf chunks |
-| 9 | [managed_list.ll](./09_managed/managed_list.ll) ([lowlight.toml](./09_managed/lowlight.toml)) | Managed `shared struct` + COW / shared list | No | N/A (all ref-counted) | Yes (`SharedLinkedList`) | Yes (automatic cycle GC) | Yes (worklist) | No (`shared` stays on thread) | No | Blueprint once `LOW-888` lands |
+| # | Package / File | Memory Model | `unsafe`? | Non-`Copyable` `T`? | `Collectable`? | O(1) Cursor Ops | Stale-Cursor Safe? | Stack-Safe `Drop`? | `Sendable` / `Shareable`? | `comptime`? | Best `std/collections` Fit |
+| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| 1 | [arena_list.ll](./01_arena/arena_list.ll) | Owned `Arena` + `scoped(_arena)` | No | Lend/mutate yes; pop needs `Copyable` | No (`Arena` needs `.new()`) | Internal freelist only | N/A | Yes | Conditional (`Arena` rule) | No | `Trie`, `Rope`, `Graph`, AST/IR builders |
+| 2 | [ref_list.ll](./02_refs/ref_list.ll) | Intrusive `scoped struct` of `Ref[T]` | No | Yes | No (non-owning) | Yes (`unlink`, `splice_back`, `move_to_front`) | Compile-time scoped | Yes | No (`Ref` is `!Sendable`) | No | Intrusive `LruCache` / scheduler queues sharing an `Arena` |
+| 3 | [cons_list.ll](./03_recursive/cons_list.ll) | Recursive boxed `?_Node[T]` | No | Yes (`cons` / `into_head` / `into_tail`) | Yes | No (head-only O(1)) | N/A | No (`LOW-718`) | Conditional | **Yes** | Small trees, ASTs, `Rope` (balanced depth) |
+| 4 | [slab_list.ll](./04_slab/slab_list.ll) | Compact `[ _Slot[T] ]` + `swap_remove` | No | Yes | Yes | No (slots relocate) | N/A | Yes | Conditional | **Yes** | **`LinkedList`**, `DisjointSet`, `FenwickTree`, `SegmentTree`, `IntervalTree` |
+| 5 | [pool_list.ll](./05_pool/pool_list.ll) | `std/pool` + `NodeId[T]` | No | Yes | Yes | Yes (`insert_before`, `remove_node`, `move_to_front`) | **Yes** (generation check) | Yes | Conditional | No | **`LruCache`**, **`Graph`**, `SkipList`, `Trie`, `LinkedList` with cursors |
+| 6 | [rc_list.ll](./06_rc_weak/rc_list.ll) | Custom `Rc[T]` + `Weak[T]` (`Pointer` hook) | Internal only | Yes (`try_unwrap`) | Yes | Head/tail (extendable) | Yes (`Weak.upgrade`) | Yes (iterative `drop`) | No (`Ptr`) | No | Shared ownership graphs in owned Lowlight |
+| 7 | [raw_list.ll](./07_raw_ptr/raw_list.ll) | Raw `Ptr[_RawNode[T]]` | Internal only | Yes | Yes | O(1) `append` / `reverse` | N/A | Yes (iterative `drop`) | Conditional (`@unsafe_guarantee`) | No | Minimal-overhead node structures, `SkipList` |
+| 8 | [unrolled_list.ll](./08_unrolled_metal/unrolled_list.ll) | FAM raw chunks (header + 8 inline `T`) | Internal only | Yes (`copy_bytes` moves) | Yes | Chunk split & coalesce | N/A | Yes (iterative `drop`) | Conditional (`@unsafe_guarantee`) | No | High-throughput `RingBuffer` / **`LinkedList`**, `Rope` leaf chunks |
+| 9 | [managed_list.ll](./09_managed/managed_list.ll) ([lowlight.toml](./09_managed/lowlight.toml)) | Managed `shared struct` + COW / shared list | No | N/A (all ref-counted) | Value: Yes / Shared: No | Yes (`SharedLinkedList`) | Yes (automatic cycle GC) | Yes (worklist) | No (`shared` stays on thread) | No | Blueprint once `LOW-888` lands |
 
 ---
 
@@ -77,7 +77,11 @@ For your remaining `std/collections` tasks:
 Every item below was hit directly while writing and verifying packages `01`–`08` on `main`:
 
 1. **`Collectable` comprehensions zero-initialize (`ExprLitZero`), they never call `.new()`.**
-   Only implement `push(&self, item: own T)` when all-zero bytes represent a valid empty container (1-based indices in `SlabList`, `?T` in `ConsList`/`PoolList`, null `raw.Ptr` in `RawLinkedList`/`UnrolledList`). Omit `push` on `ArenaList`, because a zero-initialized `Arena` has a null `Cell` pointer.
+   Only implement `push(&self, item: own T)` when all-zero bytes represent a valid empty container — which is why 7 of the 9 types do (`03_recursive`–`08_unrolled_metal` and value `LinkedList` in `09_managed`: 1-based indices in `SlabList`, `?T` in `ConsList`/`PoolList`, null `raw.Ptr` in `RawLinkedList`/`UnrolledList`, and optional `_head?`/`_tail?` in `LinkedList`). Three types intentionally omit `push`:
+   - **`ArenaList` (`01_arena`):** a zero-initialized `Arena` has a null `Cell` pointer (crashing on the first `alloc` and on `drop`), and `scoped(_arena)` sibling fields require a direct `Arena` field rather than `?Arena`.
+   - **`RefList` (`02_refs`):** intrusive and non-owning — it holds no allocator of its own, so `push(&self, item: own T)` cannot allocate a `ListNode[T]` that outlives the call (even with `.new()`). Although `RefList` is zero-init-valid and could accept `push(&self, node: Ref[ListNode[T]])`, it omits `push` and uses explicit `push_front_node` / `push_back_node` names.
+   - **`SharedLinkedList` (`09_managed`):** a `shared struct` requires heap allocation rather than all-zero `ExprLitZero` initialization, and `push_front` / `push_back` return a `ListNode[T]` handle.
+   *Same hazard in `std/collections` today:* `PriorityQueue[T]` implements `push(&self, item: own T)` while requiring an `_order` closure in `new(order)`, so a collecting `for` loop into `PriorityQueue[T]` compiles with a null `_order` and crashes on the second `push` (`LOW-990`). Planned fix: static functions in interfaces and constructor-backed comprehensions (`LOW-987`).
    *Bonus `comptime` gotcha found:* on `main`, calling methods on a `for(...) MyStruct[T]: ...` comprehension result inside `comptime { ... }` failed with `cannot access member "..." on *types.Struct` in both `03_recursive` and `04_slab`. Starting with `MyStruct[T].new()` inside `comptime` works cleanly; comprehensions work fine at runtime.
 
 2. **Any method named `insert` disables `PlaceIndexable`!**
@@ -136,23 +140,23 @@ All timings come verbatim from `lowlight test` (leak checking enabled automatica
 
 | Package | `fmt --check` | `doc --check-links --check-panics` | Scale Test | LLVM Debug | LLVM Release | C11 Debug | C11 Release |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
-| `01_arena` | Pass | Pass (602 symbols) | 10k nodes + clear | 422µs | **67µs** | 450µs | **65µs** |
-| `02_refs` | Pass | Pass (607 symbols) | cursor + LRU + stack node | 83µs | 7µs | 39µs | 6µs |
-| `03_recursive` | Pass | Pass (607 symbols) | `cons`/drops/`comptime` | 45µs (C11) | 5µs | 45µs | 6µs |
-| `04_slab` | Pass | Pass (615 symbols) | 20k push + 10k `pop_front` | 2483µs | **139µs** | 1651µs | **150µs** |
-| `05_pool` | Pass | Pass (656 symbols) | 10k nodes + clear | 1706µs | **165µs** | 1710µs | **187µs** |
-| `06_rc_weak` | Pass | Pass (615 symbols) | 50k iterative `drop` | 9767µs | **2061µs** | 12017µs | **1803µs** |
-| `07_raw_ptr` | Pass | Pass (610 symbols) | 100k nodes + lookup + clear | 7753µs | **3956µs** | 3805µs | **2176µs** |
-| `08_unrolled_metal` | Pass | Pass (613 symbols) | 50k ints (6,250 chunks) | 1050µs | **246µs** | 1251µs | **251µs** |
+| `01_arena` | Pass | Pass | 10k nodes + clear | 422µs | **67µs** | 450µs | **65µs** |
+| `02_refs` | Pass | Pass | cursor + LRU + stack node | 83µs | 7µs | 39µs | 6µs |
+| `03_recursive` | Pass | Pass | `cons`/drops/`comptime` | 45µs (C11) | 5µs | 45µs | 6µs |
+| `04_slab` | Pass | Pass | 20k push + 10k `pop_front` | 2483µs | **139µs** | 1651µs | **150µs** |
+| `05_pool` | Pass | Pass | 10k nodes + clear | 1706µs | **165µs** | 1710µs | **187µs** |
+| `06_rc_weak` | Pass | Pass | 50k iterative `drop` | 9767µs | **2061µs** | 12017µs | **1803µs** |
+| `07_raw_ptr` | Pass | Pass | 100k nodes + lookup + clear | 7753µs | **3956µs** | 3805µs | **2176µs** |
+| `08_unrolled_metal` | Pass | Pass | 50k ints (6,250 chunks) | 1050µs | **246µs** | 1251µs | **251µs** |
 | `09_managed` | Blueprint | N/A | N/A (`LOW-888` pending) | — | — | — | — |
 
 ### What Each Implementation Demonstrates
-1. [arena_list.ll](./01_arena/arena_list.ll) (`ArenaList[T]`): Safe owned arena with an intrusive `_free?` freelist that keeps `bytes_used()` flat across 500 push/pop cycles.
-2. [ref_list.ll](./02_refs/ref_list.ll) (`ListNode[T]` + `RefList[T]`): Non-owning intrusive `scoped struct` with O(1) `insert_before`, `insert_after`, `unlink`, `move_to_front`, `splice_back`, and a mini-LRU index (`#[string: Ref[ListNode[string]]]`).
+1. [arena_list.ll](./01_arena/arena_list.ll) (`ArenaList[T]`): Safe owned arena with an intrusive `_free?` freelist that keeps `bytes_used()` flat across 500 push/pop cycles; omits `Collectable` `push` because `ExprLitZero` leaves `Arena`'s `Cell` null.
+2. [ref_list.ll](./02_refs/ref_list.ll) (`ListNode[T]` + `RefList[T]`): Non-owning intrusive `scoped struct` with O(1) `insert_before`, `insert_after`, `unlink`, `move_to_front`, `splice_back`, and a mini-LRU index (`#[string: Ref[ListNode[string]]]`); omits `Collectable` `push` because callers own node storage (`push_front_node` / `push_back_node`).
 3. [cons_list.ll](./03_recursive/cons_list.ll) (`ConsList[T]`): Pure `const` recursive value-owned list with O(1) non-copying `cons`, `into_head`, `into_tail`, and `comptime` execution.
 4. [slab_list.ll](./04_slab/slab_list.ll) (`SlabList[T]`): Zero-`unsafe`, zero-hole compact slot list using 1-based integer links and `must_swap_remove` relocation. Pure `const`, `comptime`-evaluable, `Collectable`, and `PlaceIndexable[int, T]`.
 5. [pool_list.ll](./05_pool/pool_list.ll) (`PoolList[T]` + `NodeId[T]`): Generational handles safe against use-after-free and slot reuse, `Hashable`/`Equatable`/`Printable` cursors, `PlaceIndexable[NodeId[T], T]`, and safe non-`Copyable` removal via `Pool.take`.
 6. [rc_list.ll](./06_rc_weak/rc_list.ll) (`Rc[T]` + `Weak[T]` + `RcLinkedList[T]`): Custom owning `@unsafe_guarantee(Pointer)` smart pointers with cycle-free `Weak` back-links, zero-copy `try_unwrap` pops on both ends, and iterative `Drop`.
 7. [raw_list.ll](./07_raw_ptr/raw_list.ll) (`RawLinkedList[T]`): Minimal `{prev, next, value}` heap nodes, O(1) pointer-stitching `append`, `each_rev`, `PlaceIndexable[int, T]`, and comptime-specialized iterative `Drop`.
 8. [unrolled_list.ll](./08_unrolled_metal/unrolled_list.ll) (`UnrolledList[T]`): Single-allocation flexible-array-member chunks (24-byte header + 8 aligned inline `T`), chunk splitting on `insert_at`, neighbor coalescing on `remove`, and ~8× fewer allocations than node-per-element lists.
-9. [managed_list.ll](./09_managed/managed_list.ll) (`LinkedList[T]` + `SharedLinkedList[T]`): Shows both the COW Value design (with mandatory hand-written `copy`) and the reference-identity `shared struct` cursor design with zero `own`, `unsafe`, or `Weak`.
+9. [managed_list.ll](./09_managed/managed_list.ll) (`LinkedList[T]` + `SharedLinkedList[T]`): Shows both the COW Value design (with mandatory hand-written `copy` and `Collectable` `push`) and the reference-identity `shared struct` cursor design (omitting `push` since `shared struct` needs allocation and returns `ListNode[T]`) with zero `own`, `unsafe`, or `Weak`.

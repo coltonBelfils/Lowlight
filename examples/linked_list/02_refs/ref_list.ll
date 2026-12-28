@@ -15,6 +15,13 @@
 //   on mutable locals of a self-referential type (`ListNode[T]`) is conservatively rejected by
 //   the compiler's aliasing analysis (`n1` may already refer to `n2`). A single stack `&node`
 //   works with zero heap allocation; multiple linked nodes belong in a caller-owned [`Arena`].
+// - **No `Collectable` comprehension support (`push_front_node` / `push_back_node` naming):**
+//   [`RefList`] is intrusive and non-owning — it holds no [`Arena`] or allocator of its own, so
+//   `push(&self, item: own T)` cannot allocate a [`ListNode`] that outlives the call (even with a
+//   `.new()` constructor). Although [`RefList`] is zero-init-valid and could accept
+//   `push(&self, node: Ref[ListNode[T]])` for pre-allocated nodes, `push` is intentionally omitted
+//   and the node-linking methods are named `push_front_node` / `push_back_node` so ownership stays
+//   explicit.
 
 // A single node in a [`RefList`], carrying its value and intrusive `prev?`/`next?` links.
 define ListNode[T] struct [

@@ -6,9 +6,12 @@
 // returned from functions, and stored inside ordinary collections like `[ArenaList[T]]`.
 //
 // # Trade-offs
-// - **No `Collectable` comprehension support:** `for(x in ...) T:` zero-initializes the
-//   accumulator instead of calling `T.new()`, which is invalid for [`Arena`]. `push` is
-//   intentionally omitted so comprehensions fail cleanly at compile time instead of crashing.
+// - **No `Collectable` comprehension support:** `for(x in ...) T:` currently zero-initializes
+//   the accumulator (`ExprLitZero`) instead of calling `T.new()`, which leaves `Arena`'s internal
+//   `Cell` pointer null (crashing on the first `alloc` and on `drop`). Wrapping `_arena` in
+//   `?Arena` cannot work around this because `scoped(_arena)` sibling fields require a direct
+//   `Arena` field. `push` is intentionally omitted so comprehensions fail cleanly at compile time,
+//   and can be added once Lowlight supports constructor-backed comprehensions (`LOW-987`).
 // - **`pop_front` / `pop_back` require `Copyable`:** safe code cannot move ownership out of a
 //   `Ref[T]`, so pops copy `value?` out before clearing the slot and returning the node to the
 //   intrusive freelist. Pushing, lending (`front_at`/`back_at`), and mutating in place
