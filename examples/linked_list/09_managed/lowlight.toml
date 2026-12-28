@@ -1,0 +1,3 @@
+[package]
+name = "managed_list"
+memory = "managed"
