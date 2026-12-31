@@ -186,8 +186,7 @@ func LowerWith(prog *sema.CheckedProgram, opts LowerOptions) *Program {
 		}
 		fl := newFuncLowerer(prog, prog.TopBodyMaps, tc, release, registerThunk)
 		fl.pushScope(0, "", "", nil, nil, false)
-		exprStr := fl.lowerExprOwned(tv.Decl.Value, tv.Sym.Type)
-		fl.flushStmtTemps()
+		val := fl.lowerOwnedPastTemps(tv.Decl.Value, tv.Sym.Type)
 		fl.popScopeEmitDrops()
 		irp.Globals = append(irp.Globals, &Global{
 			Name:      tv.Sym.Name,
@@ -196,7 +195,7 @@ func LowerWith(prog *sema.CheckedProgram, opts LowerOptions) *Program {
 			Type:      tv.Sym.Type,
 			Locals:    fl.locals,
 			InitInstr: fl.rootInstrs(),
-			InitExpr:  EnsureExpr(exprStr, tv.Sym.Type),
+			InitExpr:  EnsureExpr(val, tv.Sym.Type),
 			File:      tv.Decl.Span.Start.File,
 			Line:      tv.Decl.Span.Start.Line,
 		})
@@ -745,6 +744,19 @@ func (fl *funcLowerer) flushStmtTemps() {
 		t := temps[i]
 		fl.emit(&InstrDrop{Var: t, VarName: t.CName, Type: t.Type, MovedFlag: t.MovedFlag})
 	}
+}
+
+// lowerOwnedPastTemps lowers e and destroys the temporaries of its statement. The value lowerExprOwned returns
+// may not have been emitted yet and still read them, so it goes into a slot first.
+func (fl *funcLowerer) lowerOwnedPastTemps(e ast.Expr, ty types.Type) Expr {
+	val := fl.lowerExprOwned(e, ty)
+	if len(fl.stmtTemps) == 0 {
+		return val
+	}
+	slot := fl.allocSlot("_ll_val", ty)
+	fl.assignLocal(slot, val)
+	fl.flushStmtTemps()
+	return NewLocalExpr(slot)
 }
 
 func (fl *funcLowerer) pushScope(targetID int, breakLbl, contLbl string, resVar, hasValVar *Local, isFunc bool) *mirScope {

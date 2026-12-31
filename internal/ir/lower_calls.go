@@ -1215,12 +1215,12 @@ func (fl *funcLowerer) lowerIntrinsicCall(call *ast.CallExpr, inf *sema.ExprInfo
 	case "forget":
 		arg := call.Args[0]
 		res := fl.lowerExprOwned(arg, fl.info(arg).Type)
-		fl.flushStmtTemps()
 		if res != nil {
 			if _, isLoc := res.(*ExprLocal); !isLoc {
 				fl.emit(&InstrExpr{Expr: res})
 			}
 		}
+		fl.flushStmtTemps()
 		return nil
 	}
 

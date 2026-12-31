@@ -246,9 +246,8 @@ func (fl *funcLowerer) lowerForExpr(fe *ast.ForExpr, needValue bool) Expr {
 					fl.lowerVoidExpr(it.Body)
 					fl.flushStmtTemps()
 				} else {
-					itemVal := fl.lowerExprOwned(it.Body, itemTargetTy)
+					fl.assignLocal(iterItemSlot, fl.lowerExprOwned(it.Body, itemTargetTy))
 					fl.flushStmtTemps()
-					fl.assignLocal(iterItemSlot, itemVal)
 					fl.emit(&InstrAssign{Dst: NewLocalExpr(iterPushFlag), Expr: NewLitBool(true)})
 				}
 				if !endsWithTerm(fl.curInstrs()) {
@@ -325,8 +324,7 @@ func (fl *funcLowerer) lowerForExpr(fe *ast.ForExpr, needValue bool) Expr {
 			fl.lowerVoidExpr(fe.Body)
 			fl.flushStmtTemps()
 		} else {
-			itemVal := fl.lowerExprOwned(fe.Body, elemTy)
-			fl.flushStmtTemps()
+			itemVal := fl.lowerOwnedPastTemps(fe.Body, elemTy)
 			fl.emitPushToCol(colSlot, itemVal, elemTy, fe.Body)
 		}
 	}
@@ -481,9 +479,8 @@ func (fl *funcLowerer) lowerFixedCollectComptimeFor(inf *sema.ExprInfo, uf *sema
 			fl.lowerVoidExpr(it.Body)
 			fl.flushStmtTemps()
 		} else {
-			itemVal := fl.lowerExprOwned(it.Body, slotTy)
+			fl.assignLocal(elemSlot, fl.lowerExprOwned(it.Body, slotTy))
 			fl.flushStmtTemps()
-			fl.assignLocal(elemSlot, itemVal)
 		}
 		if !endsWithTerm(fl.curInstrs()) {
 			fl.popScopeEmitDrops()
